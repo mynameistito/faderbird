@@ -176,9 +176,9 @@ pub struct InputMeter {
 }
 #[derive(Default, Clone)]
 pub struct Meters {
-    // A queued report may predate an edit that replaced or shifted a device.
-    // Build this list once per worker setup and share it across reports.
-    device_ids: Arc<[String]>,
+    // Compare reports with the same topology that caused the worker to
+    // open these devices. Only the setup snapshot is shared across reports.
+    setup: Arc<Session>,
     pub controls: Vec<std::sync::Arc<[(u32, String, f32)]>>,
     pub inputs: Vec<InputMeter>,
     pub outputs: Vec<f32>,
@@ -186,15 +186,9 @@ pub struct Meters {
     pub frames: u64,
 }
 impl Meters {
-    fn ids(s: &Session) -> impl Iterator<Item = &String> {
-        s.inputs
-            .iter()
-            .map(|c| &c.source.id)
-            .chain(s.outputs.iter().map(|b| &b.device.id))
-    }
     fn for_session(s: &Session) -> Self {
         Self {
-            device_ids: Self::ids(s).cloned().collect(),
+            setup: Arc::new(s.clone()),
             inputs: vec![InputMeter::default(); s.inputs.len()],
             outputs: vec![0.; s.outputs.len()],
             loudness: vec![Default::default(); s.outputs.len()],
@@ -202,7 +196,7 @@ impl Meters {
         }
     }
     pub fn matches(&self, s: &Session) -> bool {
-        self.inputs.len() == s.inputs.len() && self.device_ids.iter().eq(Self::ids(s))
+        topology(&self.setup, s)
     }
 }
 pub struct Engine {
@@ -546,7 +540,15 @@ fn meter_reports_follow_devices_across_live_routing_edits() {
     tx.send(Ok(old)).unwrap();
     s.poll(0., &mut rune::Tx::default());
     assert!(s.meters.inputs.is_empty());
+    let backup = |id: &str| {
+        Some(Device {
+            id: id.into(),
+            ..Device::default()
+        })
+    };
+    s.session.inputs[0].fallback = backup("backup-a");
     let mut fresh = Meters::for_session(&s.session);
+    fresh.inputs[0].backup = true;
     fresh.inputs[0].audible = true;
     fresh.inputs[0].peak = 0.1;
     fresh.outputs[0] = 0.8;
@@ -554,6 +556,14 @@ fn meter_reports_follow_devices_across_live_routing_edits() {
     tx.send(Ok(fresh.clone())).unwrap();
     s.poll(0., &mut rune::Tx::default());
     assert_eq!(crate::signal::route(&s, 0, 0).contribution, 0.1);
+    s.session.inputs[0].fallback = backup("backup-b");
+    s.update_live();
+    assert!(s.meters.inputs.is_empty());
+    tx.send(Ok(fresh.clone())).unwrap();
+    s.poll(0., &mut rune::Tx::default());
+    assert!(s.meters.inputs.is_empty());
+
+    s.session.inputs[0].fallback = backup("backup-a");
     s.session.remove_bus(0);
     s.session.add_bus(Device::virtual_mic());
     s.update_live();
