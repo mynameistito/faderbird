@@ -253,6 +253,26 @@ impl State {
         self.devices.volumes.insert(id, level);
         Ok(level)
     }
+    fn begin_refresh(session: &Session, nv: &mut Broadcast) -> Option<Session> {
+        // The user may have switched inputs outside VoxArc. Invalidate the
+        // cached selection before the UI can start a mix or enable a send.
+        nv.devices = serde_json::Value::Null;
+        if !Self::session_feedback(session, nv, None) {
+            return None;
+        }
+        // Pause existing returns in the worker only, preserving saved routes.
+        let mut safe = session.clone();
+        for ch in &mut safe.inputs {
+            if Self::broadcast_input(ch) {
+                for (bus, send) in safe.outputs.iter().zip(&mut ch.sends) {
+                    if bus.device.cable() || bus.device.is_mixer() {
+                        *send = false;
+                    }
+                }
+            }
+        }
+        Some(safe)
+    }
     fn nvidia(&mut self, action: Action) {
         if self.waiting.is_some() {
             return;
@@ -276,6 +296,12 @@ impl State {
             || matches!(&action,Action::Device(kind,_) if kind=="microphone");
         self.waiting = Some(rx);
         self.error.clear();
+        if matches!(&action, Action::Refresh)
+            && let Some(safe) = Self::begin_refresh(&self.session, &mut self.nv)
+            && let Some(engine) = &self.engine
+        {
+            let _ = engine.update.send(safe);
+        }
         let nv = self.nv.clone();
         self.nv_error.clear();
         thread::spawn(move || {
@@ -324,6 +350,10 @@ impl State {
         Self::session_feedback(session, nv, None)
             || pending.is_some_and(|id| Self::session_feedback(session, nv, Some(id)))
     }
+    fn broadcast_input(ch: &Channel) -> bool {
+        let is_nv = |d: &Device| d.name.contains("NVIDIA Broadcast");
+        is_nv(&ch.source) || ch.fallback.as_ref().is_some_and(is_nv)
+    }
     fn session_feedback(session: &Session, nv: &Broadcast, selected: Option<&str>) -> bool {
         let name = nv.devices["microphones"]
             .as_array()
@@ -344,8 +374,7 @@ impl State {
         // after confirmation. A Broadcast return requires a fixed physical mic.
         let dynamic = name.is_empty() || name.contains("System Default");
         session.inputs.iter().any(|ch| {
-            let is_nv = |d: &model::Device| d.name.contains("NVIDIA Broadcast");
-            (is_nv(&ch.source) || ch.fallback.as_ref().is_some_and(is_nv))
+            Self::broadcast_input(ch)
                 && session.outputs.iter().zip(&ch.sends).any(|(b, &send)| {
                     send && ((b.device.cable()
                         && (dynamic || name.to_lowercase().contains("cable")))
@@ -496,8 +525,12 @@ impl State {
                     self.nv_detected = broadcast::detected();
                 }
             }
-            if self.engine.is_some() {
-                self.stop_feedback();
+            if self.engine.is_some()
+                && !self.stop_feedback()
+                && self.reads_mic
+                && let Some(engine) = &self.engine
+            {
+                let _ = engine.update.send(self.session.clone());
             }
         }
         // Broadcast can switch to a physical mic while the virtual endpoint is absent.
@@ -666,6 +699,11 @@ mod tests {
         assert!(State::guarded_feedback(&session, &nv, None));
         nv.devices["microphones"][0]["active"] = true.into();
         assert!(!State::guarded_feedback(&session, &nv, None));
+        // A second refresh must not reuse the last successful physical mic.
+        let paused = State::begin_refresh(&session, &mut nv).unwrap();
+        assert!(State::guarded_feedback(&session, &nv, None));
+        assert!(!paused.inputs[0].sends[0]);
+        assert!(session.inputs[0].sends[0]);
         session.inputs[0].sends[0] = false;
         assert!(!State::guarded_feedback(
             &session,
