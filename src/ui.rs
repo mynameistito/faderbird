@@ -1,4 +1,6 @@
 use super::{Action, Inspector, State};
+mod credits;
+pub(super) use credits::Credits;
 mod preset_view;
 use crate::{
     dsp::db,
@@ -1790,141 +1792,13 @@ fn mcp_settings(s: &State) -> El {
                 .child(info),
         )
 }
-fn link(name: &str, url: &'static str) -> El {
-    bar()
-        .px(12.)
-        .h(32.)
-        .radius(7.)
-        .fill(c(RAISED))
-        .hover(c(LINE))
-        .role("button")
-        .label(name)
-        .focusable(true)
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            if tx.open_url(url).is_err() {
-                s.error = "Could not open the link in your browser.".into();
-            }
-        })
-        .child(label(name, 13., 600., WHITE))
-        .child(space())
-        .child(mono("↗", GREEN))
-}
-fn about(s: &State) -> El {
-    const INDEX: &str = include_str!("../assets/dependencies.tsv");
-    let index = INDEX.lines().filter_map(|row| {
-        let mut fields = row.split('\t');
-        Some((
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-        ))
-    });
-    let extras = [
-        (
-            "NVIDIA Broadcast",
-            "Optional · HTTP",
-            "NVIDIA terms",
-            "https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-app/",
-        ),
-        (
-            "usbip-win2",
-            "Optional · Windows",
-            "BSD-2-Clause",
-            "https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1",
-        ),
-        (
-            "TDR Nova",
-            "Optional · VST3",
-            "Tokyo Dawn terms",
-            "https://www.tokyodawn.net/tdr-nova/",
-        ),
-        (
-            "Inno Setup",
-            "Windows packaging",
-            "Inno Setup license",
-            "https://jrsoftware.org/isinfo.php",
-        ),
-    ];
-    let query = s.search.text.trim().to_lowercase();
-    let mut matches = extras
-        .into_iter()
-        .chain(index)
-        .filter(|(name, v, license, _)| {
-            query.is_empty()
-                || [*name, *v, *license]
-                    .iter()
-                    .any(|f| f.to_lowercase().contains(&query))
-        });
-    let mut list = scroll("license-list");
-    let mut shown = 0;
-    for (name, version, terms, url) in matches.by_ref().take(32) {
-        shown += 1;
-        let download = url.starts_with("https://crates.io/api/");
-        list = list
-            .child(
-                bar()
-                    .gap(12.)
-                    .child(
-                        col()
-                            .gap(4.)
-                            .grow(1.)
-                            .child(body(name).wrap())
-                            .child(fine(version)),
-                    )
-                    .child(mono(terms, MUTED).w(211.).wrap())
-                    .child(link(if download { "Source .crate" } else { "Project" }, url).w(143.)),
-            )
-            .child(line());
-    }
-    let total = shown + matches.count();
-    let search = rune::text_input(&s.search, rune::tok::type_::BODY)
-        .key("creditsSearch")
-        .label("Search by package or license")
-        .single_line()
-        .fill(c(BG))
-        .border(1., c(LINE))
-        .color(c(WHITE))
-        .radius(7.)
-        .h(36.)
-        .grow(1.)
-        .padding(8.)
-        .on_edit(|s: &mut State| &mut s.search);
-    let left=panel().w(308.).child(logo()).child(mono(format!("v{}   /   MIT",env!("CARGO_PKG_VERSION")),GREEN))
-        .child(line()).child(body("Built with Rust and Rune.").wrap())
-        .child(fine("The list covers all desktop targets, build tools and optional integrations. Source archives are downloaded by your browser.").wrap())
-        .child(link("VoxArc on GitHub",env!("CARGO_PKG_REPOSITORY")))
-        .child(link("License and notices","https://github.com/mynameistito/voxarc/blob/main/THIRD-PARTY-NOTICES.txt"))
-        .child(link("Setup guide","https://github.com/mynameistito/voxarc#readme"))
-        .child(space()).child(fine("© 2026 My Name is Tito and contributors").wrap());
-    let right = panel()
-        .grow(1.)
-        .child(title("Third-party software"))
-        .child(
-            bar()
-                .child(body("Search"))
-                .child(search)
-                .child(button("Clear", false, |s| {
-                    s.search = rune::TextEdit::new(String::new())
-                })),
-        )
-        .child(fine(if total == 0 {
-            "No matches. Try a package name or license.".into()
-        } else if total > shown {
-            format!("Showing {shown} of {total} · Type to narrow results")
-        } else {
-            format!("{total} matching entries")
-        }))
-        .child(list);
-    row().grow(1.).gap(14.).child(left).child(right)
-}
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     let main = match s.tab {
         1 => routing(s),
         2 => broadcast(s),
         3 => mcp_settings(s),
         4 => signal_view(s),
-        5 => about(s),
+        5 => credits::view(s),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
             if let Some(ch) = s.session.inputs.get(s.selected) {

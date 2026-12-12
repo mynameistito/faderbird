@@ -16,7 +16,7 @@ Download an installer and `SHA256SUMS` from the [latest release](https://github.
 
 The private builds lack publisher certificates. The Mac app is ad hoc signed and the installer is not notarized. Windows SmartScreen or macOS Gatekeeper may block installation. Verify the download with `Get-FileHash` on Windows, `shasum -a 256` on macOS or `sha256sum` on Linux.
 
-Open **About** to search the included libraries by name or license and find their sources. See [third-party credits](THIRD_PARTY.md) and the [complete notices](THIRD-PARTY-NOTICES.txt). VoxArc's own code is [MIT licensed](LICENSE).
+Open **About** to search by package, version or license. Select a license to read the bundled notices offline. Links marked ↗ open a project page or download its source. See [third-party credits](THIRD_PARTY.md) and the [complete notices](THIRD-PARTY-NOTICES.txt). VoxArc's own code is [MIT licensed](LICENSE).
 
 ## Platform support
 
@@ -41,7 +41,11 @@ The portable backend targets Core Audio and ALSA devices supporting 48 kHz float
 
 Open **Signal check** and select an input. Speak while following the input through its effects, channel controls and sends. A moving input meter with a silent output often means a muted channel, a closed gate or a disabled send. Check that the call app is listening to the same endpoint you are measuring.
 
-Output readings include every source sent to that mix. Momentary loudness covers 400 ms and short-term loudness covers 3 seconds. Allow a few seconds for the meters to fill. A true peak near or above 0 dBTP can indicate inter-sample clipping even when the sample limiter is working. Reduce the output gain if needed. Run `voxarcctl check --input C1U` or call `check_signal` with the exact device ID to inspect the same path without recording audio.
+Each destination shows **This input · estimated** separately from **Full mix**. The first meter estimates the selected input’s peak after send and output gain, before summing and limiting. A loud app can keep the full mix moving while your microphone is silent. **Input quiet**, **Gate closed**, **Chain quiet** and **Low send** show where to look. This measures signal level, so even background noise can register.
+
+In `check_signal`, `passing` means the path is open. `signal_present` means this input’s estimated peak is at least −80 dBFS on that path. Read `status` for the reason and `contribution_peak_db` for the level. Verify the receiving device and input meter separately in Discord or your recording app.
+
+Full mix readings include every source sent to that mix. Momentary loudness covers 400 ms and short-term loudness covers 3 seconds. Allow a few seconds for the meters to fill. A true peak near or above 0 dBTP can indicate inter-sample clipping even when the sample limiter is working. Reduce the output gain if needed. Run `voxarcctl check --input C1U` or call `check_signal` with the exact device ID to inspect the same path without recording audio.
 
 ## Voice setup
 
@@ -57,6 +61,16 @@ Start with high-pass at 80 Hz, gate at −44 dB, compression at 3 to 1 and a lim
 - The three EQ bands have independent frequency, gain and Q. The expander, de-esser, low-pass, pitch shift, overdrive and reverb can be adjusted separately.
 - **Edit** offers mono conversion, balance, up to one second of delay, a backup microphone and hold-to-talk or hold-to-mute on F7–F10. The selected key is checked globally while mixing. A fallback is used if the primary cannot open or its capture stream fails. Restart the mix to return to the primary.
 - **VST3 insert** accepts a trusted stereo effect installed under the system Common Files VST3 folder or the current user's Programs/Common/VST3 folder. Select it and enable the insert. While running, automatable controls appear as percentages. Each input has one insert. Plug-ins run inside VoxArc and can crash it. Inserts start bypassed after relaunch. Native plug-in editor windows are not hosted.
+
+### Save and compare voice presets
+
+1. Select **Tune** on your C-1U or G321, then open **Presets** above the signal chain. Name your current sound and choose **Save**.
+2. Try **Clear speech** for presence, **Warm voice** for more body or **Busy room** for noise suppression and gentle expansion. Changes take effect immediately on the selected input. If Broadcast already removes noise, start with one of the first two.
+3. Use **Swap A/B** to compare the current sound with the previous tuning. Each input has its own comparison. After a restart, only the active tuning and named presets remain.
+
+Presets copy the order, on/off states and values of the built-in voice effects. Each input keeps its gain, mute, solo, routing, balance, delay, push key and backup device. Echo cancellation and the VST3 insert keep their settings and chain positions. You can reuse the same saved preset across inputs and then adjust each independently.
+
+Custom presets live in `presets.json` alongside `session.json`. Choose **Replace** to overwrite an existing name, or × and **Delete** to remove it. Deleting a preset leaves the current sound intact. The three starter presets are read-only.
 
 ## Routing
 
@@ -103,6 +117,10 @@ voxarcctl cli search "microphone gain"
 voxarcctl schema effect set
 voxarcctl chain --input C1U
 voxarcctl check --input C1U
+voxarcctl preset list --input C1U
+voxarcctl preset save --input C1U --name "Desk mic"
+voxarcctl preset apply --input C1U --name "Clear speech"
+voxarcctl preset swap --input C1U
 voxarcctl effect set --input C1U --effect Expand --param Release=145
 voxarcctl input set --input C1U --mute true
 voxarcctl input set --input C1U --mute false
@@ -130,7 +148,10 @@ Use `tools/list` for exact argument schemas. The following commands act on the s
 | Manage sources, gain, mute, solo, balance, mono, delay, fallback and hotkeys | `add_input`, `set_input`, `remove_input` |
 | Manage destinations, monitoring, mix-minus and echo reference | `add_output`, `set_output`, `set_playback_volume`, `remove_output`, `set_send`, `set_echo_reference` |
 | Inspect, set, reset and reorder effects, select VST3 and automate controls | `get_chain`, `set_effect`, `move_effect`, `set_plugin` |
+| List, save, apply, compare and remove voice presets | `list_presets`, `save_preset`, `apply_preset`, `swap_preset`, `delete_preset` |
 | Read and configure NVIDIA devices, effects, camera modes and mix routing | `get_broadcast`, `set_broadcast_device`, `set_broadcast_effect`, `set_broadcast_resolution`, `route_broadcast_mix` |
+
+Use `preset save --input C1U --name "Desk mic" --replace true` to update a saved sound. To remove it use `preset delete --name "Desk mic" --confirm true`. The corresponding MCP arguments are `replace` and `confirm`. Both require an explicit true value to overwrite or delete.
 
 For a silent Discord mic, call `get_status` and find the C-1U input ID. Check its mute flag, sends, solo settings and peak. Use `set_send` with that input ID, output `voxarc:mic` and enabled set to true. Confirm the output has a signal while speaking. Newly added MCP sources start with sends off. Audio changes go to the live worker asynchronously. Check status after topology changes. The server settings, Windows defaults and driver installation stay under local control.
 
