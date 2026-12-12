@@ -79,7 +79,7 @@ tools! {
     ApplyPreset "apply_preset" false "Apply a preset to one input and keep its previous tuning for A/B comparison. Does not change gain, mute, routing, echo cancellation or VST3." {input:String,name:String},
     SwapPreset "swap_preset" false "Swap the current and previous tuning of this input. The previous tuning is available only in this session." {input:String},
     DeletePreset "delete_preset" false "Delete a saved preset by name with confirm=true. Leaves the live sound unchanged. Built-in presets cannot be removed." {name:String,confirm:bool},
-    Chain "get_chain" true "Read the ordered effects, parameter names, units, ranges, defaults and current values plus VST3 automation controls." {input:String},
+    Chain "get_chain" true "Read the ordered effects, parameter names, units, ranges, defaults and current values, VST3 controls and EQ response_preview points in Hz and dB. EQ preview includes all three bands even when bypassed." {input:String},
     Effect "set_effect" false "Patch a single stage using parameter names from get_chain. Reset restores default parameter values before applying a patch." {input:String,effect:Fx,enabled:Option<bool>,parameters:Option<BTreeMap<String,f32>>,reset:Option<bool>},
     Move "move_effect" false "Move a stage to an absolute position in this input's chain (1 through 17)." {input:String,effect:Fx,position:usize},
     Plugin "set_plugin" false "Select a trusted VST3 path returned by list_devices or 'none' to clear. Selecting bypasses it until set_effect enables Plugin. Automation uses discovered control IDs and normalized 0..1 values." {input:String,path:Option<String>,controls:Option<BTreeMap<u32,f32>>},
@@ -157,8 +157,14 @@ fn chain(s: &State, id: &str) -> Result<Value> {
             json!({"name":p.0,"min":p.1,"max":p.2,"default":p.3,"unit":p.4,"value":value})
         ).collect();
         let level=s.meters.inputs.get(i).map(|m|m.levels[stage.kind as usize]).unwrap_or_default();
-        json!({"effect":stage.kind,"name":stage.kind.name(),"enabled":stage.on,"parameters":parameters,
-            "gain_reduction_db":level.reduction_db,"input_peak_db":db(level.before),"output_peak_db":db(level.after)})
+        let mut data = json!({"effect":stage.kind,"name":stage.kind.name(),"enabled":stage.on,"parameters":parameters,
+            "gain_reduction_db":level.reduction_db,"input_peak_db":db(level.before),"output_peak_db":db(level.after)});
+        if stage.kind == Fx::Eq {
+            let response = crate::dsp::eq_response(&stage.values);
+            data["response_preview"] = json!([63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+                .map(|hz| json!({"hz":hz, "gain_db":response(hz as f32)})));
+        }
+        data
     }).collect();
     let controls:Vec<_>=s.meters.controls.get(i).into_iter().flat_map(|c|c.iter()).map(|(id,name,default)|
         json!({"id":id,"name":name,"value":ch.controls.get(id).unwrap_or(default)})).collect();

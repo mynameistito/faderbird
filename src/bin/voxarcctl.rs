@@ -331,6 +331,18 @@ impl Client {
                     stage["effect"].as_str().unwrap_or_default(),
                     params
                 );
+                if let Some(points) = stage["response_preview"].as_array() {
+                    let mut frequencies = "         EQ · Hz".to_string();
+                    let mut gains = "         Gain dB".to_string();
+                    for p in points {
+                        if let (Some(hz), Some(db)) = (p["hz"].as_u64(), p["gain_db"].as_f64()) {
+                            frequencies.push_str(&format!("{hz:>7}"));
+                            let shown = if db.abs() < 0.05 { 0.0 } else { db };
+                            gains.push_str(&format!("{shown:>+7.1}"));
+                        }
+                    }
+                    println!("{frequencies}\n{gains}");
+                }
             }
             if !result["plugin"].is_null() {
                 println!("VST3  {}  {}", result["plugin"], result["controls"])

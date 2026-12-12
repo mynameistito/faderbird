@@ -1,5 +1,6 @@
 use super::{Action, Inspector, State};
 mod credits;
+mod equalizer;
 pub(super) use credits::Credits;
 mod preset_view;
 use crate::{
@@ -273,7 +274,10 @@ fn slider(
     field
 }
 fn meter(p: f32, w: f32) -> El {
-    let f = ((db(p) + 60.) / 60.).clamp(0., 1.);
+    meter_range(p, w, 60.)
+}
+fn meter_range(p: f32, w: f32, range: f32) -> El {
+    let f = ((db(p) + range) / range).clamp(0., 1.);
     el().size(w, 7.).fill(c(0x353641)).radius(3.5).child(
         el().size(f * w, 7.)
             .radius(3.5)
@@ -726,7 +730,7 @@ fn scope(s: &State, fx: &Stage) -> El {
     }
     chart
 }
-fn inspector(s: &State, ch: &Channel) -> El {
+fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
     match s.inspector {
         Inspector::Input => return input_editor(s, ch),
         Inspector::Presets => return preset_view::view(s, ch),
@@ -795,14 +799,27 @@ fn inspector(s: &State, ch: &Channel) -> El {
         )
         .h(18.),
     );
-    form = form
-        .child(
-            bar()
-                .child(mono(format!("IN  {}", readout(level.before)), RED))
-                .child(space())
-                .child(mono(format!("OUT  {}", readout(level.after)), GREEN)),
-        )
-        .child(scope(s, fx));
+    let mut levels = bar()
+        .child(mono(format!("IN  {}", readout(level.before)), RED))
+        .child(space())
+        .child(mono(format!("OUT  {}", readout(level.after)), GREEN));
+    if kind == Fx::Eq {
+        levels = levels.child(
+            button(if s.eq_levels { "Curve" } else { "Levels" }, false, |s| {
+                s.eq_levels = !s.eq_levels
+            })
+            .key("eqView"),
+        );
+        form = form.gap(if compact { 6. } else { 10. });
+    }
+    form = form.child(levels).child(if kind == Fx::Eq && !s.eq_levels {
+        equalizer::curve(fx, s.eq_band, compact)
+    } else {
+        scope(s, fx)
+    });
+    if kind == Fx::Eq {
+        form = form.child(equalizer::bands(fx, s.eq_band));
+    }
     if fx.on && matches!(kind, Fx::Expand | Fx::Compress | Fx::Limit) {
         form = form.child(
             bar()
@@ -812,6 +829,9 @@ fn inspector(s: &State, ch: &Channel) -> El {
         );
     }
     for (j, p) in kind.params().iter().enumerate() {
+        if kind == Fx::Eq && j / 3 != s.eq_band {
+            continue;
+        }
         form = form.child(slider(
             s,
             format!("param{kind:?}{j}"),
@@ -822,6 +842,9 @@ fn inspector(s: &State, ch: &Channel) -> El {
         ))
     }
     let note = match kind {
+        Fx::Eq => {
+            "The curve previews all three bands together. Click a band to edit its frequency, gain and Q."
+        }
         Fx::Expand => {
             "The gold line marks the threshold. Quieter sounds are reduced by the ratio. Release controls how quickly the reduction takes effect."
         }
@@ -1169,7 +1192,7 @@ fn signal_view(s: &State) -> El {
                     .child(space())
                     .child(mono(readout(path.contribution), tint)),
             )
-            .child(meter(path.contribution, 278.))
+            .child(meter_range(path.contribution, 278., 80.))
             .child(line())
             .child(cap("FULL MIX"));
         for (name, value, unit) in [
@@ -1792,7 +1815,7 @@ fn mcp_settings(s: &State) -> El {
                 .child(info),
         )
 }
-pub fn view(s: &State, _: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = match s.tab {
         1 => routing(s),
         2 => broadcast(s),
@@ -1802,7 +1825,9 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
             if let Some(ch) = s.session.inputs.get(s.selected) {
-                mixer = mixer.child(chain(s, ch)).child(inspector(s, ch))
+                mixer = mixer
+                    .child(chain(s, ch))
+                    .child(inspector(s, ch, cx.window_size().1 < 710.))
             } else {
                 mixer = mixer.child(
                     panel()
