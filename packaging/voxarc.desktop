@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VoxArc
+Comment=Mix audio sources and process your voice
+Exec=voxarc
+Icon=voxarc
+Categories=AudioVideo;Audio;Mixer;
+Terminal=false

@@ -1,0 +1,54 @@
+[package]
+name = "voxarc"
+license = "MIT"
+repository = "https://github.com/mynameistito/voxarc"
+description = "A native desktop audio mixer with per-source processing and local automation"
+publish = false
+version = "0.1.0"
+edition = "2024"
+default-run = "voxarc"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "531f0acc7e701e1e73e1bb6ef69c98769a2bada2" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shlex = "2"
+ureq = { version = "3", default-features = false, features = ["json"] }
+anyhow = "1"
+vst3-host = { version = "0.12.0", default-features = false }
+arboard = { version = "3.7", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
+getrandom = "0.4"
+subtle = "2"
+schemars = "1"
+sonora = "0.3.0"
+ebur128 = "0.1.11"
+image = { version = "0.25", default-features = false, features = ["png"] }
+[target.'cfg(not(windows))'.dependencies]
+cpal = "0.17.3"
+
+[features]
+portable = ["dep:cpal"]
+
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+cpal = {version="0.17.3",optional=true}
+windows = { version = "0.62", features = ["Win32_Media_Audio_Endpoints", "Win32_System_Com"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Security_Cryptography"] }
+wasapi = "0.28.0"
+usbip-audio = { git = "https://github.com/network-audio/usbip-audio", rev = "58032ab0664ffec1d0c178f40a3a69359c21f597", version = "0.1.0" }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "531f0acc7e701e1e73e1bb6ef69c98769a2bada2" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "531f0acc7e701e1e73e1bb6ef69c98769a2bada2" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "531f0acc7e701e1e73e1bb6ef69c98769a2bada2" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "531f0acc7e701e1e73e1bb6ef69c98769a2bada2" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "531f0acc7e701e1e73e1bb6ef69c98769a2bada2" }
+
+[profile.dev]
+debug = 0
+[profile.release]
+opt-level = 2

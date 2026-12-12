@@ -1,0 +1,455 @@
+use super::*;
+use crate::microphone::NAME;
+use std::collections::VecDeque;
+use wasapi::{
+    AudioCaptureClient, AudioClient, AudioRenderClient, DeviceEnumerator, Direction, Handle,
+    SampleType, StreamMode, WaveFormat,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+pub fn scan() -> Result<Devices> {
+    thread::spawn(|| {
+        wasapi::initialize_mta().ok()?;
+        let e = DeviceEnumerator::new()?;
+        let mut result = Devices::default();
+        for dir in [Direction::Capture, Direction::Render] {
+            for dev in (&e.get_device_collection(dir)?).into_iter().flatten() {
+                let d = Device {
+                    id: dev.get_id()?,
+                    name: dev
+                        .get_friendlyname()?
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .replace(" )", ")"),
+                };
+                if dir == Direction::Capture {
+                    if d.name.contains(NAME) || d.name.contains("BloodMixer") {
+                        continue;
+                    }
+                    result.inputs.push(d);
+                    continue;
+                }
+                if let Ok(volume) = master(&dev, None, None) {
+                    result.volumes.insert(d.id.clone(), volume);
+                }
+                result.outputs.push(d);
+                if let Ok(sessions) = dev
+                    .get_iaudiosessionmanager()
+                    .and_then(|m| m.get_audiosessionenumerator())
+                {
+                    for ctrl in (&sessions).into_iter().flatten() {
+                        let Ok(pid) = ctrl.get_process_id() else {
+                            continue;
+                        };
+                        if pid == 0
+                            || pid == std::process::id()
+                            || result.apps.iter().any(|a| a.app() == Some(pid))
+                        {
+                            continue;
+                        }
+                        let label = ctrl.get_session_identifier().unwrap_or_default();
+                        let file = label
+                            .rsplit('\\')
+                            .next()
+                            .unwrap_or("")
+                            .split('%')
+                            .next()
+                            .unwrap_or("");
+                        result.apps.push(Device {
+                            id: format!("pid:{pid}"),
+                            name: format!("{file}  ·  {pid}"),
+                        })
+                    }
+                }
+            }
+        }
+        Ok(result)
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("Device scan failed"))?
+}
+fn stream(dev: &Device, dir: Direction) -> Result<AudioClient> {
+    let mut client = if let Some(pid) = dev.app() {
+        AudioClient::new_application_loopback_client(pid, true)?
+    } else {
+        DeviceEnumerator::new()?
+            .get_device(dev.playback_id().unwrap_or(&dev.id))?
+            .get_iaudioclient()?
+    };
+    let format = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
+    let mode = if dir == Direction::Render {
+        StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: 400000,
+        }
+    } else {
+        StreamMode::PollingShared {
+            autoconvert: true,
+            buffer_duration_hns: 800000,
+        }
+    };
+    client.initialize_client(&format, dir, mode, None)?;
+    Ok(client)
+}
+pub(super) struct Source {
+    _client: AudioClient,
+    capture: AudioCaptureClient,
+    queue: VecDeque<Frame>,
+    buf: Vec<u8>,
+    primed: bool,
+    phase: f32,
+}
+impl Source {
+    pub(super) fn new(dev: &Device) -> Result<Self> {
+        let client = stream(dev, Direction::Capture)?;
+        let capture = client.get_audiocaptureclient()?;
+        client.start_stream()?;
+        Ok(Self {
+            _client: client,
+            capture,
+            queue: VecDeque::with_capacity(9600),
+            buf: vec![0; 9600 * 8],
+            primed: false,
+            phase: 0.,
+        })
+    }
+    pub(super) fn read(&mut self) -> Result<Block> {
+        while self.capture.get_next_packet_size()?.unwrap_or(0) > 0 {
+            let (n, _) = self.capture.read_from_device(&mut self.buf)?;
+            if n == 0 {
+                break;
+            }
+            for f in self.buf[..n as usize * 8].as_chunks::<8>().0 {
+                self.queue.push_back([
+                    f32::from_le_bytes(f[..4].try_into()?),
+                    f32::from_le_bytes(f[4..].try_into()?),
+                ]);
+            }
+        }
+        let q = &mut self.queue;
+        if q.len() > N * 5 {
+            q.drain(..q.len() - 2 * N);
+        }
+        if q.len() < N + 2 || (!self.primed && q.len() < N * 2) {
+            self.primed = false;
+            return Ok(SILENCE);
+        }
+        self.primed = true;
+        // Independent USB clocks drift. Nudge the read rate to keep about one block in reserve.
+        let step = 1. + ((q.len() as f32 - 960.) * 0.000001).clamp(-0.001, 0.001);
+        let mut out = SILENCE;
+        for f in &mut out {
+            for (i, x) in f.iter_mut().enumerate() {
+                *x = q[0][i] + (q[1][i] - q[0][i]) * self.phase
+            }
+            self.phase += step;
+            while self.phase >= 1. {
+                self.phase -= 1.;
+                q.pop_front();
+            }
+        }
+        Ok(out)
+    }
+}
+pub(super) struct Sink {
+    client: AudioClient,
+    render: AudioRenderClient,
+    event: Handle,
+    queue: VecDeque<Frame>,
+}
+impl Sink {
+    pub(super) fn new(d: &Device) -> Result<Self> {
+        let client = stream(d, Direction::Render)?;
+        let event = client.set_get_eventhandle()?;
+        let render = client.get_audiorenderclient()?;
+        client.start_stream()?;
+        Ok(Self {
+            client,
+            render,
+            event,
+            queue: VecDeque::with_capacity(8 * N),
+        })
+    }
+    pub(super) fn period(&self) -> usize {
+        N
+    }
+    pub(super) fn write(&mut self, b: &Block, _master_period: usize) -> Result<()> {
+        self.queue.extend(b);
+        if self.queue.len() > N * 5 {
+            self.queue.drain(..N);
+        }
+        let mut space = self.client.get_available_space_in_frames()? as usize;
+        let mut buf = [0u8; N * 8];
+        while space > 0 && !self.queue.is_empty() {
+            let count = space.min(N).min(self.queue.len());
+            for (slot, frame) in buf
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(self.queue.drain(..count))
+            {
+                slot[..4].copy_from_slice(&frame[0].to_le_bytes());
+                slot[4..].copy_from_slice(&frame[1].to_le_bytes());
+            }
+            self.render.write_to_device(&buf[..count * 8], None)?;
+            space -= count;
+        }
+        Ok(())
+    }
+}
+
+fn master(dev: &wasapi::Device, volume: Option<f32>, mute: Option<bool>) -> Result<Volume> {
+    use ::windows::Win32::{
+        Media::Audio::Endpoints::IAudioEndpointVolume, System::Com::CLSCTX_ALL,
+    };
+    // SAFETY: This worker owns a live COM apartment and device. The optional event context is null.
+    unsafe {
+        let endpoint: IAudioEndpointVolume = dev.as_immdevice().Activate(CLSCTX_ALL, None)?;
+        if let Some(n) = volume {
+            endpoint.SetMasterVolumeLevelScalar(n / 100., std::ptr::null())?;
+        }
+        if let Some(m) = mute {
+            endpoint.SetMute(m, std::ptr::null())?;
+        }
+        Ok(Volume {
+            percent: (100. * endpoint.GetMasterVolumeLevelScalar()?).round(),
+            mute: endpoint.GetMute()?.as_bool(),
+        })
+    }
+}
+pub fn set_volume(id: String, volume: Option<f32>, mute: Option<bool>) -> Result<Volume> {
+    thread::spawn(move || {
+        init()?;
+        let dev = DeviceEnumerator::new()?.get_device(&id)?;
+        ensure!(
+            dev.get_direction() == Direction::Render,
+            "Choose a playback device"
+        );
+        master(&dev, volume, mute)
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("Volume worker failed"))?
+}
+pub fn init() -> Result<()> {
+    wasapi::initialize_mta().ok()?;
+    Ok(())
+}
+pub fn pressed(key: u8) -> bool {
+    // SAFETY: GetAsyncKeyState accepts a virtual key code, no pointers.
+    key != 0 && unsafe { GetAsyncKeyState(i32::from(key)) } < 0
+}
+impl Sink {
+    pub(super) fn wait(&self) -> Result<bool> {
+        if self.client.get_current_padding()? >= N as u32 * 2 {
+            self.event
+                .wait_for_event(500)
+                .context("Main output stalled")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+#[cfg(test)]
+mod hardware_tests {
+    use super::*;
+    #[test]
+    #[ignore = "reads the default Windows playback endpoint without sending audio"]
+    fn speaker_capture() {
+        init().unwrap();
+        let dev = DeviceEnumerator::new()
+            .unwrap()
+            .get_default_device(Direction::Render)
+            .unwrap();
+        let id = dev.get_id().unwrap();
+        let d = scan().unwrap();
+        assert!(d.volumes.contains_key(&id));
+        let loopback = d
+            .loopbacks()
+            .into_iter()
+            .find(|d| d.playback_id() == Some(&id))
+            .unwrap();
+        let mut capture = Source::new(&loopback).unwrap();
+        for _ in 0..15 {
+            thread::sleep(std::time::Duration::from_millis(10));
+            assert!(
+                capture
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .all(|x| x.is_finite())
+            );
+        }
+    }
+    #[test]
+    #[ignore = "briefly opens local microphones with a muted cable output"]
+    fn hardware() {
+        wasapi::initialize_mta().ok().unwrap();
+        for dir in [Direction::Capture, Direction::Render] {
+            let d = DeviceEnumerator::new()
+                .unwrap()
+                .get_default_device(dir)
+                .unwrap();
+            eprintln!("Default {dir:?} = {}", d.get_friendlyname().unwrap());
+        }
+        let d = scan().unwrap();
+        let mut s = Session::default();
+        s.add_bus(d.outputs.iter().find(|d| d.cable()).unwrap().clone());
+        let headphones = d
+            .outputs
+            .into_iter()
+            .find(|d| d.name.contains("Headphones"))
+            .unwrap();
+        s.add_bus(headphones.clone());
+        s.reference = Some(headphones);
+        s.outputs[0].mute = true;
+        s.outputs[1].mute = true;
+        for mic in d.inputs.into_iter().filter(|x| !x.cable()) {
+            s.inputs.push(Channel::new(mic, 2))
+        }
+        assert!(s.inputs.len() >= 2);
+        s.inputs[0]
+            .stages
+            .iter_mut()
+            .find(|f| f.kind == Fx::Echo)
+            .unwrap()
+            .on = true;
+        let mut backup = Channel::new(Device::default(), 2);
+        backup.fallback = Some(s.inputs[0].source.clone());
+        s.inputs.push(backup);
+        let e = start(s, None);
+        for _ in 0..25 {
+            let m = e
+                .report
+                .recv_timeout(std::time::Duration::from_secs(6))
+                .unwrap()
+                .unwrap();
+            assert_eq!(m.outputs, [0., 0.]);
+            assert!(m.inputs.last().unwrap().backup);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cable_test {
+    use super::*;
+    #[test]
+    #[ignore = "sends a quiet 1 kHz test tone to VB-CABLE only"]
+    fn round_trip() {
+        let devices = scan().unwrap();
+        wasapi::initialize_mta().ok().unwrap();
+        let mut source = Source::new(
+            devices
+                .inputs
+                .iter()
+                .find(|d| d.name.starts_with("CABLE Output"))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut sink = Sink::new(
+            devices
+                .outputs
+                .iter()
+                .find(|d| d.name.starts_with("CABLE Input"))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut best = 0f32;
+        let mut app = Source::new(&Device {
+            id: format!("pid:{}", std::process::id()),
+            name: "Test".into(),
+        })
+        .unwrap();
+        let mut app_peak = 0f32;
+        for i in 0..70 {
+            while sink.client.get_current_padding().unwrap() > N as u32 {
+                sink.event.wait_for_event(500).unwrap()
+            }
+            let mut block = SILENCE;
+            if (5..50).contains(&i) {
+                for (j, f) in block.iter_mut().enumerate() {
+                    *f = [0.01 * (j as f32 * std::f32::consts::TAU / 48.).sin(); 2]
+                }
+            }
+            sink.write(&block, N).unwrap();
+            app_peak = app_peak.max(peak(&app.read().unwrap()));
+            let b = source.read().unwrap();
+            let mut bins = [0f32; 2];
+            for (j, f) in b.iter().enumerate() {
+                let (s, c) = (j as f32 * std::f32::consts::TAU / 48.).sin_cos();
+                bins[0] += s * f[0];
+                bins[1] += c * f[0];
+            }
+            best = best.max(bins[0].hypot(bins[1]) * 2. / N as f32);
+        }
+        eprintln!("Received peak {best}");
+        assert!(best > 0.0001);
+        assert!(app_peak > 0.0001);
+    }
+}
+
+#[cfg(test)]
+mod virtual_mic_tests {
+    use super::*;
+
+    // Read from the same Windows endpoint as a calling app. Keep only the peak.
+    #[test]
+    #[ignore = "requires a connected VoxArc Mic in standby"]
+    fn standby_capture() {
+        assert!(
+            capture_peak(80) < 0.00001,
+            "Stop the mix before testing standby"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live mix with an audible input"]
+    fn live_capture() {
+        assert!(capture_peak(350) > 0.0001, "VoxArc Mic returned silence");
+    }
+
+    fn capture_peak(intervals: usize) -> f32 {
+        wasapi::initialize_mta().ok().unwrap();
+        let e = DeviceEnumerator::new().unwrap();
+        let devices = e.get_device_collection(Direction::Capture).unwrap();
+        let dev = (&devices)
+            .into_iter()
+            .flatten()
+            .find(|d| d.get_friendlyname().is_ok_and(|s| s.contains(NAME)))
+            .expect("VoxArc Mic is not attached");
+        let device = Device {
+            id: dev.get_id().unwrap(),
+            name: dev.get_friendlyname().unwrap(),
+        };
+        let client = stream(&device, Direction::Capture).unwrap();
+        let capture = client.get_audiocaptureclient().unwrap();
+        client.start_stream().unwrap();
+        let mut data = vec![0; 8 * 9600];
+        let mut count = 0;
+        let mut peak = 0f32;
+        for _ in 0..intervals {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            while capture.get_next_packet_size().unwrap().unwrap_or_default() > 0 {
+                let (n, _) = capture.read_from_device(&mut data).unwrap();
+                if n == 0 {
+                    break;
+                }
+                count += n;
+                for sample in data[..n as usize * 8].as_chunks::<4>().0 {
+                    let value = f32::from_le_bytes(*sample);
+                    assert!(value.is_finite());
+                    peak = peak.max(value.abs());
+                }
+            }
+        }
+        client.stop_stream().unwrap();
+        eprintln!(
+            "{} returned {count} stereo frames, peak {peak:.6}",
+            device.name
+        );
+        assert!(count > 12000);
+        assert!(!scan().unwrap().inputs.contains(&device));
+        peak
+    }
+}

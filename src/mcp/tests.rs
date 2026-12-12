@@ -1,0 +1,200 @@
+use super::*;
+use crate::{Channel, Device, Fx, ui};
+use serde_json::json;
+use std::time::Duration;
+
+#[test]
+fn mixer_commands_are_atomic() {
+    let mut state = State::init();
+    state.session = Session::default();
+    state.session.add_bus(Device::virtual_mic());
+    state.session.inputs.push(Channel::new(
+        Device {
+            id: "mic".into(),
+            name: "Example".into(),
+        },
+        1,
+    ));
+    state.session.inputs.push(Channel::new(
+        Device {
+            id: "headset".into(),
+            name: "G321".into(),
+        },
+        1,
+    ));
+    state.waiting = None;
+    let mut call = |name: &str, args: Value| {
+        let (tx, rx) = oneshot::channel();
+        tools::Tool::parse(name, args)?.dispatch(&mut state, tx);
+        state.save = None;
+        rx.blocking_recv()?
+    };
+    assert!(
+        call(
+            "set_input",
+            json!({"input":"mic","mute":true,"gain_db":-5,"delay_ms":1001})
+        )
+        .is_err()
+    );
+    let status = call("get_status", json!({})).unwrap();
+    assert_eq!(status["inputs"][0]["gain_db"], 0.0);
+    assert_eq!(status["inputs"][0]["mute"], false);
+    let routed = call(
+        "set_send",
+        json!({"input":"mic","output":"voxarc:mic","enabled":false}),
+    )
+    .unwrap();
+    assert_eq!(routed["inputs"][0]["sends"], json!([]));
+    let report = call("check_signal", json!({"input":"mic"})).unwrap();
+    assert_eq!(report["routes"][0]["send"], false);
+    assert_eq!(report["routes"][0]["passing"], false);
+    assert!(
+        report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("No sends"))
+    );
+    assert!(call("check_signal", json!({"input":"unknown"})).is_err());
+    assert!(
+        call(
+            "set_send",
+            json!({"input":"mic","output":"voxarc:mic","gain_db":99,"enabled":true})
+        )
+        .is_err()
+    );
+    let updated = call(
+        "set_send",
+        json!({"input":"mic","output":"voxarc:mic","gain_db":-8,"enabled":true}),
+    )
+    .unwrap();
+    assert_eq!(updated["inputs"][0]["send_gain_db"]["voxarc:mic"], -8.);
+    assert_eq!(updated["inputs"][1]["send_gain_db"]["voxarc:mic"], 0.);
+    assert!(
+        call(
+            "set_effect",
+            json!({"input":"mic","effect":"Gate","parameters":{"Threshold":-100}})
+        )
+        .is_err()
+    );
+    call(
+        "set_effect",
+        json!({"input":"mic","effect":"Gate","parameters":{"Threshold":-39}}),
+    )
+    .unwrap();
+    call(
+        "move_effect",
+        json!({"input":"mic","effect":"Gate","position":1}),
+    )
+    .unwrap();
+    let chain = call("get_chain", json!({"input":"mic"})).unwrap();
+    assert_eq!(chain["stages"][0]["effect"], json!(Fx::Gate));
+    assert_eq!(chain["stages"][0]["parameters"][0]["value"], -39.0);
+    let other = call("get_chain", json!({"input":"headset"})).unwrap();
+    assert_eq!(other["stages"][0]["effect"], json!(Fx::HighPass));
+    assert_eq!(other["stages"][4]["parameters"][0]["value"], -44.);
+    assert!(
+        call(
+            "set_effect",
+            json!({"input":"mic","effect":"Echo","enabled":true})
+        )
+        .is_err()
+    );
+    assert!(call("set_plugin", json!({"input":"mic","path":"unknown.vst3"})).is_err());
+    assert!(call("set_input", json!({"input":"mic","muted":true})).is_err());
+    assert!(call("missing", json!({})).is_err());
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[test]
+fn authenticated_http_and_rebind() -> Result<()> {
+    let app = rune::App::new(rune::AppSpec::new(
+        "MCP test",
+        (1220., 810.),
+        State::init,
+        ui::view,
+    ));
+    let path = std::env::temp_dir().join(format!("voxarc-mcp-test-{}.json", std::process::id()));
+    let mut server = Control {
+        handle: Some(app.handle()),
+        port: TextEdit::new(free_port().to_string()),
+        ..Default::default()
+    };
+    server.configure(true, false, &path)?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .into();
+    let auth = format!("Bearer {}", server.config.token()?);
+    let url = server.url();
+    let request = |url: &str| {
+        agent
+            .post(url)
+            .header("Authorization", &auth)
+            .header("Accept", "application/json, text/event-stream")
+    };
+    let list = json!({"jsonrpc":"2.0","id":"client","method":"tools/list"});
+    assert_eq!(agent.post(&url).send_json(&list)?.status(), 401);
+    assert_eq!(
+        request(&url)
+            .header("Origin", "https://example.org")
+            .send_json(&list)?
+            .status(),
+        403
+    );
+    assert_eq!(
+        request(&url)
+            .header("MCP-Protocol-Version", "bad")
+            .send_json(&list)?
+            .status(),
+        400
+    );
+    assert_eq!(
+        agent
+            .get(&url)
+            .header("Authorization", &auth)
+            .call()?
+            .status(),
+        405
+    );
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}});
+    let result: Value = request(&url).send_json(&init)?.body_mut().read_json()?;
+    assert_eq!(result["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(
+        request(&url)
+            .send_json(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?
+            .status(),
+        202
+    );
+    let body: Value = request(&url).send_json(&list)?.body_mut().read_json()?;
+    assert_eq!(body["id"], "client");
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 23);
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    server.port = TextEdit::new(occupied.local_addr()?.port().to_string());
+    assert!(server.configure(true, false, &path).is_err());
+    assert_eq!(server.url(), url);
+    assert_eq!(request(&url).send_json(&list)?.status(), 200);
+    server.port = TextEdit::new(free_port().to_string());
+    server.configure(true, false, &path)?;
+    assert_ne!(url, server.url());
+    assert!(request(&url).send_json(&list).is_err());
+    assert_eq!(request(&server.url()).send_json(&list)?.status(), 200);
+    server.configure(true, true, &path)?;
+    assert_eq!(request(&server.url()).send_json(&list)?.status(), 401);
+    server.configure(false, false, &path)?;
+    assert!(request(&server.url()).send_json(&list).is_err());
+    let saved: Config = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(!saved.enabled);
+    assert_eq!(saved.port, server.config.port);
+    fs::remove_file(path)?;
+    Ok(())
+}

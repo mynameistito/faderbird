@@ -1,0 +1,165 @@
+<img src="assets/voxarc.png" alt="" width="80">
+
+# VoxArc
+
+A native audio mixer built in Rust with [Rune](https://github.com/anomalyco/rune). Mix microphones, apps and speaker playback into separate destinations with an independent processing chain per source. The engine processes stereo at 48 kHz in 10 ms blocks. VoxArc starts in standby and does not record audio to disk.
+
+## Install
+
+Download an installer and `SHA256SUMS` from the [latest release](https://github.com/mynameistito/voxarc/releases/latest). Close existing VoxArc windows and CLI bridges before updating.
+
+| System | Installer | First launch |
+| --- | --- | --- |
+| Windows x64 | Setup EXE | Open VoxArc from Start. The optional USB driver has its own setup. |
+| macOS on Apple silicon | PKG | Open VoxArc from Applications and allow microphone access. |
+| Ubuntu 24.04 amd64 | DEB | Run `sudo apt install ./VoxArc-0.1.0-linux-amd64.deb`, then launch VoxArc. |
+
+The private builds lack publisher certificates. The Mac app is ad hoc signed and the installer is not notarized. Windows SmartScreen or macOS Gatekeeper may block installation. Verify the download with `Get-FileHash` on Windows, `shasum -a 256` on macOS or `sha256sum` on Linux.
+
+Open **About** to search the included libraries by name or license and find their sources. See [third-party credits](THIRD_PARTY.md) and the [complete notices](THIRD-PARTY-NOTICES.txt). VoxArc's own code is [MIT licensed](LICENSE).
+
+## Platform support
+
+| Feature | Windows | macOS and Linux |
+| --- | --- | --- |
+| Rune desktop, per-input effects, monitoring, output buses and send levels | WASAPI | Experimental CPAL backend |
+| MCP over local HTTP and CLI | Yes | Experimental |
+| App capture, speaker loopback, master device volume, echo reference, global push keys | Yes | Use system tools |
+| VoxArc Mic | USBip and USB Audio Class 2 | Route to an installed virtual playback device |
+| NVIDIA Broadcast | Optional local HTTP gateway | Unavailable |
+
+The portable backend targets Core Audio and ALSA devices supporting 48 kHz float or 16-bit audio. Choose a microphone and a playback destination in **Routing**, then enable a send. On macOS, allow microphone access for the host launching VoxArc. Only Windows has received local hardware testing.
+
+## First call on Windows
+
+1. Open **VoxArc** from Start. Under **Routing**, select **Install driver and connect** if needed. Approve Windows setup once and wait for **Connected**. The signed [usbip-win2](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) driver briefly restarts USB hubs during installation. Finish calls and USB transfers first. The vendor recommends a restore point. If Windows requests a restart, reopen VoxArc afterwards.
+2. On **Mixer**, unmute the microphone you want and turn on **Send to VoxArc Mic** on its card. Press **Start mix**. Speak and check both the channel meter and **Main out**. The channel meter shows the processed sound before routing. Discord receives the VoxArc Mic output. Avoid mixing the raw G321 and its Broadcast feed together.
+3. Choose **Microphone (VoxArc Mic)** in your call or recording app. Keep playback on your headphones. Leave VoxArc open. **Stop mix** leaves the virtual mic available and silent. Closing VoxArc disconnects it.
+4. If you hear silence, open **Routing**. Check that VoxArc Mic has the correct source switches on and is unmuted. Check solo, push keys and the gate threshold. Refresh devices after connecting a microphone. Remove stale devices with **Edit** and re-add them. Keep the NVIDIA Broadcast return send off when Broadcast uses VoxArc Mic.
+
+## Find a silent or distorted signal
+
+Open **Signal check** and select an input. Speak while following the input through its effects, channel controls and sends. A moving input meter with a silent output often means a muted channel, a closed gate or a disabled send. Check that the call app is listening to the same endpoint you are measuring.
+
+Output readings include every source sent to that mix. Momentary loudness covers 400 ms and short-term loudness covers 3 seconds. Allow a few seconds for the meters to fill. A true peak near or above 0 dBTP can indicate inter-sample clipping even when the sample limiter is working. Reduce the output gain if needed. Run `voxarcctl check --input C1U` or call `check_signal` with the exact device ID to inspect the same path without recording audio.
+
+## Voice setup
+
+Choose **Tune** on a microphone or other input, then select a stage. Selecting or editing the G321 leaves the C-1U chain unchanged. **Tune** never unmutes a source. Click a numeric value such as **120 ms**, type a number such as **137.5**, then press Enter or click the check mark. The unit stays fixed. Use the × to cancel. The graph shows the last 3.2 seconds of stage input in pink and stage output in green, before channel mute and routing. Its vertical scale runs from −80 to 0 dB. Drag the gold line to adjust the threshold or limiter ceiling. A gate earlier in the chain can silence the input to later stages.
+
+The same change over MCP uses `set_effect` with `{"input":"<device ID>","effect":"Expand","parameters":{"Release":137.5}}`. Add `"enabled":true` to enable the stage as part of the change. The tool returns the updated chain. Use `get_chain` to read current parameter limits, units and stage peaks. Each microphone has its own chain.
+
+Start with high-pass at 80 Hz, gate at −44 dB, compression at 3 to 1 and a limiter at −1 dB. These are starting points. Adjust the threshold just above the room noise and below quiet speech. Increase hold or release if words end abruptly. Lower the threshold if the beginnings of words disappear.
+
+- Choose a channel by its name. Click an effect to edit it, use the switch to bypass it, and drag its handle to reorder. Gain and optional mono conversion precede the rack. Balance and delay follow it. Keep the limiter last. The output mix has a linked stereo limiter with a −0.1 dBFS sample ceiling.
+- For a noisy room, try noise suppression or NVIDIA Noise Removal first. Studio Voice replaces NVIDIA noise and room echo removal. Avoid two simultaneous denoisers.
+- For loudspeakers, choose the actual playback device under **Routing → Echo reference**, then enable echo cancellation on the mic. De-reverb attenuates decaying sound tails. NVIDIA Room Echo Removal is another option. Use **Auto gain** for average speech level or **Normalisation** for a rolling peak target.
+- The three EQ bands have independent frequency, gain and Q. The expander, de-esser, low-pass, pitch shift, overdrive and reverb can be adjusted separately.
+- **Edit** offers mono conversion, balance, up to one second of delay, a backup microphone and hold-to-talk or hold-to-mute on F7–F10. The selected key is checked globally while mixing. A fallback is used if the primary cannot open or its capture stream fails. Restart the mix to return to the primary.
+- **VST3 insert** accepts a trusted stereo effect installed under the system Common Files VST3 folder or the current user's Programs/Common/VST3 folder. Select it and enable the insert. While running, automatable controls appear as percentages. Each input has one insert. Plug-ins run inside VoxArc and can crash it. Inserts start bypassed after relaunch. Native plug-in editor windows are not hosted.
+
+## Routing
+
+In **Routing**, select a source at left and add an output on the right. Enable the source in the center column and adjust its **Send level**. Each route has independent gain from −60 to +12 dB. **Output gain** and **Mute** apply to the whole destination. New routes start off.
+
+On Windows, **App audio** copies one process tree. **Speaker audio** captures all playback on an endpoint, including notifications and calls. Both start in stereo with only the limiter active. Avoid capturing an app twice through both its process and its speaker. Direct and indirect speaker return loops are blocked. **Windows volume** changes the device master for every app. Click **Refresh** to read external volume changes.
+
+Add headphones and enable selected sends for monitoring. Keep speaker monitoring off to prevent acoustic feedback. For a call, leave the call app off the outgoing mic mix. This is mix-minus. App capture copies a running process tree's playback without changing its Windows playback destination. App sources are session-only and start with sends off.
+
+VoxArc serves one capture-only stereo USB Audio Class 2 microphone using [usbip-audio](https://github.com/network-audio/usbip-audio) on the loopback interface. Windows connects through usbip-win2 and uses its built-in USB audio class driver. No VB-CABLE device is needed. Existing playback devices, including cables, remain optional destinations. USBip is a shared system driver and stays installed when VoxArc closes.
+
+## NVIDIA Broadcast
+
+VoxArc detects the Windows installation, audio endpoints or local gateway. The Broadcast tab appears when detected. Use **Routing → Refresh** after installing it. Open NVIDIA Broadcast and enable its local HTTP gateway at `http://127.0.0.1:18100/gateway`. The mixer can run independently when the gateway is unavailable.
+
+1. Mix the physical microphones into VoxArc Mic.
+2. In **NVIDIA Broadcast → Microphone**, choose **Use VoxArc Mic**. Leave the NVIDIA Broadcast return out of the virtual mic mix. VoxArc remembers an explicit mix choice and restores it after the virtual mic reconnects. Choose a physical mic under **Direct input** to clear that preference.
+3. Adjust Noise removal, Room echo removal or Studio voice in the effects panel. Start around 65% noise removal for speech and avoid stacking denoisers. These effects process the whole mix, including music.
+4. Select **Microphone (NVIDIA Broadcast)** in Discord for the processed output. Select **Microphone (VoxArc Mic)** to hear the VoxArc chain alone.
+
+To send the Broadcast return to VoxArc Mic or a virtual cable, select a fixed physical microphone in Broadcast first and refresh devices. VoxArc blocks that return while the microphone is unknown or set to System Default.
+
+The connection to NVIDIA uses HTTP only. Refresh after changing devices or effects outside VoxArc. The separate local CLI bridge uses stdio to reach VoxArc's authenticated HTTP server.
+
+## Control VoxArc over MCP
+
+Open **MCP** in VoxArc. The server starts on `http://127.0.0.1:47381/mcp`. Enter a port from 1024 through 65535 and choose **Apply port**. If the port is busy, the existing listener stays active. **Stop server** turns off mixer control until you start the server again. Changing ports or stopping MCP leaves audio running.
+
+- **Local stdio clients** can launch `%LOCALAPPDATA%\Programs\VoxArc\VoxArc.exe` with the single argument `--mcp-stdio`. Expand the path for clients that require an absolute filename. This mode serves tool discovery without opening a second window. Each call reads the current port and key. Leave the desktop app running.
+- **Streamable HTTP clients** can use **Copy URL** and **Copy key**. Use the key as a bearer token in the Authorization header. Update these clients after changing the port or choosing **Replace key**. The server accepts native clients only, rejects requests with an Origin header and uses stateless JSON responses. It does not open an event stream.
+- The server stores the port, enabled state and Windows DPAPI-protected key in `%LOCALAPPDATA%\VoxArc\mcp.json`. Unix builds store settings under `~/.config/voxarc` and restrict the local MCP file to mode 0600. Programs running as your user can use this key. Only give access to trusted clients. They can unmute, start mixing, route application audio, enable scanned plug-ins and change NVIDIA settings. The MCP tab shows call count and the last command. The tools never return audio samples, key material or a driver installer.
+
+## Use the command line
+
+Go to **MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow VoxArc to control Terminal when prompted. This prompt understands VoxArc commands only. Omit the leading `voxarcctl` when using it.
+
+Choose **Install CLI** to add `voxarcctl.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The desktop app and its server must be running to control live audio. The command uses VoxArc's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
+
+PowerShell examples
+
+```powershell
+voxarcctl status
+voxarcctl cli search "microphone gain"
+voxarcctl schema effect set
+voxarcctl chain --input C1U
+voxarcctl check --input C1U
+voxarcctl effect set --input C1U --effect Expand --param Release=145
+voxarcctl input set --input C1U --mute true
+voxarcctl input set --input C1U --mute false
+voxarcctl send set --input C1U --output voxarc:mic --enabled true --gain-db -3
+voxarcctl chain --input G321
+voxarcctl devices --json
+voxarcctl volume set --output Headphones --percent 40
+voxarcctl broadcast mix
+voxarcctl broadcast effect --effect noise_removal --enabled true --param strength=0.65
+voxarcctl broadcast status --json
+voxarcctl tools --json | ConvertFrom-Json
+'{"running":true}' | voxarcctl call set_mix - --json
+```
+
+The commands accept exact device IDs or unambiguous parts of a device name for input and output. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarcctl call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls expect exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
+
+### Command reference
+
+Use `tools/list` for exact argument schemas. The following commands act on the same session as the UI.
+
+| Purpose | Tools |
+| --- | --- |
+| Inspect the running mix, levels and available device IDs | `get_status`, `list_devices`, `check_signal` |
+| Reconnect the installed microphone and start or stop processing | `connect_microphone`, `set_mix` |
+| Manage sources, gain, mute, solo, balance, mono, delay, fallback and hotkeys | `add_input`, `set_input`, `remove_input` |
+| Manage destinations, monitoring, mix-minus and echo reference | `add_output`, `set_output`, `set_playback_volume`, `remove_output`, `set_send`, `set_echo_reference` |
+| Inspect, set, reset and reorder effects, select VST3 and automate controls | `get_chain`, `set_effect`, `move_effect`, `set_plugin` |
+| Read and configure NVIDIA devices, effects, camera modes and mix routing | `get_broadcast`, `set_broadcast_device`, `set_broadcast_effect`, `set_broadcast_resolution`, `route_broadcast_mix` |
+
+For a silent Discord mic, call `get_status` and find the C-1U input ID. Check its mute flag, sends, solo settings and peak. Use `set_send` with that input ID, output `voxarc:mic` and enabled set to true. Confirm the output has a signal while speaking. Newly added MCP sources start with sends off. Audio changes go to the live worker asynchronously. Check status after topology changes. The server settings, Windows defaults and driver installation stay under local control.
+
+## Development and delivery
+
+Pull requests and pushes to `main` run formatting, strict Clippy, tests, release builds and native packaging on Windows, macOS and Ubuntu. The [workflow](.github/workflows/build.yml) uploads each installer as a build artifact. After merging a reviewed change, update the package version and [release notes](RELEASE.md) as needed in a reviewed commit. Push a tag matching the package version, such as `v0.1.0`, on the tested commit. The release job verifies all three filenames and checksums, then publishes the installers, SHA-256 manifest and dependency notices in the repository. It uses GitHub's built-in workflow token.
+
+Run `python tools/notices.py` after changing dependencies and review the resulting notices and About inventory. Before public distribution, test on native hardware, arrange signing, review licenses and replace the prototype USB identity. CI does not install drivers.
+
+On macOS install the Xcode command line tools. On Ubuntu see the development packages in [the build workflow](.github/workflows/build.yml). Use stable Rust and run `cargo build --release --locked`. Run `bash packaging/unix.sh` for a native installer or launch `target/release/voxarc` with `voxarcctl` alongside it. The Windows build can exercise the CPAL code using `cargo test --locked --features portable`. It still uses Windows for system integration.
+
+## Build and verify on Windows
+
+Use stable Rust MSVC and the Visual Studio C++ tools on 64-bit Windows. The dependency lockfile and Rune revision are pinned. Run these commands from the project folder.
+
+```powershell
+cargo build --release --locked
+cargo test --locked
+cargo clippy --all-targets -- -D warnings
+cargo run -- --snap target/mixer.png --tree target/tree.json
+.\Install.ps1
+```
+
+Close VoxArc before reinstalling. With Inno Setup 6 installed, run `.\packaging\windows.ps1` to build the per-user EXE under `dist`. On first launch VoxArc adds physical microphones and mutes all but the first. Settings are saved to `%LOCALAPPDATA%\VoxArc\session.json`. To reset, close VoxArc and rename that file.
+
+The separate developer helper `.\Install.ps1` copies the local build and creates a Start menu shortcut. It imports a legacy Blood session and MCP configuration only when the corresponding VoxArc file is absent. It migrates the main cable bus to VoxArc Mic while retaining sends and headphone buses.
+
+The release installer excludes the USBip driver. Choosing driver setup in Routing downloads the pinned 0.9.8.1 x64 release on demand. The app checks SHA-256 and Authenticode before launching the installer. Only the driver installer requests elevation. To verify without installing, run `cargo test verify_package -- --ignored`. The USB identity uses a prototype product ID for local use. Obtain a dedicated VID/PID and review third-party licensing before distribution.
+
+The ignored integration tests use real hardware. The hardware test opens mics, a muted cable mix and a muted headphone mix. The round-trip test plays a quiet test signal only to the cable. Run those tests outside a call. The plug-in test expects the vst3 0.3.0 example gain DLL copied to `target/plugin-test/gain.vst3`. The Broadcast test only reads state.
+
+For the VoxArc Mic hardware checks, leave the app open with its mix stopped. Run `cargo test standby_capture -- --ignored` to check for silent frames from the installed device. Run `cargo test windows_tone -- --ignored` outside calls to attach a temporary test microphone, route a quiet tone through the same implementation, and verify the signal via raw WASAPI. Windows can change its default input after attaching a USB device. Check Sound settings after the test. Windows microphone enhancements or call-app suppression may filter sustained tones in normal mode.

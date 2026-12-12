@@ -1,0 +1,581 @@
+//! Console client. VoxArc's stdio bridge owns authentication and port discovery.
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, BufRead, BufReader, Write},
+    process::{Child, ChildStdout, Command, Stdio},
+};
+
+struct Client {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+    id: u64,
+    tools: Vec<Value>,
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.child.stdin.take();
+        let _ = self.child.wait();
+    }
+}
+impl Client {
+    fn open() -> Result<Self> {
+        #[cfg(windows)]
+        let installed = std::path::PathBuf::from(
+            env::var_os("LOCALAPPDATA").context("Local app data unavailable")?,
+        )
+        .join("Programs/VoxArc/VoxArc.exe");
+        #[cfg(windows)]
+        let exe = if cfg!(debug_assertions) {
+            env::current_exe()?.with_file_name("voxarc.exe")
+        } else {
+            installed
+        };
+        #[cfg(unix)]
+        let exe = {
+            let sibling = env::current_exe()?.with_file_name("voxarc");
+            if sibling.is_file() {
+                sibling
+            } else {
+                std::path::PathBuf::from("voxarc")
+            }
+        };
+        let mut child = Command::new(exe)
+            .arg("--mcp-stdio")
+            .stdout(Stdio::piped())
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("Install the VoxArc desktop app first")?;
+        let reader = BufReader::new(child.stdout.take().context("Missing MCP pipe")?);
+        let mut client = Self {
+            child,
+            reader,
+            id: 0,
+            tools: Vec::new(),
+        };
+        client.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"voxarcctl","version":env!("CARGO_PKG_VERSION")}}))?;
+        client.rpc("notifications/initialized", json!({}))?;
+        client.tools =
+            serde_json::from_value(client.rpc("tools/list", json!({}))?["tools"].take())?;
+        Ok(client)
+    }
+    fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.id += 1;
+        let mut msg = json!({"jsonrpc":"2.0","method":method,"params":params});
+        let notification = method.starts_with("notifications/");
+        if !notification {
+            msg["id"] = json!(self.id)
+        }
+        let input = self.child.stdin.as_mut().context("MCP proxy closed")?;
+        writeln!(input, "{msg}")?;
+        input.flush()?;
+        if notification {
+            return Ok(Value::Null);
+        }
+        let mut line = String::new();
+        ensure!(
+            self.reader.read_line(&mut line)? > 0,
+            "VoxArc proxy stopped"
+        );
+        let mut reply: Value = serde_json::from_str(&line)?;
+        ensure!(reply["id"] == self.id, "Unexpected response ID");
+        if let Some(err) = reply.get("error") {
+            bail!("{}", err["message"].as_str().unwrap_or("MCP error"))
+        }
+        Ok(reply["result"].take())
+    }
+    fn call(&mut self, name: &str, args: Value) -> Result<Value> {
+        let mut r = self.rpc("tools/call", json!({"name":name,"arguments":args}))?;
+        if r["isError"] == true {
+            bail!(
+                "{}",
+                r["content"][0]["text"].as_str().unwrap_or("Tool failed")
+            )
+        }
+        Ok(r["structuredContent"].take())
+    }
+    fn resolve(&mut self, name: &str, args: &mut Value) -> Result<()> {
+        for (field, list) in [("input", "inputs"), ("output", "outputs")] {
+            let Some(query) = args[field].as_str() else {
+                continue;
+            };
+            if query == "none" || query.starts_with('{') || query.contains(':') {
+                continue;
+            }
+            let options = if name == "add_input"
+                || name == "add_output"
+                || name == "set_echo_reference"
+                || name == "set_playback_volume"
+            {
+                let d = self.call("list_devices", json!({}))?;
+                let keys: &[&str] = if field == "input" {
+                    &["microphones", "applications", "loopbacks"]
+                } else {
+                    &["playback"]
+                };
+                let mut opts = keys
+                    .iter()
+                    .flat_map(|k| d[*k].as_array().into_iter().flatten().cloned())
+                    .collect::<Vec<_>>();
+                if name == "add_output" && d["virtual_microphone"].is_object() {
+                    opts.push(d["virtual_microphone"].clone())
+                }
+                opts
+            } else {
+                self.call("get_status", json!({}))?[list]
+                    .as_array()
+                    .context("Missing mixer devices")?
+                    .clone()
+            };
+            args[field] = json!(find_device(&options, query)?);
+        }
+        Ok(())
+    }
+    fn execute(&mut self, mut words: Vec<String>, interactive: bool) -> Result<()> {
+        let json_mode = words.iter().any(|w| w == "--json");
+        words.retain(|w| w != "--json");
+        let cmd = words.first().map(String::as_str).unwrap_or("help");
+        if matches!(cmd, "--help" | "-h" | "help") && words.len() <= 1 {
+            println!("{HELP}");
+            for tool in &self.tools {
+                let n = tool["name"].as_str().unwrap_or_default();
+                println!("  {:24} {}", alias(n), n);
+            }
+            return Ok(());
+        }
+        if cmd == "tools"
+            || cmd == "list"
+            || cmd == "search"
+            || cmd == "cli" && words.get(1).is_some_and(|w| w == "search")
+        {
+            let q = words[if cmd == "cli" { 2 } else { 1 }..]
+                .join(" ")
+                .to_lowercase();
+            let mut matches = Vec::new();
+            for tool in &self.tools {
+                let n = tool["name"].as_str().unwrap_or_default();
+                let text = format!("{} {tool}", alias(n)).to_lowercase();
+                let score = q
+                    .split_whitespace()
+                    .filter(|term| text.contains(term))
+                    .count();
+                if q.is_empty() || score > 0 {
+                    matches.push((
+                        score,
+                        json!({"command":alias(n),"tool":n,"description":tool["description"]}),
+                    ))
+                }
+            }
+            matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            let found: Vec<_> = matches
+                .into_iter()
+                .take(if q.is_empty() { usize::MAX } else { 5 })
+                .map(|(_, v)| v)
+                .collect();
+            return print_value(&json!(found), json_mode);
+        }
+        let schema = cmd == "schema";
+        let help = cmd == "help" || words.iter().any(|w| w == "--help" || w == "-h");
+        let raw = cmd == "call";
+        if schema || cmd == "help" || raw {
+            words.remove(0);
+        }
+        let tool = self
+            .tools
+            .iter()
+            .find(|tool| {
+                let n = tool["name"].as_str().unwrap_or_default();
+                words.first().is_some_and(|w| w == n)
+                    || (!raw
+                        && alias(n).split_whitespace().eq(words
+                            .iter()
+                            .take(alias(n).split_whitespace().count())
+                            .map(String::as_str)))
+            })
+            .context("Unknown command. Try 'help' or 'search microphone'.")?;
+        let name = tool["name"]
+            .as_str()
+            .context("Missing tool name")?
+            .to_string();
+        if schema || help {
+            return print_value(tool, json_mode);
+        }
+        let count = if words[0] == name {
+            1
+        } else {
+            alias(&name).split_whitespace().count()
+        };
+        let tail = &words[count..];
+        let mut args = if tail.first().is_some_and(|w| w.starts_with('{') || w == "-") {
+            ensure!(tail.len() == 1, "Pass a single JSON object");
+            if tail[0] == "-" {
+                ensure!(!interactive, "Use inline JSON in the interactive prompt");
+                serde_json::from_reader(io::stdin().lock())?
+            } else {
+                serde_json::from_str(&tail[0])
+                    .context("Quote the JSON object or use command flags")?
+            }
+        } else {
+            flags(&tool["inputSchema"], tail)?
+        };
+        ensure!(args.is_object(), "Expected a JSON object");
+        if !raw {
+            self.resolve(&name, &mut args)?
+        }
+        let result = self.call(&name, args)?;
+        if !json_mode
+            && matches!(
+                name.as_str(),
+                "get_status"
+                    | "set_input"
+                    | "set_mix"
+                    | "set_output"
+                    | "set_send"
+                    | "add_input"
+                    | "remove_input"
+                    | "add_output"
+                    | "remove_output"
+                    | "set_echo_reference"
+                    | "connect_microphone"
+            )
+        {
+            print_status(&result);
+        } else if !json_mode && name == "check_signal" {
+            let measure = |n: &Value| {
+                n.as_f64()
+                    .map_or_else(|| "—".to_owned(), |x| format!("{x:.1}"))
+            };
+            println!(
+                "{}   raw {} dB   processed {} dB   after mute {} dB",
+                result["name"].as_str().unwrap_or_default(),
+                measure(&result["raw_peak_db"]),
+                measure(&result["processed_peak_db"]),
+                measure(&result["post_mute_peak_db"])
+            );
+            println!(
+                "Reduction   compressor {} dB   limiter {} dB",
+                measure(&result["compression_db"]),
+                measure(&result["limiting_db"])
+            );
+            for route in result["routes"].as_array().into_iter().flatten() {
+                println!(
+                    "{}   {}   mix {} LUFS (3s)   {} dBTP",
+                    route["name"].as_str().unwrap_or_default(),
+                    if route["send"] == false {
+                        "send off"
+                    } else if route["mute"] == true {
+                        "muted"
+                    } else if route["passing"] == true {
+                        "routed"
+                    } else {
+                        "blocked"
+                    },
+                    measure(&route["mix"]["short_term_lufs"]),
+                    measure(&route["mix"]["true_peak_dbtp"])
+                );
+            }
+            for note in result["notes"].as_array().into_iter().flatten() {
+                println!("• {}", note.as_str().unwrap_or_default())
+            }
+        } else if !json_mode && result["stages"].is_array() {
+            for (idx, stage) in result["stages"].as_array().unwrap().iter().enumerate() {
+                let params = stage["parameters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| {
+                        format!(
+                            "{}={}{}",
+                            p["name"].as_str().unwrap_or_default(),
+                            number(&p["value"]),
+                            p["unit"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                println!(
+                    "{:2}  {:4} {:12} {}",
+                    idx + 1,
+                    if stage["enabled"] == true {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    stage["effect"].as_str().unwrap_or_default(),
+                    params
+                );
+            }
+            if !result["plugin"].is_null() {
+                println!("VST3  {}  {}", result["plugin"], result["controls"])
+            }
+        } else {
+            print_value(&result, json_mode)?
+        }
+        Ok(())
+    }
+}
+fn number(v: &Value) -> String {
+    v.as_f64()
+        .map(|v| (v as f32).to_string())
+        .unwrap_or_else(|| "silent".into())
+}
+fn print_status(s: &Value) {
+    println!(
+        "VoxArc  |  {}  |  {}",
+        if s["running"] == true {
+            "Live"
+        } else {
+            "Standby"
+        },
+        s["mcp_url"].as_str().unwrap_or_default()
+    );
+    for list in ["inputs", "outputs"] {
+        for ch in s[list].as_array().into_iter().flatten() {
+            let name = ch["name"].as_str().unwrap_or_default();
+            let level = ch["peak_db"]
+                .as_f64()
+                .map(|n| format!("{n:.1} dB"))
+                .unwrap_or_else(|| "silent".into());
+            let state = if ch["mute"] == true {
+                "mute"
+            } else if ch["solo"] == true {
+                "solo"
+            } else {
+                "on"
+            };
+            let sends = if list == "inputs" {
+                format!("  -> {}", ch["sends"])
+            } else {
+                String::new()
+            };
+            println!(
+                "  {:6} {:30} {:4}   gain {:>5} dB   {:>10}{}",
+                list,
+                name,
+                state,
+                number(&ch["gain_db"]),
+                level,
+                sends
+            )
+        }
+    }
+    for e in [&s["error"], &s["microphone"]["error"]] {
+        if let Some(msg) = e.as_str().filter(|v| !v.is_empty()) {
+            println!("  {msg}")
+        }
+    }
+}
+fn print_value(v: &Value, compact: bool) -> Result<()> {
+    if compact {
+        println!("{v}")
+    } else {
+        println!("{}", serde_json::to_string_pretty(v)?)
+    }
+    Ok(())
+}
+fn alias(n: &str) -> &str {
+    match n {
+        "get_status" => "status",
+        "check_signal" => "check",
+        "list_devices" => "devices",
+        "set_mix" => "mix set",
+        "connect_microphone" => "mic connect",
+        "add_input" => "input add",
+        "remove_input" => "input remove",
+        "set_input" => "input set",
+        "add_output" => "output add",
+        "remove_output" => "output remove",
+        "set_output" => "output set",
+        "set_send" => "send set",
+        "set_echo_reference" => "echo set",
+        "get_chain" => "chain",
+        "set_effect" => "effect set",
+        "move_effect" => "effect move",
+        "set_plugin" => "plugin set",
+        "get_broadcast" => "broadcast status",
+        "route_broadcast_mix" => "broadcast mix",
+        "set_playback_volume" => "volume set",
+        "set_broadcast_device" => "broadcast device",
+        "set_broadcast_effect" => "broadcast effect",
+        "set_broadcast_resolution" => "broadcast resolution",
+        other => other,
+    }
+}
+fn find_device<'a>(devices: &'a [Value], query: &str) -> Result<&'a str> {
+    if let Some(d) = devices.iter().find(|d| d["id"] == query) {
+        return d["id"].as_str().context("Missing ID");
+    }
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let needle = norm(query);
+    ensure!(!needle.is_empty(), "Specify a device");
+    let mut hits = devices
+        .iter()
+        .filter(|d| norm(d["name"].as_str().unwrap_or_default()).contains(&needle));
+    let found = hits
+        .next()
+        .context("No matching device. Use status --json or devices.")?;
+    ensure!(
+        hits.next().is_none(),
+        "Ambiguous device. Specify its full ID."
+    );
+    found["id"].as_str().context("Missing ID")
+}
+
+fn flags(schema: &Value, words: &[String]) -> Result<Value> {
+    let mut args = json!({});
+    let mut iter = words.iter();
+    while let Some(opt) = iter.next() {
+        let flag = opt
+            .strip_prefix("--")
+            .context("Expected --option value or one JSON object")?;
+        let (key, raw) = if let Some(pair) = flag.split_once('=') {
+            pair
+        } else {
+            (flag, iter.next().context("Missing flag value")?.as_str())
+        };
+        let key = key.replace('-', "_");
+        if key == "param" || key == "control" {
+            let group = if key == "param" {
+                "parameters"
+            } else {
+                "controls"
+            };
+            ensure!(
+                schema["properties"][group].is_object(),
+                "This command does not support --{key}"
+            );
+            let (k, v) = raw.split_once('=').context("Expected name=value")?;
+            ensure!(!k.is_empty() && !v.is_empty(), "Expected name=value");
+            if args[group].is_null() {
+                args[group] = json!({})
+            }
+            ensure!(
+                args[group].is_object() && args[group].get(k).is_none(),
+                "Duplicate or invalid --{key}"
+            );
+            args[group][k] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
+            continue;
+        }
+        let prop = &schema["properties"][&key];
+        ensure!(prop.is_object(), "Unknown flag --{flag}. Try --help");
+        ensure!(args.get(&key).is_none(), "Repeated flag --{flag}");
+        let is_text = prop["type"] == "string"
+            || prop["type"]
+                .as_array()
+                .is_some_and(|ty| ty.iter().any(|v| v == "string"));
+        let value = if let Some(options) = prop["enum"].as_array() {
+            options
+                .iter()
+                .find(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(raw)))
+                .cloned()
+                .unwrap_or_else(|| json!(raw))
+        } else if is_text {
+            json!(raw)
+        } else {
+            serde_json::from_str(raw).unwrap_or_else(|_| json!(raw))
+        };
+        args[key] = value;
+    }
+    Ok(args)
+}
+const HELP: &str = r#"VoxArc CLI   •   voxarcctl <command> [options] [--json]
+
+  voxarcctl status
+  voxarcctl check --input C1U
+  voxarcctl chain --input C1U
+  voxarcctl effect set --input C1U --effect Expand --param Release=137.5
+  voxarcctl input set --input C1U --gain-db -6
+  voxarcctl send set --input C1U --output voxarc:mic --enabled true --gain-db -3
+  voxarcctl volume set --output Headphones --percent 40
+  voxarcctl broadcast mix
+  voxarcctl broadcast effect --effect noise_removal --enabled true --param strength=0.65
+  voxarcctl cli search "microphone gain"
+  voxarcctl schema effect set
+  voxarcctl call get_status '{}'
+
+Use --help after a command for its exact schema. Use --json for scripts.
+Use --param 'Low gain=-1.5' for spaced names. Repeat --param as needed.
+Use an ID or unique name for input and output. Raw calls require exact IDs.
+Use a single dash in place of a JSON object to read it from stdin.
+Use shell for a connected session. Type exit to leave.
+
+Commands                 MCP tool"#;
+fn run() -> Result<()> {
+    let words = env::args().skip(1).collect::<Vec<_>>();
+    if words == ["--version"] {
+        println!("voxarcctl {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let mut client = Client::open()?;
+    if words != ["shell"] {
+        return client.execute(words, false);
+    }
+    println!(
+        "VoxArc CLI  •  {} tools  •  help, status, chain --input C1U, exit",
+        client.tools.len()
+    );
+    if let Err(e) = client.execute(vec!["status".into()], true) {
+        eprintln!("{e}")
+    }
+    let mut input = io::stdin().lock().lines();
+    loop {
+        print!("\nvoxarc> ");
+        io::stdout().flush()?;
+        let Some(line) = input.next() else { break };
+        let Some(args) = shlex::split(&line?) else {
+            eprintln!("Check the quotes in your command.");
+            continue;
+        };
+        if args.is_empty() {
+            continue;
+        }
+        if args == ["exit"] || args == ["quit"] {
+            break;
+        }
+        if let Err(e) = client.execute(args, true) {
+            eprintln!("Error  {e:#}")
+        }
+    }
+    Ok(())
+}
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("voxarcctl  {e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_effect_args() -> Result<()> {
+        let schema = json!({"properties":{"input":{"type":"string"},"effect":{"enum":["Expand"]},"parameters":{},"enabled":{}}});
+        let words=shlex::split("--input C1U --effect expand --param Release=137.5 --param Threshold=-42 --enabled true").unwrap();
+        assert_eq!(
+            flags(&schema, &words)?,
+            json!({"input":"C1U","effect":"Expand","parameters":{"Release":137.5,"Threshold":-42},"enabled":true})
+        );
+        assert!(flags(&schema, &["--unknown".into(), "true".into()]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn devices_are_unambiguous() {
+        let devices = [
+            json!({"id":"1","name":"Microphone (C-1U)"}),
+            json!({"id":"2","name":"Microphone (G321)"}),
+        ];
+        assert_eq!(find_device(&devices, "c1u").unwrap(), "1");
+        assert!(find_device(&devices, "microphone").is_err());
+        assert!(find_device(&devices, "").is_err());
+    }
+}

@@ -1,0 +1,467 @@
+ab_glyph	0.2.33	Apache-2.0	https://crates.io/api/v1/crates/ab_glyph/0.2.33/download
+ab_glyph_rasterizer	0.1.10	Apache-2.0	https://crates.io/api/v1/crates/ab_glyph_rasterizer/0.1.10/download
+accesskit	0.25.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/accesskit/0.25.2/download
+accesskit_consumer	0.39.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/accesskit_consumer/0.39.3/download
+adler2	2.0.1	0BSD OR MIT OR Apache-2.0	https://crates.io/api/v1/crates/adler2/2.0.1/download
+ahash	0.8.12	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ahash/0.8.12/download
+allocator-api2	0.2.22	MIT OR Apache-2.0	https://crates.io/api/v1/crates/allocator-api2/0.2.22/download
+alsa	0.11.0	Apache-2.0/MIT	https://crates.io/api/v1/crates/alsa/0.11.0/download
+alsa-sys	0.4.0	MIT	https://crates.io/api/v1/crates/alsa-sys/0.4.0/download
+anyhow	1.0.105	MIT OR Apache-2.0	https://crates.io/api/v1/crates/anyhow/1.0.105/download
+ar_archive_writer	0.5.5	Apache-2.0 WITH LLVM-exception	https://crates.io/api/v1/crates/ar_archive_writer/0.5.5/download
+arboard	3.7.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/arboard/3.7.0/download
+arrayref	0.3.9	BSD-2-Clause	https://crates.io/api/v1/crates/arrayref/0.3.9/download
+arrayvec	0.7.9	MIT OR Apache-2.0	https://crates.io/api/v1/crates/arrayvec/0.7.9/download
+as-raw-xcb-connection	1.0.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/as-raw-xcb-connection/1.0.1/download
+ash	0.38.0+1.3.281	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ash/0.38.0+1.3.281/download
+async-broadcast	0.7.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/async-broadcast/0.7.2/download
+async-channel	2.5.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/async-channel/2.5.0/download
+async-executor	1.14.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/async-executor/1.14.1/download
+async-io	2.6.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/async-io/2.6.0/download
+async-lock	3.5.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/async-lock/3.5.0/download
+async-process	2.5.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/async-process/2.5.0/download
+async-recursion	1.2.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/async-recursion/1.2.0/download
+async-signal	0.2.14	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/async-signal/0.2.14/download
+async-task	4.7.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/async-task/4.7.1/download
+async-trait	0.1.92	MIT OR Apache-2.0	https://crates.io/api/v1/crates/async-trait/0.1.92/download
+atomic-waker	1.1.2	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/atomic-waker/1.1.2/download
+atspi	0.29.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/atspi/0.29.0/download
+atspi-common	0.13.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/atspi-common/0.13.0/download
+atspi-proxies	0.13.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/atspi-proxies/0.13.0/download
+autocfg	1.5.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/autocfg/1.5.1/download
+axum	0.8.9	MIT	https://crates.io/api/v1/crates/axum/0.8.9/download
+axum-core	0.5.6	MIT	https://crates.io/api/v1/crates/axum-core/0.5.6/download
+base64	0.23.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/base64/0.23.1/download
+bit-set	0.10.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/bit-set/0.10.0/download
+bit-vec	0.9.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/bit-vec/0.9.1/download
+bitflags	1.3.2	MIT/Apache-2.0	https://crates.io/api/v1/crates/bitflags/1.3.2/download
+bitflags	2.13.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/bitflags/2.13.2/download
+blake3	1.8.9	CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception	https://crates.io/api/v1/crates/blake3/1.8.9/download
+block2	0.5.1	MIT	https://crates.io/api/v1/crates/block2/0.5.1/download
+block2	0.6.2	MIT	https://crates.io/api/v1/crates/block2/0.6.2/download
+blocking	1.7.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/blocking/1.7.0/download
+bytemuck	1.25.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/bytemuck/1.25.2/download
+bytemuck_derive	1.12.1	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/bytemuck_derive/1.12.1/download
+byteorder-lite	0.1.0	Unlicense OR MIT	https://crates.io/api/v1/crates/byteorder-lite/0.1.0/download
+bytes	1.12.2	MIT	https://crates.io/api/v1/crates/bytes/1.12.2/download
+calloop	0.13.0	MIT	https://crates.io/api/v1/crates/calloop/0.13.0/download
+calloop-wayland-source	0.3.0	MIT	https://crates.io/api/v1/crates/calloop-wayland-source/0.3.0/download
+cc	1.14.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/cc/1.14.0/download
+cfg-if	1.0.5	MIT OR Apache-2.0	https://crates.io/api/v1/crates/cfg-if/1.0.5/download
+cfg_aliases	0.2.2	MIT	https://crates.io/api/v1/crates/cfg_aliases/0.2.2/download
+clipboard-win	5.5.0	BSL-1.0	https://crates.io/api/v1/crates/clipboard-win/5.5.0/download
+codespan-reporting	0.13.1	Apache-2.0	https://crates.io/api/v1/crates/codespan-reporting/0.13.1/download
+color_quant	1.1.0	MIT	https://crates.io/api/v1/crates/color_quant/1.1.0/download
+com-scrape-types	0.1.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/com-scrape-types/0.1.1/download
+concurrent-queue	2.5.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/concurrent-queue/2.5.0/download
+constant_time_eq	0.6.2	CC0-1.0 OR MIT-0 OR Apache-2.0	https://crates.io/api/v1/crates/constant_time_eq/0.6.2/download
+cookie	0.18.4	MIT OR Apache-2.0	https://crates.io/api/v1/crates/cookie/0.18.4/download
+cookie_store	0.22.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/cookie_store/0.22.1/download
+core-foundation	0.10.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/core-foundation/0.10.0/download
+core-foundation	0.9.4	MIT OR Apache-2.0	https://crates.io/api/v1/crates/core-foundation/0.9.4/download
+core-foundation-sys	0.8.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/core-foundation-sys/0.8.7/download
+core-graphics	0.23.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/core-graphics/0.23.2/download
+core-graphics-types	0.1.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/core-graphics-types/0.1.3/download
+coreaudio-rs	0.14.2	MIT/Apache-2.0	https://crates.io/api/v1/crates/coreaudio-rs/0.14.2/download
+cpal	0.17.3	Apache-2.0	https://crates.io/api/v1/crates/cpal/0.17.3/download
+cpufeatures	0.3.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/cpufeatures/0.3.2/download
+crc32fast	1.5.6	MIT OR Apache-2.0	https://crates.io/api/v1/crates/crc32fast/1.5.6/download
+crossbeam-queue	0.3.14	MIT OR Apache-2.0	https://crates.io/api/v1/crates/crossbeam-queue/0.3.14/download
+crossbeam-utils	0.8.23	MIT OR Apache-2.0	https://crates.io/api/v1/crates/crossbeam-utils/0.8.23/download
+cursor-icon	1.2.0	MIT OR Apache-2.0 OR Zlib	https://crates.io/api/v1/crates/cursor-icon/1.2.0/download
+dasp_frame	0.11.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/dasp_frame/0.11.0/download
+dasp_sample	0.11.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/dasp_sample/0.11.0/download
+data-url	0.3.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/data-url/0.3.2/download
+deranged	0.5.9	MIT OR Apache-2.0	https://crates.io/api/v1/crates/deranged/0.5.9/download
+derive_more	2.1.1	MIT	https://crates.io/api/v1/crates/derive_more/2.1.1/download
+derive_more-impl	2.1.1	MIT	https://crates.io/api/v1/crates/derive_more-impl/2.1.1/download
+dispatch	0.2.0	MIT	https://crates.io/api/v1/crates/dispatch/0.2.0/download
+dispatch2	0.3.1	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/dispatch2/0.3.1/download
+displaydoc	0.2.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/displaydoc/0.2.7/download
+dlib	0.5.3	MIT	https://crates.io/api/v1/crates/dlib/0.5.3/download
+document-features	0.2.12	MIT OR Apache-2.0	https://crates.io/api/v1/crates/document-features/0.2.12/download
+downcast-rs	1.2.1	MIT/Apache-2.0	https://crates.io/api/v1/crates/downcast-rs/1.2.1/download
+dpi	0.1.2	Apache-2.0 AND MIT	https://crates.io/api/v1/crates/dpi/0.1.2/download
+dyn-clone	1.0.20	MIT OR Apache-2.0	https://crates.io/api/v1/crates/dyn-clone/1.0.20/download
+ebur128	0.1.11	MIT	https://crates.io/api/v1/crates/ebur128/0.1.11/download
+embed-resource	3.0.12	MIT	https://crates.io/api/v1/crates/embed-resource/3.0.12/download
+endi	1.1.1	MIT	https://crates.io/api/v1/crates/endi/1.1.1/download
+enumflags2	0.7.12	MIT OR Apache-2.0	https://crates.io/api/v1/crates/enumflags2/0.7.12/download
+enumflags2_derive	0.7.12	MIT OR Apache-2.0	https://crates.io/api/v1/crates/enumflags2_derive/0.7.12/download
+equivalent	1.0.3	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/equivalent/1.0.3/download
+errno	0.3.15	MIT OR Apache-2.0	https://crates.io/api/v1/crates/errno/0.3.15/download
+error-code	3.4.0	BSL-1.0	https://crates.io/api/v1/crates/error-code/3.4.0/download
+euclid	0.22.14	MIT OR Apache-2.0	https://crates.io/api/v1/crates/euclid/0.22.14/download
+event-listener	5.4.2	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/event-listener/5.4.2/download
+event-listener-strategy	0.5.4	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/event-listener-strategy/0.5.4/download
+fastrand	2.5.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/fastrand/2.5.0/download
+fax	0.2.7	MIT	https://crates.io/api/v1/crates/fax/0.2.7/download
+fdeflate	0.3.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/fdeflate/0.3.7/download
+find-msvc-tools	0.1.18	MIT OR Apache-2.0	https://crates.io/api/v1/crates/find-msvc-tools/0.1.18/download
+fixedbitset	0.5.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/fixedbitset/0.5.7/download
+flate2	1.1.11	MIT OR Apache-2.0	https://crates.io/api/v1/crates/flate2/1.1.11/download
+float-cmp	0.9.0	MIT	https://crates.io/api/v1/crates/float-cmp/0.9.0/download
+foldhash	0.1.5	Zlib	https://crates.io/api/v1/crates/foldhash/0.1.5/download
+foldhash	0.2.0	Zlib	https://crates.io/api/v1/crates/foldhash/0.2.0/download
+font-types	0.12.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/font-types/0.12.7/download
+fontique	0.12.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/fontique/0.12.0/download
+foreign-types	0.5.0	MIT/Apache-2.0	https://crates.io/api/v1/crates/foreign-types/0.5.0/download
+foreign-types-macros	0.2.4	MIT/Apache-2.0	https://crates.io/api/v1/crates/foreign-types-macros/0.2.4/download
+foreign-types-shared	0.3.1	MIT/Apache-2.0	https://crates.io/api/v1/crates/foreign-types-shared/0.3.1/download
+form_urlencoded	1.2.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/form_urlencoded/1.2.3/download
+futures-core	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/futures-core/0.3.34/download
+futures-io	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/futures-io/0.3.34/download
+futures-lite	2.6.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/futures-lite/2.6.1/download
+futures-macro	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/futures-macro/0.3.34/download
+futures-task	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/futures-task/0.3.34/download
+futures-util	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/futures-util/0.3.34/download
+gethostname	1.1.0	Apache-2.0	https://crates.io/api/v1/crates/gethostname/1.1.0/download
+getrandom	0.3.4	MIT OR Apache-2.0	https://crates.io/api/v1/crates/getrandom/0.3.4/download
+getrandom	0.4.4	MIT OR Apache-2.0	https://crates.io/api/v1/crates/getrandom/0.4.4/download
+gif	0.14.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/gif/0.14.2/download
+gl_generator	0.14.0	Apache-2.0	https://crates.io/api/v1/crates/gl_generator/0.14.0/download
+glow	0.17.0	MIT OR Apache-2.0 OR Zlib	https://crates.io/api/v1/crates/glow/0.17.0/download
+glutin_wgl_sys	0.6.1	Apache-2.0	https://crates.io/api/v1/crates/glutin_wgl_sys/0.6.1/download
+gpu-allocator	0.28.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/gpu-allocator/0.28.0/download
+half	2.7.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/half/2.7.1/download
+harfrust	0.12.0	MIT	https://crates.io/api/v1/crates/harfrust/0.12.0/download
+hashbrown	0.15.5	MIT OR Apache-2.0	https://crates.io/api/v1/crates/hashbrown/0.15.5/download
+hashbrown	0.16.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/hashbrown/0.16.1/download
+hashbrown	0.17.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/hashbrown/0.17.2/download
+hex	0.4.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/hex/0.4.3/download
+http	1.6.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/http/1.6.0/download
+http-body	1.1.0	MIT	https://crates.io/api/v1/crates/http-body/1.1.0/download
+http-body-util	0.1.5	MIT	https://crates.io/api/v1/crates/http-body-util/0.1.5/download
+httparse	1.10.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/httparse/1.10.1/download
+httpdate	1.0.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/httpdate/1.0.3/download
+hyper	1.13.1	MIT	https://crates.io/api/v1/crates/hyper/1.13.1/download
+hyper-util	0.1.22	MIT	https://crates.io/api/v1/crates/hyper-util/0.1.22/download
+icu_collections	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_collections/2.4.0/download
+icu_locale_core	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_locale_core/2.4.0/download
+icu_locale_fallback	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_locale_fallback/2.4.0/download
+icu_locale_fallback_data	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_locale_fallback_data/2.4.0/download
+icu_normalizer	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_normalizer/2.4.0/download
+icu_normalizer_data	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_normalizer_data/2.4.0/download
+icu_properties	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_properties/2.4.0/download
+icu_properties_data	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_properties_data/2.4.0/download
+icu_provider	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_provider/2.4.0/download
+icu_segmenter	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_segmenter/2.4.0/download
+icu_segmenter_data	2.4.0	Unicode-3.0	https://crates.io/api/v1/crates/icu_segmenter_data/2.4.0/download
+idna	1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/idna/1.1.0/download
+idna_adapter	1.2.2	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/idna_adapter/1.2.2/download
+image	0.25.10	MIT OR Apache-2.0	https://crates.io/api/v1/crates/image/0.25.10/download
+image-webp	0.2.5	MIT OR Apache-2.0	https://crates.io/api/v1/crates/image-webp/0.2.5/download
+imagesize	0.15.0	MIT	https://crates.io/api/v1/crates/imagesize/0.15.0/download
+indexmap	2.15.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/indexmap/2.15.0/download
+itoa	1.0.19	MIT OR Apache-2.0	https://crates.io/api/v1/crates/itoa/1.0.19/download
+jobserver	0.1.35	MIT OR Apache-2.0	https://crates.io/api/v1/crates/jobserver/0.1.35/download
+jpeg-decoder	0.3.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/jpeg-decoder/0.3.2/download
+khronos-egl	6.0.0	MIT/Apache-2.0	https://crates.io/api/v1/crates/khronos-egl/6.0.0/download
+khronos_api	3.1.0	Apache-2.0	https://crates.io/api/v1/crates/khronos_api/3.1.0/download
+kurbo	0.13.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/kurbo/0.13.1/download
+libc	0.2.191	MIT OR Apache-2.0	https://crates.io/api/v1/crates/libc/0.2.191/download
+libloading	0.8.9	ISC	https://crates.io/api/v1/crates/libloading/0.8.9/download
+libm	0.2.16	MIT	https://crates.io/api/v1/crates/libm/0.2.16/download
+linebender_resource_handle	0.1.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/linebender_resource_handle/0.1.1/download
+linux-raw-sys	0.12.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/linux-raw-sys/0.12.1/download
+linux-raw-sys	0.4.15	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/linux-raw-sys/0.4.15/download
+litemap	0.8.3	Unicode-3.0	https://crates.io/api/v1/crates/litemap/0.8.3/download
+litrs	1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/litrs/1.1.0/download
+lock_api	0.4.14	MIT OR Apache-2.0	https://crates.io/api/v1/crates/lock_api/0.4.14/download
+log	0.4.35	MIT OR Apache-2.0	https://crates.io/api/v1/crates/log/0.4.35/download
+mach2	0.5.0	BSD-2-Clause OR MIT OR Apache-2.0	https://crates.io/api/v1/crates/mach2/0.5.0/download
+matchit	0.8.4	MIT AND BSD-3-Clause	https://crates.io/api/v1/crates/matchit/0.8.4/download
+memchr	2.8.4	Unlicense OR MIT	https://crates.io/api/v1/crates/memchr/2.8.4/download
+memmap2	0.9.12	MIT OR Apache-2.0	https://crates.io/api/v1/crates/memmap2/0.9.12/download
+memoffset	0.9.1	MIT	https://crates.io/api/v1/crates/memoffset/0.9.1/download
+mime	0.3.18	MIT OR Apache-2.0	https://crates.io/api/v1/crates/mime/0.3.18/download
+miniz_oxide	0.8.9	MIT OR Zlib OR Apache-2.0	https://crates.io/api/v1/crates/miniz_oxide/0.8.9/download
+miniz_oxide	0.9.1	MIT OR Zlib OR Apache-2.0	https://crates.io/api/v1/crates/miniz_oxide/0.9.1/download
+mio	1.2.6	MIT	https://crates.io/api/v1/crates/mio/1.2.6/download
+moxcms	0.8.2	BSD-3-Clause OR Apache-2.0	https://crates.io/api/v1/crates/moxcms/0.8.2/download
+naga	30.0.1	MIT OR Apache-2.0	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+naga-types	30.0.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/naga-types/30.0.2/download
+nom	8.0.0	MIT	https://crates.io/api/v1/crates/nom/8.0.0/download
+num-conv	0.2.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/num-conv/0.2.2/download
+num-integer	0.1.47	MIT OR Apache-2.0	https://crates.io/api/v1/crates/num-integer/0.1.47/download
+num-traits	0.2.19	MIT OR Apache-2.0	https://crates.io/api/v1/crates/num-traits/0.2.19/download
+objc-sys	0.3.5	MIT	https://crates.io/api/v1/crates/objc-sys/0.3.5/download
+objc2	0.5.2	MIT	https://crates.io/api/v1/crates/objc2/0.5.2/download
+objc2	0.6.5	MIT	https://crates.io/api/v1/crates/objc2/0.6.5/download
+objc2-app-kit	0.2.2	MIT	https://crates.io/api/v1/crates/objc2-app-kit/0.2.2/download
+objc2-app-kit	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-app-kit/0.3.2/download
+objc2-audio-toolbox	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-audio-toolbox/0.3.2/download
+objc2-av-foundation	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-av-foundation/0.3.2/download
+objc2-cloud-kit	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-cloud-kit/0.3.2/download
+objc2-core-audio	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-core-audio/0.3.2/download
+objc2-core-audio-types	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-core-audio-types/0.3.2/download
+objc2-core-data	0.2.2	MIT	https://crates.io/api/v1/crates/objc2-core-data/0.2.2/download
+objc2-core-data	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-core-data/0.3.2/download
+objc2-core-foundation	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-core-foundation/0.3.2/download
+objc2-core-graphics	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-core-graphics/0.3.2/download
+objc2-core-image	0.2.2	MIT	https://crates.io/api/v1/crates/objc2-core-image/0.2.2/download
+objc2-core-image	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-core-image/0.3.2/download
+objc2-core-media	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-core-media/0.3.2/download
+objc2-core-text	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-core-text/0.3.2/download
+objc2-core-video	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-core-video/0.3.2/download
+objc2-encode	4.1.0	MIT	https://crates.io/api/v1/crates/objc2-encode/4.1.0/download
+objc2-foundation	0.2.2	MIT	https://crates.io/api/v1/crates/objc2-foundation/0.2.2/download
+objc2-foundation	0.3.2	MIT	https://crates.io/api/v1/crates/objc2-foundation/0.3.2/download
+objc2-io-surface	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-io-surface/0.3.2/download
+objc2-metal	0.2.2	MIT	https://crates.io/api/v1/crates/objc2-metal/0.2.2/download
+objc2-metal	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-metal/0.3.2/download
+objc2-quartz-core	0.2.2	MIT	https://crates.io/api/v1/crates/objc2-quartz-core/0.2.2/download
+objc2-quartz-core	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-quartz-core/0.3.2/download
+object	0.39.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/object/0.39.1/download
+once_cell	1.21.4	MIT OR Apache-2.0	https://crates.io/api/v1/crates/once_cell/1.21.4/download
+ordered-float	5.5.1	MIT	https://crates.io/api/v1/crates/ordered-float/5.5.1/download
+ordered-stream	0.2.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ordered-stream/0.2.0/download
+os_pipe	1.2.3	MIT	https://crates.io/api/v1/crates/os_pipe/1.2.3/download
+owned_ttf_parser	0.25.3	Apache-2.0	https://crates.io/api/v1/crates/owned_ttf_parser/0.25.3/download
+parking	2.2.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/parking/2.2.1/download
+parking_lot	0.12.5	MIT OR Apache-2.0	https://crates.io/api/v1/crates/parking_lot/0.12.5/download
+parking_lot_core	0.9.12	MIT OR Apache-2.0	https://crates.io/api/v1/crates/parking_lot_core/0.9.12/download
+parlance	0.1.2	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/parlance/0.1.2/download
+parley	0.12.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/parley/0.12.0/download
+parley_data	0.12.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/parley_data/0.12.0/download
+parley_emoji	0.12.0	MIT	https://crates.io/api/v1/crates/parley_emoji/0.12.0/download
+parley_engine	0.12.0	Apache-2.0 OR MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+percent-encoding	2.3.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/percent-encoding/2.3.2/download
+petgraph	0.8.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/petgraph/0.8.3/download
+phf	0.14.0	MIT	https://crates.io/api/v1/crates/phf/0.14.0/download
+phf_generator	0.14.0	MIT	https://crates.io/api/v1/crates/phf_generator/0.14.0/download
+phf_macros	0.14.0	MIT	https://crates.io/api/v1/crates/phf_macros/0.14.0/download
+phf_shared	0.14.0	MIT	https://crates.io/api/v1/crates/phf_shared/0.14.0/download
+pico-args	0.5.0	MIT	https://crates.io/api/v1/crates/pico-args/0.5.0/download
+pin-project-lite	0.2.19	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/pin-project-lite/0.2.19/download
+piper	0.2.5	MIT OR Apache-2.0	https://crates.io/api/v1/crates/piper/0.2.5/download
+pkg-config	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/pkg-config/0.3.34/download
+png	0.18.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/png/0.18.1/download
+polling	3.11.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/polling/3.11.0/download
+pollster	1.0.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/pollster/1.0.3/download
+polycool	0.4.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/polycool/0.4.0/download
+portable-atomic	1.15.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/portable-atomic/1.15.0/download
+potential_utf	0.1.6	Unicode-3.0	https://crates.io/api/v1/crates/potential_utf/0.1.6/download
+powerfmt	0.2.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/powerfmt/0.2.1/download
+presser	0.3.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/presser/0.3.1/download
+proc-macro-crate	3.5.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/proc-macro-crate/3.5.0/download
+proc-macro2	1.0.107	MIT OR Apache-2.0	https://crates.io/api/v1/crates/proc-macro2/1.0.107/download
+procwatch	0.1.0	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+profiling	1.0.18	MIT OR Apache-2.0	https://crates.io/api/v1/crates/profiling/1.0.18/download
+psm	0.1.32	MIT OR Apache-2.0	https://crates.io/api/v1/crates/psm/0.1.32/download
+pxfm	0.2.1	BSD-3-Clause OR Apache-2.0	https://crates.io/api/v1/crates/pxfm/0.2.1/download
+quick-error	2.0.1	MIT/Apache-2.0	https://crates.io/api/v1/crates/quick-error/2.0.1/download
+quick-xml	0.41.0	MIT	https://crates.io/api/v1/crates/quick-xml/0.41.0/download
+quote	1.0.47	MIT OR Apache-2.0	https://crates.io/api/v1/crates/quote/1.0.47/download
+range-alloc	0.1.5	MIT OR Apache-2.0	https://crates.io/api/v1/crates/range-alloc/0.1.5/download
+raw-window-handle	0.6.2	MIT OR Apache-2.0 OR Zlib	https://crates.io/api/v1/crates/raw-window-handle/0.6.2/download
+raw-window-metal	1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/raw-window-metal/1.1.0/download
+read-fonts	0.41.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/read-fonts/0.41.0/download
+ref-cast	1.0.27	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ref-cast/1.0.27/download
+ref-cast-impl	1.0.27	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ref-cast-impl/1.0.27/download
+renderdoc-sys	1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/renderdoc-sys/1.1.0/download
+resvg	0.50.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/resvg/0.50.0/download
+rgb	0.8.53	MIT	https://crates.io/api/v1/crates/rgb/0.8.53/download
+roxmltree	0.21.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/roxmltree/0.21.3/download
+rtrb	0.3.6	MIT OR Apache-2.0	https://crates.io/api/v1/crates/rtrb/0.3.6/download
+rune	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-accesskit-atspi-common	0.21.1	MIT OR Apache-2.0	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-accesskit-macos	0.27.2	MIT OR Apache-2.0	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-accesskit-unix	0.24.1	MIT OR Apache-2.0	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-accesskit-windows	0.35.2	MIT OR Apache-2.0	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-core	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-edit	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-gpu	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-image	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-justify	0.1.0	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-media	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-motion	0.1.0	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-paint	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-present	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-preview	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-render	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-spell	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-staging	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-taffy	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-text	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-tiny-skia-path	0.11.4	BSD-3-Clause	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rune-transfer	0.0.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+rustc-demangle	0.1.28	MIT/Apache-2.0	https://crates.io/api/v1/crates/rustc-demangle/0.1.28/download
+rustc-hash	1.1.0	Apache-2.0/MIT	https://crates.io/api/v1/crates/rustc-hash/1.1.0/download
+rustc-hash	2.1.4	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/rustc-hash/2.1.4/download
+rustc_version	0.4.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/rustc_version/0.4.1/download
+rustix	0.38.44	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/rustix/0.38.44/download
+rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/rustix/1.1.6/download
+rustversion	1.0.23	MIT OR Apache-2.0	https://crates.io/api/v1/crates/rustversion/1.0.23/download
+schemars	1.2.3	MIT	https://crates.io/api/v1/crates/schemars/1.2.3/download
+schemars_derive	1.2.3	MIT	https://crates.io/api/v1/crates/schemars_derive/1.2.3/download
+scoped-tls	1.0.1	MIT/Apache-2.0	https://crates.io/api/v1/crates/scoped-tls/1.0.1/download
+scopeguard	1.2.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/scopeguard/1.2.0/download
+sctk-adwaita	0.10.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+semver	1.0.28	MIT OR Apache-2.0	https://crates.io/api/v1/crates/semver/1.0.28/download
+serde	1.0.230	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde/1.0.230/download
+serde_core	1.0.230	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_core/1.0.230/download
+serde_derive	1.0.230	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_derive/1.0.230/download
+serde_derive_internals	0.30.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_derive_internals/0.30.0/download
+serde_json	1.0.157	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_json/1.0.157/download
+serde_path_to_error	0.1.20	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_path_to_error/0.1.20/download
+serde_repr	0.1.21	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_repr/0.1.21/download
+serde_spanned	1.1.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_spanned/1.1.3/download
+shlex	2.0.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/shlex/2.0.1/download
+signal-hook-registry	1.4.8	MIT OR Apache-2.0	https://crates.io/api/v1/crates/signal-hook-registry/1.4.8/download
+simd-adler32	0.3.10	MIT	https://crates.io/api/v1/crates/simd-adler32/0.3.10/download
+simplecss	0.2.2	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/simplecss/0.2.2/download
+siphasher	1.0.5	MIT OR Apache-2.0	https://crates.io/api/v1/crates/siphasher/1.0.5/download
+skrifa	0.44.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/skrifa/0.44.0/download
+slab	0.4.12	MIT	https://crates.io/api/v1/crates/slab/0.4.12/download
+slotmap	1.1.1	Zlib	https://crates.io/api/v1/crates/slotmap/1.1.1/download
+smallvec	1.16.6	MIT OR Apache-2.0	https://crates.io/api/v1/crates/smallvec/1.16.6/download
+smithay-client-toolkit	0.19.2	MIT	https://crates.io/api/v1/crates/smithay-client-toolkit/0.19.2/download
+smol_str	0.2.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/smol_str/0.2.2/download
+socket2	0.6.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/socket2/0.6.7/download
+sonora	0.3.0	BSD-3-Clause	https://crates.io/api/v1/crates/sonora/0.3.0/download
+sonora-aec3	0.3.0	BSD-3-Clause	https://crates.io/api/v1/crates/sonora-aec3/0.3.0/download
+sonora-agc2	0.3.0	BSD-3-Clause	https://crates.io/api/v1/crates/sonora-agc2/0.3.0/download
+sonora-common-audio	0.3.0	BSD-3-Clause	https://crates.io/api/v1/crates/sonora-common-audio/0.3.0/download
+sonora-fft	0.3.0	BSD-3-Clause	https://crates.io/api/v1/crates/sonora-fft/0.3.0/download
+sonora-ns	0.3.0	BSD-3-Clause	https://crates.io/api/v1/crates/sonora-ns/0.3.0/download
+sonora-simd	0.3.0	BSD-3-Clause	https://crates.io/api/v1/crates/sonora-simd/0.3.0/download
+spellbook	0.4.2	MPL-2.0	https://crates.io/api/v1/crates/spellbook/0.4.2/download
+spirv	0.4.0+sdk-1.4.341.0	Apache-2.0	https://crates.io/api/v1/crates/spirv/0.4.0+sdk-1.4.341.0/download
+stable_deref_trait	1.2.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/stable_deref_trait/1.2.1/download
+stacker	0.1.25	MIT OR Apache-2.0	https://crates.io/api/v1/crates/stacker/0.1.25/download
+static_assertions	1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/static_assertions/1.1.0/download
+strict-num	0.1.1	MIT	https://crates.io/api/v1/crates/strict-num/0.1.1/download
+subtle	2.6.1	BSD-3-Clause	https://crates.io/api/v1/crates/subtle/2.6.1/download
+svgtypes	0.16.2	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/svgtypes/0.16.2/download
+syn	2.0.119	MIT OR Apache-2.0	https://crates.io/api/v1/crates/syn/2.0.119/download
+syn	3.0.10	MIT OR Apache-2.0	https://crates.io/api/v1/crates/syn/3.0.10/download
+sync_wrapper	1.0.3	Apache-2.0	https://crates.io/api/v1/crates/sync_wrapper/1.0.3/download
+synstructure	0.14.0	MIT	https://crates.io/api/v1/crates/synstructure/0.14.0/download
+taffy	0.15.1	MIT	https://crates.io/api/v1/crates/taffy/0.15.1/download
+tempfile	3.27.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/tempfile/3.27.0/download
+termcolor	1.4.1	Unlicense OR MIT	https://crates.io/api/v1/crates/termcolor/1.4.1/download
+thiserror	1.0.69	MIT OR Apache-2.0	https://crates.io/api/v1/crates/thiserror/1.0.69/download
+thiserror	2.0.21	MIT OR Apache-2.0	https://crates.io/api/v1/crates/thiserror/2.0.21/download
+thiserror-impl	1.0.69	MIT OR Apache-2.0	https://crates.io/api/v1/crates/thiserror-impl/1.0.69/download
+thiserror-impl	2.0.21	MIT OR Apache-2.0	https://crates.io/api/v1/crates/thiserror-impl/2.0.21/download
+tiff	0.11.3	MIT	https://crates.io/api/v1/crates/tiff/0.11.3/download
+time	0.3.55	MIT OR Apache-2.0	https://crates.io/api/v1/crates/time/0.3.55/download
+time-core	0.1.9	MIT OR Apache-2.0	https://crates.io/api/v1/crates/time-core/0.1.9/download
+time-macros	0.2.32	MIT OR Apache-2.0	https://crates.io/api/v1/crates/time-macros/0.2.32/download
+tiny-skia	0.11.4	BSD-3-Clause	https://crates.io/api/v1/crates/tiny-skia/0.11.4/download
+tiny-skia	0.12.0	BSD-3-Clause	https://crates.io/api/v1/crates/tiny-skia/0.12.0/download
+tiny-skia-path	0.11.4	BSD-3-Clause	https://crates.io/api/v1/crates/tiny-skia-path/0.11.4/download
+tiny-skia-path	0.12.0	BSD-3-Clause	https://crates.io/api/v1/crates/tiny-skia-path/0.12.0/download
+tinystr	0.8.5	Unicode-3.0	https://crates.io/api/v1/crates/tinystr/0.8.5/download
+tokio	1.54.2	MIT	https://crates.io/api/v1/crates/tokio/1.54.2/download
+tokio-macros	2.7.2	MIT	https://crates.io/api/v1/crates/tokio-macros/2.7.2/download
+toml	1.2.2+spec-1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/toml/1.2.2+spec-1.1.0/download
+toml_datetime	1.1.3+spec-1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/toml_datetime/1.1.3+spec-1.1.0/download
+toml_edit	0.25.20+spec-1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/toml_edit/0.25.20+spec-1.1.0/download
+toml_parser	1.1.6+spec-1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/toml_parser/1.1.6+spec-1.1.0/download
+toml_writer	1.2.0+spec-1.1.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/toml_writer/1.2.0+spec-1.1.0/download
+tower	0.5.3	MIT	https://crates.io/api/v1/crates/tower/0.5.3/download
+tower-layer	0.3.3	MIT	https://crates.io/api/v1/crates/tower-layer/0.3.3/download
+tower-service	0.3.3	MIT	https://crates.io/api/v1/crates/tower-service/0.3.3/download
+tracing	0.1.44	MIT	https://crates.io/api/v1/crates/tracing/0.1.44/download
+tracing-attributes	0.1.32	MIT	https://crates.io/api/v1/crates/tracing-attributes/0.1.32/download
+tracing-core	0.1.37	MIT	https://crates.io/api/v1/crates/tracing-core/0.1.37/download
+tree_magic_mini	3.2.2	MIT	https://crates.io/api/v1/crates/tree_magic_mini/3.2.2/download
+ttf-parser	0.25.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ttf-parser/0.25.1/download
+uds_windows	1.2.1	MIT	https://crates.io/api/v1/crates/uds_windows/1.2.1/download
+unicode-ident	1.0.27	(MIT OR Apache-2.0) AND Unicode-3.0	https://crates.io/api/v1/crates/unicode-ident/1.0.27/download
+unicode-segmentation	1.14.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/unicode-segmentation/1.14.0/download
+unicode-width	0.2.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/unicode-width/0.2.3/download
+unicode-xid	0.2.6	MIT OR Apache-2.0	https://crates.io/api/v1/crates/unicode-xid/0.2.6/download
+ureq	3.6.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ureq/3.6.0/download
+ureq-proto	0.7.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ureq-proto/0.7.2/download
+url	2.5.9	MIT OR Apache-2.0	https://crates.io/api/v1/crates/url/2.5.9/download
+usbip-audio	0.1.0	MIT	https://github.com/network-audio/usbip-audio/tree/58032ab0664ffec1d0c178f40a3a69359c21f597
+usvg	0.50.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/usvg/0.50.0/download
+utf8-zero	0.8.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/utf8-zero/0.8.1/download
+utf8_iter	1.1.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/utf8_iter/1.1.0/download
+utf_types	1.0.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/utf_types/1.0.0/download
+uuid	1.29.3	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/uuid/1.29.3/download
+version_check	0.9.5	MIT/Apache-2.0	https://crates.io/api/v1/crates/version_check/0.9.5/download
+vst3	0.3.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/vst3/0.3.0/download
+vst3-host	0.12.0	MIT	https://crates.io/api/v1/crates/vst3-host/0.12.0/download
+vswhom	0.1.0	MIT	https://crates.io/api/v1/crates/vswhom/0.1.0/download
+vswhom-sys	0.1.3	MIT	https://crates.io/api/v1/crates/vswhom-sys/0.1.3/download
+wasapi	0.28.0	MIT	https://crates.io/api/v1/crates/wasapi/0.28.0/download
+wayland-backend	0.3.17	MIT	https://crates.io/api/v1/crates/wayland-backend/0.3.17/download
+wayland-client	0.31.15	MIT	https://crates.io/api/v1/crates/wayland-client/0.31.15/download
+wayland-csd-frame	0.3.0	MIT	https://crates.io/api/v1/crates/wayland-csd-frame/0.3.0/download
+wayland-cursor	0.31.14	MIT	https://crates.io/api/v1/crates/wayland-cursor/0.31.14/download
+wayland-protocols	0.32.13	MIT	https://crates.io/api/v1/crates/wayland-protocols/0.32.13/download
+wayland-protocols-plasma	0.3.12	MIT	https://crates.io/api/v1/crates/wayland-protocols-plasma/0.3.12/download
+wayland-protocols-wlr	0.3.12	MIT	https://crates.io/api/v1/crates/wayland-protocols-wlr/0.3.12/download
+wayland-scanner	0.31.11	MIT	https://crates.io/api/v1/crates/wayland-scanner/0.31.11/download
+wayland-sys	0.31.11	MIT	https://crates.io/api/v1/crates/wayland-sys/0.31.11/download
+weezl	0.1.12	MIT OR Apache-2.0	https://crates.io/api/v1/crates/weezl/0.1.12/download
+wgpu	30.0.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/wgpu/30.0.2/download
+wgpu-core	30.0.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/wgpu-core/30.0.2/download
+wgpu-core-deps-apple	30.0.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/wgpu-core-deps-apple/30.0.1/download
+wgpu-core-deps-windows-linux-android	30.0.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/wgpu-core-deps-windows-linux-android/30.0.2/download
+wgpu-hal	30.0.1	MIT OR Apache-2.0	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+wgpu-naga-bridge	30.0.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/wgpu-naga-bridge/30.0.2/download
+wgpu-types	30.0.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/wgpu-types/30.0.2/download
+winapi	0.3.9	MIT/Apache-2.0	https://crates.io/api/v1/crates/winapi/0.3.9/download
+winapi-util	0.1.11	Unlicense OR MIT	https://crates.io/api/v1/crates/winapi-util/0.1.11/download
+windows	0.62.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows/0.62.2/download
+windows-collections	0.3.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-collections/0.3.2/download
+windows-core	0.62.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-core/0.62.2/download
+windows-future	0.3.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-future/0.3.2/download
+windows-implement	0.60.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-implement/0.60.2/download
+windows-interface	0.59.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-interface/0.59.3/download
+windows-link	0.2.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-link/0.2.1/download
+windows-numerics	0.3.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-numerics/0.3.1/download
+windows-registry	0.6.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-registry/0.6.1/download
+windows-result	0.4.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-result/0.4.1/download
+windows-strings	0.5.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-strings/0.5.1/download
+windows-sys	0.52.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-sys/0.52.0/download
+windows-sys	0.59.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-sys/0.59.0/download
+windows-sys	0.61.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-sys/0.61.2/download
+windows-targets	0.52.6	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-targets/0.52.6/download
+windows-threading	0.2.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows-threading/0.2.1/download
+windows_x86_64_gnu	0.52.6	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows_x86_64_gnu/0.52.6/download
+windows_x86_64_msvc	0.52.6	MIT OR Apache-2.0	https://crates.io/api/v1/crates/windows_x86_64_msvc/0.52.6/download
+winit	0.30.13	Apache-2.0	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+winnow	1.0.5	MIT	https://crates.io/api/v1/crates/winnow/1.0.5/download
+winreg	0.56.0	MIT	https://crates.io/api/v1/crates/winreg/0.56.0/download
+wl-clipboard-rs	0.9.5	MIT OR Apache-2.0	https://crates.io/api/v1/crates/wl-clipboard-rs/0.9.5/download
+writeable	0.6.4	Unicode-3.0	https://crates.io/api/v1/crates/writeable/0.6.4/download
+x11-dl	2.21.0	MIT	https://crates.io/api/v1/crates/x11-dl/2.21.0/download
+x11rb	0.13.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/x11rb/0.13.2/download
+x11rb-protocol	0.13.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/x11rb-protocol/0.13.2/download
+xcb	1.7.1	MIT	https://crates.io/api/v1/crates/xcb/1.7.1/download
+xcursor	0.3.11	MIT	https://crates.io/api/v1/crates/xcursor/0.3.11/download
+xkbcommon-dl	0.4.2	MIT	https://crates.io/api/v1/crates/xkbcommon-dl/0.4.2/download
+xkeysym	0.2.1	MIT OR Apache-2.0 OR Zlib	https://crates.io/api/v1/crates/xkeysym/0.2.1/download
+xml-rs	0.8.29	MIT	https://crates.io/api/v1/crates/xml-rs/0.8.29/download
+yeslogic-fontconfig-sys	6.0.1	MIT	https://crates.io/api/v1/crates/yeslogic-fontconfig-sys/6.0.1/download
+yoke	0.8.4	Unicode-3.0	https://crates.io/api/v1/crates/yoke/0.8.4/download
+yoke-derive	0.8.4	Unicode-3.0	https://crates.io/api/v1/crates/yoke-derive/0.8.4/download
+zbus	5.19.0	MIT	https://crates.io/api/v1/crates/zbus/5.19.0/download
+zbus-lockstep	0.5.2	MIT	https://crates.io/api/v1/crates/zbus-lockstep/0.5.2/download
+zbus-lockstep-macros	0.5.2	MIT	https://crates.io/api/v1/crates/zbus-lockstep-macros/0.5.2/download
+zbus_macros	5.19.0	MIT	https://crates.io/api/v1/crates/zbus_macros/5.19.0/download
+zbus_names	4.3.5	MIT	https://crates.io/api/v1/crates/zbus_names/4.3.5/download
+zbus_xml	5.2.0	MIT	https://crates.io/api/v1/crates/zbus_xml/5.2.0/download
+zcheapstr	1.4.0	MIT	https://crates.io/api/v1/crates/zcheapstr/1.4.0/download
+zeno	0.3.3	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/zeno/0.3.3/download
+zerocopy	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/zerocopy/0.8.66/download
+zerocopy-derive	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/zerocopy-derive/0.8.66/download
+zerofrom	0.1.8	Unicode-3.0	https://crates.io/api/v1/crates/zerofrom/0.1.8/download
+zerofrom-derive	0.1.8	Unicode-3.0	https://crates.io/api/v1/crates/zerofrom-derive/0.1.8/download
+zeroize	1.9.2	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/zeroize/1.9.2/download
+zerotrie	0.2.5	Unicode-3.0	https://crates.io/api/v1/crates/zerotrie/0.2.5/download
+zerovec	0.11.9	Unicode-3.0	https://crates.io/api/v1/crates/zerovec/0.11.9/download
+zerovec-derive	0.11.7	Unicode-3.0	https://crates.io/api/v1/crates/zerovec-derive/0.11.7/download
+zlib-rs	0.6.9	Zlib	https://crates.io/api/v1/crates/zlib-rs/0.6.9/download
+zmij	1.0.23	MIT	https://crates.io/api/v1/crates/zmij/1.0.23/download
+zune-core	0.5.4	MIT OR Apache-2.0 OR Zlib	https://crates.io/api/v1/crates/zune-core/0.5.4/download
+zune-jpeg	0.5.15	MIT OR Apache-2.0 OR Zlib	https://crates.io/api/v1/crates/zune-jpeg/0.5.15/download
+zvariant	5.15.1	MIT	https://crates.io/api/v1/crates/zvariant/5.15.1/download
+zvariant_derive	5.15.1	MIT	https://crates.io/api/v1/crates/zvariant_derive/5.15.1/download
+zvariant_utils	4.2.0	MIT	https://crates.io/api/v1/crates/zvariant_utils/4.2.0/download

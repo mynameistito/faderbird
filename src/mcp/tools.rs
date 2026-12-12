@@ -1,0 +1,601 @@
+use super::{Reply, State};
+use crate::{
+    Action, Channel, Device, Fx, Session,
+    model::{ORDER, Stage},
+};
+use anyhow::{Context, Result, bail, ensure};
+use schemars::{JsonSchema, generate::SchemaSettings};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::OnceLock};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Microphone,
+    Speaker,
+    Camera,
+}
+#[derive(Deserialize, JsonSchema)]
+enum Key {
+    Off,
+    F7,
+    F8,
+    F9,
+    F10,
+}
+
+// Generate discovery and argument decoding from the same definitions.
+macro_rules! tools {
+    ($($id:ident $name:literal $read:literal $description:literal {$($field:ident:$ty:ty),*}),* $(,)?)=>{
+        $(
+            #[derive(Deserialize,JsonSchema)]
+            #[serde(deny_unknown_fields)]
+            pub(super) struct $id { $($field:$ty),* }
+        )*
+        pub(super) enum Tool { $($id($id)),* }
+        impl Tool {
+            pub(super) fn parse(name:&str,args:Value)->Result<Self>{
+                Ok(match name {
+                    $($name=>Self::$id(serde_json::from_value(args)?),)*
+                    _=>bail!("Unknown VoxArc tool")
+                })
+            }
+            fn name(&self)->&'static str { match self {$(Self::$id(_)=>$name),*} }
+        }
+        pub(super) fn catalog()->&'static Vec<Value>{
+            static TOOLS:OnceLock<Vec<Value>>=OnceLock::new();
+            TOOLS.get_or_init(||vec![$(json!({
+                "name":$name,"description":$description,"inputSchema":schema::<$id>(),
+                "annotations":{"readOnlyHint":$read,"openWorldHint":false}
+            })),*])
+        }
+    }
+}
+fn schema<T: JsonSchema>() -> Value {
+    let mut settings = SchemaSettings::draft2020_12();
+    settings.inline_subschemas = true;
+    let mut schema = settings.into_generator().into_root_schema_for::<T>();
+    schema.remove("$schema");
+    schema.remove("title");
+    schema.into()
+}
+tools! {
+    Signal "check_signal" true "Trace one input from raw capture through effects, mute, sends and output mixes. Includes compressor gain reduction, 400 ms and 3 s LUFS, 3 s true peak and routing notes. Output levels include all sources." {input:String},
+    Status "get_status" true "Read mix, virtual mic, MCP and Broadcast connection state, device IDs, gains, mute, solo, fallback, routes and live peaks. Null dB indicates silence." {},
+    Devices "list_devices" true "Scan available microphones, application sessions, outputs and installed VST3 plug-ins. Use the returned IDs for changes." {},
+    Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves VoxArc Mic connected and silent." {running:bool},
+    Connect "connect_microphone" false "Retry attaching VoxArc Mic using the installed driver. Poll get_status for completion." {},
+    AddInput "add_input" false "Add a microphone, application or speaker loopback by device ID. Starts with all sends off. Application routes last for this session only." {input:String},
+    RemoveInput "remove_input" false "Remove a mixer input and its processing chain by source ID." {input:String},
+    Input "set_input" false "Patch an input by ID. Gain -36..24 dB, pan -1..1, delay 0..1000 ms. Use fallback_id 'none' to clear. hold_to_talk false means hold to mute." {input:String,gain_db:Option<f32>,mute:Option<bool>,solo:Option<bool>,mono:Option<bool>,pan:Option<f32>,delay_ms:Option<f32>,fallback_id:Option<String>,key:Option<Key>,hold_to_talk:Option<bool>},
+    AddOutput "add_output" false "Add a playback destination or voxarc:mic with all sends off." {output:String},
+    RemoveOutput "remove_output" false "Remove a mix destination and its sends. Stop the mix before removing the last one." {output:String},
+    Output "set_output" false "Set output gain (-48..12 dB) or mute by destination ID." {output:String,gain_db:Option<f32>,mute:Option<bool>},
+    Send "set_send" false "Route one source to one destination or remove that send. Use voxarc:mic for the virtual mic. Optional send gain -60..12 dB. Avoid sending a call app back to itself." {input:String,output:String,enabled:bool,gain_db:Option<f32>},
+    Reference "set_echo_reference" false "Set the playback device used for echo cancellation. Use 'none' to clear after disabling Echo." {output:String},
+    Chain "get_chain" true "Read the ordered effects, parameter names, units, ranges, defaults and current values plus VST3 automation controls." {input:String},
+    Effect "set_effect" false "Patch a single stage using parameter names from get_chain. Reset restores default parameter values before applying a patch." {input:String,effect:Fx,enabled:Option<bool>,parameters:Option<BTreeMap<String,f32>>,reset:Option<bool>},
+    Move "move_effect" false "Move a stage to an absolute position in this input's chain (1 through 17)." {input:String,effect:Fx,position:usize},
+    Plugin "set_plugin" false "Select a trusted VST3 path returned by list_devices or 'none' to clear. Selecting bypasses it until set_effect enables Plugin. Automation uses discovered control IDs and normalized 0..1 values." {input:String,path:Option<String>,controls:Option<BTreeMap<u32,f32>>},
+    Broadcast "get_broadcast" true "Refresh NVIDIA Broadcast devices and effect settings using the current connection." {},
+    Through "route_broadcast_mix" false "Use VoxArc Mic as NVIDIA Broadcast input over local HTTP. Select Microphone (NVIDIA Broadcast) in the receiving app. Never send the return to VoxArc Mic." {},
+    Volume "set_playback_volume" false "Change Windows master volume (0..100 percent) or mute for a playback endpoint, affecting all apps." {output:String,percent:Option<f32>,mute:Option<bool>},
+    NvDevice "set_broadcast_device" false "Change NVIDIA Broadcast's active device by kind and ID from get_broadcast." {kind:Kind,device_id:String},
+    NvEffect "set_broadcast_effect" false "Change an NVIDIA effect by ID and resolve conflicting effects. Use parameters from get_broadcast. File paths are not accepted." {effect:String,enabled:bool,parameters:Option<BTreeMap<String,Value>>},
+    Resolution "set_broadcast_resolution" false "Select a resolution and frame rate listed for the active NVIDIA camera." {device_id:String,width:u32,height:u32,frame_rate:f64},
+}
+
+fn db(p: f32) -> Option<f32> {
+    (p > 0.).then(|| crate::dsp::db(p))
+}
+fn status(s: &State) -> Value {
+    let inputs:Vec<_>=s.session.inputs.iter().enumerate().map(|(i,ch)|{
+        let m=s.meters.inputs.get(i).copied().unwrap_or_default();
+        let sends:Vec<_>=s.session.outputs.iter().zip(&ch.sends).filter(|(_,on)|**on).map(|(o,_)|&o.device.id).collect();
+        let gains: BTreeMap<_,_>=s.session.outputs.iter().zip(&ch.send_gain).map(|(o,g)|(&o.device.id,g)).collect();
+        json!({"send_gain_db":gains,"id":ch.source.id,"name":ch.source.name,"gain_db":ch.gain,"mute":ch.mute,"solo":ch.solo,
+            "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,
+            "key":if ch.key==0 {"Off".into()}else{format!("F{}",ch.key-111)},"hold_to_talk":ch.talk,
+            "gate_open":m.gate_open,"peak_db":db(m.peak),"sends":sends})
+    }).collect();
+    let outputs: Vec<_> = s
+        .session
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            json!({
+                "id":o.device.id,"name":o.device.name,"gain_db":o.gain,"mute":o.mute,
+                "loudness":s.meters.loudness.get(i),"peak_db":db(s.meters.outputs.get(i).copied().unwrap_or_default())
+            })
+        })
+        .collect();
+    json!({"running":s.engine.is_some(),"frames":s.meters.frames,"inputs":inputs,"outputs":outputs,
+        "echo_reference":s.session.reference,"error":s.error,"microphone":{"connected":s.mic.is_some(),"connecting":s.attaching.is_some(),"error":s.mic_error},
+        "broadcast":s.nv.transport,"broadcast_detected":s.nv_detected,"broadcast_mix":s.nv.through_mix(),"mcp_url":s.mcp.url()})
+}
+fn input_index(session: &Session, id: &str) -> Result<usize> {
+    session
+        .inputs
+        .iter()
+        .position(|c| c.source.id == id)
+        .context("Unknown input ID. Check get_status.")
+}
+fn output_index(session: &Session, id: &str) -> Result<usize> {
+    session
+        .outputs
+        .iter()
+        .position(|o| o.device.id == id || (id == "blood:mic" && o.device.is_mixer()))
+        .context("Unknown output ID. Check get_status.")
+}
+fn chain(s: &State, id: &str) -> Result<Value> {
+    let i = input_index(&s.session, id)?;
+    let ch = &s.session.inputs[i];
+    let stages:Vec<_>=ch.stages.iter().map(|stage|{
+        let parameters:Vec<_>=stage.kind.params().iter().zip(&stage.values).map(|(p,value)|
+            json!({"name":p.0,"min":p.1,"max":p.2,"default":p.3,"unit":p.4,"value":value})
+        ).collect();
+        let level=s.meters.inputs.get(i).map(|m|m.levels[stage.kind as usize]).unwrap_or_default();
+        json!({"effect":stage.kind,"name":stage.kind.name(),"enabled":stage.on,"parameters":parameters,
+            "gain_reduction_db":level.reduction_db,"input_peak_db":db(level.before),"output_peak_db":db(level.after)})
+    }).collect();
+    let controls:Vec<_>=s.meters.controls.get(i).into_iter().flat_map(|c|c.iter()).map(|(id,name,default)|
+        json!({"id":id,"name":name,"value":ch.controls.get(id).unwrap_or(default)})).collect();
+    Ok(json!({"input":id,"stages":stages,"plugin":ch.plugin,"controls":controls}))
+}
+fn bounded(value: f32, min: f32, max: f32) -> Result<f32> {
+    ensure!(
+        (min..=max).contains(&value),
+        "Value must be between {min} and {max}"
+    );
+    Ok(value)
+}
+fn nv_state(s: &State) -> Value {
+    json!({"mix_input":s.nv.through_mix(),"transport":s.nv.transport,"devices":s.nv.devices,"effects":s.nv.state})
+}
+enum Outcome {
+    Data(Value),
+    WaitNv,
+    WaitAudio,
+}
+impl Tool {
+    pub(super) fn dispatch(self, s: &mut State, tx: Reply) {
+        s.mcp.calls += 1;
+        s.mcp.last_tool = self.name().into();
+        let result = match self.run(s) {
+            Ok(Outcome::WaitNv) => {
+                s.mcp.nv_reply = Some(tx);
+                return;
+            }
+            Ok(Outcome::WaitAudio) => {
+                s.mcp.start_reply = Some(tx);
+                return;
+            }
+            Ok(Outcome::Data(data)) => Ok(data),
+            Err(e) => Err(e),
+        };
+        let _ = tx.send(result);
+    }
+    fn run(self, s: &mut State) -> Result<Outcome> {
+        use Outcome::*;
+        let data = match self {
+            Self::Status(_) => status(s),
+            Self::Signal(a) => crate::signal::report(s, input_index(&s.session, &a.input)?),
+            Self::Devices(_) => {
+                s.refresh();
+                ensure!(s.error.is_empty(), "{}", s.error);
+                json!({"microphones":s.devices.inputs,"applications":s.devices.apps,"playback":s.devices.outputs,
+                    "loopbacks":s.devices.loopbacks(),"volumes":s.devices.volumes,"virtual_microphone":cfg!(windows).then(Device::virtual_mic),"plugins":s.plugins})
+            }
+            Self::Volume(a) => {
+                if let Some(percent) = a.percent {
+                    bounded(percent, 0., 100.)?;
+                }
+                json!(s.set_volume(a.output, a.percent, a.mute)?)
+            }
+            Self::Chain(args) => chain(s, &args.input)?,
+            Self::Connect(_) => {
+                ensure!(cfg!(windows), "USB microphone requires Windows");
+                s.attach();
+                status(s)
+            }
+            Self::Mix(args) => {
+                s.start_when_ready = false;
+                if args.running != s.engine.is_some() {
+                    if args.running {
+                        ensure!(
+                            !s.session.inputs.is_empty() && !s.session.outputs.is_empty(),
+                            "Select inputs and outputs first"
+                        );
+                    }
+                    s.toggle();
+                    ensure!(s.error.is_empty(), "{}", s.error);
+                    if args.running {
+                        return Ok(WaitAudio);
+                    }
+                }
+                status(s)
+            }
+            Self::Broadcast(_)
+            | Self::Through(_)
+            | Self::NvDevice(_)
+            | Self::NvEffect(_)
+            | Self::Resolution(_) => {
+                ensure!(
+                    s.waiting.is_none(),
+                    "Broadcast request in progress. Retry shortly."
+                );
+                let action = self.nv_action(s)?;
+                s.nvidia(action);
+                ensure!(s.waiting.is_some(), "{}", s.error);
+                return Ok(WaitNv);
+            }
+            _ => {
+                let mut next = s.session.clone();
+                let edited = match &self {
+                    Self::Effect(a) => Some(a.input.clone()),
+                    Self::Move(a) => Some(a.input.clone()),
+                    Self::Plugin(a) => Some(a.input.clone()),
+                    _ => None,
+                };
+                self.edit(&mut next, s)?;
+                ensure!(
+                    s.engine.is_none() || (!next.inputs.is_empty() && !next.outputs.is_empty()),
+                    "Stop the mix before removing its last input or output"
+                );
+                ensure!(
+                    next.reference.is_some() || !next.inputs.iter().any(|ch| ch.active(Fx::Echo)),
+                    "Choose an echo reference before enabling Echo"
+                );
+                ensure!(
+                    !next.playback_cycle(),
+                    "Playback would feed back into itself"
+                );
+                ensure!(
+                    !s.feedback(&next) || (s.refreshing() && edited.is_some()),
+                    "This would route NVIDIA Broadcast back into itself"
+                );
+                if s.session != next {
+                    let selected = s
+                        .session
+                        .inputs
+                        .get(s.selected)
+                        .and_then(|ch| input_index(&next, &ch.source.id).ok());
+                    s.session = next;
+                    if selected != Some(s.selected) {
+                        s.select(selected.unwrap_or(0));
+                        s.inspector = false;
+                    }
+                    s.changed();
+                }
+                if let Some(id) = edited {
+                    chain(s, &id)?
+                } else {
+                    status(s)
+                }
+            }
+        };
+        Ok(Data(data))
+    }
+
+    fn edit(self, session: &mut Session, s: &State) -> Result<()> {
+        let input = |id: &str| input_index(&s.session, id);
+        let output = |id: &str| output_index(&s.session, id);
+        let mic = |id: &str| {
+            s.devices
+                .inputs
+                .iter()
+                .find(|d| d.id == id && !d.cable())
+                .cloned()
+                .context("Unknown microphone. Run list_devices.")
+        };
+        let playback = |id: &str| {
+            s.devices
+                .outputs
+                .iter()
+                .find(|d| d.id == id && !d.name.contains("16ch"))
+                .cloned()
+                .context("Unknown playback ID. Run list_devices.")
+        };
+        match self {
+            Self::AddInput(a) => {
+                ensure!(input(&a.input).is_err(), "Input already present");
+                let dev = if let Some(d) = s
+                    .devices
+                    .apps
+                    .iter()
+                    .chain(s.devices.loopbacks().iter())
+                    .find(|d| d.id == a.input)
+                {
+                    d.clone()
+                } else {
+                    mic(&a.input)?
+                };
+                let mut ch = Channel::new(dev, session.outputs.len());
+                ch.sends.fill(false);
+                session.inputs.push(ch);
+            }
+            Self::RemoveInput(a) => {
+                session.inputs.remove(input(&a.input)?);
+            }
+            Self::AddOutput(a) => {
+                ensure!(output(&a.output).is_err(), "Output already present");
+                session.add_bus(
+                    if cfg!(windows)
+                        && (a.output == Device::virtual_mic().id || a.output == "blood:mic")
+                    {
+                        Device::virtual_mic()
+                    } else {
+                        playback(&a.output)?
+                    },
+                );
+            }
+            Self::RemoveOutput(a) => session.remove_bus(output(&a.output)?),
+            Self::Send(a) => {
+                let c = &mut session.inputs[input(&a.input)?];
+                let i = output(&a.output)?;
+                c.sends[i] = a.enabled;
+                if let Some(db) = a.gain_db {
+                    c.send_gain[i] = bounded(db, -60., 12.)?;
+                }
+            }
+            Self::Reference(a) => {
+                ensure!(
+                    cfg!(all(windows, not(feature = "portable"))) || a.output == "none",
+                    "Echo loopback requires Windows"
+                );
+                session.reference = if a.output == "none" {
+                    None
+                } else {
+                    let dev = playback(&a.output)?;
+                    ensure!(
+                        !dev.cable(),
+                        "Choose physical playback for the echo reference"
+                    );
+                    Some(dev)
+                }
+            }
+            Self::Output(a) => {
+                let bus = &mut session.outputs[output(&a.output)?];
+                if let Some(g) = a.gain_db {
+                    bus.gain = bounded(g, -48., 12.)?
+                }
+                if let Some(m) = a.mute {
+                    bus.mute = m
+                }
+            }
+            Self::Input(a) => {
+                let ch = &mut session.inputs[input(&a.input)?];
+                if let Some(v) = a.gain_db {
+                    ch.gain = bounded(v, -36., 24.)?
+                }
+                if let Some(v) = a.pan {
+                    ch.pan = bounded(v, -1., 1.)?
+                }
+                if let Some(v) = a.delay_ms {
+                    ch.delay = bounded(v, 0., 1000.)?
+                }
+                if let Some(v) = a.mute {
+                    ch.mute = v
+                }
+                if let Some(v) = a.solo {
+                    ch.solo = v
+                }
+                if let Some(v) = a.mono {
+                    ch.mono = v
+                }
+                if let Some(v) = a.hold_to_talk {
+                    ch.talk = v
+                }
+                if let Some(v) = a.key {
+                    ensure!(
+                        cfg!(all(windows, not(feature = "portable"))) || matches!(v, Key::Off),
+                        "Global push keys require Windows"
+                    );
+                    ch.key = match v {
+                        Key::Off => 0,
+                        Key::F7 => 0x76,
+                        Key::F8 => 0x77,
+                        Key::F9 => 0x78,
+                        Key::F10 => 0x79,
+                    }
+                }
+                if let Some(id) = a.fallback_id {
+                    ensure!(id != a.input, "Backup must be a different microphone");
+                    ch.fallback = if id == "none" { None } else { Some(mic(&id)?) };
+                }
+            }
+            Self::Effect(a) => {
+                let ch = &mut session.inputs[input(&a.input)?];
+                if a.effect == Fx::Plugin && a.enabled == Some(true) {
+                    ensure!(
+                        ch.plugin
+                            .as_ref()
+                            .is_some_and(|path| s.plugins.contains(path)),
+                        "Choose a scanned plug-in first"
+                    );
+                }
+                let fx = ch
+                    .stages
+                    .iter_mut()
+                    .find(|f| f.kind == a.effect)
+                    .context("Missing stage")?;
+                if let Some(on) = a.enabled {
+                    fx.on = on
+                }
+                if a.reset == Some(true) {
+                    fx.values = Stage::new(a.effect).values
+                }
+                for (key, v) in a.parameters.unwrap_or_default() {
+                    let (i, p) = a
+                        .effect
+                        .params()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, p)| p.0.eq_ignore_ascii_case(&key))
+                        .context("Unknown parameter. Check get_chain.")?;
+                    fx.values[i] = bounded(v, p.1, p.2).with_context(|| key)?;
+                }
+            }
+            Self::Move(a) => {
+                ensure!(
+                    (1..=ORDER.len()).contains(&a.position),
+                    "Invalid chain position"
+                );
+                let stages = &mut session.inputs[input(&a.input)?].stages;
+                let index = stages
+                    .iter()
+                    .position(|f| f.kind == a.effect)
+                    .context("Missing stage")?;
+                let fx = stages.remove(index);
+                stages.insert(a.position - 1, fx);
+            }
+            Self::Plugin(a) => {
+                let i = input(&a.input)?;
+                let ch = &mut session.inputs[i];
+                if let Some(path) = a.path {
+                    ensure!(
+                        a.controls.is_none(),
+                        "Set controls after enabling the selected plugin"
+                    );
+                    ch.plugin = if path == "none" {
+                        None
+                    } else {
+                        Some(
+                            s.plugins
+                                .iter()
+                                .find(|p| p.to_str() == Some(&path))
+                                .context("Use an exact scanned VST3 path")?
+                                .clone(),
+                        )
+                    };
+                    ch.controls.clear();
+                    ch.stages
+                        .iter_mut()
+                        .find(|f| f.kind == Fx::Plugin)
+                        .context("Missing insert")?
+                        .on = false;
+                }
+                for (id, v) in a.controls.unwrap_or_default() {
+                    ensure!(
+                        ch.active(Fx::Plugin)
+                            && s.meters
+                                .controls
+                                .get(i)
+                                .is_some_and(|controls| controls.iter().any(|p| p.0 == id)),
+                        "Unknown control. Enable the insert, start mixing and check get_chain."
+                    );
+                    ch.controls.insert(id, bounded(v, 0., 1.)?);
+                }
+            }
+            _ => bail!("Expected a mixer edit"),
+        }
+        Ok(())
+    }
+    fn nv_action(self, s: &mut State) -> Result<Action> {
+        Ok(match self {
+            Self::Broadcast(_) => Action::Refresh,
+            Self::Through(_) => s.broadcast_mix()?,
+            Self::NvDevice(a) => {
+                let kind = match a.kind {
+                    Kind::Camera => "camera",
+                    Kind::Speaker => "speaker",
+                    Kind::Microphone => "microphone",
+                };
+                ensure!(
+                    s.nv.devices[format!("{kind}s")]
+                        .as_array()
+                        .is_some_and(|l| l.iter().any(|d| d["id"] == a.device_id)),
+                    "Unknown device. Refresh get_broadcast."
+                );
+                Action::Device(kind.to_string(), a.device_id)
+            }
+            Self::NvEffect(a) => {
+                let effect = ["microphone", "camera", "speaker"]
+                    .iter()
+                    .map(|k| &s.nv.state[*k][&a.effect])
+                    .find(|v| v["enabled"].is_boolean())
+                    .context("Unknown effect. Refresh get_broadcast.")?;
+                let params = a.parameters.unwrap_or_default();
+                for (k, v) in &params {
+                    ensure!(
+                        effect.get(k).is_some()
+                            && match k.as_str() {
+                                "strength" | "warmth" | "zoom" =>
+                                    v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)),
+                                "micProfile" => matches!(
+                                    v.as_str(),
+                                    Some("default" | "bright" | "full" | "warm")
+                                ),
+                                "mode" => matches!(v.as_str(), Some("performance" | "quality")),
+                                "model" => matches!(
+                                    v.as_str(),
+                                    Some("performance" | "balanced" | "quality")
+                                ),
+                                "faceTracking" => v.is_boolean(),
+                                "multiplier" => matches!(v.as_u64(), Some(2 | 4)),
+                                "outputHeight" =>
+                                    matches!(v.as_u64(), Some(720 | 1080 | 1440 | 2160)),
+                                _ => false,
+                            },
+                        "Unsupported NVIDIA parameter or value for {k}"
+                    );
+                }
+                ensure!(
+                    a.enabled || params.is_empty(),
+                    "Set parameters while enabling the effect"
+                );
+                Action::Effect(
+                    a.effect,
+                    a.enabled,
+                    if params.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(params)
+                    },
+                )
+            }
+            Self::Resolution(a) => {
+                let size = s.nv.devices["cameras"]
+                    .as_array()
+                    .and_then(|c| {
+                        c.iter()
+                            .find(|v| v["active"] == true && v["id"] == a.device_id)
+                    })
+                    .and_then(|c| c["availableResolutions"].as_array())
+                    .and_then(|list| {
+                        list.iter().find(|r| {
+                            r["width"] == a.width
+                                && r["height"] == a.height
+                                && r["frameRate"].as_f64() == Some(a.frame_rate)
+                        })
+                    })
+                    .context("Choose an available resolution on the active camera")?;
+                Action::Resolution(a.device_id, size.clone())
+            }
+            _ => bail!("Expected an NVIDIA command"),
+        })
+    }
+}
+
+pub(super) fn finish(s: &mut State) {
+    if s.waiting.is_none()
+        && let Some(tx) = s.mcp.nv_reply.take()
+    {
+        let _ = tx.send(if s.nv.transport.is_empty() {
+            Err(anyhow::anyhow!("{}", s.nv_error))
+        } else {
+            Ok(nv_state(s))
+        });
+    }
+    if (s.engine.is_none() || s.meters.frames > 0)
+        && let Some(tx) = s.mcp.start_reply.take()
+    {
+        let _ = tx.send(if s.engine.is_none() {
+            Err(anyhow::anyhow!("Could not start mix. {}", s.error))
+        } else {
+            Ok(status(s))
+        });
+    }
+}
