@@ -411,3 +411,49 @@ fn stop_retires_writer_before_restart() {
     retiring.join().unwrap();
     retired.try_recv().unwrap();
 }
+
+#[test]
+fn live_edits_during_refresh_keep_only_the_return_paused() {
+    use crate::State;
+    let mut s = State::init();
+    s.session = Session::default();
+    s.session.add_bus(Device::virtual_mic());
+    s.session.add_bus(Device {
+        id: "monitor".into(),
+        name: "Headphones".into(),
+    });
+    let mut source = Channel::new(
+        Device {
+            id: "nv".into(),
+            name: "Microphone (NVIDIA Broadcast)".into(),
+        },
+        2,
+    );
+    source.sends.fill(true);
+    s.session.inputs.push(source);
+    let physical = serde_json::json!({"microphones":[{"active":true, "name":"C-1U"}]});
+    s.nv.devices = physical.clone();
+    let (update, changes) = mpsc::channel();
+    s.engine = Some(Engine {
+        update,
+        report: mpsc::channel().1,
+        worker: thread::spawn(|| {}),
+    });
+    s.waiting = Some(mpsc::channel().1);
+    s.reads_mic = true;
+    s.begin_refresh();
+    assert!(s.feedback(&s.session));
+    assert_eq!(changes.try_recv().unwrap().inputs[0].sends, [false, true]);
+    s.session.inputs[0].gain = -6.;
+    s.changed();
+    s.save = None;
+    let edited = changes.try_recv().unwrap();
+    assert_eq!(edited.inputs[0].gain, -6.);
+    assert_eq!(edited.inputs[0].sends, [false, true]);
+    s.waiting = None;
+    s.nv.devices = physical;
+    s.update_live();
+    let restored = changes.try_recv().unwrap();
+    assert_eq!(restored.inputs[0].gain, -6.);
+    assert_eq!(restored.inputs[0].sends, [true, true]);
+}

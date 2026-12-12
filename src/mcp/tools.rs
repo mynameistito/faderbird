@@ -253,7 +253,7 @@ impl Tool {
                     "Playback would feed back into itself"
                 );
                 ensure!(
-                    !s.feedback(&next),
+                    !s.feedback(&next) || (s.refreshing() && edited.is_some()),
                     "This would route NVIDIA Broadcast back into itself"
                 );
                 if s.session != next {

@@ -253,13 +253,15 @@ impl State {
         self.devices.volumes.insert(id, level);
         Ok(level)
     }
-    fn begin_refresh(session: &Session, nv: &mut Broadcast) -> Option<Session> {
-        // The user may have switched inputs outside VoxArc. Invalidate the
-        // cached selection before the UI can start a mix or enable a send.
-        nv.devices = serde_json::Value::Null;
-        if !Self::session_feedback(session, nv, None) {
-            return None;
-        }
+    fn begin_refresh(&mut self) {
+        // Invalidate before allowing any new routes or starts.
+        self.nv.devices = serde_json::Value::Null;
+        self.update_live();
+    }
+    fn refreshing(&self) -> bool {
+        self.waiting.is_some() && self.reads_mic && self.nv.devices.is_null()
+    }
+    fn paused_returns(session: &Session) -> Session {
         // Pause existing returns in the worker only, preserving saved routes.
         let mut safe = session.clone();
         for ch in &mut safe.inputs {
@@ -271,7 +273,7 @@ impl State {
                 }
             }
         }
-        Some(safe)
+        safe
     }
     fn nvidia(&mut self, action: Action) {
         if self.waiting.is_some() {
@@ -296,11 +298,8 @@ impl State {
             || matches!(&action,Action::Device(kind,_) if kind=="microphone");
         self.waiting = Some(rx);
         self.error.clear();
-        if matches!(&action, Action::Refresh)
-            && let Some(safe) = Self::begin_refresh(&self.session, &mut self.nv)
-            && let Some(engine) = &self.engine
-        {
-            let _ = engine.update.send(safe);
+        if matches!(&action, Action::Refresh) {
+            self.begin_refresh();
         }
         let nv = self.nv.clone();
         self.nv_error.clear();
@@ -401,11 +400,23 @@ impl State {
     fn changed(&mut self) {
         self.number = None;
         self.save = Some(Instant::now() + Duration::from_millis(350));
-        if self.engine.is_some() && self.stop_feedback() {
+        self.update_live();
+    }
+    fn update_live(&mut self) {
+        if self.engine.is_none() {
             return;
         }
-        if let Some(ref engine) = self.engine {
-            let _ = engine.update.send(self.session.clone());
+        // Until the read completes, apply edits to the same temporary mix.
+        // Playback cycles still stop the worker. Starts always use stop_feedback.
+        let next = if self.refreshing() && !self.session.playback_cycle() {
+            Self::paused_returns(&self.session)
+        } else if self.stop_feedback() {
+            return;
+        } else {
+            self.session.clone()
+        };
+        if let Some(engine) = &self.engine {
+            let _ = engine.update.send(next);
         }
     }
     fn retire_engine(&mut self) {
@@ -525,13 +536,7 @@ impl State {
                     self.nv_detected = broadcast::detected();
                 }
             }
-            if self.engine.is_some()
-                && !self.stop_feedback()
-                && self.reads_mic
-                && let Some(engine) = &self.engine
-            {
-                let _ = engine.update.send(self.session.clone());
-            }
+            self.update_live();
         }
         // Broadcast can switch to a physical mic while the virtual endpoint is absent.
         // Refresh its device list after attachment and restore only an explicit mix choice.
@@ -699,11 +704,6 @@ mod tests {
         assert!(State::guarded_feedback(&session, &nv, None));
         nv.devices["microphones"][0]["active"] = true.into();
         assert!(!State::guarded_feedback(&session, &nv, None));
-        // A second refresh must not reuse the last successful physical mic.
-        let paused = State::begin_refresh(&session, &mut nv).unwrap();
-        assert!(State::guarded_feedback(&session, &nv, None));
-        assert!(!paused.inputs[0].sends[0]);
-        assert!(session.inputs[0].sends[0]);
         session.inputs[0].sends[0] = false;
         assert!(!State::guarded_feedback(
             &session,
