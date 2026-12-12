@@ -177,6 +177,7 @@ impl Listener {
 
 pub struct Control {
     pub cli_installed: bool,
+    opening_cli: bool,
     config: Config,
     handle: Option<AppHandle<State>>,
     listener: Option<Listener>,
@@ -192,6 +193,7 @@ impl Default for Control {
     fn default() -> Self {
         Self {
             cli_installed: crate::cli::available(),
+            opening_cli: false,
             config: Config {
                 port: DEFAULT_PORT,
                 enabled: true,
@@ -226,9 +228,25 @@ impl Control {
                 return;
             }
         }
-        if let Err(e) = crate::cli::open() {
-            self.notice = format!("Could not open CLI. {e:#}")
+        if self.opening_cli {
+            return;
         }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.opening_cli = true;
+        self.notice = "Opening CLI…".into();
+        // Terminal may wait for macOS Automation consent.
+        thread::spawn(move || {
+            let result = crate::cli::open();
+            handle.update(move |s, _| {
+                s.mcp.opening_cli = false;
+                s.mcp.notice = match result {
+                    Ok(()) => "CLI launched.".into(),
+                    Err(e) => format!("Could not open CLI. {e:#}"),
+                };
+            });
+        });
     }
     pub fn init(&mut self, handle: AppHandle<State>) {
         self.handle = Some(handle);

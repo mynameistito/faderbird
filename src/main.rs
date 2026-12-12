@@ -325,7 +325,7 @@ impl State {
             || pending.is_some_and(|id| Self::session_feedback(session, nv, Some(id)))
     }
     fn session_feedback(session: &Session, nv: &Broadcast, selected: Option<&str>) -> bool {
-        let Some(name) = nv.devices["microphones"]
+        let name = nv.devices["microphones"]
             .as_array()
             .and_then(|list| {
                 list.iter().find(|d| {
@@ -337,12 +337,12 @@ impl State {
                 })
             })
             .and_then(|d| d["name"].as_str())
-        else {
-            return false;
-        };
+            .unwrap_or_default()
+            .trim();
+        // Missing or stale device information cannot rule out a return loop.
         // System Default can silently change to either virtual endpoint even
         // after confirmation. A Broadcast return requires a fixed physical mic.
-        let dynamic = name.contains("System Default");
+        let dynamic = name.is_empty() || name.contains("System Default");
         session.inputs.iter().any(|ch| {
             let is_nv = |d: &model::Device| d.name.contains("NVIDIA Broadcast");
             (is_nv(&ch.source) || ch.fallback.as_ref().is_some_and(is_nv))
@@ -365,7 +365,8 @@ impl State {
         }
         self.retire_engine();
         self.meters = Meters::default();
-        self.error = "Feedback risk. Select a physical microphone in NVIDIA Broadcast.".into();
+        self.error =
+            "Feedback risk. Choose a physical mic in Broadcast and refresh devices.".into();
         true
     }
     fn changed(&mut self) {
@@ -485,15 +486,18 @@ impl State {
                         self.session.broadcast_mix = self.nv.through_mix();
                         self.save = Some(Instant::now() + Duration::from_millis(350));
                     }
-                    if self.engine.is_some() {
-                        self.stop_feedback();
-                    }
                 }
                 Err(e) => {
                     self.nv.transport.clear();
+                    if self.reads_mic {
+                        self.nv.devices = serde_json::Value::Null;
+                    }
                     self.nv_error = format!("Broadcast • {e:#}");
                     self.nv_detected = broadcast::detected();
                 }
+            }
+            if self.engine.is_some() {
+                self.stop_feedback();
             }
         }
         // Broadcast can switch to a physical mic while the virtual endpoint is absent.
@@ -641,6 +645,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn broadcast_return_requires_a_confirmed_microphone() {
+        let mut session = Session::default();
+        session.add_bus(Device {
+            id: "cable".into(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+        });
+        session.inputs.push(Channel::new(
+            Device {
+                id: "nv".into(),
+                name: "Microphone (NVIDIA Broadcast)".into(),
+            },
+            1,
+        ));
+        // The first request is outstanding or failed. Neither confirms a mic.
+        let mut nv = Broadcast::default();
+        assert!(State::guarded_feedback(&session, &nv, None));
+        nv.devices = serde_json::json!({"microphones":[{"name":"C-1U","active":false}]});
+        assert!(State::guarded_feedback(&session, &nv, None));
+        nv.devices["microphones"][0]["active"] = true.into();
+        assert!(!State::guarded_feedback(&session, &nv, None));
+        session.inputs[0].sends[0] = false;
+        assert!(!State::guarded_feedback(
+            &session,
+            &Broadcast::default(),
+            None
+        ));
+    }
     #[test]
     fn broadcast_return_is_never_sent_back_to_the_mix() {
         let mut session = Session::default();

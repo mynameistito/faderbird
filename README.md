@@ -77,6 +77,8 @@ VoxArc detects the Windows installation, audio endpoints or local gateway. The B
 3. Adjust Noise removal, Room echo removal or Studio voice in the effects panel. Start around 65% noise removal for speech and avoid stacking denoisers. These effects process the whole mix, including music.
 4. Select **Microphone (NVIDIA Broadcast)** in Discord for the processed output. Select **Microphone (VoxArc Mic)** to hear the VoxArc chain alone.
 
+To send the Broadcast return to VoxArc Mic or a virtual cable, select a fixed physical microphone in Broadcast first and refresh devices. VoxArc blocks that return while the microphone is unknown or set to System Default.
+
 The connection to NVIDIA uses HTTP only. Refresh after changing devices or effects outside VoxArc. The separate local CLI bridge uses stdio to reach VoxArc's authenticated HTTP server.
 
 ## Control VoxArc over MCP
@@ -89,7 +91,7 @@ Open **MCP** in VoxArc. The server starts on `http://127.0.0.1:47381/mcp`. Enter
 
 ## Use the command line
 
-Go to **MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. This prompt understands VoxArc commands only. Omit the leading `voxarcctl` when using it.
+Go to **MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow VoxArc to control Terminal when prompted. This prompt understands VoxArc commands only. Omit the leading `voxarcctl` when using it.
 
 Choose **Install CLI** to add `voxarcctl.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The desktop app and its server must be running to control live audio. The command uses VoxArc's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
 
