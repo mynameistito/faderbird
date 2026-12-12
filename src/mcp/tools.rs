@@ -161,8 +161,12 @@ fn chain(s: &State, id: &str) -> Result<Value> {
             "gain_reduction_db":level.reduction_db,"input_peak_db":db(level.before),"output_peak_db":db(level.after)});
         if stage.kind == Fx::Eq {
             let response = crate::dsp::eq_response(&stage.values);
-            data["response_preview"] = json!([63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
-                .map(|hz| json!({"hz":hz, "gain_db":response(hz as f32)})));
+            let mut frequencies = vec![63., 125., 250., 500., 1000., 2000., 4000., 8000., 16000.];
+            frequencies.extend(stage.values.iter().step_by(3).copied());
+            frequencies.sort_by(f32::total_cmp);
+            frequencies.dedup();
+            data["response_preview"] = Value::Array(frequencies.into_iter()
+                .map(|hz| json!({"hz":hz, "gain_db":response(hz)})).collect());
         }
         data
     }).collect();
@@ -281,6 +285,7 @@ impl Tool {
             }
             _ => {
                 let mut next = s.session.clone();
+                let applying_preset = matches!(&self, Self::ApplyPreset(_) | Self::SwapPreset(_));
                 let edited = match &self {
                     Self::ApplyPreset(a) => Some(a.input.clone()),
                     Self::SwapPreset(a) => Some(a.input.clone()),
@@ -313,12 +318,10 @@ impl Tool {
                         .get(s.selected)
                         .and_then(|ch| input_index(&next, &ch.source.id).ok());
                     s.session = next;
-                    if edited.as_deref().is_some_and(|id| {
-                        s.session
-                            .inputs
-                            .get(s.selected)
-                            .is_some_and(|ch| ch.source.id == id)
-                    }) {
+                    if applying_preset
+                        && let Some(i) = selected
+                        && edited.as_ref() == Some(&s.session.inputs[i].source.id)
+                    {
                         s.history.fill(Default::default());
                     }
                     if selected != Some(s.selected) {

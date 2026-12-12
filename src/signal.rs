@@ -139,7 +139,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&'static str> {
         notes.push("Input muted. Meters before mute still show processing.")
     } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
         notes.push("Another source is soloed.")
-    } else if ch.key != 0 && !m.audible && s.engine.is_some() {
+    } else if ch.key != 0 && !m.audible && s.meters.frames > 0 && s.engine.is_some() {
         notes.push("Push key is blocking this input.")
     }
     if !ch.sends.contains(&true) {

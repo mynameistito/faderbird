@@ -65,9 +65,11 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         Entry {
             name: "TDR Nova",
             version: "Optional · VST3",
-            license: "Tokyo Dawn site terms",
+            license: "Freeware EULA guide",
             source: "https://www.tokyodawn.net/tdr-nova/",
-            terms: Terms::Link("https://www.tokyodawn.net/terms-and-conditions/"),
+            terms: Terms::Link(
+                "https://docs.tokyodawn.net/installing-and-registering-your-tdr-plugins/",
+            ),
         },
         Entry {
             name: "Inno Setup",

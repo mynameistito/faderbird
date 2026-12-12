@@ -221,3 +221,26 @@ fn authenticated_http_and_rebind() -> Result<()> {
     fs::remove_file(path)?;
     Ok(())
 }
+
+#[test]
+fn remote_eq_preserves_history_and_reports_narrow_peaks() -> Result<()> {
+    let mut s = State::init();
+    s.session = Session::default();
+    s.session.inputs = vec![Channel::new(Device::default(), 0)];
+    s.select(0);
+    s.fx = Fx::Eq;
+    s.history[0].before = 0.3;
+    let args = json!({"input":"","effect":"Eq","enabled":true,
+                      "parameters":{"Mid frequency":3000.5,"Mid gain":15,"Mid Q":8}});
+    let (tx, rx) = oneshot::channel();
+    tools::Tool::parse("set_effect", args)?.dispatch(&mut s, tx);
+    s.save = None;
+    let chain = rx.blocking_recv()??;
+    assert_eq!(s.history[0].before, 0.3);
+    let stages = chain["stages"].as_array().unwrap();
+    let eq = stages.iter().find(|v| v["effect"] == "Eq").unwrap();
+    let preview = eq["response_preview"].as_array().unwrap();
+    let center = preview.iter().find(|v| v["hz"] == 3000.5).unwrap();
+    assert!((center["gain_db"].as_f64().unwrap() - 15.).abs() < 0.01);
+    Ok(())
+}

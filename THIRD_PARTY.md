@@ -23,7 +23,7 @@ On macOS, the Objective-C bindings include both [objc2 0.5.2](https://github.com
 
 - The Windows virtual mic requires the separate [usbip-win2 0.9.8.1](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) driver ([BSD 2-Clause license](https://github.com/vadimgrn/usbip-win2/blob/v.0.9.8.1/LICENSE.txt)). Driver setup is opt-in. The [setup script](src/setup.ps1) checks the pinned SHA-256 digest and Windows signature.
 - [NVIDIA Broadcast](https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-app/) is accessed via its installed HTTP service. Open **About → NVIDIA EULA** to read the installed copy of `EULA.txt` on Windows. No NVIDIA SDK or models are shipped.
-- [TDR Nova](https://www.tokyodawn.net/tdr-nova/) is an optional VST3 tested locally. See [Tokyo Dawn’s website terms](https://www.tokyodawn.net/terms-and-conditions/) and the license supplied with the plug-in. It is not part of VoxArc. VST is a trademark of Steinberg Media Technologies GmbH.
+- [TDR Nova](https://www.tokyodawn.net/tdr-nova/) is an optional VST3 tested locally. [Tokyo Dawn’s installation guide](https://docs.tokyodawn.net/installing-and-registering-your-tdr-plugins/) explains when TDR Collector displays the freeware license. It is not part of VoxArc. VST is a trademark of Steinberg Media Technologies GmbH.
 - [Inno Setup](https://jrsoftware.org/isinfo.php) creates the Windows installer. Copyright © Jordan Russell. Portions copyright © Martijn Laan. [Inno Setup license](https://jrsoftware.org/files/is/license.txt) and [VoxArc installer source](packaging/windows.iss).
 - [resvg-js](https://github.com/thx/resvg-js) was used to rasterize the original [VoxArc mark](assets/voxarc.svg). The release uses the generated PNG and ICO.
 

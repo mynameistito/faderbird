@@ -428,6 +428,10 @@ impl State {
         if self.engine.is_none() {
             return;
         }
+        if self.meters.frames > 0 && !self.meters.matches(&self.session) {
+            self.meters = Meters::default();
+            self.history.fill(Default::default());
+        }
         // Until the read completes, apply edits to the same temporary mix.
         // Playback cycles still stop the worker. Starts always use stop_feedback.
         let next = if self.refreshing() && !self.session.playback_cycle() {
@@ -586,6 +590,7 @@ impl State {
             let mut stopped = false;
             loop {
                 match e.report.try_recv() {
+                    Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
                     Ok(Ok(stats)) => {
                         draw = true;
                         self.meters = stats;

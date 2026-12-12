@@ -176,11 +176,34 @@ pub struct InputMeter {
 }
 #[derive(Default, Clone)]
 pub struct Meters {
+    // A queued report may predate an edit that replaced or shifted a device.
+    // Build this list once per worker setup and share it across reports.
+    device_ids: Arc<[String]>,
     pub controls: Vec<std::sync::Arc<[(u32, String, f32)]>>,
     pub inputs: Vec<InputMeter>,
     pub outputs: Vec<f32>,
     pub loudness: Vec<crate::signal::Loudness>,
     pub frames: u64,
+}
+impl Meters {
+    fn ids(s: &Session) -> impl Iterator<Item = &String> {
+        s.inputs
+            .iter()
+            .map(|c| &c.source.id)
+            .chain(s.outputs.iter().map(|b| &b.device.id))
+    }
+    fn for_session(s: &Session) -> Self {
+        Self {
+            device_ids: Self::ids(s).cloned().collect(),
+            inputs: vec![InputMeter::default(); s.inputs.len()],
+            outputs: vec![0.; s.outputs.len()],
+            loudness: vec![Default::default(); s.outputs.len()],
+            ..Default::default()
+        }
+    }
+    pub fn matches(&self, s: &Session) -> bool {
+        self.inputs.len() == s.inputs.len() && self.device_ids.iter().eq(Self::ids(s))
+    }
 }
 pub struct Engine {
     pub update: Sender<Session>,
@@ -275,11 +298,8 @@ fn run(
             .collect::<Result<Vec<_>>>()?;
         let mut ceilings: Vec<_> = (0..sinks.len()).map(|_| Ceiling::default()).collect();
         let mut stats = Meters {
-            loudness: vec![Default::default(); sinks.len()],
             controls: inputs.iter().map(|i| i.fx.controls().into()).collect(),
-            inputs: vec![InputMeter::default(); inputs.len()],
-            outputs: vec![0.; sinks.len()],
-            frames: 0,
+            ..Meters::for_session(&s)
         };
         loop {
             loop {
@@ -470,12 +490,10 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
         report: mpsc::channel().1,
         worker: thread::spawn(|| {}),
     });
+    s.meters = Meters::for_session(&s.session);
     s.meters.frames = N as u64;
-    s.meters.outputs = vec![0.9];
-    s.meters.inputs = vec![InputMeter {
-        audible: true,
-        ..Default::default()
-    }];
+    s.meters.outputs[0] = 0.9;
+    s.meters.inputs[0].audible = true;
     let reading = crate::signal::report(&s, 0);
     let route = &reading["routes"][0];
     assert_eq!(route["passing"], true);
@@ -494,4 +512,52 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     assert!(!crate::signal::route(&s, 0, 0).passing);
     s.session.inputs[0].sends[0] = false;
     assert_eq!(crate::signal::route(&s, 0, 0).label, "Send off");
+}
+
+#[test]
+fn meter_reports_follow_devices_across_live_routing_edits() {
+    let mut s = crate::State::init();
+    s.waiting = None;
+    s.session = Session::default();
+    for id in ["one", "two"] {
+        let device = Device {
+            id: id.into(),
+            name: id.into(),
+        };
+        s.session.add_bus(device.clone());
+        s.session
+            .inputs
+            .push(Channel::new(device, s.session.outputs.len()));
+    }
+    let (tx, report) = mpsc::channel();
+    s.engine = Some(Engine {
+        update: mpsc::channel().0,
+        report,
+        worker: thread::spawn(|| {}),
+    });
+    let mut old = Meters::for_session(&s.session);
+    old.frames = N as u64;
+    old.inputs[0].audible = true;
+    old.inputs[0].peak = 0.7;
+    s.meters = old.clone();
+    s.session.inputs.remove(0);
+    s.update_live();
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Starting");
+    tx.send(Ok(old)).unwrap();
+    s.poll(0., &mut rune::Tx::default());
+    assert!(s.meters.inputs.is_empty());
+    let mut fresh = Meters::for_session(&s.session);
+    fresh.inputs[0].audible = true;
+    fresh.inputs[0].peak = 0.1;
+    fresh.outputs[0] = 0.8;
+    fresh.frames = N as u64;
+    tx.send(Ok(fresh.clone())).unwrap();
+    s.poll(0., &mut rune::Tx::default());
+    assert_eq!(crate::signal::route(&s, 0, 0).contribution, 0.1);
+    s.session.remove_bus(0);
+    s.session.add_bus(Device::virtual_mic());
+    s.update_live();
+    tx.send(Ok(fresh)).unwrap();
+    s.poll(0., &mut rune::Tx::default());
+    assert!(s.meters.outputs.is_empty());
 }

@@ -755,6 +755,8 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         Some("Reconnect this mic, then click Start mix.")
     } else if s.engine.is_none() {
         Some("Standby. Start the mix to measure levels.")
+    } else if s.meters.frames == 0 {
+        Some("Waiting for the first audio readings.")
     } else if ch.mute && mixer.is_some_and(|j| !ch.sends[j]) {
         Some("Muted · VoxArc Mic send off")
     } else if ch.mute {
