@@ -1,0 +1,14 @@
+/target
+/dist
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+*.pem
+*.wav
+*.vst3
+*.dmp
+.DS_Store
+session.json
+mcp.json
