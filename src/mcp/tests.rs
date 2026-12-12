@@ -103,6 +103,29 @@ fn mixer_commands_are_atomic() {
     assert!(call("set_plugin", json!({"input":"mic","path":"unknown.vst3"})).is_err());
     assert!(call("set_input", json!({"input":"mic","muted":true})).is_err());
     assert!(call("missing", json!({})).is_err());
+    call("set_input", json!({"input":"mic","mute":true})).unwrap();
+    let list = call("list_presets", json!({"input":"mic"})).unwrap();
+    assert!(
+        list["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "Clear speech")
+    );
+    let before = call("get_chain", json!({"input":"mic"})).unwrap();
+    let staged = call("apply_preset", json!({"input":"mic","name":"Clear speech"})).unwrap();
+    assert!(staged["alternate"].is_string());
+    assert_ne!(staged["stages"], before["stages"]);
+    assert_eq!(
+        call("get_chain", json!({"input":"headset"})).unwrap(),
+        other
+    );
+    assert_eq!(
+        call("swap_preset", json!({"input":"mic"})).unwrap()["stages"],
+        before["stages"]
+    );
+    assert!(call("swap_preset", json!({"input":"headset"})).is_err());
+    assert!(call("get_status", json!({})).unwrap()["inputs"][0]["mute"] == true);
 }
 
 fn free_port() -> u16 {
@@ -177,7 +200,7 @@ fn authenticated_http_and_rebind() -> Result<()> {
     );
     let body: Value = request(&url).send_json(&list)?.body_mut().read_json()?;
     assert_eq!(body["id"], "client");
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 28);
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     server.port = TextEdit::new(occupied.local_addr()?.port().to_string());
     assert!(server.configure(true, false, &path).is_err());

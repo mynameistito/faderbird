@@ -10,6 +10,7 @@ mod microphone;
 #[path = "microphone_unavailable.rs"]
 mod microphone;
 mod model;
+mod presets;
 mod signal;
 mod ui;
 
@@ -24,6 +25,13 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inspector {
+    Effect,
+    Input,
+    Presets,
+}
 
 struct State {
     mcp: mcp::Control,
@@ -41,7 +49,10 @@ struct State {
     search: rune::TextEdit,
     selected: usize,
     fx: Fx,
-    inspector: bool,
+    inspector: Inspector,
+    presets: presets::Library,
+    preset_name: rune::TextEdit,
+    remove_preset: Option<String>,
     nv: Broadcast,
     waiting: Option<Receiver<anyhow::Result<Broadcast>>>,
     nv_detected: bool,
@@ -172,7 +183,10 @@ impl State {
             search: rune::TextEdit::new(String::new()),
             selected,
             fx: Fx::Compress,
-            inspector: false,
+            inspector: Inspector::Effect,
+            presets: presets::Library::default(),
+            preset_name: rune::TextEdit::new(String::new()),
+            remove_preset: None,
             nv: Broadcast::default(),
             waiting: None,
             nv_detected: broadcast::detected()
@@ -308,6 +322,10 @@ impl State {
         });
     }
     fn select(&mut self, i: usize) {
+        if self.selected != i {
+            self.preset_name = rune::TextEdit::new(String::new());
+        }
+        self.remove_preset = None;
         self.selected = i;
         self.history.fill(dsp::StageLevel::default());
         self.number = None;
@@ -648,6 +666,7 @@ fn main() {
         scenes: &[
             ("routing", |s| s.tab = 1),
             ("signal", |s| s.tab = 4),
+            ("presets", |s| s.inspector = Inspector::Presets),
             ("about", |s| s.tab = 5),
             ("mcp", |s| s.tab = 3),
             ("broadcast", |s| {

@@ -1,4 +1,5 @@
-use super::{Action, State};
+use super::{Action, Inspector, State};
+mod preset_view;
 use crate::{
     dsp::db,
     model::{Channel, Device, Fx, Param, Stage},
@@ -414,7 +415,7 @@ fn input_list(s: &State) -> El {
             .trim_end_matches(')');
         let select = move |s: &mut State| {
             s.select(i);
-            s.inspector = false
+            s.inspector = Inspector::Effect
         };
         let mut head = bar()
             .child(mono(
@@ -472,11 +473,19 @@ fn input_list(s: &State) -> El {
                         s.changed()
                     }))
                     .child(space())
-                    .child(button("Tune", selected && !s.inspector, select))
-                    .child(button("Edit", selected && s.inspector, move |s| {
-                        s.select(i);
-                        s.inspector = true
-                    })),
+                    .child(button(
+                        "Tune",
+                        selected && s.inspector == Inspector::Effect,
+                        select,
+                    ))
+                    .child(button(
+                        "Edit",
+                        selected && s.inspector == Inspector::Input,
+                        move |s| {
+                            s.select(i);
+                            s.inspector = Inspector::Input
+                        },
+                    )),
             );
         if let Some(bus) = mixer {
             let enabled = ch.sends[bus];
@@ -556,7 +565,7 @@ fn send_switch(s: &State, input: usize, bus: usize) -> El {
 fn add_input(s: &mut State, d: &Device) {
     let mut ch = Channel::new(d.clone(), s.session.outputs.len());
     ch.sends.fill(false);
-    s.inspector = false;
+    s.inspector = Inspector::Effect;
     s.select(s.session.inputs.len());
     s.session.inputs.push(ch);
     s.changed()
@@ -565,14 +574,14 @@ fn chain(s: &State, ch: &Channel) -> El {
     let mut list = scroll("effects").gap(5.);
     for (i, fx) in ch.stages.iter().enumerate() {
         let kind = fx.kind;
-        let selected = !s.inspector && s.fx == kind;
+        let selected = s.inspector == Inspector::Effect && s.fx == kind;
         let focus = move |s: &mut State| {
             if s.fx != kind {
                 s.history.fill(Default::default());
                 s.number = None;
             }
             s.fx = kind;
-            s.inspector = false
+            s.inspector = Inspector::Effect
         };
         let grip = el()
             .size(26., 32.)
@@ -649,7 +658,19 @@ fn chain(s: &State, ch: &Channel) -> El {
                 .child(fine(format!(
                     "{} active",
                     ch.stages.iter().filter(|x| x.on).count()
-                ))),
+                )))
+                .child(
+                    button("Presets", s.inspector == Inspector::Presets, |s| {
+                        s.number = None;
+                        s.remove_preset = None;
+                        s.inspector = if s.inspector == Inspector::Presets {
+                            Inspector::Effect
+                        } else {
+                            Inspector::Presets
+                        };
+                    })
+                    .key("openPresets"),
+                ),
         )
         .child(list)
         .child(fine(format!("Tuning {} · Drag to reorder", ch.source.name)).wrap())
@@ -704,8 +725,10 @@ fn scope(s: &State, fx: &Stage) -> El {
     chart
 }
 fn inspector(s: &State, ch: &Channel) -> El {
-    if s.inspector {
-        return input_editor(s, ch);
+    match s.inspector {
+        Inspector::Input => return input_editor(s, ch),
+        Inspector::Presets => return preset_view::view(s, ch),
+        Inspector::Effect => {}
     }
     let (i, fx) = ch
         .stages
@@ -964,7 +987,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
     form = form.child(line()).child(button("Remove input", false, |s| {
         s.session.inputs.remove(s.selected);
         s.select(0);
-        s.inspector = false;
+        s.inspector = Inspector::Effect;
         s.changed()
     }));
     panel()
@@ -973,7 +996,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
             bar()
                 .child(title("Input settings"))
                 .child(space())
-                .child(button("Done", false, |s| s.inspector = false)),
+                .child(button("Done", false, |s| s.inspector = Inspector::Effect)),
         )
         .child(form)
 }
@@ -1028,7 +1051,7 @@ fn signal_view(s: &State) -> El {
         .child(sources)
         .child(button("Tune selected input", false, |s| {
             s.tab = 0;
-            s.inspector = false;
+            s.inspector = Inspector::Effect;
         }));
     let mut path = scroll("check-path");
     for (label, peak) in [
@@ -1077,7 +1100,7 @@ fn signal_view(s: &State) -> El {
                 .on_press(move |s: &mut State| {
                     s.tab = 0;
                     s.fx = kind;
-                    s.inspector = false;
+                    s.inspector = Inspector::Effect;
                     s.history.fill(Default::default());
                 })
                 .child(body(kind.name()))
@@ -1240,7 +1263,7 @@ fn routing(s: &State) -> El {
                 move |s| {
                     if let Some(i) = added {
                         s.select(i);
-                        s.inspector = false;
+                        s.inspector = Inspector::Effect;
                         s.tab = 0
                     } else {
                         add_input(s, &dev)

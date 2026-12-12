@@ -186,6 +186,9 @@ pub struct Channel {
     pub solo: bool,
     pub mono: bool,
     pub stages: Vec<Stage>,
+    // An A/B comparison lives only for the lifetime of this input.
+    #[serde(skip)]
+    pub alternate: Option<std::sync::Arc<[Stage]>>,
     pub sends: Vec<bool>,
     #[serde(default)]
     pub send_gain: Vec<f32>,
@@ -203,6 +206,7 @@ impl Channel {
         }
         Self {
             mono: !source.media(),
+            alternate: None,
             stages: ORDER
                 .into_iter()
                 .map(|fx| {

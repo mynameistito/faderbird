@@ -74,6 +74,11 @@ tools! {
     Output "set_output" false "Set output gain (-48..12 dB) or mute by destination ID." {output:String,gain_db:Option<f32>,mute:Option<bool>},
     Send "set_send" false "Route one source to one destination or remove that send. Use voxarc:mic for the virtual mic. Optional send gain -60..12 dB. Avoid sending a call app back to itself." {input:String,output:String,enabled:bool,gain_db:Option<f32>},
     Reference "set_echo_reference" false "Set the playback device used for echo cancellation. Use 'none' to clear after disabling Echo." {output:String},
+    Presets "list_presets" true "List built-in and saved sounds. Pass an input ID to see current and alternate tunings for that source." {input:Option<String>},
+    SavePreset "save_preset" false "Save the portable effects on one input under a local name (1-32 characters). Use replace only to overwrite a saved preset. Excludes device gain, sends, echo and plug-ins." {input:String,name:String,replace:Option<bool>},
+    ApplyPreset "apply_preset" false "Apply a preset to one input and keep its previous tuning for A/B comparison. Does not change gain, mute, routing, echo cancellation or VST3." {input:String,name:String},
+    SwapPreset "swap_preset" false "Swap the current and previous tuning of this input. The previous tuning is available only in this session." {input:String},
+    DeletePreset "delete_preset" false "Delete a saved preset by name with confirm=true. Leaves the live sound unchanged. Built-in presets cannot be removed." {name:String,confirm:bool},
     Chain "get_chain" true "Read the ordered effects, parameter names, units, ranges, defaults and current values plus VST3 automation controls." {input:String},
     Effect "set_effect" false "Patch a single stage using parameter names from get_chain. Reset restores default parameter values before applying a patch." {input:String,effect:Fx,enabled:Option<bool>,parameters:Option<BTreeMap<String,f32>>,reset:Option<bool>},
     Move "move_effect" false "Move a stage to an absolute position in this input's chain (1 through 17)." {input:String,effect:Fx,position:usize},
@@ -129,6 +134,21 @@ fn output_index(session: &Session, id: &str) -> Result<usize> {
         .position(|o| o.device.id == id || (id == "blood:mic" && o.device.is_mixer()))
         .context("Unknown output ID. Check get_status.")
 }
+fn presets(s: &State, input: Option<&Channel>) -> Value {
+    let entries: Vec<_> = s
+        .presets
+        .iter()
+        .map(|p| {
+            json!({
+                "name":p.name, "built_in":p.built_in(), "description":p.description,
+                "effects":p.effects().collect::<Vec<_>>(), "matches":input.map(|ch| p.matches(ch)),
+            })
+        })
+        .collect();
+    json!({"presets":entries, "problem":s.presets.problem,
+           "current":input.and_then(|ch|s.presets.current(ch)),
+           "alternate":input.and_then(|ch|s.presets.alternate(ch))})
+}
 fn chain(s: &State, id: &str) -> Result<Value> {
     let i = input_index(&s.session, id)?;
     let ch = &s.session.inputs[i];
@@ -142,7 +162,10 @@ fn chain(s: &State, id: &str) -> Result<Value> {
     }).collect();
     let controls:Vec<_>=s.meters.controls.get(i).into_iter().flat_map(|c|c.iter()).map(|(id,name,default)|
         json!({"id":id,"name":name,"value":ch.controls.get(id).unwrap_or(default)})).collect();
-    Ok(json!({"input":id,"stages":stages,"plugin":ch.plugin,"controls":controls}))
+    Ok(
+        json!({"input":id,"stages":stages,"plugin":ch.plugin,"controls":controls,
+        "preset":s.presets.current(ch),"alternate":s.presets.alternate(ch)}),
+    )
 }
 fn bounded(value: f32, min: f32, max: f32) -> Result<f32> {
     ensure!(
@@ -194,6 +217,25 @@ impl Tool {
                 }
                 json!(s.set_volume(a.output, a.percent, a.mute)?)
             }
+            Self::Presets(a) => {
+                let index = a
+                    .input
+                    .as_deref()
+                    .map(|id| input_index(&s.session, id))
+                    .transpose()?;
+                presets(s, index.map(|i| &s.session.inputs[i]))
+            }
+            Self::SavePreset(a) => {
+                let ch = &s.session.inputs[input_index(&s.session, &a.input)?];
+                s.presets.save(ch, &a.name, a.replace.unwrap_or(false))?;
+                presets(s, Some(ch))
+            }
+            Self::DeletePreset(a) => {
+                ensure!(a.confirm, "Confirm deletion with confirm=true");
+                s.presets.remove(&a.name)?;
+                s.remove_preset = None;
+                presets(s, None)
+            }
             Self::Chain(args) => chain(s, &args.input)?,
             Self::Connect(_) => {
                 ensure!(cfg!(windows), "USB microphone requires Windows");
@@ -234,6 +276,8 @@ impl Tool {
             _ => {
                 let mut next = s.session.clone();
                 let edited = match &self {
+                    Self::ApplyPreset(a) => Some(a.input.clone()),
+                    Self::SwapPreset(a) => Some(a.input.clone()),
                     Self::Effect(a) => Some(a.input.clone()),
                     Self::Move(a) => Some(a.input.clone()),
                     Self::Plugin(a) => Some(a.input.clone()),
@@ -263,9 +307,17 @@ impl Tool {
                         .get(s.selected)
                         .and_then(|ch| input_index(&next, &ch.source.id).ok());
                     s.session = next;
+                    if edited.as_deref().is_some_and(|id| {
+                        s.session
+                            .inputs
+                            .get(s.selected)
+                            .is_some_and(|ch| ch.source.id == id)
+                    }) {
+                        s.history.fill(Default::default());
+                    }
                     if selected != Some(s.selected) {
                         s.select(selected.unwrap_or(0));
-                        s.inspector = false;
+                        s.inspector = crate::Inspector::Effect;
                     }
                     s.changed();
                 }
@@ -406,6 +458,12 @@ impl Tool {
                     ch.fallback = if id == "none" { None } else { Some(mic(&id)?) };
                 }
             }
+            Self::ApplyPreset(a) => s
+                .presets
+                .apply(&mut session.inputs[input(&a.input)?], Some(&a.name))?,
+            Self::SwapPreset(a) => s
+                .presets
+                .apply(&mut session.inputs[input(&a.input)?], None)?,
             Self::Effect(a) => {
                 let ch = &mut session.inputs[input(&a.input)?];
                 if a.effect == Fx::Plugin && a.enabled == Some(true) {

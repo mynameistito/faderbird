@@ -278,7 +278,30 @@ impl Client {
             for note in result["notes"].as_array().into_iter().flatten() {
                 println!("• {}", note.as_str().unwrap_or_default())
             }
+        } else if !json_mode && result["presets"].is_array() {
+            if let Some(problem) = result["problem"].as_str() {
+                eprintln!("{problem}");
+            }
+            for preset in result["presets"].as_array().unwrap() {
+                println!(
+                    "{:2} {:9} {:32}  {}",
+                    if preset["matches"] == true { "*" } else { "" },
+                    if preset["built_in"] == true {
+                        "Built-in"
+                    } else {
+                        "Saved"
+                    },
+                    preset["name"].as_str().unwrap_or_default(),
+                    preset["description"].as_str().unwrap_or_default()
+                );
+            }
+            if let Some(name) = result["alternate"].as_str() {
+                println!("Swap A/B   {name}");
+            }
         } else if !json_mode && result["stages"].is_array() {
+            if let Some(name) = result["preset"].as_str() {
+                println!("Preset   {name}");
+            }
             for (idx, stage) in result["stages"].as_array().unwrap().iter().enumerate() {
                 let params = stage["parameters"]
                     .as_array()
@@ -389,6 +412,11 @@ fn alias(n: &str) -> &str {
         "set_output" => "output set",
         "set_send" => "send set",
         "set_echo_reference" => "echo set",
+        "list_presets" => "preset list",
+        "save_preset" => "preset save",
+        "apply_preset" => "preset apply",
+        "swap_preset" => "preset swap",
+        "delete_preset" => "preset delete",
         "get_chain" => "chain",
         "set_effect" => "effect set",
         "move_effect" => "effect move",
@@ -489,6 +517,10 @@ const HELP: &str = r#"VoxArc CLI   •   voxarcctl <command> [options] [--json]
   voxarcctl status
   voxarcctl check --input C1U
   voxarcctl chain --input C1U
+  voxarcctl preset list --input C1U
+  voxarcctl preset save --input C1U --name "Desk mic"
+  voxarcctl preset apply --input C1U --name "Clear speech"
+  voxarcctl preset swap --input C1U
   voxarcctl effect set --input C1U --effect Expand --param Release=137.5
   voxarcctl input set --input C1U --gain-db -6
   voxarcctl send set --input C1U --output voxarc:mic --enabled true --gain-db -3
