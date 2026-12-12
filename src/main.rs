@@ -47,7 +47,8 @@ struct State {
     nv_error: String,
     restore_broadcast: bool,
     refresh_after_attach: bool,
-    choosing_mic: bool,
+    pending_mic: Option<String>,
+    reads_mic: bool,
     section: usize,
     error: String,
     save: Option<Instant>,
@@ -180,7 +181,8 @@ impl State {
             nv_error: String::new(),
             restore_broadcast: false,
             refresh_after_attach: false,
-            choosing_mic: false,
+            pending_mic: None,
+            reads_mic: false,
             devices,
             section: 0,
             error,
@@ -255,13 +257,21 @@ impl State {
         }
         if let Action::Device(kind, id) = &action
             && kind == "microphone"
-            && self.feedback(&self.nv, Some(id))
         {
-            self.error="That microphone would feed Broadcast back into itself. Select a physical mic instead.".into();
-            return;
+            if self.pending_mic.is_some() {
+                self.error =
+                    "Refresh Broadcast to confirm the previous microphone change first.".into();
+                return;
+            }
+            if Self::session_feedback(&self.session, &self.nv, Some(id)) {
+                self.error="That microphone would feed Broadcast back into itself. Select a physical mic instead.".into();
+                return;
+            }
+            self.pending_mic = Some(id.clone());
         }
         let (tx, rx) = mpsc::channel();
-        self.choosing_mic = matches!(&action,Action::Device(kind,_) if kind=="microphone");
+        self.reads_mic = matches!(&action, Action::Refresh)
+            || matches!(&action,Action::Device(kind,_) if kind=="microphone");
         self.waiting = Some(rx);
         self.error.clear();
         let nv = self.nv.clone();
@@ -305,8 +315,12 @@ impl State {
     fn input(&mut self) -> &mut Channel {
         &mut self.session.inputs[self.selected]
     }
-    fn feedback(&self, nv: &Broadcast, selected: Option<&str>) -> bool {
-        Self::session_feedback(&self.session, nv, selected)
+    fn feedback(&self, session: &Session) -> bool {
+        Self::guarded_feedback(session, &self.nv, self.pending_mic.as_deref())
+    }
+    fn guarded_feedback(session: &Session, nv: &Broadcast, pending: Option<&str>) -> bool {
+        Self::session_feedback(session, nv, None)
+            || pending.is_some_and(|id| Self::session_feedback(session, nv, Some(id)))
     }
     fn session_feedback(session: &Session, nv: &Broadcast, selected: Option<&str>) -> bool {
         let Some(name) = nv.devices["microphones"]
@@ -340,7 +354,7 @@ impl State {
             self.error = "Loop detected. Remove the return send in Routing.".into();
             return true;
         }
-        if !self.feedback(&self.nv, None) {
+        if !self.feedback(&self.session) {
             return false;
         }
         self.engine = None;
@@ -431,7 +445,14 @@ impl State {
                 Ok(nv) => {
                     self.nv_detected = true;
                     self.nv = nv;
-                    if self.choosing_mic {
+                    // An HTTP error may follow a successful switch. Only a fresh device
+                    // list with a confirmed active mic can retire the pending guard.
+                    if self.reads_mic
+                        && self.nv.devices["microphones"]
+                            .as_array()
+                            .is_some_and(|mics| mics.iter().any(|m| m["active"] == true))
+                        && self.pending_mic.take().is_some()
+                    {
                         self.session.broadcast_mix = self.nv.through_mix();
                         self.save = Some(Instant::now() + Duration::from_millis(350));
                     }
@@ -609,7 +630,14 @@ mod tests {
         session.inputs.push(input);
         assert!(State::session_feedback(&session, &nv, None));
         assert!(!State::session_feedback(&session, &nv, Some("mic")));
+        let mut switching = nv.clone();
+        switching.devices["microphones"][0]["active"] = false.into();
+        switching.devices["microphones"][1]["active"] = true.into();
+        assert!(!State::guarded_feedback(&session, &switching, None));
+        assert!(State::guarded_feedback(&session, &switching, Some("mix")));
+        assert!(State::guarded_feedback(&session, &nv, Some("mic")));
         session.inputs[0].sends[0] = false;
+        assert!(!State::guarded_feedback(&session, &switching, Some("mix")));
         assert!(!State::session_feedback(&session, &nv, None));
     }
     #[test]

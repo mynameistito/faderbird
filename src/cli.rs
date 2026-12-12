@@ -81,8 +81,8 @@ pub fn install() -> Result<String> {
 }
 pub fn open() -> Result<()> {
     #[cfg(target_os = "macos")]
-    Command::new("open")
-        .args(["-a", "Terminal"])
+    Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv", "-e", r#"tell application "Terminal" to do script ((quoted form of (item 1 of argv)) & " shell")"#, "-e", "end run", "--"])
         .arg(bundled()?)
         .spawn()?;
     #[cfg(target_os = "linux")]

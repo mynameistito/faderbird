@@ -253,7 +253,7 @@ impl Tool {
                     "Playback would feed back into itself"
                 );
                 ensure!(
-                    !State::session_feedback(&next, &s.nv, None),
+                    !s.feedback(&next),
                     "This would route NVIDIA Broadcast back into itself"
                 );
                 if s.session != next {

@@ -185,11 +185,22 @@ pub struct Meters {
 pub struct Engine {
     pub update: Sender<Session>,
     pub report: Receiver<Result<Meters>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Close both channels before joining, including a potentially blocked error send.
+        self.update = mpsc::channel().0;
+        self.report = mpsc::channel().1;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
     let (update, rx) = mpsc::channel();
     let (tx, report) = mpsc::sync_channel(4);
-    thread::Builder::new()
+    let worker = thread::Builder::new()
         .name("VoxArc mixer".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
@@ -198,7 +209,11 @@ pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
             }
         })
         .expect("audio worker");
-    Engine { update, report }
+    Engine {
+        update,
+        report,
+        worker: Some(worker),
+    }
 }
 fn topology(a: &Session, b: &Session) -> bool {
     a.inputs.len() == b.inputs.len()
@@ -374,4 +389,22 @@ mod tests {
             a
         );
     }
+}
+
+#[test]
+fn stop_retires_writer_before_restart() {
+    let (update, rx) = mpsc::channel();
+    let (tx, report) = mpsc::sync_channel(0);
+    let (done, retired) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        assert!(rx.recv().is_err());
+        assert!(tx.send(Ok(Meters::default())).is_err());
+        done.send(()).unwrap();
+    });
+    drop(Engine {
+        update,
+        report,
+        worker: Some(worker),
+    });
+    retired.try_recv().unwrap();
 }

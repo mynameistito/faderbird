@@ -536,7 +536,7 @@ fn send_switch(s: &State, input: usize, bus: usize) -> El {
     toggle(&name, ch.sends[bus], move |s| {
         s.session.inputs[input].sends[bus] ^= true;
         if s.session.inputs[input].sends[bus]
-            && (s.session.playback_cycle() || s.feedback(&s.nv, None))
+            && (s.session.playback_cycle() || s.feedback(&s.session))
         {
             s.session.inputs[input].sends[bus] = false;
             s.error =

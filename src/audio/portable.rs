@@ -7,7 +7,10 @@ use cpal::{
 };
 use std::{
     collections::VecDeque,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -61,11 +64,30 @@ fn open(d: &Device, input: bool) -> Result<(Endpoint, SupportedStreamConfig)> {
         .context("Choose a device supporting 48 kHz float or 16-bit audio")?;
     Ok((ep, cfg))
 }
-const LIMIT: usize = N * 12;
+// Keep allocation outside the real-time callback. The observed period
+// controls the refill watermark, including devices with variable periods.
+const LIMIT: usize = 65536;
+fn target(period: usize) -> Result<usize> {
+    ensure!(
+        period <= (LIMIT - 2 * N) / 2,
+        "Audio device period too large ({period} frames)"
+    );
+    Ok(2 * period.max(N) + N)
+}
+#[test]
+fn refill_covers_large_device_periods() {
+    assert_eq!(target(128).unwrap(), N * 3);
+    for period in [512, 2048, 4096, 16384] {
+        let fill = target(period).unwrap().div_ceil(N) * N;
+        assert!(fill >= 2 * period && fill <= LIMIT);
+    }
+    assert!(target(LIMIT).is_err());
+}
 type Queue = Arc<Mutex<VecDeque<Frame>>>;
 struct Port {
     _stream: Stream,
     frames: Queue,
+    period: Arc<AtomicUsize>,
     errors: Receiver<cpal::StreamError>,
 }
 impl Port {
@@ -89,6 +111,8 @@ impl Port {
         let channels = cfg.channels() as usize;
         let frames = Arc::new(Mutex::new(VecDeque::<Frame>::with_capacity(LIMIT)));
         let q = frames.clone();
+        let period = Arc::new(AtomicUsize::new(N));
+        let observed = period.clone();
         let (tx, errors) = mpsc::sync_channel(1);
         let err = move |e| {
             let _ = tx.try_send(e);
@@ -114,6 +138,7 @@ impl Port {
             ep.build_output_stream(
                 &cfg.config(),
                 move |data: &mut [T], _| {
+                    observed.fetch_max(data.len() / channels, Ordering::Relaxed);
                     data.fill(T::EQUILIBRIUM);
                     let Ok(mut buf) = q.try_lock() else { return };
                     for frame in data.chunks_exact_mut(channels) {
@@ -134,6 +159,7 @@ impl Port {
         Ok(Self {
             _stream: stream,
             frames,
+            period,
             errors,
         })
     }
@@ -168,7 +194,7 @@ impl Sink {
     }
     pub(super) fn wait(&mut self) -> Result<bool> {
         self.0.check()?;
-        if self.0.frames.lock().unwrap().len() >= N * 3 {
+        if self.0.frames.lock().unwrap().len() >= target(self.0.period.load(Ordering::Relaxed))? {
             ensure!(
                 self.1.elapsed() < Duration::from_secs(1),
                 "Playback stalled"
@@ -182,7 +208,7 @@ impl Sink {
     pub(super) fn write(&mut self, block: &Block) -> Result<()> {
         self.0.check()?;
         let mut q = self.0.frames.lock().unwrap();
-        if q.len() + N > LIMIT {
+        if q.len() + N > (target(self.0.period.load(Ordering::Relaxed))? + 3 * N).min(LIMIT) {
             q.drain(..N);
         }
         q.extend(block);
