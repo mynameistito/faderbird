@@ -61,7 +61,7 @@ fn schema<T: JsonSchema>() -> Value {
     schema.into()
 }
 tools! {
-    Signal "check_signal" true "Trace one input from raw capture through effects, mute, sends and output mixes. Includes compressor gain reduction, 400 ms and 3 s LUFS, 3 s true peak and routing notes. Output levels include all sources." {input:String},
+    Signal "check_signal" true "Trace one input from raw capture through effects, mute, sends and output mixes. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
     Status "get_status" true "Read mix, virtual mic, MCP and Broadcast connection state, device IDs, gains, mute, solo, fallback, routes and live peaks. Null dB indicates silence." {},
     Devices "list_devices" true "Scan available microphones, application sessions, outputs and installed VST3 plug-ins. Use the returned IDs for changes." {},
     Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves VoxArc Mic connected and silent." {running:bool},

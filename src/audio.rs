@@ -444,6 +444,7 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     s.begin_refresh();
     assert!(s.feedback(&s.session));
     assert_eq!(changes.try_recv().unwrap().inputs[0].sends, [false, true]);
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Refreshing");
     s.session.inputs[0].gain = -6.;
     s.changed();
     s.save = None;
@@ -456,4 +457,41 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     let restored = changes.try_recv().unwrap();
     assert_eq!(restored.inputs[0].gain, -6.);
     assert_eq!(restored.inputs[0].sends, [true, true]);
+}
+
+#[test]
+fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
+    let mut s = crate::State::init();
+    s.session = Session::default();
+    s.session.add_bus(Device::virtual_mic());
+    s.session.inputs.push(Channel::new(Device::default(), 1));
+    s.engine = Some(Engine {
+        update: mpsc::channel().0,
+        report: mpsc::channel().1,
+        worker: thread::spawn(|| {}),
+    });
+    s.meters.frames = N as u64;
+    s.meters.outputs = vec![0.9];
+    s.meters.inputs = vec![InputMeter {
+        audible: true,
+        ..Default::default()
+    }];
+    let reading = crate::signal::report(&s, 0);
+    let route = &reading["routes"][0];
+    assert_eq!(route["passing"], true);
+    assert_eq!(route["signal_present"], false);
+    assert_eq!(route["status"], "Input quiet");
+    assert!(route["mix_peak_db"].as_f64().unwrap() > -1.);
+    s.meters.inputs[0].raw = 0.25;
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Gate closed");
+    s.meters.inputs[0].gate_open = true;
+    s.meters.inputs[0].peak = 0.1;
+    s.session.inputs[0].send_gain[0] = -6.;
+    s.session.outputs[0].gain = -3.;
+    let active = crate::signal::route(&s, 0, 0);
+    assert!(active.signal_present && (db(active.contribution) + 29.).abs() < 0.01);
+    s.session.inputs[0].mute = true;
+    assert!(!crate::signal::route(&s, 0, 0).passing);
+    s.session.inputs[0].sends[0] = false;
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Send off");
 }

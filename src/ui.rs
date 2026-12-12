@@ -1137,16 +1137,13 @@ fn signal_view(s: &State) -> El {
     }
     for (i, bus) in s.session.outputs.iter().enumerate() {
         let l = s.meters.loudness.get(i).copied().unwrap_or_default();
-        let status = if !ch.sends[i] {
-            "Send off"
-        } else if bus.mute {
-            "Output muted"
-        } else if s.engine.is_none() {
-            "Standby"
-        } else if !m.audible {
-            "Blocked"
+        let path = crate::signal::route(s, s.selected, i);
+        let tint = if path.signal_present {
+            GREEN
+        } else if path.passing {
+            0xf0c574
         } else {
-            "Routed"
+            MUTED
         };
         let mut card = col()
             .padding(14.)
@@ -1156,7 +1153,7 @@ fn signal_view(s: &State) -> El {
             .child(
                 bar()
                     .child(body(&bus.device.name).grow(1.).wrap())
-                    .child(mono(status, if status == "Routed" { GREEN } else { MUTED })),
+                    .child(mono(path.label, tint)),
             )
             .child(
                 bar()
@@ -1164,6 +1161,13 @@ fn signal_view(s: &State) -> El {
                     .child(space())
                     .child(mono(format!("{} dB", ch.send_gain[i]), WHITE)),
             )
+            .child(
+                bar()
+                    .child(fine("This input · estimated"))
+                    .child(space())
+                    .child(mono(readout(path.contribution), tint)),
+            )
+            .child(meter(path.contribution, 278.))
             .child(line())
             .child(cap("FULL MIX"));
         for (name, value, unit) in [
@@ -1207,7 +1211,9 @@ fn signal_view(s: &State) -> El {
     let right = panel()
         .w(344.)
         .child(title("Output checks"))
-        .child(fine("Levels include all sources in each output.").wrap())
+        .child(
+            fine("This input includes send and output gain, before summing and limiting.").wrap(),
+        )
         .child(out)
         .child(button("Edit routing", false, |s| {
             s.refresh();

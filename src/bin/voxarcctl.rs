@@ -260,17 +260,20 @@ impl Client {
             );
             for route in result["routes"].as_array().into_iter().flatten() {
                 println!(
-                    "{}   {}   mix {} LUFS (3s)   {} dBTP",
+                    "{}   {}   input est. {} dB   mix {} LUFS (3s)   {} dBTP",
                     route["name"].as_str().unwrap_or_default(),
-                    if route["send"] == false {
-                        "send off"
-                    } else if route["mute"] == true {
-                        "muted"
-                    } else if route["passing"] == true {
-                        "routed"
-                    } else {
-                        "blocked"
-                    },
+                    route["status"].as_str().unwrap_or_else(|| {
+                        if route["send"] == false {
+                            "send off"
+                        } else if route["mute"] == true {
+                            "muted"
+                        } else if route["passing"] == true {
+                            "routed"
+                        } else {
+                            "blocked"
+                        }
+                    }),
+                    measure(&route["contribution_peak_db"]),
                     measure(&route["mix"]["short_term_lufs"]),
                     measure(&route["mix"]["true_peak_dbtp"])
                 );
