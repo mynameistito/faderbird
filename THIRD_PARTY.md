@@ -17,6 +17,8 @@ VoxArc's original code is released under the [MIT license](LICENSE). Third-party
 
 The Linux build includes unmodified **Spellbook 0.4.2**, distributed under MPL-2.0. The [complete corresponding source archive](https://crates.io/api/v1/crates/spellbook/0.4.2/download) is available free of charge. The MPL text is included in the notices.
 
+On macOS, the Objective-C bindings include both [objc2 0.5.2](https://github.com/madsmtm/objc2/blob/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt) and [objc2 0.6.5](https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md). The newer upstream licensing notes explain the license choices for the generated framework crates and their relationship to the Apple SDK. Review those notes and the applicable Xcode terms before public distribution.
+
 ## Optional software and build tools
 
 - The Windows virtual mic requires the separate [usbip-win2 0.9.8.1](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) driver. Driver setup is opt-in. The [setup script](src/setup.ps1) checks the pinned SHA-256 digest and Windows signature.
