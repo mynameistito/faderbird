@@ -1,4 +1,8 @@
-use super::{Action, State};
+use super::{Action, Inspector, State};
+mod credits;
+mod equalizer;
+pub(super) use credits::Credits;
+mod preset_view;
 use crate::{
     dsp::db,
     model::{Channel, Device, Fx, Param, Stage},
@@ -270,7 +274,10 @@ fn slider(
     field
 }
 fn meter(p: f32, w: f32) -> El {
-    let f = ((db(p) + 60.) / 60.).clamp(0., 1.);
+    meter_range(p, w, 60.)
+}
+fn meter_range(p: f32, w: f32, range: f32) -> El {
+    let f = ((db(p) + range) / range).clamp(0., 1.);
     el().size(w, 7.).fill(c(0x353641)).radius(3.5).child(
         el().size(f * w, 7.)
             .radius(3.5)
@@ -414,7 +421,7 @@ fn input_list(s: &State) -> El {
             .trim_end_matches(')');
         let select = move |s: &mut State| {
             s.select(i);
-            s.inspector = false
+            s.inspector = Inspector::Effect
         };
         let mut head = bar()
             .child(mono(
@@ -472,11 +479,19 @@ fn input_list(s: &State) -> El {
                         s.changed()
                     }))
                     .child(space())
-                    .child(button("Tune", selected && !s.inspector, select))
-                    .child(button("Edit", selected && s.inspector, move |s| {
-                        s.select(i);
-                        s.inspector = true
-                    })),
+                    .child(button(
+                        "Tune",
+                        selected && s.inspector == Inspector::Effect,
+                        select,
+                    ))
+                    .child(button(
+                        "Edit",
+                        selected && s.inspector == Inspector::Input,
+                        move |s| {
+                            s.select(i);
+                            s.inspector = Inspector::Input
+                        },
+                    )),
             );
         if let Some(bus) = mixer {
             let enabled = ch.sends[bus];
@@ -556,7 +571,7 @@ fn send_switch(s: &State, input: usize, bus: usize) -> El {
 fn add_input(s: &mut State, d: &Device) {
     let mut ch = Channel::new(d.clone(), s.session.outputs.len());
     ch.sends.fill(false);
-    s.inspector = false;
+    s.inspector = Inspector::Effect;
     s.select(s.session.inputs.len());
     s.session.inputs.push(ch);
     s.changed()
@@ -565,14 +580,14 @@ fn chain(s: &State, ch: &Channel) -> El {
     let mut list = scroll("effects").gap(5.);
     for (i, fx) in ch.stages.iter().enumerate() {
         let kind = fx.kind;
-        let selected = !s.inspector && s.fx == kind;
+        let selected = s.inspector == Inspector::Effect && s.fx == kind;
         let focus = move |s: &mut State| {
             if s.fx != kind {
                 s.history.fill(Default::default());
                 s.number = None;
             }
             s.fx = kind;
-            s.inspector = false
+            s.inspector = Inspector::Effect
         };
         let grip = el()
             .size(26., 32.)
@@ -649,7 +664,19 @@ fn chain(s: &State, ch: &Channel) -> El {
                 .child(fine(format!(
                     "{} active",
                     ch.stages.iter().filter(|x| x.on).count()
-                ))),
+                )))
+                .child(
+                    button("Presets", s.inspector == Inspector::Presets, |s| {
+                        s.number = None;
+                        s.remove_preset = None;
+                        s.inspector = if s.inspector == Inspector::Presets {
+                            Inspector::Effect
+                        } else {
+                            Inspector::Presets
+                        };
+                    })
+                    .key("openPresets"),
+                ),
         )
         .child(list)
         .child(fine(format!("Tuning {} · Drag to reorder", ch.source.name)).wrap())
@@ -703,9 +730,11 @@ fn scope(s: &State, fx: &Stage) -> El {
     }
     chart
 }
-fn inspector(s: &State, ch: &Channel) -> El {
-    if s.inspector {
-        return input_editor(s, ch);
+fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
+    match s.inspector {
+        Inspector::Input => return input_editor(s, ch),
+        Inspector::Presets => return preset_view::view(s, ch),
+        Inspector::Effect => {}
     }
     let (i, fx) = ch
         .stages
@@ -726,6 +755,8 @@ fn inspector(s: &State, ch: &Channel) -> El {
         Some("Reconnect this mic, then click Start mix.")
     } else if s.engine.is_none() {
         Some("Standby. Start the mix to measure levels.")
+    } else if s.meters.frames == 0 {
+        Some("Waiting for the first audio readings.")
     } else if ch.mute && mixer.is_some_and(|j| !ch.sends[j]) {
         Some("Muted · VoxArc Mic send off")
     } else if ch.mute {
@@ -770,14 +801,27 @@ fn inspector(s: &State, ch: &Channel) -> El {
         )
         .h(18.),
     );
-    form = form
-        .child(
-            bar()
-                .child(mono(format!("IN  {}", readout(level.before)), RED))
-                .child(space())
-                .child(mono(format!("OUT  {}", readout(level.after)), GREEN)),
-        )
-        .child(scope(s, fx));
+    let mut levels = bar()
+        .child(mono(format!("IN  {}", readout(level.before)), RED))
+        .child(space())
+        .child(mono(format!("OUT  {}", readout(level.after)), GREEN));
+    if kind == Fx::Eq {
+        levels = levels.child(
+            button(if s.eq_levels { "Curve" } else { "Levels" }, false, |s| {
+                s.eq_levels = !s.eq_levels
+            })
+            .key("eqView"),
+        );
+        form = form.gap(if compact { 6. } else { 10. });
+    }
+    form = form.child(levels).child(if kind == Fx::Eq && !s.eq_levels {
+        equalizer::curve(fx, s.eq_band, compact)
+    } else {
+        scope(s, fx)
+    });
+    if kind == Fx::Eq {
+        form = form.child(equalizer::bands(fx, s.eq_band));
+    }
     if fx.on && matches!(kind, Fx::Expand | Fx::Compress | Fx::Limit) {
         form = form.child(
             bar()
@@ -787,6 +831,9 @@ fn inspector(s: &State, ch: &Channel) -> El {
         );
     }
     for (j, p) in kind.params().iter().enumerate() {
+        if kind == Fx::Eq && j / 3 != s.eq_band {
+            continue;
+        }
         form = form.child(slider(
             s,
             format!("param{kind:?}{j}"),
@@ -797,6 +844,9 @@ fn inspector(s: &State, ch: &Channel) -> El {
         ))
     }
     let note = match kind {
+        Fx::Eq => {
+            "The curve previews all three bands together. Click a band to edit its frequency, gain and Q."
+        }
         Fx::Expand => {
             "The gold line marks the threshold. Quieter sounds are reduced by the ratio. Release controls how quickly the reduction takes effect."
         }
@@ -964,7 +1014,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
     form = form.child(line()).child(button("Remove input", false, |s| {
         s.session.inputs.remove(s.selected);
         s.select(0);
-        s.inspector = false;
+        s.inspector = Inspector::Effect;
         s.changed()
     }));
     panel()
@@ -973,7 +1023,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
             bar()
                 .child(title("Input settings"))
                 .child(space())
-                .child(button("Done", false, |s| s.inspector = false)),
+                .child(button("Done", false, |s| s.inspector = Inspector::Effect)),
         )
         .child(form)
 }
@@ -1028,7 +1078,7 @@ fn signal_view(s: &State) -> El {
         .child(sources)
         .child(button("Tune selected input", false, |s| {
             s.tab = 0;
-            s.inspector = false;
+            s.inspector = Inspector::Effect;
         }));
     let mut path = scroll("check-path");
     for (label, peak) in [
@@ -1077,7 +1127,7 @@ fn signal_view(s: &State) -> El {
                 .on_press(move |s: &mut State| {
                     s.tab = 0;
                     s.fx = kind;
-                    s.inspector = false;
+                    s.inspector = Inspector::Effect;
                     s.history.fill(Default::default());
                 })
                 .child(body(kind.name()))
@@ -1114,16 +1164,13 @@ fn signal_view(s: &State) -> El {
     }
     for (i, bus) in s.session.outputs.iter().enumerate() {
         let l = s.meters.loudness.get(i).copied().unwrap_or_default();
-        let status = if !ch.sends[i] {
-            "Send off"
-        } else if bus.mute {
-            "Output muted"
-        } else if s.engine.is_none() {
-            "Standby"
-        } else if !m.audible {
-            "Blocked"
+        let path = crate::signal::route(s, s.selected, i);
+        let tint = if path.signal_present {
+            GREEN
+        } else if path.passing {
+            0xf0c574
         } else {
-            "Routed"
+            MUTED
         };
         let mut card = col()
             .padding(14.)
@@ -1133,7 +1180,7 @@ fn signal_view(s: &State) -> El {
             .child(
                 bar()
                     .child(body(&bus.device.name).grow(1.).wrap())
-                    .child(mono(status, if status == "Routed" { GREEN } else { MUTED })),
+                    .child(mono(path.label, tint)),
             )
             .child(
                 bar()
@@ -1141,6 +1188,13 @@ fn signal_view(s: &State) -> El {
                     .child(space())
                     .child(mono(format!("{} dB", ch.send_gain[i]), WHITE)),
             )
+            .child(
+                bar()
+                    .child(fine("This input · estimated"))
+                    .child(space())
+                    .child(mono(readout(path.contribution), tint)),
+            )
+            .child(meter_range(path.contribution, 278., 80.))
             .child(line())
             .child(cap("FULL MIX"));
         for (name, value, unit) in [
@@ -1184,7 +1238,9 @@ fn signal_view(s: &State) -> El {
     let right = panel()
         .w(344.)
         .child(title("Output checks"))
-        .child(fine("Levels include all sources in each output.").wrap())
+        .child(
+            fine("This input includes send and output gain, before summing and limiting.").wrap(),
+        )
         .child(out)
         .child(button("Edit routing", false, |s| {
             s.refresh();
@@ -1240,7 +1296,7 @@ fn routing(s: &State) -> El {
                 move |s| {
                     if let Some(i) = added {
                         s.select(i);
-                        s.inspector = false;
+                        s.inspector = Inspector::Effect;
                         s.tab = 0
                     } else {
                         add_input(s, &dev)
@@ -1761,145 +1817,19 @@ fn mcp_settings(s: &State) -> El {
                 .child(info),
         )
 }
-fn link(name: &str, url: &'static str) -> El {
-    bar()
-        .px(12.)
-        .h(32.)
-        .radius(7.)
-        .fill(c(RAISED))
-        .hover(c(LINE))
-        .role("button")
-        .label(name)
-        .focusable(true)
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            if tx.open_url(url).is_err() {
-                s.error = "Could not open the link in your browser.".into();
-            }
-        })
-        .child(label(name, 13., 600., WHITE))
-        .child(space())
-        .child(mono("↗", GREEN))
-}
-fn about(s: &State) -> El {
-    const INDEX: &str = include_str!("../assets/dependencies.tsv");
-    let index = INDEX.lines().filter_map(|row| {
-        let mut fields = row.split('\t');
-        Some((
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-        ))
-    });
-    let extras = [
-        (
-            "NVIDIA Broadcast",
-            "Optional · HTTP",
-            "NVIDIA terms",
-            "https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-app/",
-        ),
-        (
-            "usbip-win2",
-            "Optional · Windows",
-            "BSD-2-Clause",
-            "https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1",
-        ),
-        (
-            "TDR Nova",
-            "Optional · VST3",
-            "Tokyo Dawn terms",
-            "https://www.tokyodawn.net/tdr-nova/",
-        ),
-        (
-            "Inno Setup",
-            "Windows packaging",
-            "Inno Setup license",
-            "https://jrsoftware.org/isinfo.php",
-        ),
-    ];
-    let query = s.search.text.trim().to_lowercase();
-    let mut matches = extras
-        .into_iter()
-        .chain(index)
-        .filter(|(name, v, license, _)| {
-            query.is_empty()
-                || [*name, *v, *license]
-                    .iter()
-                    .any(|f| f.to_lowercase().contains(&query))
-        });
-    let mut list = scroll("license-list");
-    let mut shown = 0;
-    for (name, version, terms, url) in matches.by_ref().take(32) {
-        shown += 1;
-        let download = url.starts_with("https://crates.io/api/");
-        list = list
-            .child(
-                bar()
-                    .gap(12.)
-                    .child(
-                        col()
-                            .gap(4.)
-                            .grow(1.)
-                            .child(body(name).wrap())
-                            .child(fine(version)),
-                    )
-                    .child(mono(terms, MUTED).w(211.).wrap())
-                    .child(link(if download { "Source .crate" } else { "Project" }, url).w(143.)),
-            )
-            .child(line());
-    }
-    let total = shown + matches.count();
-    let search = rune::text_input(&s.search, rune::tok::type_::BODY)
-        .key("creditsSearch")
-        .label("Search by package or license")
-        .single_line()
-        .fill(c(BG))
-        .border(1., c(LINE))
-        .color(c(WHITE))
-        .radius(7.)
-        .h(36.)
-        .grow(1.)
-        .padding(8.)
-        .on_edit(|s: &mut State| &mut s.search);
-    let left=panel().w(308.).child(logo()).child(mono(format!("v{}   /   MIT",env!("CARGO_PKG_VERSION")),GREEN))
-        .child(line()).child(body("Built with Rust and Rune.").wrap())
-        .child(fine("The list covers all desktop targets, build tools and optional integrations. Source archives are downloaded by your browser.").wrap())
-        .child(link("VoxArc on GitHub",env!("CARGO_PKG_REPOSITORY")))
-        .child(link("License and notices","https://github.com/mynameistito/voxarc/blob/main/THIRD-PARTY-NOTICES.txt"))
-        .child(link("Setup guide","https://github.com/mynameistito/voxarc#readme"))
-        .child(space()).child(fine("© 2026 My Name is Tito and contributors").wrap());
-    let right = panel()
-        .grow(1.)
-        .child(title("Third-party software"))
-        .child(
-            bar()
-                .child(body("Search"))
-                .child(search)
-                .child(button("Clear", false, |s| {
-                    s.search = rune::TextEdit::new(String::new())
-                })),
-        )
-        .child(fine(if total == 0 {
-            "No matches. Try a package name or license.".into()
-        } else if total > shown {
-            format!("Showing {shown} of {total} · Type to narrow results")
-        } else {
-            format!("{total} matching entries")
-        }))
-        .child(list);
-    row().grow(1.).gap(14.).child(left).child(right)
-}
-pub fn view(s: &State, _: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = match s.tab {
         1 => routing(s),
         2 => broadcast(s),
         3 => mcp_settings(s),
         4 => signal_view(s),
-        5 => about(s),
+        5 => credits::view(s),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
             if let Some(ch) = s.session.inputs.get(s.selected) {
-                mixer = mixer.child(chain(s, ch)).child(inspector(s, ch))
+                mixer = mixer
+                    .child(chain(s, ch))
+                    .child(inspector(s, ch, cx.window_size().1 < 710.))
             } else {
                 mixer = mixer.child(
                     panel()

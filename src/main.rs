@@ -10,6 +10,7 @@ mod microphone;
 #[path = "microphone_unavailable.rs"]
 mod microphone;
 mod model;
+mod presets;
 mod signal;
 mod ui;
 
@@ -25,6 +26,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inspector {
+    Effect,
+    Input,
+    Presets,
+}
+
 struct State {
     mcp: mcp::Control,
     session: Session,
@@ -38,10 +46,15 @@ struct State {
     start_when_ready: bool,
     meters: Meters,
     tab: usize,
-    search: rune::TextEdit,
+    credits: ui::Credits,
     selected: usize,
     fx: Fx,
-    inspector: bool,
+    inspector: Inspector,
+    eq_band: usize,
+    eq_levels: bool,
+    presets: presets::Library,
+    preset_name: rune::TextEdit,
+    remove_preset: Option<String>,
     nv: Broadcast,
     waiting: Option<Receiver<anyhow::Result<Broadcast>>>,
     nv_detected: bool,
@@ -169,10 +182,15 @@ impl State {
             start_when_ready: std::env::args().any(|a| a == "--start-mix"),
             meters: Meters::default(),
             tab: 0,
-            search: rune::TextEdit::new(String::new()),
+            credits: ui::Credits::default(),
             selected,
             fx: Fx::Compress,
-            inspector: false,
+            inspector: Inspector::Effect,
+            eq_band: 0,
+            eq_levels: false,
+            presets: presets::Library::default(),
+            preset_name: rune::TextEdit::new(String::new()),
+            remove_preset: None,
             nv: Broadcast::default(),
             waiting: None,
             nv_detected: broadcast::detected()
@@ -308,6 +326,10 @@ impl State {
         });
     }
     fn select(&mut self, i: usize) {
+        if self.selected != i {
+            self.preset_name = rune::TextEdit::new(String::new());
+        }
+        self.remove_preset = None;
         self.selected = i;
         self.history.fill(dsp::StageLevel::default());
         self.number = None;
@@ -405,6 +427,10 @@ impl State {
     fn update_live(&mut self) {
         if self.engine.is_none() {
             return;
+        }
+        if self.meters.frames > 0 && !self.meters.matches(&self.session) {
+            self.meters = Meters::default();
+            self.history.fill(Default::default());
         }
         // Until the read completes, apply edits to the same temporary mix.
         // Playback cycles still stop the worker. Starts always use stop_feedback.
@@ -564,6 +590,7 @@ impl State {
             let mut stopped = false;
             loop {
                 match e.report.try_recv() {
+                    Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
                     Ok(Ok(stats)) => {
                         draw = true;
                         self.meters = stats;
@@ -648,6 +675,7 @@ fn main() {
         scenes: &[
             ("routing", |s| s.tab = 1),
             ("signal", |s| s.tab = 4),
+            ("presets", |s| s.inspector = Inspector::Presets),
             ("about", |s| s.tab = 5),
             ("mcp", |s| s.tab = 3),
             ("broadcast", |s| {

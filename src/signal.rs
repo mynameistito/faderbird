@@ -55,6 +55,76 @@ impl Analyzer {
     }
 }
 
+// The same -80 dBFS floor as the editor graphs. This is a level indicator,
+// never a voice detector or a claim about a downstream application.
+const FLOOR: f32 = 0.0001;
+
+pub struct Route {
+    pub label: &'static str,
+    pub passing: bool,
+    pub signal_present: bool,
+    pub contribution: f32,
+}
+
+pub fn route(s: &State, i: usize, j: usize) -> Route {
+    let ch = &s.session.inputs[i];
+    let bus = &s.session.outputs[j];
+    let meter = s.meters.inputs.get(i).copied().unwrap_or_default();
+    let paused = s.refreshing()
+        && State::broadcast_input(ch)
+        && (bus.device.is_mixer() || bus.device.cable());
+    let blocked = if !ch.sends[j] {
+        Some("Send off")
+    } else if bus.mute {
+        Some("Output muted")
+    } else if s.engine.is_none() {
+        Some("Standby")
+    } else if paused {
+        Some("Refreshing")
+    } else if ch.mute {
+        Some("Input muted")
+    } else if !ch.solo && s.session.inputs.iter().any(|other| other.solo) {
+        Some("Solo blocked")
+    } else if s.meters.frames == 0 || s.meters.inputs.get(i).is_none() {
+        Some("Starting")
+    } else if ch.key != 0 && !meter.audible {
+        Some("Push key")
+    } else if !meter.audible {
+        Some("Blocked")
+    } else {
+        None
+    };
+    if let Some(label) = blocked {
+        return Route {
+            label,
+            passing: false,
+            signal_present: false,
+            contribution: 0.,
+        };
+    }
+    // Estimate this source alone before summing and bus limiting. A loud
+    // second input must not make an otherwise silent mic appear healthy.
+    let contribution = meter.peak * crate::dsp::amp(ch.send_gain[j] + bus.gain);
+    let signal_present = contribution >= FLOOR;
+    let label = if signal_present {
+        "Signal"
+    } else if meter.raw < FLOOR {
+        "Input quiet"
+    } else if meter.peak >= FLOOR {
+        "Low send"
+    } else if ch.active(Fx::Gate) && !meter.gate_open {
+        "Gate closed"
+    } else {
+        "Chain quiet"
+    };
+    Route {
+        label,
+        passing: true,
+        signal_present,
+        contribution,
+    }
+}
+
 pub fn notes(s: &State, i: usize) -> Vec<&'static str> {
     let ch = &s.session.inputs[i];
     let m = s.meters.inputs.get(i).copied().unwrap_or_default();
@@ -69,7 +139,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&'static str> {
         notes.push("Input muted. Meters before mute still show processing.")
     } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
         notes.push("Another source is soloed.")
-    } else if ch.key != 0 && !m.audible && s.engine.is_some() {
+    } else if ch.key != 0 && !m.audible && s.meters.frames > 0 && s.engine.is_some() {
         notes.push("Push key is blocking this input.")
     }
     if !ch.sends.contains(&true) {
@@ -86,8 +156,23 @@ pub fn notes(s: &State, i: usize) -> Vec<&'static str> {
     if m.raw >= 0.999 {
         notes.push("Input at full scale. Lower the device gain before processing.")
     }
-    if ch.active(Fx::Gate) && !m.gate_open && m.raw > 0.001 {
-        notes.push("Gate closed. Check the threshold while speaking.")
+    if s.engine.is_some() && s.meters.frames > 0 && m.audible {
+        if m.raw < FLOOR {
+            notes.push(
+                "No raw signal above −80 dBFS. Speak and check the device mute and input level.",
+            );
+        } else if m.peak < FLOOR {
+            if ch.active(Fx::Gate) && !m.gate_open {
+                notes.push("Gate closed. Check the threshold while speaking.");
+            } else {
+                notes.push("The raw signal is present. Check gain and the first quiet effect in the chain.");
+            }
+        } else if (0..s.session.outputs.len()).any(|j| {
+            let path = route(s, i, j);
+            path.passing && !path.signal_present
+        }) {
+            notes.push("Check the send and output gain on the quiet route.");
+        }
     }
     if ch.active(Fx::Agc) && ch.active(Fx::Normalize) {
         notes.push("Auto gain and normalisation are both adjusting level. Try one at a time.")
@@ -123,9 +208,10 @@ pub fn report(s: &State, i: usize) -> serde_json::Value {
     let m = s.meters.inputs.get(i).copied().unwrap_or_default();
     let level = |v: f32| (v > 0.).then(|| db(v));
     let paths:Vec<_>=s.session.outputs.iter().enumerate().map(|(j,b)|{
-        let sent=ch.sends[j] && !b.mute && m.audible;
+        let path = route(s,i,j);
         json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,
-        "send_gain_db":ch.send_gain[j],"output_gain_db":b.gain,"passing":sent,
+        "send_gain_db":ch.send_gain[j],"output_gain_db":b.gain,"passing":path.passing,
+        "status":path.label,"signal_present":path.signal_present,"contribution_peak_db":level(path.contribution),
         "mix_peak_db":level(s.meters.outputs.get(j).copied().unwrap_or_default()),"mix":s.meters.loudness.get(j)})
     }).collect();
     json!({"input":ch.source.id,"name":ch.source.name,"running":s.engine.is_some(),"raw_peak_db":level(m.raw),

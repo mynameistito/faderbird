@@ -33,11 +33,13 @@ struct Biquad {
     z2: Frame,
 }
 impl Biquad {
+    fn design(hz: f32, q: f32, gain: f32) -> (f32, f32, f32) {
+        let (sin, cos) = (TAU * hz / 48000.).sin_cos();
+        (cos, sin / (2. * q), amp(gain * 0.5))
+    }
     // Audio EQ Cookbook, transposed direct form II.
     fn filter(&mut self, b: &mut Block, kind: Fx, hz: f32, q: f32, gain: f32) {
-        let (sin, cos) = (TAU * hz / 48000.).sin_cos();
-        let alpha = sin / (2. * q);
-        let a = amp(gain * 0.5);
+        let (cos, alpha, a) = Self::design(hz, q, gain);
         let (u, v, w) = match kind {
             HighPass => ((1. + cos) * 0.5, -(1. + cos), (1. + cos) * 0.5),
             LowPass => ((1. - cos) * 0.5, 1. - cos, (1. - cos) * 0.5),
@@ -54,6 +56,30 @@ impl Biquad {
         }
     }
 }
+
+/// Combined EQ gain in dB at a frequency in Hz, independent of input level and bypass.
+pub fn eq_response(values: &[f32]) -> impl Fn(f32) -> f32 {
+    let bands: Vec<_> = values
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[hz, gain, q]| Biquad::design(hz, q, gain))
+        .collect();
+    move |hz| {
+        let (sin, cos) = (TAU * hz / 48000.).sin_cos();
+        // Evaluate each peaking filter on the unit circle. Squared magnitudes
+        // avoid complex arithmetic, and gains in dB add across the cascade.
+        bands
+            .iter()
+            .map(|&(center, alpha, a)| {
+                let x = (cos - center).powi(2);
+                let y = alpha * sin;
+                10. * ((x + (y * a).powi(2)) / (x + (y / a).powi(2))).log10()
+            })
+            .sum()
+    }
+}
+
 struct Insert {
     plugin: Vst,
     audio: AudioBuffers,
@@ -523,6 +549,30 @@ mod tests {
         assert!(response(DeEss, 1000.).abs() < 0.1);
         assert!(response(DeEss, 4000.) <= 0.);
         assert!(response(DeEss, 12000.) < -4.);
+    }
+    #[test]
+    fn eq_preview_matches_audio_with_overlapping_bands() {
+        let mut ch = channel(Eq);
+        let stage = ch.stages.iter_mut().find(|s| s.kind == Eq).unwrap();
+        assert_eq!(eq_response(&stage.values)(1000.), 0.);
+        stage.values = vec![300., -5., 0.7, 600., 6., 1.2, 8000., 4., 3.];
+        let mut chain = Chain::new(&ch).unwrap();
+        let response = eq_response(&ch.stages.iter().find(|s| s.kind == Eq).unwrap().values);
+        for hz in [100., 300., 400., 600., 1000., 8000., 18000.] {
+            let tone: Block =
+                std::array::from_fn(|i| [(TAU * hz * i as f32 / 48000.).sin() * 0.1; 2]);
+            let mut output = SILENCE;
+            for _ in 0..20 {
+                output = tone;
+                chain.run(&ch, &mut output, &SILENCE).unwrap();
+            }
+            let energy = |b: &Block| b.iter().map(|v| v[0].powi(2)).sum::<f32>();
+            let measured = 10. * (energy(&output) / energy(&tone)).log10();
+            assert!(
+                (measured - response(hz)).abs() < 0.05,
+                "{hz} Hz: {measured} dB"
+            );
+        }
     }
     #[test]
     fn compressor_meter_excludes_makeup() {

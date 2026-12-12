@@ -260,17 +260,20 @@ impl Client {
             );
             for route in result["routes"].as_array().into_iter().flatten() {
                 println!(
-                    "{}   {}   mix {} LUFS (3s)   {} dBTP",
+                    "{}   {}   input est. {} dB   mix {} LUFS (3s)   {} dBTP",
                     route["name"].as_str().unwrap_or_default(),
-                    if route["send"] == false {
-                        "send off"
-                    } else if route["mute"] == true {
-                        "muted"
-                    } else if route["passing"] == true {
-                        "routed"
-                    } else {
-                        "blocked"
-                    },
+                    route["status"].as_str().unwrap_or_else(|| {
+                        if route["send"] == false {
+                            "send off"
+                        } else if route["mute"] == true {
+                            "muted"
+                        } else if route["passing"] == true {
+                            "routed"
+                        } else {
+                            "blocked"
+                        }
+                    }),
+                    measure(&route["contribution_peak_db"]),
                     measure(&route["mix"]["short_term_lufs"]),
                     measure(&route["mix"]["true_peak_dbtp"])
                 );
@@ -278,7 +281,30 @@ impl Client {
             for note in result["notes"].as_array().into_iter().flatten() {
                 println!("• {}", note.as_str().unwrap_or_default())
             }
+        } else if !json_mode && result["presets"].is_array() {
+            if let Some(problem) = result["problem"].as_str() {
+                eprintln!("{problem}");
+            }
+            for preset in result["presets"].as_array().unwrap() {
+                println!(
+                    "{:2} {:9} {:32}  {}",
+                    if preset["matches"] == true { "*" } else { "" },
+                    if preset["built_in"] == true {
+                        "Built-in"
+                    } else {
+                        "Saved"
+                    },
+                    preset["name"].as_str().unwrap_or_default(),
+                    preset["description"].as_str().unwrap_or_default()
+                );
+            }
+            if let Some(name) = result["alternate"].as_str() {
+                println!("Swap A/B   {name}");
+            }
         } else if !json_mode && result["stages"].is_array() {
+            if let Some(name) = result["preset"].as_str() {
+                println!("Preset   {name}");
+            }
             for (idx, stage) in result["stages"].as_array().unwrap().iter().enumerate() {
                 let params = stage["parameters"]
                     .as_array()
@@ -305,6 +331,22 @@ impl Client {
                     stage["effect"].as_str().unwrap_or_default(),
                     params
                 );
+                if let Some(points) = stage["response_preview"].as_array() {
+                    for row in points.chunks(6) {
+                        let mut frequencies = "         EQ · Hz".to_string();
+                        let mut gains = "         Gain dB".to_string();
+                        for p in row {
+                            let hz = number(&p["hz"]);
+                            let width = 7.max(hz.len() + 1);
+                            if let Some(db) = p["gain_db"].as_f64() {
+                                frequencies.push_str(&format!("{hz:>width$}"));
+                                let shown = if db.abs() < 0.05 { 0.0 } else { db };
+                                gains.push_str(&format!("{shown:>+width$.1}"));
+                            }
+                        }
+                        println!("{frequencies}\n{gains}");
+                    }
+                }
             }
             if !result["plugin"].is_null() {
                 println!("VST3  {}  {}", result["plugin"], result["controls"])
@@ -389,6 +431,11 @@ fn alias(n: &str) -> &str {
         "set_output" => "output set",
         "set_send" => "send set",
         "set_echo_reference" => "echo set",
+        "list_presets" => "preset list",
+        "save_preset" => "preset save",
+        "apply_preset" => "preset apply",
+        "swap_preset" => "preset swap",
+        "delete_preset" => "preset delete",
         "get_chain" => "chain",
         "set_effect" => "effect set",
         "move_effect" => "effect move",
@@ -489,6 +536,10 @@ const HELP: &str = r#"VoxArc CLI   •   voxarcctl <command> [options] [--json]
   voxarcctl status
   voxarcctl check --input C1U
   voxarcctl chain --input C1U
+  voxarcctl preset list --input C1U
+  voxarcctl preset save --input C1U --name "Desk mic"
+  voxarcctl preset apply --input C1U --name "Clear speech"
+  voxarcctl preset swap --input C1U
   voxarcctl effect set --input C1U --effect Expand --param Release=137.5
   voxarcctl input set --input C1U --gain-db -6
   voxarcctl send set --input C1U --output voxarc:mic --enabled true --gain-db -3

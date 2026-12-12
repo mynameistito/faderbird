@@ -176,11 +176,28 @@ pub struct InputMeter {
 }
 #[derive(Default, Clone)]
 pub struct Meters {
+    // Compare reports with the same topology that caused the worker to
+    // open these devices. Only the setup snapshot is shared across reports.
+    setup: Arc<Session>,
     pub controls: Vec<std::sync::Arc<[(u32, String, f32)]>>,
     pub inputs: Vec<InputMeter>,
     pub outputs: Vec<f32>,
     pub loudness: Vec<crate::signal::Loudness>,
     pub frames: u64,
+}
+impl Meters {
+    fn for_session(s: &Session) -> Self {
+        Self {
+            setup: Arc::new(s.clone()),
+            inputs: vec![InputMeter::default(); s.inputs.len()],
+            outputs: vec![0.; s.outputs.len()],
+            loudness: vec![Default::default(); s.outputs.len()],
+            ..Default::default()
+        }
+    }
+    pub fn matches(&self, s: &Session) -> bool {
+        topology(&self.setup, s)
+    }
 }
 pub struct Engine {
     pub update: Sender<Session>,
@@ -275,11 +292,8 @@ fn run(
             .collect::<Result<Vec<_>>>()?;
         let mut ceilings: Vec<_> = (0..sinks.len()).map(|_| Ceiling::default()).collect();
         let mut stats = Meters {
-            loudness: vec![Default::default(); sinks.len()],
             controls: inputs.iter().map(|i| i.fx.controls().into()).collect(),
-            inputs: vec![InputMeter::default(); inputs.len()],
-            outputs: vec![0.; sinks.len()],
-            frames: 0,
+            ..Meters::for_session(&s)
         };
         loop {
             loop {
@@ -444,6 +458,7 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     s.begin_refresh();
     assert!(s.feedback(&s.session));
     assert_eq!(changes.try_recv().unwrap().inputs[0].sends, [false, true]);
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Refreshing");
     s.session.inputs[0].gain = -6.;
     s.changed();
     s.save = None;
@@ -456,4 +471,103 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     let restored = changes.try_recv().unwrap();
     assert_eq!(restored.inputs[0].gain, -6.);
     assert_eq!(restored.inputs[0].sends, [true, true]);
+}
+
+#[test]
+fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
+    let mut s = crate::State::init();
+    s.session = Session::default();
+    s.session.add_bus(Device::virtual_mic());
+    s.session.inputs.push(Channel::new(Device::default(), 1));
+    s.engine = Some(Engine {
+        update: mpsc::channel().0,
+        report: mpsc::channel().1,
+        worker: thread::spawn(|| {}),
+    });
+    s.meters = Meters::for_session(&s.session);
+    s.meters.frames = N as u64;
+    s.meters.outputs[0] = 0.9;
+    s.meters.inputs[0].audible = true;
+    let reading = crate::signal::report(&s, 0);
+    let route = &reading["routes"][0];
+    assert_eq!(route["passing"], true);
+    assert_eq!(route["signal_present"], false);
+    assert_eq!(route["status"], "Input quiet");
+    assert!(route["mix_peak_db"].as_f64().unwrap() > -1.);
+    s.meters.inputs[0].raw = 0.25;
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Gate closed");
+    s.meters.inputs[0].gate_open = true;
+    s.meters.inputs[0].peak = 0.1;
+    s.session.inputs[0].send_gain[0] = -6.;
+    s.session.outputs[0].gain = -3.;
+    let active = crate::signal::route(&s, 0, 0);
+    assert!(active.signal_present && (db(active.contribution) + 29.).abs() < 0.01);
+    s.session.inputs[0].mute = true;
+    assert!(!crate::signal::route(&s, 0, 0).passing);
+    s.session.inputs[0].sends[0] = false;
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Send off");
+}
+
+#[test]
+fn meter_reports_follow_devices_across_live_routing_edits() {
+    let mut s = crate::State::init();
+    s.waiting = None;
+    s.session = Session::default();
+    for id in ["one", "two"] {
+        let device = Device {
+            id: id.into(),
+            name: id.into(),
+        };
+        s.session.add_bus(device.clone());
+        s.session
+            .inputs
+            .push(Channel::new(device, s.session.outputs.len()));
+    }
+    let (tx, report) = mpsc::channel();
+    s.engine = Some(Engine {
+        update: mpsc::channel().0,
+        report,
+        worker: thread::spawn(|| {}),
+    });
+    let mut old = Meters::for_session(&s.session);
+    old.frames = N as u64;
+    old.inputs[0].audible = true;
+    old.inputs[0].peak = 0.7;
+    s.meters = old.clone();
+    s.session.inputs.remove(0);
+    s.update_live();
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Starting");
+    tx.send(Ok(old)).unwrap();
+    s.poll(0., &mut rune::Tx::default());
+    assert!(s.meters.inputs.is_empty());
+    let backup = |id: &str| {
+        Some(Device {
+            id: id.into(),
+            ..Device::default()
+        })
+    };
+    s.session.inputs[0].fallback = backup("backup-a");
+    let mut fresh = Meters::for_session(&s.session);
+    fresh.inputs[0].backup = true;
+    fresh.inputs[0].audible = true;
+    fresh.inputs[0].peak = 0.1;
+    fresh.outputs[0] = 0.8;
+    fresh.frames = N as u64;
+    tx.send(Ok(fresh.clone())).unwrap();
+    s.poll(0., &mut rune::Tx::default());
+    assert_eq!(crate::signal::route(&s, 0, 0).contribution, 0.1);
+    s.session.inputs[0].fallback = backup("backup-b");
+    s.update_live();
+    assert!(s.meters.inputs.is_empty());
+    tx.send(Ok(fresh.clone())).unwrap();
+    s.poll(0., &mut rune::Tx::default());
+    assert!(s.meters.inputs.is_empty());
+
+    s.session.inputs[0].fallback = backup("backup-a");
+    s.session.remove_bus(0);
+    s.session.add_bus(Device::virtual_mic());
+    s.update_live();
+    tx.send(Ok(fresh)).unwrap();
+    s.poll(0., &mut rune::Tx::default());
+    assert!(s.meters.outputs.is_empty());
 }
