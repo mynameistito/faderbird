@@ -1,0 +1,1943 @@
+use super::{Action, State};
+use crate::{
+    dsp::db,
+    model::{Channel, Device, Fx, Param, Stage},
+};
+use rune::{Color, Cx, Drag, El, Phase, ScrollSpec, col, el, row, text, tok::TextStyle};
+use serde_json::{Value, json};
+
+const BG: u32 = 0x101115;
+const PANEL: u32 = 0x191a20;
+const RAISED: u32 = 0x22242c;
+const LINE: u32 = 0x30313a;
+const WHITE: u32 = 0xf4f3f6;
+const MUTED: u32 = 0xa2a5b3;
+const DIM: u32 = 0x828697;
+const RED: u32 = 0xff5369;
+const WINE: u32 = 0x39222c;
+const GREEN: u32 = 0x63dfb1;
+fn c(hex: u32) -> Color {
+    Color::srgb(hex)
+}
+fn label(s: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
+    text(s.into())
+        .font(TextStyle::new(size, weight))
+        .color(c(color))
+}
+fn body(s: impl Into<String>) -> El {
+    label(s, 14., 500., WHITE)
+}
+fn fine(s: impl Into<String>) -> El {
+    label(s, 12., 450., MUTED)
+}
+fn mono(s: impl Into<String>, color: u32) -> El {
+    text(s.into())
+        .font(TextStyle::new(12., 550.).mono())
+        .color(c(color))
+}
+fn title(s: impl Into<String>) -> El {
+    label(s, 19., 650., WHITE)
+}
+fn cap(s: &str) -> El {
+    text(s)
+        .font(TextStyle::new(11., 700.).tracking(1.35))
+        .color(c(MUTED))
+}
+fn line() -> El {
+    el().h(1.).w_full().fill(c(LINE))
+}
+fn space() -> El {
+    el().grow(1.)
+}
+fn bar() -> El {
+    row().center_y().gap(10.)
+}
+fn panel() -> El {
+    col()
+        .padding(18.)
+        .gap(14.)
+        .radius(14.)
+        .fill(c(PANEL))
+        .border(1., c(LINE))
+}
+fn scroll(id: &str) -> El {
+    col()
+        .key(id)
+        .grow(1.)
+        .gap(10.)
+        .scroll(ScrollSpec::default())
+}
+fn button(s: impl Into<String>, active: bool, f: impl Fn(&mut State) + 'static) -> El {
+    let name = s.into();
+    bar()
+        .px(12.)
+        .h(32.)
+        .center()
+        .radius(7.)
+        .fill(c(if active { WINE } else { RAISED }))
+        .border(1., c(if active { 0x75404b } else { LINE }))
+        .hover(c(0x353641))
+        .role("button")
+        .label(&name)
+        .focusable(true)
+        .on_press(f)
+        .child(label(name, 13., 600., if active { RED } else { WHITE }))
+}
+fn toggle(name: &str, on: bool, f: impl Fn(&mut State) + 'static) -> El {
+    el().role("switch")
+        .label(name)
+        .checked(on)
+        .focusable(true)
+        .on_press(f)
+        .size(34., 20.)
+        .radius(10.)
+        .fill(c(if on { RED } else { 0x40424e }))
+        .hover(c(if on { 0xff798b } else { 0x585b68 }))
+        .child(
+            el().size(14., 14.)
+                .radius(7.)
+                .fill(c(if on { WHITE } else { 0xb8bac4 }))
+                .absolute(if on { 17. } else { 3. }, 3.),
+        )
+}
+pub struct NumberEdit {
+    key: String,
+    field: rune::TextEdit,
+    invalid: bool,
+}
+
+fn slider(
+    s: &State,
+    key: String,
+    p: Param,
+    v: f32,
+    width: f32,
+    apply: impl Fn(&mut State, f32) + Copy + 'static,
+) -> El {
+    let (name, lo, hi, _, unit) = p;
+    let step = if hi - lo >= 30. || unit == "st" {
+        1.
+    } else {
+        0.1
+    };
+    let x = ((v - lo) / (hi - lo)).clamp(0., 1.) * (width - 12.);
+    let formatted = if unit == "%" {
+        format!("{}", (v * 10000.).round() / 10000.)
+    } else {
+        v.to_string()
+    };
+    let editing = s.number.as_ref().filter(|draft| draft.key == key);
+    let track_key = format!("{key}Track");
+    // Keep the value and suffix in the same column while the editor is open.
+    let field_width = if width < 250. { 82. } else { 96. };
+    let digits = field_width - 14. - if unit.is_empty() { 0. } else { 23. };
+    let number_style = TextStyle::new(13., 550.).mono().lh(18.);
+    let field_shell = |content: El| {
+        let mut field = bar()
+            .key(format!("{key}Value"))
+            .size(field_width, 28.)
+            .px(7.)
+            .gap(4.)
+            .radius(6.)
+            .child(content);
+        if !unit.is_empty() {
+            field = field.child(mono(unit, MUTED));
+        }
+        field
+    };
+    let value = if let Some(draft) = editing {
+        let submit = move |s: &mut State| {
+            let Some(draft) = s.number.as_mut() else {
+                return;
+            };
+            if let Ok(n) = draft.field.text.trim().replace('−', "-").parse::<f32>()
+                && (lo..=hi).contains(&n)
+            {
+                apply(s, if n == 0. { 0. } else { n });
+                s.changed()
+            } else {
+                draft.invalid = true;
+            }
+        };
+        let input = rune::text_input(&draft.field, number_style)
+            .single_line()
+            .key("numberField")
+            .label(name)
+            .size(digits, 18.)
+            .color(c(WHITE))
+            .on_edit_opt(|s: &mut State| s.number.as_mut().map(|d| &mut d.field))
+            .on_submit(move |s: &mut State, _| submit(s))
+            .on_escape(|s: &mut State, _| s.number = None);
+        let action = |key: &str, name: &str, glyph: &str, color: u32| {
+            el().key(key)
+                .size(24., 26.)
+                .center()
+                .radius(5.)
+                .fill(c(0x303139))
+                .hover(c(0x42434d))
+                .role("button")
+                .label(name)
+                .focusable(true)
+                .child(label(glyph, 15., 600., color))
+        };
+        bar()
+            .gap(4.)
+            .child(
+                action("cancelNumber", "Cancel edit", "×", MUTED)
+                    .on_press(|s: &mut State| s.number = None),
+            )
+            .child(action("applyNumber", "Apply value", "✓", GREEN).on_press(submit))
+            .child(
+                field_shell(input)
+                    .fill(c(BG))
+                    .border(1., c(if draft.invalid { RED } else { GREEN })),
+            )
+    } else {
+        bar()
+            .key(&key)
+            .radius(6.)
+            .fill(c(0x303139))
+            .hover(c(0x42434d))
+            .role("button")
+            .focusable(true)
+            .label(format!("Edit {name}"))
+            .child(field_shell(
+                text(&formatted)
+                    .font(number_style)
+                    .color(c(WHITE))
+                    .w(digits),
+            ))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                let mut field = rune::TextEdit::new(formatted.clone());
+                field.set_selection(0, field.text.len());
+                s.number = Some(NumberEdit {
+                    key: key.clone(),
+                    field,
+                    invalid: false,
+                });
+                tx.focus("numberField", true);
+            })
+    };
+    let set = move |s: &mut State, u: f32| {
+        apply(s, ((u / step).round() * step).clamp(lo, hi));
+        s.changed()
+    };
+    let mut field = col()
+        .gap(4.)
+        .w(width)
+        .child(bar().gap(4.).child(body(name).grow(1.).wrap()).child(value))
+        .child(
+            el().size(width, 20.)
+                .key(track_key)
+                .role("slider")
+                .label(name)
+                .focusable(true)
+                .range_value(v as f64, lo as f64, hi as f64)
+                .range_step(step as f64)
+                .on_step(move |s: &mut State, n, _| set(s, v + n as f32 * step))
+                .on_set_value(move |s: &mut State, u, _| set(s, u as f32))
+                .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                    if !d.cancelled() {
+                        set(
+                            s,
+                            lo + ((d.x - 6.) / (width - 12.)).clamp(0., 1.) * (hi - lo),
+                        );
+                        tx.instant()
+                    }
+                })
+                .child(
+                    el().size(width, 4.)
+                        .radius(2.)
+                        .fill(c(0x393b46))
+                        .absolute(0., 8.),
+                )
+                .child(
+                    el().size(x + 6., 4.)
+                        .radius(2.)
+                        .fill(c(RED))
+                        .absolute(0., 8.),
+                )
+                .child(
+                    el().size(12., 12.)
+                        .radius(6.)
+                        .fill(c(WHITE))
+                        .absolute(x, 4.),
+                ),
+        );
+    if editing.is_some_and(|draft| draft.invalid) {
+        field = field.child(label(format!("Enter {lo} to {hi} {unit}"), 12., 500., RED))
+    }
+    field
+}
+fn meter(p: f32, w: f32) -> El {
+    let f = ((db(p) + 60.) / 60.).clamp(0., 1.);
+    el().size(w, 7.).fill(c(0x353641)).radius(3.5).child(
+        el().size(f * w, 7.)
+            .radius(3.5)
+            .fill(c(if p > 0.93 { RED } else { GREEN })),
+    )
+}
+fn readout(p: f32) -> String {
+    if p < 0.00001 {
+        "−∞ dB".into()
+    } else {
+        format!("{:.1} dB", db(p))
+    }
+}
+fn logo() -> El {
+    thread_local! {
+        static MARK: rune::Pixels = {
+            let rgba = image::load_from_memory(include_bytes!("../assets/voxarc.png")).expect("VoxArc mark").into_rgba8();
+            rune::Pixels::from_rgba(rgba.width(),rgba.height(),rgba.into_raw())
+        };
+    }
+    let mark = MARK.with(|p| el().size(40., 40.).pixels(p));
+    bar().gap(12.).child(mark).child(
+        text("VOXARC")
+            .font(TextStyle::new(20., 800.).tracking(1.8))
+            .color(c(WHITE)),
+    )
+}
+fn top(s: &State) -> El {
+    let mut tabs = bar().gap(4.);
+    for (i, name) in [
+        "Mixer",
+        "Routing",
+        "NVIDIA Broadcast",
+        "MCP",
+        "Signal check",
+        "About",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i == 2 && !s.nv_detected {
+            continue;
+        }
+        tabs = tabs.child(
+            bar()
+                .h(36.)
+                .px(12.)
+                .radius(8.)
+                .fill(c(if i == s.tab { 0x2b2c35 } else { BG }))
+                .hover(c(RAISED))
+                .role("button")
+                .label(*name)
+                .focusable(true)
+                .on_press(move |s: &mut State| {
+                    s.number = None;
+                    s.tab = i;
+                    if i == 1 {
+                        s.refresh()
+                    } else if i == 2 {
+                        s.nvidia(Action::Refresh)
+                    }
+                })
+                .child(label(
+                    *name,
+                    14.,
+                    600.,
+                    if i == s.tab { WHITE } else { MUTED },
+                )),
+        )
+    }
+    let live = s.engine.is_some();
+    let needs_mic =
+        !live && s.mic.is_none() && s.session.outputs.iter().any(|b| b.device.is_mixer());
+    bar()
+        .h(74.)
+        .px(24.)
+        .gap(30.)
+        .child(logo())
+        .child(tabs)
+        .child(space())
+        .child(
+            bar()
+                .gap(7.)
+                .child(
+                    el().size(7., 7.)
+                        .radius(4.)
+                        .fill(c(if live { GREEN } else { DIM })),
+                )
+                .child(fine(if live { "Live" } else { "Standby" })),
+        )
+        .child(
+            bar()
+                .px(19.)
+                .h(38.)
+                .radius(9.)
+                .fill(c(if live { WINE } else { RED }))
+                .hover(c(if live { 0x562c39 } else { 0xff7182 }))
+                .role("button")
+                .label(if needs_mic {
+                    "Set up VoxArc Mic"
+                } else {
+                    "Toggle mixer"
+                })
+                .focusable(true)
+                .on_press(move |s: &mut State| if needs_mic { s.tab = 1 } else { s.toggle() })
+                .child(label(
+                    if live {
+                        "Stop mix"
+                    } else if needs_mic {
+                        "Set up mic"
+                    } else {
+                        "Start mix"
+                    },
+                    14.,
+                    700.,
+                    if live { RED } else { 0x201017 },
+                )),
+        )
+}
+fn missing_mic(s: &State, ch: &Channel) -> bool {
+    s.engine.is_none()
+        && !ch.source.media()
+        && !s.devices.inputs.iter().any(|mic| mic.id == ch.source.id)
+}
+fn input_list(s: &State) -> El {
+    let mut list = scroll("inputs");
+    let mixer = s.session.outputs.iter().position(|b| b.device.is_mixer());
+    for (i, ch) in s.session.inputs.iter().enumerate() {
+        let selected = i == s.selected;
+        let m = s.meters.inputs.get(i).copied().unwrap_or_default();
+        let name = ch
+            .source
+            .name
+            .trim_start_matches("Microphone (")
+            .trim_end_matches(')');
+        let select = move |s: &mut State| {
+            s.select(i);
+            s.inspector = false
+        };
+        let mut head = bar()
+            .child(mono(
+                format!("{:02}", i + 1),
+                if selected { RED } else { DIM },
+            ))
+            .child(label(name, 15., 650., WHITE).grow(1.).wrap());
+        if m.backup {
+            head = head.child(mono("BACKUP", RED))
+        } else if missing_mic(s, ch) {
+            head = head.child(mono("OFFLINE", 0xf0c574))
+        }
+        let mut card = col()
+            .key(format!("channel{i}"))
+            .gap(12.)
+            .padding(14.)
+            .radius(10.)
+            .fill(c(if selected { 0x272027 } else { RAISED }))
+            .border(1., c(if selected { 0x994353 } else { LINE }))
+            .child(
+                col()
+                    .gap(10.)
+                    .role("button")
+                    .label(name)
+                    .focusable(true)
+                    .on_press(select)
+                    .child(head)
+                    .child(
+                        bar()
+                            .child(meter(m.peak, 160.))
+                            .child(space())
+                            .child(mono(readout(m.peak), MUTED)),
+                    ),
+            )
+            .child(slider(
+                s,
+                format!("inputGain{i}"),
+                ("Gain", -36., 24., 0., "dB"),
+                ch.gain,
+                232.,
+                move |s, v| s.session.inputs[i].gain = v,
+            ))
+            .child(
+                bar()
+                    .gap(6.)
+                    .child(
+                        button("Mute", ch.mute, move |s| {
+                            s.session.inputs[i].mute ^= true;
+                            s.changed()
+                        })
+                        .key(format!("inputMute{i}")),
+                    )
+                    .child(button("Solo", ch.solo, move |s| {
+                        s.session.inputs[i].solo ^= true;
+                        s.changed()
+                    }))
+                    .child(space())
+                    .child(button("Tune", selected && !s.inspector, select))
+                    .child(button("Edit", selected && s.inspector, move |s| {
+                        s.select(i);
+                        s.inspector = true
+                    })),
+            );
+        if let Some(bus) = mixer {
+            let enabled = ch.sends[bus];
+            card = card.child(
+                bar()
+                    .child(label(
+                        "Send to VoxArc Mic",
+                        13.,
+                        500.,
+                        if enabled { WHITE } else { MUTED },
+                    ))
+                    .child(space())
+                    .child(mono(
+                        if enabled { "ON" } else { "OFF" },
+                        if enabled { GREEN } else { MUTED },
+                    ))
+                    .child(send_switch(s, i, bus).key(format!("micSend{i}"))),
+            );
+        }
+        list = list.child(card);
+    }
+    let mut choices = col().gap(6.);
+    for d in &s.devices.inputs {
+        if d.cable() || s.session.inputs.iter().any(|ch| ch.source == *d) {
+            continue;
+        }
+        let dev = d.clone();
+        choices = choices.child(button(
+            format!(
+                "+   {}",
+                d.name.replace("Microphone ", "").trim_matches(['(', ')'])
+            ),
+            false,
+            move |s| add_input(s, &dev),
+        ))
+    }
+    list = list
+        .child(cap("AVAILABLE MICS").mt(12.))
+        .child(choices)
+        .child(
+            fine("Tune each source separately. Use Routing to add apps and playback devices.")
+                .wrap(),
+        );
+    panel()
+        .w(304.)
+        .child(
+            bar()
+                .child(title("Inputs"))
+                .child(space())
+                .child(button("+ Add", false, |s| {
+                    s.refresh();
+                    s.tab = 1
+                })),
+        )
+        .child(list)
+}
+fn send_switch(s: &State, input: usize, bus: usize) -> El {
+    let ch = &s.session.inputs[input];
+    let name = format!(
+        "Send {} to {}",
+        ch.source.name, s.session.outputs[bus].device.name
+    );
+    toggle(&name, ch.sends[bus], move |s| {
+        s.session.inputs[input].sends[bus] ^= true;
+        if s.session.inputs[input].sends[bus]
+            && (s.session.playback_cycle() || s.feedback(&s.nv, None))
+        {
+            s.session.inputs[input].sends[bus] = false;
+            s.error =
+                "That send would create a feedback loop. Remove the return route first.".into();
+            return;
+        }
+        s.error.clear();
+        s.changed()
+    })
+}
+fn add_input(s: &mut State, d: &Device) {
+    let mut ch = Channel::new(d.clone(), s.session.outputs.len());
+    ch.sends.fill(false);
+    s.inspector = false;
+    s.select(s.session.inputs.len());
+    s.session.inputs.push(ch);
+    s.changed()
+}
+fn chain(s: &State, ch: &Channel) -> El {
+    let mut list = scroll("effects").gap(5.);
+    for (i, fx) in ch.stages.iter().enumerate() {
+        let kind = fx.kind;
+        let selected = !s.inspector && s.fx == kind;
+        let focus = move |s: &mut State| {
+            if s.fx != kind {
+                s.history.fill(Default::default());
+                s.number = None;
+            }
+            s.fx = kind;
+            s.inspector = false
+        };
+        let grip = el()
+            .size(26., 32.)
+            .center()
+            .radius(5.)
+            .hover(c(LINE))
+            .label("Drag to reorder")
+            .on_drag(move |s: &mut State, d: &mut Drag, _| {
+                let target = (i as isize + (d.dy / 49.).round() as isize)
+                    .clamp(0, s.input().stages.len() as isize - 1)
+                    as usize;
+                if d.phase == Phase::Up {
+                    s.drag = None;
+                    if !d.cancelled() {
+                        let stages = &mut s.input().stages;
+                        let stage = stages.remove(i);
+                        stages.insert(target, stage);
+                        s.changed()
+                    }
+                } else {
+                    s.drag = Some(target);
+                    focus(s)
+                }
+            })
+            .child(label("⠿", 16., 500., DIM));
+        let color = if s.drag == Some(i) {
+            0x583543
+        } else if selected {
+            WINE
+        } else {
+            RAISED
+        };
+        list = list.child(
+            bar()
+                .key(format!("stage{kind:?}"))
+                .h(44.)
+                .gap(6.)
+                .px(10.)
+                .radius(8.)
+                .fill(c(color))
+                .border(1., c(if selected { 0x854152 } else { color }))
+                .child(grip)
+                .child(
+                    bar()
+                        .h(42.)
+                        .grow(1.)
+                        .on_press(focus)
+                        .focusable(true)
+                        .role("button")
+                        .label(kind.name())
+                        .child(mono(
+                            format!("{:02}", i + 1),
+                            if selected { RED } else { DIM },
+                        ))
+                        .child(label(
+                            kind.name(),
+                            14.,
+                            550.,
+                            if fx.on || selected { WHITE } else { MUTED },
+                        )),
+                )
+                .child(toggle(kind.name(), fx.on, move |s| {
+                    focus(s);
+                    s.toggle_stage(i)
+                })),
+        );
+    }
+    panel()
+        .grow(1.)
+        .child(
+            bar()
+                .child(title("Signal chain"))
+                .child(space())
+                .child(fine(format!(
+                    "{} active",
+                    ch.stages.iter().filter(|x| x.on).count()
+                ))),
+        )
+        .child(list)
+        .child(fine(format!("Tuning {} · Drag to reorder", ch.source.name)).wrap())
+}
+fn scope(s: &State, fx: &Stage) -> El {
+    let mut chart = el().size(320., 82.).radius(8.).fill(c(0x111217));
+    for i in 1..8 {
+        chart = chart.child(
+            el().size(1., 82.)
+                .absolute(i as f32 * 40., 0.)
+                .fill(c(0x212229)),
+        )
+    }
+    for y in [21., 41., 61.] {
+        chart = chart.child(el().size(320., 1.).absolute(0., y).fill(c(LINE)))
+    }
+    let height = |d: f32| (d + 80.).clamp(0., 80.);
+    for (i, p) in s.history.iter().enumerate() {
+        for (x, sample, color) in [(0., p.before, RED), (2., p.after, GREEN)] {
+            let h = height(db(sample));
+            if h > 0. {
+                chart = chart.child(
+                    el().size(2., h)
+                        .absolute(x + i as f32 * 4., 81. - h)
+                        .fill(c(color)),
+                )
+            }
+        }
+    }
+    if matches!(fx.kind, Fx::Gate | Fx::Expand | Fx::Compress | Fx::Limit) {
+        let kind = fx.kind;
+        let (name, lo, hi, _, _) = kind.params()[0];
+        chart = chart
+            .key("dynamicsGraph")
+            .label(format!("Drag to adjust {name}"))
+            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                if !d.cancelled()
+                    && let Some(stage) =
+                        s.input().stages.iter_mut().find(|stage| stage.kind == kind)
+                {
+                    stage.values[0] = ((1. - d.y) * 10.).round().clamp(lo * 10., hi * 10.) / 10.;
+                    s.changed();
+                    tx.instant();
+                }
+            })
+            .child(
+                el().size(320., 1.)
+                    .absolute(0., 81. - height(fx.values[0]))
+                    .fill(c(0xf0c574)),
+            );
+    }
+    chart
+}
+fn inspector(s: &State, ch: &Channel) -> El {
+    if s.inspector {
+        return input_editor(s, ch);
+    }
+    let (i, fx) = ch
+        .stages
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.kind == s.fx)
+        .unwrap();
+    let kind = fx.kind;
+    let mut form = scroll(&format!("params{kind:?}")).gap(16.);
+    let m = s.meters.inputs.get(s.selected).copied().unwrap_or_default();
+    let level = m.levels[kind as usize];
+    let mixer = s
+        .session
+        .outputs
+        .iter()
+        .position(|bus| bus.device.is_mixer());
+    let warning = if missing_mic(s, ch) && ch.fallback.is_none() {
+        Some("Reconnect this mic, then click Start mix.")
+    } else if s.engine.is_none() {
+        Some("Standby. Start the mix to measure levels.")
+    } else if ch.mute && mixer.is_some_and(|j| !ch.sends[j]) {
+        Some("Muted · VoxArc Mic send off")
+    } else if ch.mute {
+        Some("Input muted")
+    } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
+        Some("Another input is soloed")
+    } else if ch.key != 0 && !m.audible {
+        Some("Push key is blocking audio")
+    } else if mixer.is_some_and(|j| !ch.sends[j]) {
+        Some("VoxArc Mic send off")
+    } else if mixer.is_some_and(|j| s.session.outputs[j].mute) {
+        Some("VoxArc Mic muted")
+    } else if !ch.sends.contains(&true) {
+        Some("No output selected")
+    } else if !m.gate_open && ch.stages[..i].iter().any(|f| f.kind == Fx::Gate && f.on) {
+        Some("Noise gate closed before this effect")
+    } else {
+        None
+    };
+    let state = if !fx.on {
+        "Bypassed"
+    } else if s.engine.is_none() {
+        "Standby"
+    } else if kind == Fx::Gate {
+        if m.gate_open { "Open" } else { "Closed" }
+    } else if level.before < 0.00001 {
+        "No signal"
+    } else {
+        "Enabled"
+    };
+    let hint = if matches!(kind, Fx::Gate | Fx::Expand | Fx::Compress | Fx::Limit) {
+        "Drag the gold line or click a value to type."
+    } else {
+        "Click a value to type. Enter saves it."
+    };
+    form = form.child(
+        label(
+            warning.unwrap_or(hint),
+            13.,
+            500.,
+            if warning.is_some() { 0xf0c574 } else { MUTED },
+        )
+        .h(18.),
+    );
+    form = form
+        .child(
+            bar()
+                .child(mono(format!("IN  {}", readout(level.before)), RED))
+                .child(space())
+                .child(mono(format!("OUT  {}", readout(level.after)), GREEN)),
+        )
+        .child(scope(s, fx));
+    if fx.on && matches!(kind, Fx::Expand | Fx::Compress | Fx::Limit) {
+        form = form.child(
+            bar()
+                .child(fine("Gain reduction"))
+                .child(space())
+                .child(mono(format!("{:.1} dB", level.reduction_db), WHITE)),
+        );
+    }
+    for (j, p) in kind.params().iter().enumerate() {
+        form = form.child(slider(
+            s,
+            format!("param{kind:?}{j}"),
+            *p,
+            fx.values[j],
+            320.,
+            move |s, v| s.input().stages[i].values[j] = v,
+        ))
+    }
+    let note = match kind {
+        Fx::Expand => {
+            "The gold line marks the threshold. Quieter sounds are reduced by the ratio. Release controls how quickly the reduction takes effect."
+        }
+        Fx::Echo => "Select the speaker or headphone playing the far end in Routing.",
+        Fx::Suppression => {
+            "WebRTC noise suppression works on this input only. Avoid stacking it with NVIDIA noise removal."
+        }
+        Fx::Dereverb => {
+            "Attenuates decaying room tails. For NVIDIA Room Echo Removal, open Broadcast."
+        }
+        Fx::Plugin => {
+            "Choose a trusted stereo effect, then enable the insert. VST3 code runs inside VoxArc."
+        }
+        Fx::Gate => {
+            "Below threshold, hold keeps the gate open through short pauses. Hysteresis prevents rapid switching."
+        }
+        Fx::Normalize => {
+            "Tracks recent peaks. Use auto gain instead for a consistent speech level."
+        }
+        _ => "",
+    };
+    if !note.is_empty() {
+        form = form.child(fine(note).w(316.).wrap())
+    }
+    if kind == Fx::Plugin {
+        if let Some(controls) = s.meters.controls.get(s.selected) {
+            for (id, name, default) in controls.iter() {
+                let id = *id;
+                let value = ch.controls.get(&id).unwrap_or(default);
+                form = form.child(body(name).wrap()).child(slider(
+                    s,
+                    format!("vst{id}"),
+                    ("Value", 0., 100., 0., "%"),
+                    value * 100.,
+                    320.,
+                    move |s, v| {
+                        s.input().controls.insert(id, v / 100.);
+                    },
+                ));
+            }
+        }
+        form = form.child(button("Rescan VST3 folders", false, State::refresh));
+        if s.plugins.is_empty() {
+            form = form.child(fine("No VST3 effects found in the standard folders."))
+        }
+        for path in &s.plugins {
+            let p = path.clone();
+            form = form.child(button(
+                path.file_stem().unwrap_or_default().to_string_lossy(),
+                ch.plugin.as_ref() == Some(path),
+                move |s| {
+                    s.input().plugin = Some(p.clone());
+                    s.input().controls.clear();
+                    s.input().stages[i].on = false;
+                    s.changed()
+                },
+            ))
+        }
+    }
+    panel()
+        .w(362.)
+        .child(bar().child(title(kind.name())).child(space()).child(toggle(
+            "Enable",
+            fx.on,
+            move |s| s.toggle_stage(i),
+        )))
+        .child(
+            bar()
+                .child(mono(format!("CH {:02}", s.selected + 1), RED))
+                .child(
+                    body(
+                        ch.source
+                            .name
+                            .strip_prefix("Microphone (")
+                            .and_then(|v| v.strip_suffix(')'))
+                            .unwrap_or(&ch.source.name),
+                    )
+                    .grow(1.)
+                    .wrap(),
+                )
+                .child(fine(state))
+                .child(button("Reset", false, move |s| {
+                    s.input().stages[i].values = Stage::new(kind).values;
+                    s.changed()
+                })),
+        )
+        .child(line())
+        .child(form)
+}
+fn input_editor(s: &State, ch: &Channel) -> El {
+    let mut form = scroll("input-editor")
+        .gap(15.)
+        .child(body(&ch.source.name).wrap())
+        .child(slider(
+            s,
+            "pan".into(),
+            ("Balance", -100., 100., 0., "%"),
+            ch.pan * 100.,
+            320.,
+            |s, v| s.input().pan = v / 100.,
+        ))
+        .child(slider(
+            s,
+            "delay".into(),
+            ("Sync delay", 0., 1000., 0., "ms"),
+            ch.delay,
+            320.,
+            |s, v| s.input().delay = v,
+        ))
+        .child(
+            bar()
+                .child(body("Convert to mono"))
+                .child(space())
+                .child(toggle("Mono", ch.mono, |s| {
+                    s.input().mono ^= true;
+                    s.changed()
+                })),
+        )
+        .child(line());
+    if cfg!(all(windows, not(feature = "portable"))) {
+        form = form.child(cap("PUSH KEY")).child(
+            bar()
+                .child(button("Hold to talk", ch.talk, |s| {
+                    s.input().talk = true;
+                    s.changed()
+                }))
+                .child(button("Hold to mute", !ch.talk, |s| {
+                    s.input().talk = false;
+                    s.changed()
+                })),
+        );
+        let mut keys = bar().gap(5.);
+        for (key, name) in [
+            (0, "Off"),
+            (0x76, "F7"),
+            (0x77, "F8"),
+            (0x78, "F9"),
+            (0x79, "F10"),
+        ] {
+            keys = keys.child(button(name, ch.key == key, move |s| {
+                s.input().key = key;
+                s.changed()
+            }))
+        }
+        form = form.child(keys).child(line());
+    }
+    form = form
+        .child(cap("FALLBACK MIC"))
+        .child(button("None", ch.fallback.is_none(), |s| {
+            s.input().fallback = None;
+            s.changed()
+        }));
+    for d in s
+        .devices
+        .inputs
+        .iter()
+        .filter(|d| !d.cable() && **d != ch.source)
+    {
+        let dev = d.clone();
+        form = form.child(button(&d.name, ch.fallback.as_ref() == Some(d), move |s| {
+            s.input().fallback = Some(dev.clone());
+            s.changed()
+        }))
+    }
+    form = form.child(line()).child(button("Remove input", false, |s| {
+        s.session.inputs.remove(s.selected);
+        s.select(0);
+        s.inspector = false;
+        s.changed()
+    }));
+    panel()
+        .w(362.)
+        .child(
+            bar()
+                .child(title("Input settings"))
+                .child(space())
+                .child(button("Done", false, |s| s.inspector = false)),
+        )
+        .child(form)
+}
+fn signal_view(s: &State) -> El {
+    let Some(ch) = s.session.inputs.get(s.selected) else {
+        return panel()
+            .grow(1.)
+            .center()
+            .child(title("Add an input to check its signal"))
+            .child(button("Open routing", true, |s| s.tab = 1));
+    };
+    let mut sources = scroll("check-inputs");
+    for (i, input) in s.session.inputs.iter().enumerate() {
+        let level = s.meters.inputs.get(i).copied().unwrap_or_default();
+        let active = i == s.selected;
+        let name = input
+            .source
+            .name
+            .trim_start_matches("Microphone (")
+            .trim_end_matches(')');
+        sources = sources.child(
+            col()
+                .padding(12.)
+                .gap(10.)
+                .radius(9.)
+                .fill(c(if active { WINE } else { RAISED }))
+                .role("button")
+                .focusable(true)
+                .label(name)
+                .on_press(move |s: &mut State| s.select(i))
+                .child(body(name).wrap())
+                .child(
+                    bar()
+                        .child(meter(level.raw, 112.))
+                        .child(space())
+                        .child(mono(
+                            if input.mute {
+                                "Muted".into()
+                            } else {
+                                readout(level.raw)
+                            },
+                            if input.mute { RED } else { MUTED },
+                        )),
+                ),
+        );
+    }
+    let m = s.meters.inputs.get(s.selected).copied().unwrap_or_default();
+    let left = panel()
+        .w(270.)
+        .child(title("Choose input"))
+        .child(fine("Check the raw signal, even while muted.").wrap())
+        .child(sources)
+        .child(button("Tune selected input", false, |s| {
+            s.tab = 0;
+            s.inspector = false;
+        }));
+    let mut path = scroll("check-path");
+    for (label, peak) in [
+        ("Raw capture", m.raw),
+        ("After effects & delay", m.processed),
+        ("After mute & solo", m.peak),
+    ] {
+        path = path
+            .child(
+                bar()
+                    .child(body(label))
+                    .child(space())
+                    .child(mono(readout(peak), WHITE)),
+            )
+            .child(meter(peak, 268.));
+    }
+    path = path.child(line()).child(cap("ACTIVE EFFECTS")).child(
+        bar()
+            .child(fine("Select an effect to tune"))
+            .child(space())
+            .child(mono("IN   /   OUT", MUTED)),
+    );
+    if !ch.stages.iter().any(|f| f.on) {
+        path = path.child(fine("All effects bypassed."));
+    }
+    for stage in ch.stages.iter().filter(|f| f.on) {
+        let kind = stage.kind;
+        let level = m.levels[kind as usize];
+        let compact = |p: f32| {
+            if p < 0.00001 {
+                "−∞".to_owned()
+            } else {
+                format!("{:.1}", db(p))
+            }
+        };
+        path = path.child(
+            bar()
+                .h(36.)
+                .px(9.)
+                .radius(7.)
+                .fill(c(RAISED))
+                .hover(c(LINE))
+                .role("button")
+                .focusable(true)
+                .label(kind.name())
+                .on_press(move |s: &mut State| {
+                    s.tab = 0;
+                    s.fx = kind;
+                    s.inspector = false;
+                    s.history.fill(Default::default());
+                })
+                .child(body(kind.name()))
+                .child(space())
+                .child(mono(compact(level.before), RED))
+                .child(mono("→", MUTED))
+                .child(mono(compact(level.after), GREEN)),
+        );
+    }
+    path = path.child(line()).child(cap("GAIN REDUCTION"));
+    for kind in [Fx::Compress, Fx::Limit] {
+        if ch.active(kind) {
+            path = path.child(bar().child(fine(kind.name())).child(space()).child(mono(
+                format!("{:.1} dB", crate::signal::reduction(&m, kind)),
+                WHITE,
+            )));
+        }
+    }
+    let center = panel()
+        .grow(1.)
+        .child(
+            bar()
+                .child(title("Signal path"))
+                .child(space())
+                .child(mono("dBFS", MUTED)),
+        )
+        .child(path);
+    let mut out = scroll("signal-buses");
+    for note in crate::signal::notes(s, s.selected) {
+        out = out.child(label(note, 13., 500., 0xf0c574).wrap());
+    }
+    if s.session.outputs.is_empty() {
+        out = out.child(fine("No outputs configured."));
+    }
+    for (i, bus) in s.session.outputs.iter().enumerate() {
+        let l = s.meters.loudness.get(i).copied().unwrap_or_default();
+        let status = if !ch.sends[i] {
+            "Send off"
+        } else if bus.mute {
+            "Output muted"
+        } else if s.engine.is_none() {
+            "Standby"
+        } else if !m.audible {
+            "Blocked"
+        } else {
+            "Routed"
+        };
+        let mut card = col()
+            .padding(14.)
+            .gap(12.)
+            .radius(9.)
+            .fill(c(RAISED))
+            .child(
+                bar()
+                    .child(body(&bus.device.name).grow(1.).wrap())
+                    .child(mono(status, if status == "Routed" { GREEN } else { MUTED })),
+            )
+            .child(
+                bar()
+                    .child(fine("Send level"))
+                    .child(space())
+                    .child(mono(format!("{} dB", ch.send_gain[i]), WHITE)),
+            )
+            .child(line())
+            .child(cap("FULL MIX"));
+        for (name, value, unit) in [
+            ("Momentary · 400 ms", l.momentary_lufs, "LUFS"),
+            ("Short term · 3 s", l.short_term_lufs, "LUFS"),
+            ("True peak · 3 s", l.true_peak_dbtp, "dBTP"),
+            ("Output reduction", Some(l.protection_db), "dB"),
+        ] {
+            let color = if unit == "dBTP" && value.is_some_and(|p| p >= 0.) {
+                RED
+            } else {
+                WHITE
+            };
+            let reading = value.map_or_else(|| "—".to_owned(), |x| format!("{x:.1} {unit}"));
+            card = card.child(
+                bar()
+                    .child(fine(name))
+                    .child(space())
+                    .child(mono(reading, color)),
+            );
+        }
+        if l.true_peak_dbtp.is_some_and(|p| p >= 0.) || l.protection_db > 1. {
+            card = card.child(
+                label(
+                    "Lower the output gain to leave more headroom.",
+                    12.,
+                    500.,
+                    0xf0c574,
+                )
+                .wrap(),
+            );
+        }
+        if bus.device.is_mixer() && s.nv.through_mix() {
+            card = card
+                .child(line())
+                .child(mono("→  NVIDIA Broadcast", GREEN))
+                .child(fine("Readings are before NVIDIA effects.").wrap());
+        }
+        out = out.child(card);
+    }
+    let right = panel()
+        .w(344.)
+        .child(title("Output checks"))
+        .child(fine("Levels include all sources in each output.").wrap())
+        .child(out)
+        .child(button("Edit routing", false, |s| {
+            s.refresh();
+            s.tab = 1;
+        }));
+    row()
+        .grow(1.)
+        .gap(14.)
+        .child(left)
+        .child(center)
+        .child(right)
+}
+fn routing(s: &State) -> El {
+    let mut sources = scroll("source-picker");
+    let loopbacks = s.devices.loopbacks();
+    for (group, items) in [
+        ("MICROPHONES", &s.devices.inputs),
+        ("SPEAKER AUDIO", &loopbacks),
+        ("APP AUDIO", &s.devices.apps),
+    ] {
+        if group != "MICROPHONES" {
+            if items.is_empty() && (group == "SPEAKER AUDIO" || !cfg!(windows)) {
+                continue;
+            }
+            sources = sources.child(line()).child(cap(group)).child(
+                fine(if group == "SPEAKER AUDIO" {
+                    "Capture everything playing on one device. Keep calls off their own return."
+                } else {
+                    "Play sound, then refresh. App sources last until you close VoxArc."
+                })
+                .wrap(),
+            );
+        } else {
+            sources = sources.child(cap(group));
+        }
+        for d in items {
+            if d.cable() {
+                continue;
+            }
+            let dev = d.clone();
+            let added = s
+                .session
+                .inputs
+                .iter()
+                .position(|ch| ch.source.id == dev.id);
+            sources = sources.child(button(
+                format!(
+                    "{}  {}",
+                    if added.is_some() { "✓" } else { "+" },
+                    d.name.trim_start_matches("Playback · ")
+                ),
+                added.is_some(),
+                move |s| {
+                    if let Some(i) = added {
+                        s.select(i);
+                        s.inspector = false;
+                        s.tab = 0
+                    } else {
+                        add_input(s, &dev)
+                    }
+                },
+            ))
+        }
+    }
+    let left = panel()
+        .w(316.)
+        .child(bar().child(title("Sources")).child(space()).child(button(
+            "Refresh",
+            false,
+            State::refresh,
+        )))
+        .child(sources);
+    let mut buses = scroll("buses");
+    for (i, bus) in s.session.outputs.iter().enumerate() {
+        let p = s.meters.outputs.get(i).copied().unwrap_or_default();
+        let mut card = col()
+            .gap(12.)
+            .padding(14.)
+            .fill(c(0x1e2027))
+            .radius(10.)
+            .child(
+                bar()
+                    .child(mono(format!("{:02}", i + 1), RED))
+                    .child(body(&bus.device.name).grow(1.).wrap())
+                    .child(button("Remove", false, move |s| {
+                        s.session.remove_bus(i);
+                        s.changed()
+                    })),
+            )
+            .child(bar().child(meter(p, 218.)).child(mono(readout(p), MUTED)))
+            .child(
+                bar()
+                    .child(slider(
+                        s,
+                        format!("busGain{i}"),
+                        ("Output gain", -48., 12., 0., "dB"),
+                        bus.gain,
+                        225.,
+                        move |s, v| s.session.outputs[i].gain = v,
+                    ))
+                    .child(space())
+                    .child(button("Mute", bus.mute, move |s| {
+                        s.session.outputs[i].mute ^= true;
+                        s.changed()
+                    })),
+            )
+            .child(line())
+            .child(cap("SEND TO THIS OUTPUT"));
+        for (j, ch) in s.session.inputs.iter().enumerate() {
+            card = card.child(
+                bar()
+                    .child(body(&ch.source.name).grow(1.).wrap())
+                    .child(send_switch(s, j, i)),
+            );
+            if ch.sends[i] {
+                card = card.child(slider(
+                    s,
+                    format!("sendGain{j}-{i}"),
+                    ("Send level", -60., 12., 0., "dB"),
+                    ch.send_gain[i],
+                    248.,
+                    move |s, v| s.session.inputs[j].send_gain[i] = v,
+                ));
+            }
+        }
+        buses = buses.child(card)
+    }
+    if s.session.outputs.is_empty() {
+        buses = buses.child(fine("Add an output, then turn on the input sends.").wrap())
+    }
+    let center = panel()
+        .grow(1.)
+        .child(title("Output mixes"))
+        .child(fine("For mix-minus, leave the return app off its own mix.").wrap())
+        .child(buses);
+    let mut choices = scroll("bus-picker");
+    if cfg!(windows) {
+        choices = choices.child(cap("VIRTUAL MICROPHONE"));
+        if let Some(mic) = &s.mic {
+            choices=choices.child(mono("CONNECTED",GREEN)).child(body(&mic.endpoint).wrap())
+            .child(fine("Choose this mic in your call or recording app. Keep VoxArc open to stay connected.").wrap());
+        } else if s.attaching.is_some() {
+            choices = choices.child(
+                fine(if s.installing {
+                    "Setting up VoxArc Mic… Approve Windows setup when prompted."
+                } else {
+                    "Connecting VoxArc Mic…"
+                })
+                .wrap(),
+            );
+        } else if !crate::microphone::installed() {
+            choices=choices.child(title("VoxArc Mic"))
+            .child(fine("Install the signed USBip driver once to use VoxArc Mic as a Windows microphone. Windows will ask for administrator approval.").wrap())
+            .child(fine("USB devices reconnect briefly. Finish calls and file transfers before setup.").wrap())
+            .child(button("Install driver and connect",true,State::install_driver));
+            if !s.mic_error.is_empty() && !s.mic_error.starts_with("Install usbip-win2") {
+                choices = choices.child(label(&s.mic_error, 12., 500., RED).wrap());
+            }
+        } else {
+            choices = choices.child(fine(&s.mic_error).wrap()).child(button(
+                "Connect VoxArc Mic",
+                false,
+                State::attach,
+            ));
+        }
+        if !s.session.outputs.iter().any(|b| b.device.is_mixer()) {
+            choices = choices.child(button("+   VoxArc Mic", false, |s| {
+                s.session.add_bus(Device::virtual_mic());
+                s.changed()
+            }));
+        }
+        choices = choices.child(line());
+    }
+    choices = choices.child(cap("ADD DESTINATION"));
+    for d in &s.devices.outputs {
+        if d.name.contains("16ch") || s.session.outputs.iter().any(|b| b.device == *d) {
+            continue;
+        }
+        let dev = d.clone();
+        choices = choices.child(button(format!("+   {}", d.name), false, move |s| {
+            s.session.add_bus(dev.clone());
+            s.changed()
+        }))
+    }
+    choices = choices.child(fine("New sources and outputs start with sends off.").wrap());
+    if !s.devices.volumes.is_empty() {
+        choices = choices.child(line()).child(cap("WINDOWS VOLUME")).child(
+            fine("Changes playback for all apps. Refresh to read changes made outside VoxArc.")
+                .wrap(),
+        );
+        for (i, dev) in s.devices.outputs.iter().enumerate() {
+            if let Some(level) = s.devices.volumes.get(&dev.id).copied() {
+                choices = choices
+                    .child(
+                        bar()
+                            .child(body(dev.name.clone()).grow(1.).wrap())
+                            .child(button("Mute", level.mute, move |s| {
+                                if let Err(e) = s.set_volume(
+                                    s.devices.outputs[i].id.clone(),
+                                    None,
+                                    Some(!level.mute),
+                                ) {
+                                    s.error = e.to_string();
+                                }
+                            })),
+                    )
+                    .child(slider(
+                        s,
+                        format!("volume{i}"),
+                        ("Volume", 0., 100., 0., "%"),
+                        level.percent,
+                        244.,
+                        move |s, v| {
+                            if let Err(e) =
+                                s.set_volume(s.devices.outputs[i].id.clone(), Some(v), None)
+                            {
+                                s.error = e.to_string();
+                            }
+                        },
+                    ));
+            }
+        }
+    }
+    if cfg!(windows) {
+        choices = choices
+            .child(line())
+            .child(cap("ECHO REFERENCE"))
+            .child(fine("Choose the device playing remote voices.").wrap())
+            .child(button("None", s.session.reference.is_none(), |s| {
+                if s.session.inputs.iter().any(|ch| ch.active(Fx::Echo)) {
+                    s.error =
+                        "Disable echo cancellation before removing the speaker reference.".into();
+                    return;
+                }
+                s.session.reference = None;
+                s.changed()
+            }));
+        for d in s
+            .devices
+            .outputs
+            .iter()
+            .filter(|d| !d.cable() && !d.name.contains("16ch"))
+        {
+            let dev = d.clone();
+            choices = choices.child(button(
+                &d.name,
+                s.session.reference.as_ref() == Some(d),
+                move |s| {
+                    s.session.reference = Some(dev.clone());
+                    s.changed()
+                },
+            ))
+        }
+    }
+    row()
+        .grow(1.)
+        .gap(14.)
+        .child(left)
+        .child(center)
+        .child(panel().w(308.).child(title("Devices")).child(choices))
+}
+fn pretty(id: &str) -> String {
+    let mut name = id.replace('_', " ");
+    name[0..1].make_ascii_uppercase();
+    name
+}
+fn nv_card(id: &str, state: &Value, all: &Value) -> El {
+    let on = state["enabled"] == true;
+    let mut params = state.clone();
+    params.as_object_mut().unwrap().remove("enabled");
+    let id = id.to_string();
+    let effect = id.clone();
+    let mut card =
+        col()
+            .gap(10.)
+            .padding(14.)
+            .fill(c(RAISED))
+            .radius(10.)
+            .child(bar().child(body(pretty(&id))).child(space()).child(toggle(
+                &id,
+                on,
+                move |s| s.nvidia(Action::Effect(effect.clone(), !on, Value::Null)),
+            )));
+    if !on {
+        let conflicts = crate::broadcast::conflicts(&id)
+            .iter()
+            .filter(|k| all[**k]["enabled"] == true)
+            .map(|k| pretty(k))
+            .collect::<Vec<_>>();
+        if !conflicts.is_empty() {
+            card = card.child(fine(format!("Enabling replaces {}", conflicts.join(" and "))).wrap())
+        }
+        return card;
+    }
+    for (key, v) in params.as_object().unwrap() {
+        let id = id.clone();
+        let field = key.clone();
+        let change = move |s: &mut State, value: Value| {
+            s.nvidia(Action::Effect(
+                id.clone(),
+                true,
+                json!({field.clone():value}),
+            ))
+        };
+        let row = match key.as_str() {
+            "strength" | "zoom" | "warmth" => {
+                let n = (v.as_f64().unwrap_or(0.5) * 100.).round() as i32;
+                let minus = change.clone();
+                bar()
+                    .child(fine(pretty(key)))
+                    .child(space())
+                    .child(button("−", false, move |s| {
+                        minus(s, json!(((n - 5).max(0) as f64) / 100.))
+                    }))
+                    .child(mono(format!("{n}%"), WHITE))
+                    .child(button("+", false, move |s| {
+                        change(s, json!(((n + 5).min(100) as f64) / 100.))
+                    }))
+            }
+            "mode" | "micProfile" | "model" => {
+                let values: &[&str] = match key.as_str() {
+                    "micProfile" => &["default", "bright", "full", "warm"],
+                    "model" => &["performance", "balanced", "quality"],
+                    _ => &["performance", "quality"],
+                };
+                let mut opts = bar().gap(4.);
+                for &name in values {
+                    let set = change.clone();
+                    opts = opts.child(button(pretty(name), v == name, move |s| {
+                        set(s, json!(name))
+                    }))
+                }
+                opts
+            }
+            "multiplier" => {
+                let set = change.clone();
+                bar()
+                    .child(button("2×", v == 2, move |s| set(s, json!(2))))
+                    .child(button("4×", v == 4, move |s| change(s, json!(4))))
+            }
+            "faceTracking" => {
+                let on = v == true;
+                bar()
+                    .child(fine("Face tracking"))
+                    .child(space())
+                    .child(toggle("Face tracking", on, move |s| change(s, json!(!on))))
+            }
+            "outputHeight" => {
+                let mut opts = bar();
+                for h in [720, 1080, 1440, 2160] {
+                    let set = change.clone();
+                    opts = opts.child(button(format!("{h}p"), v == h, move |s| set(s, json!(h))))
+                }
+                opts
+            }
+            "imagePath" => fine(v.as_str().unwrap_or_default()).wrap(),
+            _ => continue,
+        };
+        card = card.child(row)
+    }
+    card
+}
+fn broadcast(s: &State) -> El {
+    let mut menu = panel()
+        .w(254.)
+        .child(title("NVIDIA Broadcast"))
+        .child(line());
+    for (i, label) in ["Microphone", "Speakers", "Camera"].iter().enumerate() {
+        menu = menu.child(button(*label, s.section == i, move |s| s.section = i))
+    }
+    let transport = if s.waiting.is_some() {
+        "Connecting…"
+    } else if s.nv.transport.is_empty() {
+        "Disconnected"
+    } else {
+        "Connected"
+    };
+    menu = menu
+        .child(space())
+        .child(cap("LOCAL HTTP"))
+        .child(body(transport))
+        .child(fine("127.0.0.1:18100/gateway"))
+        .child(button("Refresh", false, |s| s.nvidia(Action::Refresh)));
+    if !s.nv_error.is_empty() {
+        menu = menu.child(label(&s.nv_error, 12., 500., RED).wrap());
+    }
+    if s.nv.transport.is_empty() {
+        return row().grow(1.).gap(14.).child(menu).child(
+            panel()
+                .grow(1.)
+                .center()
+                .child(title("Waiting for NVIDIA Broadcast"))
+                .child(fine(
+                    "Open Broadcast, enable the local HTTP gateway and refresh.",
+                )),
+        );
+    }
+    let kind = ["microphone", "speaker", "camera"][s.section];
+    let mut devices = scroll("nv-devices");
+    if kind == "microphone" {
+        let active = s.nv.through_mix();
+        devices=devices.child(cap("MIX THROUGH BROADCAST"))
+            .child(body("VoxArc Mic  →  NVIDIA Broadcast"))
+            .child(fine("Choose Microphone (NVIDIA Broadcast) in Discord for the processed mix. VoxArc restores this path on launch.").wrap())
+            .child(button(if active {"✓  Using VoxArc Mic"}else{"Use VoxArc Mic"},active,|s|{
+                match s.broadcast_mix(){Ok(action)=>s.nvidia(action),Err(e)=>s.error=e.to_string()}
+            })).child(line()).child(cap("DIRECT INPUT"));
+    }
+    if let Some(list) = s.nv.devices[format!("{kind}s")].as_array() {
+        for device in list {
+            let id = device["id"].as_str().unwrap_or("").to_owned();
+            let dev = id.clone();
+            let name = device["name"]
+                .as_str()
+                .unwrap_or("Device")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace(" )", ")");
+            if kind == "microphone"
+                && name.contains(crate::microphone::NAME)
+                && !name.contains("System Default")
+            {
+                continue;
+            }
+            let active = device["active"] == true;
+            devices = devices.child(button(name, active, move |s| {
+                if !active || (kind == "microphone" && s.session.broadcast_mix) {
+                    s.nvidia(Action::Device(kind.to_string(), dev.clone()))
+                }
+            }));
+            if active && let Some(sizes) = device["availableResolutions"].as_array() {
+                for size in sizes {
+                    let id = id.clone();
+                    let size = size.clone();
+                    devices = devices.child(button(
+                        format!(
+                            "{} × {}   {} fps",
+                            size["width"], size["height"], size["frameRate"]
+                        ),
+                        device["currentResolution"] == size,
+                        move |s| s.nvidia(Action::Resolution(id.clone(), size.clone())),
+                    ))
+                }
+            }
+        }
+    }
+    devices = devices
+        .child(line())
+        .child(fine("Device and effect changes here apply directly to NVIDIA Broadcast.").wrap());
+    let mut effects = scroll(&format!("nv-{kind}"));
+    if let Some(values) = s.nv.state[kind].as_object() {
+        for (id, value) in values {
+            if value["enabled"].is_boolean() {
+                effects = effects.child(nv_card(id, value, &s.nv.state[kind]))
+            }
+        }
+    } else {
+        effects = effects
+            .child(fine("Open NVIDIA Broadcast, enable its local gateway and refresh.").wrap())
+    }
+    row()
+        .grow(1.)
+        .gap(14.)
+        .child(menu)
+        .child(
+            panel()
+                .w(342.)
+                .child(title(if kind == "microphone" {
+                    "Signal path"
+                } else {
+                    "Device"
+                }))
+                .child(devices),
+        )
+        .child(
+            panel()
+                .grow(1.)
+                .child(title(format!("{} effects", pretty(kind))))
+                .child(effects),
+        )
+}
+fn mcp_settings(s: &State) -> El {
+    let server = &s.mcp;
+    let live = server.running();
+    let port = rune::text_input(&server.port, rune::tok::type_::BODY)
+        .key("mcpPort")
+        .label("Local MCP port")
+        .single_line()
+        .color(c(WHITE))
+        .fill(c(BG))
+        .border(1., c(LINE))
+        .radius(7.)
+        .h(36.)
+        .w(120.)
+        .padding(8.)
+        .on_edit(|s: &mut State| &mut s.mcp.port)
+        .on_submit(|s: &mut State, _| s.mcp.apply(true, false));
+    let mut connection = scroll("mcp-connection")
+        .gap(16.)
+        .child(
+            bar()
+                .child(cap("STREAMABLE HTTP"))
+                .child(space())
+                .child(mono(
+                    if live { "LISTENING" } else { "OFFLINE" },
+                    if live { GREEN } else { MUTED },
+                )),
+        )
+        .child(
+            bar()
+                .padding(12.)
+                .radius(9.)
+                .fill(c(BG))
+                .child(mono(server.url(), WHITE))
+                .child(space())
+                .child(button("Copy URL", false, |s| s.mcp.copy(false))),
+        )
+        .child(bar().child(body("Local port")).child(port).child(button(
+            if live { "Apply port" } else { "Start server" },
+            true,
+            |s| s.mcp.apply(true, false),
+        )))
+        .child(
+            fine("Choose a port from 1024 to 65535. Changing it leaves the audio mix running.")
+                .wrap(),
+        );
+    if !server.problem.is_empty() {
+        connection = connection.child(label(&server.problem, 13., 500., RED).wrap());
+    }
+    connection=connection.child(line()).child(cap("ACCESS KEY"))
+        .child(fine("Only share your key with trusted clients. They can start microphones, route application audio and change NVIDIA Broadcast.").wrap())
+        .child(bar().child(button("Copy key",false,|s|s.mcp.copy(true)))
+            .child(button("Replace key",false,|s|{let live=s.mcp.running();s.mcp.apply(live,true)})))
+        .child(fine("Replacing the key disconnects direct HTTP clients until you update them.").wrap());
+    if !server.notice.is_empty() {
+        connection = connection.child(label(&server.notice, 13., 500., GREEN).wrap())
+    }
+    let mut header = bar().child(title("Local MCP server")).child(space());
+    if live {
+        header = header.child(button("Stop server", false, |s| s.mcp.apply(false, false)))
+    }
+    let info=scroll("mcp-clients").gap(14.)
+        .child(bar().child(cap("COMMAND LINE")).child(space()).child(mono(if server.cli_installed{"INSTALLED"}else{"OPTIONAL"},if server.cli_installed{GREEN}else{MUTED})))
+        .child(bar().child(button(if live{"Open CLI"}else{"Start server + CLI"},true,|s|s.mcp.open_cli()).key("openCli"))
+            .child(button(if server.cli_installed{"Reinstall CLI"}else{"Install CLI"},false,|s|s.mcp.install_cli()).key("installCli")))
+        .child(fine(if server.cli_installed{"Run voxarcctl in a terminal or open a connected prompt here."}else{"Install voxarcctl for your account or open a connected prompt here."}).wrap())
+        .child(mono("voxarcctl chain --input C1U",GREEN))
+        .child(line())
+        .child(cap("STDIO"))
+        .child(body("Launch VoxArc with the argument --mcp-stdio.").wrap())
+        .child(fine("The local client follows your port and key automatically. Keep VoxArc open to control the mixer.").wrap())
+        .child(line()).child(cap("DIRECT HTTP"))
+        .child(body("Paste the URL and key into your client.").wrap())
+        .child(fine("Use Bearer authentication. The server accepts connections from this PC only.").wrap())
+        .child(line()).child(cap("ACTIVITY THIS SESSION"))
+        .child(bar().child(body("Tool calls")).child(space()).child(mono(server.calls.to_string(),WHITE)))
+        .child(bar().child(body("Last tool")).child(space()).child(mono(if server.last_tool.is_empty(){"None"}else{&server.last_tool},MUTED)));
+    row()
+        .grow(1.)
+        .gap(14.)
+        .child(
+            panel()
+                .grow(1.)
+                .child(header)
+                .child(line())
+                .child(connection),
+        )
+        .child(
+            panel()
+                .w(408.)
+                .child(title("Connect a client"))
+                .child(line())
+                .child(info),
+        )
+}
+fn link(name: &str, url: &'static str) -> El {
+    bar()
+        .px(12.)
+        .h(32.)
+        .radius(7.)
+        .fill(c(RAISED))
+        .hover(c(LINE))
+        .role("button")
+        .label(name)
+        .focusable(true)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if tx.open_url(url).is_err() {
+                s.error = "Could not open the link in your browser.".into();
+            }
+        })
+        .child(label(name, 13., 600., WHITE))
+        .child(space())
+        .child(mono("↗", GREEN))
+}
+fn about(s: &State) -> El {
+    const INDEX: &str = include_str!("../assets/dependencies.tsv");
+    let index = INDEX.lines().filter_map(|row| {
+        let mut fields = row.split('\t');
+        Some((
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        ))
+    });
+    let extras = [
+        (
+            "NVIDIA Broadcast",
+            "Optional · HTTP",
+            "NVIDIA terms",
+            "https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-app/",
+        ),
+        (
+            "usbip-win2",
+            "Optional · Windows",
+            "BSD-2-Clause",
+            "https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1",
+        ),
+        (
+            "TDR Nova",
+            "Optional · VST3",
+            "Tokyo Dawn terms",
+            "https://www.tokyodawn.net/tdr-nova/",
+        ),
+        (
+            "Inno Setup",
+            "Windows packaging",
+            "Inno Setup license",
+            "https://jrsoftware.org/isinfo.php",
+        ),
+    ];
+    let query = s.search.text.trim().to_lowercase();
+    let mut matches = extras
+        .into_iter()
+        .chain(index)
+        .filter(|(name, v, license, _)| {
+            query.is_empty()
+                || [*name, *v, *license]
+                    .iter()
+                    .any(|f| f.to_lowercase().contains(&query))
+        });
+    let mut list = scroll("license-list");
+    let mut shown = 0;
+    for (name, version, terms, url) in matches.by_ref().take(32) {
+        shown += 1;
+        let download = url.starts_with("https://crates.io/api/");
+        list = list
+            .child(
+                bar()
+                    .gap(12.)
+                    .child(
+                        col()
+                            .gap(4.)
+                            .grow(1.)
+                            .child(body(name).wrap())
+                            .child(fine(version)),
+                    )
+                    .child(mono(terms, MUTED).w(211.).wrap())
+                    .child(link(if download { "Source .crate" } else { "Project" }, url).w(143.)),
+            )
+            .child(line());
+    }
+    let total = shown + matches.count();
+    let search = rune::text_input(&s.search, rune::tok::type_::BODY)
+        .key("creditsSearch")
+        .label("Search by package or license")
+        .single_line()
+        .fill(c(BG))
+        .border(1., c(LINE))
+        .color(c(WHITE))
+        .radius(7.)
+        .h(36.)
+        .grow(1.)
+        .padding(8.)
+        .on_edit(|s: &mut State| &mut s.search);
+    let left=panel().w(308.).child(logo()).child(mono(format!("v{}   /   MIT",env!("CARGO_PKG_VERSION")),GREEN))
+        .child(line()).child(body("Built with Rust and Rune.").wrap())
+        .child(fine("The list covers all desktop targets, build tools and optional integrations. Source archives are downloaded by your browser.").wrap())
+        .child(link("VoxArc on GitHub",env!("CARGO_PKG_REPOSITORY")))
+        .child(link("License and notices","https://github.com/mynameistito/voxarc/blob/main/THIRD-PARTY-NOTICES.txt"))
+        .child(link("Setup guide","https://github.com/mynameistito/voxarc#readme"))
+        .child(space()).child(fine("© 2026 My Name is Tito and contributors").wrap());
+    let right = panel()
+        .grow(1.)
+        .child(title("Third-party software"))
+        .child(
+            bar()
+                .child(body("Search"))
+                .child(search)
+                .child(button("Clear", false, |s| {
+                    s.search = rune::TextEdit::new(String::new())
+                })),
+        )
+        .child(fine(if total == 0 {
+            "No matches. Try a package name or license.".into()
+        } else if total > shown {
+            format!("Showing {shown} of {total} · Type to narrow results")
+        } else {
+            format!("{total} matching entries")
+        }))
+        .child(list);
+    row().grow(1.).gap(14.).child(left).child(right)
+}
+pub fn view(s: &State, _: &mut Cx<State>) -> El {
+    let main = match s.tab {
+        1 => routing(s),
+        2 => broadcast(s),
+        3 => mcp_settings(s),
+        4 => signal_view(s),
+        5 => about(s),
+        _ => {
+            let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
+            if let Some(ch) = s.session.inputs.get(s.selected) {
+                mixer = mixer.child(chain(s, ch)).child(inspector(s, ch))
+            } else {
+                mixer = mixer.child(
+                    panel()
+                        .grow(1.)
+                        .center()
+                        .child(title("Select a microphone to begin"))
+                        .child(button("Choose an input", true, |s| {
+                            s.refresh();
+                            s.tab = 1
+                        })),
+                )
+            }
+            mixer
+        }
+    };
+    let mut foot = bar().px(24.).h(56.);
+    if !s.error.is_empty() {
+        foot = foot
+            .child(label(&s.error, 13., 500., RED).grow(1.).wrap())
+            .child(button("Dismiss", false, |s| s.error.clear()))
+    } else {
+        let p = s.meters.outputs.first().copied().unwrap_or_default();
+        foot = foot
+            .child(cap("MAIN OUT"))
+            .child(body(
+                s.session
+                    .outputs
+                    .first()
+                    .map_or("No output", |b| b.device.name.as_str()),
+            ))
+            .child(meter(p, 155.))
+            .child(mono(readout(p), MUTED))
+            .child(space())
+            .child(mono("48 kHz   /   Stereo", DIM))
+            .child(button("Route", false, |s| {
+                s.refresh();
+                s.tab = 1
+            }))
+    }
+    col()
+        .w_full()
+        .h_full()
+        .fill(c(BG))
+        .child(top(s))
+        .child(col().px(20.).grow(1.).child(main))
+        .child(foot)
+}

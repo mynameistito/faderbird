@@ -1,0 +1,570 @@
+use crate::model::{Channel, Fx, Fx::*};
+use anyhow::{Result, ensure};
+use sonora::{AudioProcessing, Config, StreamConfig};
+use std::f32::consts::TAU;
+use vst3_host::{AudioBuffers, Plugin as Vst};
+
+pub const N: usize = 480;
+pub type Frame = [f32; 2];
+pub type Block = [Frame; N];
+pub const SILENCE: Block = [[0.; 2]; N];
+pub fn amp(db: f32) -> f32 {
+    10f32.powf(db / 20.)
+}
+pub fn db(x: f32) -> f32 {
+    20. * x.max(0.00001).log10()
+}
+pub fn peak(x: &Block) -> f32 {
+    x.iter().flatten().fold(0f32, |p, s| p.max(s.abs()))
+}
+fn coeff(ms: f32) -> f32 {
+    1. - (-1. / (48. * ms)).exp()
+}
+fn smooth(x: &mut f32, target: f32, k: f32) {
+    *x += k * (target - *x)
+}
+fn level(f: Frame) -> f32 {
+    f[0].abs().max(f[1].abs())
+}
+
+#[derive(Default, Clone, Copy)]
+struct Biquad {
+    z1: Frame,
+    z2: Frame,
+}
+impl Biquad {
+    // Audio EQ Cookbook, transposed direct form II.
+    fn filter(&mut self, b: &mut Block, kind: Fx, hz: f32, q: f32, gain: f32) {
+        let (sin, cos) = (TAU * hz / 48000.).sin_cos();
+        let alpha = sin / (2. * q);
+        let a = amp(gain * 0.5);
+        let (u, v, w) = match kind {
+            HighPass => ((1. + cos) * 0.5, -(1. + cos), (1. + cos) * 0.5),
+            LowPass => ((1. - cos) * 0.5, 1. - cos, (1. - cos) * 0.5),
+            _ => (1. + alpha * a, -2. * cos, 1. - alpha * a),
+        };
+        let norm = (1. + alpha / a).recip();
+        for frame in b {
+            for (i, x) in frame.iter_mut().enumerate() {
+                let y = u * norm * *x + self.z1[i];
+                self.z1[i] = (v * *x + 2. * cos * y) * norm + self.z2[i];
+                self.z2[i] = (w * *x - (1. - alpha / a) * y) * norm;
+                *x = y;
+            }
+        }
+    }
+}
+struct Insert {
+    plugin: Vst,
+    audio: AudioBuffers,
+    applied: std::collections::BTreeMap<u32, f32>,
+}
+impl Insert {
+    fn open(c: &Channel) -> Result<Self> {
+        let path = c
+            .plugin
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Choose a VST3 effect first"))?;
+        ensure!(
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vst3")),
+            "Select a VST3 bundle"
+        );
+        let mut plugin = vst3_host::simple::load_plugin_with_settings(path, 48000., N)?;
+        plugin.start_processing()?;
+        Ok(Self {
+            plugin,
+            applied: Default::default(),
+            audio: AudioBuffers::new(2, 2, N, 48000.),
+        })
+    }
+    fn run(&mut self, b: &mut Block, wet: f32, ch: &Channel) -> Result<()> {
+        for (&id, &value) in &ch.controls {
+            if self.applied.get(&id) != Some(&value) {
+                self.plugin.set_parameter(id, value.clamp(0., 1.) as f64)?;
+                self.applied.insert(id, value);
+            }
+        }
+        self.audio.clear();
+        for (i, f) in b.iter().enumerate() {
+            for (j, x) in f.iter().enumerate() {
+                self.audio.inputs[j][i] = *x
+            }
+        }
+        self.plugin.process_audio(&mut self.audio)?;
+        for (i, f) in b.iter_mut().enumerate() {
+            for (j, x) in f.iter_mut().enumerate() {
+                smooth(x, self.audio.outputs[j][i], wet)
+            }
+        }
+        Ok(())
+    }
+}
+fn speech(echo: bool) -> AudioProcessing {
+    AudioProcessing::builder()
+        .config(Config {
+            echo_canceller: echo.then(Default::default),
+            noise_suppression: (!echo).then(Default::default),
+            ..Default::default()
+        })
+        .capture_config(StreamConfig::new(48000, 2))
+        .render_config(StreamConfig::new(48000, 1))
+        .build()
+}
+fn enhance(
+    ap: &mut AudioProcessing,
+    b: &mut Block,
+    reference: Option<(&Block, i32)>,
+) -> Result<()> {
+    if let Some((r, delay)) = reference {
+        let far = r.map(|f| (f[0] + f[1]) * 0.5);
+        ap.process_render_f32(&[&far], &mut [&mut [0.; N]])?;
+        ap.set_stream_delay_ms(delay)?;
+    }
+    let (mut l, mut r) = ([0.; N], [0.; N]);
+    ap.process_capture_f32(&[&b.map(|f| f[0]), &b.map(|f| f[1])], &mut [&mut l, &mut r])?;
+    for (i, f) in b.iter_mut().enumerate() {
+        *f = [l[i], r[i]]
+    }
+    Ok(())
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct StageLevel {
+    pub before: f32,
+    pub after: f32,
+    pub reduction_db: f32,
+}
+pub type StageLevels = [StageLevel; crate::model::ORDER.len()];
+
+pub struct Chain {
+    pub levels: StageLevels,
+    hp: Biquad,
+    lp: Biquad,
+    eq: [Biquad; 3],
+    sibilance: Biquad,
+    split: Frame,
+    gate: f32,
+    hold: usize,
+    pub open: bool,
+    comp: f32,
+    exp: f32,
+    limit: f32,
+    ess: f32,
+    rms_gain: f32,
+    norm: f32,
+    tail: f32,
+    early: f32,
+    delay: Vec<Frame>,
+    cursor: usize,
+    room: Vec<Frame>,
+    room_index: usize,
+    pitch: Vec<Frame>,
+    phase: f32,
+    head: usize,
+    noise: Option<AudioProcessing>,
+    echo: Option<AudioProcessing>,
+    insert: Option<Insert>,
+}
+impl Chain {
+    pub fn controls(&self) -> Vec<(u32, String, f32)> {
+        self.insert
+            .as_ref()
+            .and_then(|v| v.plugin.get_parameters().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.is_read_only && p.can_automate)
+            .map(|p| (p.id, p.name, p.value as f32))
+            .collect()
+    }
+    pub fn new(c: &Channel) -> Result<Self> {
+        Ok(Self {
+            levels: StageLevels::default(),
+            hp: Default::default(),
+            lp: Default::default(),
+            eq: [Biquad::default(); 3],
+            sibilance: Default::default(),
+            split: [0.; 2],
+            gate: 0.,
+            hold: 0,
+            open: false,
+            comp: 1.,
+            exp: 1.,
+            limit: 1.,
+            ess: 0.,
+            rms_gain: 1.,
+            norm: 1.,
+            tail: 0.,
+            early: 0.,
+            delay: vec![[0.; 2]; 48001],
+            cursor: 0,
+            room: vec![[0.; 2]; 4093],
+            room_index: 0,
+            pitch: vec![[0.; 2]; 2048],
+            phase: 0.,
+            head: 0,
+            noise: c.active(Suppression).then(|| speech(false)),
+            echo: c.active(Echo).then(|| speech(true)),
+            insert: if c.active(Plugin) {
+                Some(Insert::open(c)?)
+            } else {
+                None
+            },
+        })
+    }
+    pub fn run(&mut self, c: &Channel, b: &mut Block, reference: &Block) -> Result<()> {
+        let gain = amp(c.gain);
+        for f in &mut *b {
+            if c.mono {
+                *f = [(f[0] + f[1]) * 0.5; 2]
+            }
+            for x in f {
+                *x *= gain
+            }
+        }
+        // Measure in signal order, before downstream effects, mute and sends.
+        // Index by effect so reordering cannot move the meter to another stage.
+        let mut before = peak(b);
+        for fx in &c.stages {
+            let meter = &mut self.levels[fx.kind as usize];
+            meter.before = before;
+            meter.reduction_db = 0.;
+            if !fx.on {
+                meter.after = before;
+                continue;
+            }
+            let p = &fx.values;
+            match fx.kind {
+                Gate => {
+                    let (high, low) = (amp(p[0]), amp(p[0] - p[1]));
+                    let (attack, release) = (coeff(p[2]), coeff(p[4]));
+                    for f in &mut *b {
+                        if level(*f) >= if self.open { low } else { high } {
+                            self.hold = (48. * p[3]) as usize;
+                            self.open = true
+                        } else if self.hold > 0 {
+                            self.hold -= 1
+                        } else {
+                            self.open = false
+                        }
+                        if self.open {
+                            smooth(&mut self.gate, 1., attack)
+                        } else {
+                            smooth(&mut self.gate, 0., release)
+                        }
+                        for x in f {
+                            *x *= self.gate
+                        }
+                    }
+                }
+                HighPass => self.hp.filter(b, HighPass, p[0], 0.707, 0.),
+                LowPass => self.lp.filter(b, LowPass, p[0], 0.707, 0.),
+                Eq => {
+                    for (filter, band) in self.eq.iter_mut().zip(p.as_chunks::<3>().0) {
+                        filter.filter(b, Eq, band[0], band[2], band[1])
+                    }
+                }
+                Suppression => enhance(self.noise.get_or_insert_with(|| speech(false)), b, None)?,
+                Echo => enhance(
+                    self.echo.get_or_insert_with(|| speech(true)),
+                    b,
+                    Some((reference, p[0] as i32)),
+                )?,
+                Compress | Expand | Limit => {
+                    let (env, atk, rel, makeup) = match fx.kind {
+                        Compress => (&mut self.comp, coeff(p[2]), coeff(p[3]), amp(p[4])),
+                        Expand => (&mut self.exp, coeff(p[2]), coeff(2.), 1.),
+                        _ => (&mut self.limit, 1., coeff(p[1]), 1.),
+                    };
+                    let threshold = amp(p[0]);
+                    let mut min_gain = 1f32;
+                    for f in &mut *b {
+                        let x = level(*f).max(1e-7) / threshold;
+                        let target = match fx.kind {
+                            Compress => x.max(1.).powf(1. / p[1] - 1.),
+                            Expand => x.min(1.).powf(p[1] - 1.),
+                            _ => x.max(1.).recip(),
+                        };
+                        smooth(env, target, if target < *env { atk } else { rel });
+                        min_gain = min_gain.min(*env);
+                        for x in f {
+                            *x *= *env * makeup
+                        }
+                    }
+                    meter.reduction_db = -db(min_gain);
+                }
+                Agc | Normalize => {
+                    let (meter, env, max) = if fx.kind == Agc {
+                        (
+                            (b.iter().flatten().map(|x| x * x).sum::<f32>() / (2 * N) as f32)
+                                .sqrt(),
+                            &mut self.rms_gain,
+                            amp(p[1]),
+                        )
+                    } else {
+                        (peak(b), &mut self.norm, 4.)
+                    };
+                    if meter > 0.003 {
+                        let target = (amp(p[0]) / meter).min(max);
+                        smooth(env, target, if target < *env { 0.35 } else { 0.012 })
+                    }
+                    for x in b.iter_mut().flatten() {
+                        *x *= *env
+                    }
+                }
+                DeEss => {
+                    let mut high = *b;
+                    self.sibilance.filter(&mut high, HighPass, p[0], 0.707, 0.);
+                    let (threshold, cut) = (amp(p[1]), 1. - amp(-p[2]));
+                    let g = (0.5 * TAU * p[0] / 48000.).tan();
+                    let split = g / (1. + g);
+                    for (f, h) in b.iter_mut().zip(high) {
+                        let target = if level(h) > threshold { cut } else { 0. };
+                        smooth(
+                            &mut self.ess,
+                            target,
+                            if target > 0. { 0.08 } else { 0.0006 },
+                        );
+                        // Complementary one-pole split. Subtracting the phase-shifted
+                        // detector signal directly could boost frequencies below the split.
+                        for (sample, low) in f.iter_mut().zip(&mut self.split) {
+                            let v = (*sample - *low) * split;
+                            *sample -= (*sample - (*low + v)) * self.ess;
+                            *low += 2. * v;
+                        }
+                    }
+                }
+                Dereverb => {
+                    // Attenuate late energy relative to the short direct-sound envelope.
+                    let decay = coeff(p[1]);
+                    for f in &mut *b {
+                        let x = level(*f);
+                        smooth(&mut self.early, x, 0.004);
+                        self.tail = self.early.max(self.tail * (1. - decay));
+                        let ratio = self.early / (self.tail + 1e-6);
+                        for x in f {
+                            *x *= 1. - (1. - ratio) * p[0] * 0.01
+                        }
+                    }
+                }
+                Drive => {
+                    for x in b.iter_mut().flatten() {
+                        *x = (*x * p[0]).tanh()
+                    }
+                }
+                Pitch => {
+                    if p[0] != 0. {
+                        let step = (1. - 2f32.powf(p[0] / 12.)) / 1920.;
+                        for f in &mut *b {
+                            self.pitch[self.head] = *f;
+                            *f = [0.; 2];
+                            for phase in [self.phase, (self.phase + 0.5).fract()] {
+                                let pos = (self.head as f32 + 2048. - phase * 1920.) % 2048.;
+                                let w = 0.5 - 0.5 * (TAU * phase).cos();
+                                for (j, x) in f.iter_mut().enumerate() {
+                                    let a = self.pitch[pos as usize][j];
+                                    let z = self.pitch[(pos as usize + 1) % 2048][j];
+                                    *x += w * (a + (z - a) * pos.fract())
+                                }
+                            }
+                            self.head = (self.head + 1) % 2048;
+                            self.phase = (self.phase + step).rem_euclid(1.)
+                        }
+                    }
+                }
+                Reverb => {
+                    for f in &mut *b {
+                        for (j, x) in f.iter_mut().enumerate() {
+                            let tap = self.room
+                                [(self.room_index + if j == 0 { 1076 } else { 0 }) % 4093][j];
+                            self.room[self.room_index][j] = *x + tap * p[1] * 0.01;
+                            smooth(x, tap, p[0] * 0.01)
+                        }
+                        self.room_index = (self.room_index + 1) % 4093
+                    }
+                }
+                Plugin => {
+                    if let Some(v) = &mut self.insert {
+                        v.run(b, p[0] * 0.01, c)?
+                    }
+                }
+            }
+            before = peak(b);
+            meter.after = before;
+        }
+        let n = (c.delay.clamp(0., 1000.) * 48.) as usize;
+        for f in b {
+            self.delay[self.cursor] = [f[0] * (1. - c.pan.max(0.)), f[1] * (1. + c.pan.min(0.))];
+            *f = self.delay[(self.cursor + 48001 - n) % 48001];
+            self.cursor = (self.cursor + 1) % 48001;
+            for x in f {
+                if !x.is_finite() {
+                    *x = 0.
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Device;
+    fn channel(k: Fx) -> Channel {
+        let mut c = Channel::new(Device::default(), 1);
+        for s in &mut c.stages {
+            s.on = s.kind == k
+        }
+        c
+    }
+    #[test]
+    #[ignore = "requires the vst3-rs example gain binary in target/plugin-test"]
+    fn plugin_gain() {
+        #[cfg(windows)]
+        wasapi::initialize_mta().ok().unwrap();
+        let mut c = channel(Plugin);
+        c.plugin = Some(std::fs::canonicalize("target/plugin-test/gain.vst3").unwrap());
+        let mut fx = Chain::new(&c).unwrap();
+        assert_eq!(fx.controls()[0].1, "Gain");
+        c.controls.insert(0, 0.5);
+        let mut b = [[0.4; 2]; N];
+        fx.run(&c, &mut b, &SILENCE).unwrap();
+        assert!((b[10][0] - 0.2).abs() < 0.0001);
+    }
+    #[test]
+    #[ignore = "set VOXARC_TEST_VST3 to a trusted stereo VST3 effect"]
+    fn external_insert() {
+        #[cfg(windows)]
+        wasapi::initialize_mta().ok().unwrap();
+        let mut c = channel(Plugin);
+        c.plugin = Some(
+            std::fs::canonicalize(
+                std::env::var_os("VOXARC_TEST_VST3").expect("Set VOXARC_TEST_VST3"),
+            )
+            .unwrap(),
+        );
+        let mut fx = Chain::new(&c).unwrap();
+        let controls = fx.controls();
+        eprintln!("{} controls, first {:?}", controls.len(), controls.first());
+        assert!(!controls.is_empty());
+        let mut max = 0f32;
+        for _ in 0..120 {
+            let mut b = std::array::from_fn(|i| [(TAU * i as f32 / 48.).sin() * 0.1; 2]);
+            fx.run(&c, &mut b, &SILENCE).unwrap();
+            assert!(b.iter().flatten().all(|x| x.is_finite()));
+            max = max.max(peak(&b));
+        }
+        eprintln!("Test output peak {max}");
+        assert!(max > 0.001 && max < 1.);
+    }
+    #[test]
+    fn expander_levels_are_pre_mute_and_pre_gate() {
+        let mut c = channel(Expand);
+        c.mute = true;
+        let mut chain = Chain::new(&c).unwrap();
+        let mut b = SILENCE;
+        for _ in 0..140 {
+            b = [[amp(-55.); 2]; N];
+            chain.run(&c, &mut b, &SILENCE).unwrap();
+        }
+        let meter = chain.levels[Expand as usize];
+        assert!((db(meter.before) + 55.).abs() < 0.01);
+        assert!((db(meter.after) + 65.).abs() < 0.1);
+        assert_eq!(meter.after, peak(&b));
+        // A gate moved ahead of the expander can suppress its entire input.
+        c.stages.iter_mut().find(|f| f.kind == Gate).unwrap().on = true;
+        b = [[amp(-55.); 2]; N];
+        chain.run(&c, &mut b, &SILENCE).unwrap();
+        assert_eq!(chain.levels[Expand as usize].before, 0.);
+        assert!(chain.levels[Gate as usize].before > 0.);
+    }
+    #[test]
+    fn gate_hold_and_release() {
+        let c = channel(Gate);
+        let mut fx = Chain::new(&c).unwrap();
+        for (input, n, open) in [
+            (0.001, 4, false),
+            (0.1, 3, true),
+            (0.001, 4, true),
+            (0.001, 120, false),
+        ] {
+            let mut b = SILENCE;
+            for _ in 0..n {
+                b = [[input; 2]; N];
+                fx.run(&c, &mut b, &SILENCE).unwrap()
+            }
+            assert_eq!(fx.open, open);
+            assert_eq!(peak(&b) > input * 0.5, open);
+        }
+    }
+    #[test]
+    fn filters_and_deesser_follow_frequency() {
+        let response = |kind: Fx, hz: f32| {
+            let mut c = channel(kind);
+            if kind == Eq {
+                let eq = c.stages.iter_mut().find(|s| s.kind == Eq).unwrap();
+                eq.values[4] = 6.;
+            }
+            let mut chain = Chain::new(&c).unwrap();
+            let tone: Block =
+                std::array::from_fn(|i| [(TAU * hz * i as f32 / 48000.).sin() * 0.5; 2]);
+            let rms = |x: &Block| (x.iter().map(|v| v[0] * v[0]).sum::<f32>() / N as f32).sqrt();
+            let mut b = SILENCE;
+            for _ in 0..20 {
+                b = tone;
+                chain.run(&c, &mut b, &SILENCE).unwrap();
+            }
+            db(rms(&b) / rms(&tone))
+        };
+        assert!((response(Eq, 1200.) - 6.).abs() < 0.05);
+        assert!(response(HighPass, 100.) < -1. && response(HighPass, 1000.).abs() < 0.1);
+        assert!(response(LowPass, 20000.) < -8.);
+        assert!(response(DeEss, 1000.).abs() < 0.1);
+        assert!(response(DeEss, 4000.) <= 0.);
+        assert!(response(DeEss, 12000.) < -4.);
+    }
+    #[test]
+    fn compressor_meter_excludes_makeup() {
+        let c = channel(Compress);
+        let mut chain = Chain::new(&c).unwrap();
+        for _ in 0..90 {
+            let mut b = [[amp(-6.); 2]; N];
+            chain.run(&c, &mut b, &SILENCE).unwrap();
+        }
+        let level = chain.levels[Compress as usize];
+        assert!((level.reduction_db - 8.).abs() < 0.05);
+        assert!((db(level.after) + 11.).abs() < 0.05);
+    }
+    #[test]
+    fn check_processing() {
+        for k in crate::model::ORDER {
+            if k == Plugin {
+                continue;
+            }
+            let c = channel(k);
+            let mut fx = Chain::new(&c).unwrap();
+            for _ in 0..6 {
+                let mut b = [[1.5, -0.1]; N];
+                fx.run(&c, &mut b, &SILENCE).unwrap();
+                assert!(b.iter().flatten().all(|x| x.is_finite()));
+                if k == Limit {
+                    assert!(peak(&b) <= amp(-1.) + 0.00001)
+                }
+            }
+        }
+    }
+    #[test]
+    fn delay_and_balance() {
+        let mut c = channel(Pitch);
+        c.stages.clear();
+        c.delay = 10.;
+        c.pan = -1.;
+        let mut fx = Chain::new(&c).unwrap();
+        let mut b = [[0.4; 2]; N];
+        fx.run(&c, &mut b, &SILENCE).unwrap();
+        assert_eq!(b, SILENCE);
+        fx.run(&c, &mut b, &SILENCE).unwrap();
+        assert_eq!(b, [[0.4, 0.]; N]);
+    }
+}

@@ -1,0 +1,735 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod audio;
+mod broadcast;
+mod cli;
+mod dsp;
+mod mcp;
+#[cfg(windows)]
+mod microphone;
+#[cfg(not(windows))]
+#[path = "microphone_unavailable.rs"]
+mod microphone;
+mod model;
+mod signal;
+mod ui;
+
+use audio::{Devices, Engine, Meters};
+use broadcast::{Action, Broadcast};
+use microphone::Microphone;
+use model::{Channel, Device, Fx, Session};
+use rune::{AppSpec, Tx};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct State {
+    mcp: mcp::Control,
+    session: Session,
+    devices: Devices,
+    engine: Option<Engine>,
+    mic: Option<Microphone>,
+    attaching: Option<Receiver<anyhow::Result<Microphone>>>,
+    mic_error: String,
+    installing: bool,
+    start_when_ready: bool,
+    meters: Meters,
+    tab: usize,
+    search: rune::TextEdit,
+    selected: usize,
+    fx: Fx,
+    inspector: bool,
+    nv: Broadcast,
+    waiting: Option<Receiver<anyhow::Result<Broadcast>>>,
+    nv_detected: bool,
+    nv_error: String,
+    restore_broadcast: bool,
+    refresh_after_attach: bool,
+    choosing_mic: bool,
+    section: usize,
+    error: String,
+    save: Option<Instant>,
+    plugins: Vec<PathBuf>,
+    drag: Option<usize>,
+    history: [dsp::StageLevel; 80],
+    number: Option<ui::NumberEdit>,
+}
+fn plugins() -> Vec<PathBuf> {
+    fn walk(path: PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth == 0 {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("vst3"))
+                {
+                    out.push(path)
+                } else if entry.file_type().is_ok_and(|f| f.is_dir()) {
+                    walk(path, out, depth - 1)
+                }
+            }
+        }
+    }
+    let mut result = vec![];
+    for root in ["CommonProgramFiles", "LOCALAPPDATA"] {
+        if let Some(dir) = std::env::var_os(root) {
+            let mut path = PathBuf::from(dir);
+            if root == "LOCALAPPDATA" {
+                path.push("Programs/Common")
+            }
+            walk(path.join("VST3"), &mut result, 5)
+        }
+    }
+    #[cfg(unix)]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        if cfg!(target_os = "macos") {
+            walk("/Library/Audio/Plug-Ins/VST3".into(), &mut result, 5);
+            walk(home.join("Library/Audio/Plug-Ins/VST3"), &mut result, 5);
+        } else {
+            walk("/usr/lib/vst3".into(), &mut result, 5);
+            walk("/usr/local/lib/vst3".into(), &mut result, 5);
+            walk(home.join(".vst3"), &mut result, 5);
+        }
+    }
+    result.sort();
+    result
+}
+impl State {
+    fn init() -> Self {
+        let mut error = String::new();
+        let devices = audio::scan().unwrap_or_else(|e| {
+            error = e.to_string();
+            Devices::default()
+        });
+        let mut session = Session::load().unwrap_or_else(|| {
+            let mut s = Session::default();
+            if cfg!(windows) {
+                s.add_bus(Device::virtual_mic());
+            }
+            for mic in devices
+                .inputs
+                .iter()
+                .filter(|d| !d.cable() && !d.name.contains("NVIDIA Broadcast"))
+            {
+                let mut ch = Channel::new(mic.clone(), s.outputs.len());
+                ch.mute = !s.inputs.is_empty();
+                s.inputs.push(ch);
+            }
+            s
+        });
+        if std::env::args().any(|a| a == "--migrate-mic")
+            && session.migrate_main()
+            && let Err(e) = session.save()
+        {
+            error = e.to_string()
+        }
+        if std::env::args().any(|a| a == "--setup")
+            && !Session::path().exists()
+            && let Err(e) = session.save()
+        {
+            error = e.to_string();
+        }
+        let solo = session.inputs.iter().any(|ch| ch.solo);
+        let selected = session
+            .inputs
+            .iter()
+            .position(|ch| {
+                !ch.mute
+                    && (!solo || ch.solo)
+                    && session
+                        .outputs
+                        .iter()
+                        .zip(&ch.sends)
+                        .any(|(bus, &send)| send && !bus.mute && bus.device.is_mixer())
+            })
+            .or_else(|| {
+                session
+                    .inputs
+                    .iter()
+                    .position(|ch| !ch.mute && (!solo || ch.solo))
+            })
+            .unwrap_or(0);
+        let mut s = Self {
+            mcp: mcp::Control::default(),
+            session,
+            engine: None,
+            mic: None,
+            attaching: None,
+            mic_error: String::new(),
+            installing: false,
+            start_when_ready: std::env::args().any(|a| a == "--start-mix"),
+            meters: Meters::default(),
+            tab: 0,
+            search: rune::TextEdit::new(String::new()),
+            selected,
+            fx: Fx::Compress,
+            inspector: false,
+            nv: Broadcast::default(),
+            waiting: None,
+            nv_detected: broadcast::detected()
+                || devices
+                    .inputs
+                    .iter()
+                    .any(|d| d.name.contains("NVIDIA Broadcast")),
+            nv_error: String::new(),
+            restore_broadcast: false,
+            refresh_after_attach: false,
+            choosing_mic: false,
+            devices,
+            section: 0,
+            error,
+            save: None,
+            plugins: plugins(),
+            drag: None,
+            history: [dsp::StageLevel::default(); 80],
+            number: None,
+        };
+        if s.nv_detected {
+            s.nvidia(Action::Refresh);
+        }
+        s
+    }
+    fn attach(&mut self) {
+        self.connect(false)
+    }
+    fn install_driver(&mut self) {
+        if self.engine.is_some() {
+            self.error = "Stop the mix before installing the USB driver.".into();
+            return;
+        }
+        self.connect(true)
+    }
+    fn connect(&mut self, install: bool) {
+        if self.attaching.is_some() || self.mic.is_some() {
+            return;
+        }
+        self.installing = install;
+        self.mic_error.clear();
+        let (tx, rx) = mpsc::channel();
+        self.attaching = Some(rx);
+        thread::spawn(move || {
+            let result = (|| {
+                if install && !microphone::installed() {
+                    microphone::setup(false)?
+                }
+                Microphone::attach()
+            })();
+            let _ = tx.send(result);
+        });
+    }
+    fn broadcast_mix(&self) -> anyhow::Result<Action> {
+        anyhow::ensure!(
+            self.mic.is_some() && self.session.outputs.iter().any(|b| b.device.is_mixer()),
+            "Connect VoxArc Mic and add it in Routing first."
+        );
+        let id = self
+            .nv
+            .mix_device()
+            .and_then(|d| d["id"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("Refresh Broadcast to find VoxArc Mic."))?;
+        Ok(Action::Device("microphone".into(), id.into()))
+    }
+    fn set_volume(
+        &mut self,
+        id: String,
+        percent: Option<f32>,
+        mute: Option<bool>,
+    ) -> anyhow::Result<audio::Volume> {
+        anyhow::ensure!(
+            self.devices.volumes.contains_key(&id),
+            "Choose a Windows speaker or headphone endpoint."
+        );
+        let level = audio::set_volume(id.clone(), percent, mute)?;
+        self.devices.volumes.insert(id, level);
+        Ok(level)
+    }
+    fn nvidia(&mut self, action: Action) {
+        if self.waiting.is_some() {
+            return;
+        }
+        if let Action::Device(kind, id) = &action
+            && kind == "microphone"
+            && self.feedback(&self.nv, Some(id))
+        {
+            self.error="That microphone would feed Broadcast back into itself. Select a physical mic instead.".into();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.choosing_mic = matches!(&action,Action::Device(kind,_) if kind=="microphone");
+        self.waiting = Some(rx);
+        self.error.clear();
+        let nv = self.nv.clone();
+        self.nv_error.clear();
+        thread::spawn(move || {
+            let _ = tx.send(broadcast::request(nv, action));
+        });
+    }
+    fn select(&mut self, i: usize) {
+        self.selected = i;
+        self.history.fill(dsp::StageLevel::default());
+        self.number = None;
+        self.drag = None;
+    }
+    fn toggle_stage(&mut self, index: usize) {
+        let stage = &self.session.inputs[self.selected].stages[index];
+        if !stage.on {
+            if stage.kind == Fx::Echo && self.session.reference.is_none() {
+                self.error = if cfg!(windows) {
+                    "Choose an echo reference in Routing first."
+                } else {
+                    "Echo reference capture requires Windows."
+                }
+                .into();
+                return;
+            }
+            if stage.kind == Fx::Plugin
+                && !self.session.inputs[self.selected]
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|path| self.plugins.contains(path))
+            {
+                self.error = "Select an installed VST3 effect before enabling this insert.".into();
+                return;
+            }
+        }
+        self.error.clear();
+        self.input().stages[index].on ^= true;
+        self.changed()
+    }
+    fn input(&mut self) -> &mut Channel {
+        &mut self.session.inputs[self.selected]
+    }
+    fn feedback(&self, nv: &Broadcast, selected: Option<&str>) -> bool {
+        Self::session_feedback(&self.session, nv, selected)
+    }
+    fn session_feedback(session: &Session, nv: &Broadcast, selected: Option<&str>) -> bool {
+        let Some(name) = nv.devices["microphones"]
+            .as_array()
+            .and_then(|list| {
+                list.iter().find(|d| {
+                    if let Some(id) = selected {
+                        d["id"] == id
+                    } else {
+                        d["active"] == true
+                    }
+                })
+            })
+            .and_then(|d| d["name"].as_str())
+        else {
+            return false;
+        };
+        session.inputs.iter().any(|ch| {
+            let is_nv = |d: &model::Device| d.name.contains("NVIDIA Broadcast");
+            (is_nv(&ch.source) || ch.fallback.as_ref().is_some_and(is_nv))
+                && session.outputs.iter().zip(&ch.sends).any(|(b, &send)| {
+                    send && ((b.device.cable() && name.to_lowercase().contains("cable"))
+                        || (b.device.is_mixer() && name.contains(microphone::NAME)))
+                })
+        })
+    }
+    fn stop_feedback(&mut self) -> bool {
+        if self.session.playback_cycle() {
+            self.engine = None;
+            self.meters = Meters::default();
+            self.error = "Loop detected. Remove the return send in Routing.".into();
+            return true;
+        }
+        if !self.feedback(&self.nv, None) {
+            return false;
+        }
+        self.engine = None;
+        self.meters = Meters::default();
+        self.error = "Feedback risk. Select a physical microphone in NVIDIA Broadcast.".into();
+        true
+    }
+    fn changed(&mut self) {
+        self.number = None;
+        self.save = Some(Instant::now() + Duration::from_millis(350));
+        if self.engine.is_some() && self.stop_feedback() {
+            return;
+        }
+        if let Some(ref engine) = self.engine {
+            let _ = engine.update.send(self.session.clone());
+        }
+    }
+    fn toggle(&mut self) {
+        self.start_when_ready = false;
+        self.error.clear();
+        self.meters = Meters::default();
+        self.history.fill(dsp::StageLevel::default());
+        if self.engine.take().is_none() && !self.stop_feedback() {
+            if self.session.outputs.iter().any(|b| b.device.is_mixer()) && self.mic.is_none() {
+                self.tab = 1;
+                self.error = if self.attaching.is_some() {
+                    "VoxArc Mic is connecting. Try again in a moment."
+                } else {
+                    "VoxArc Mic is offline. Open Routing to reconnect."
+                }
+                .into();
+                return;
+            }
+            self.engine = Some(audio::start(
+                self.session.clone(),
+                self.mic.as_ref().map(|m| m.feed.clone()),
+            ))
+        }
+    }
+    fn refresh(&mut self) {
+        match audio::scan() {
+            Ok(devices) => {
+                self.devices = devices;
+                self.error.clear()
+            }
+            Err(e) => self.error = e.to_string(),
+        }
+        self.nv_detected = broadcast::detected()
+            || !self.nv.transport.is_empty()
+            || self
+                .devices
+                .inputs
+                .iter()
+                .any(|d| d.name.contains("NVIDIA Broadcast"));
+        self.plugins = plugins();
+    }
+    fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
+        let mut draw = false;
+        if let Some(rx) = &self.attaching {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.attaching = None;
+                    self.installing = false;
+                    match result {
+                        Ok(mic) => {
+                            self.mic = Some(mic);
+                            self.refresh_after_attach = self.nv_detected;
+                        }
+                        Err(e) => self.mic_error = format!("{e:#}"),
+                    }
+                    draw = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.attaching = None;
+                    self.installing = false;
+                    self.mic_error = "USB worker stopped".into();
+                    draw = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.waiting
+            && let Ok(data) = rx.try_recv()
+        {
+            self.waiting = None;
+            draw = true;
+            match data {
+                Ok(nv) => {
+                    self.nv_detected = true;
+                    self.nv = nv;
+                    if self.choosing_mic {
+                        self.session.broadcast_mix = self.nv.through_mix();
+                        self.save = Some(Instant::now() + Duration::from_millis(350));
+                    }
+                    if self.engine.is_some() {
+                        self.stop_feedback();
+                    }
+                }
+                Err(e) => {
+                    self.nv.transport.clear();
+                    self.nv_error = format!("Broadcast • {e:#}");
+                    self.nv_detected = broadcast::detected();
+                }
+            }
+        }
+        // Broadcast can switch to a physical mic while the virtual endpoint is absent.
+        // Refresh its device list after attachment and restore only an explicit mix choice.
+        if self.waiting.is_none() && self.refresh_after_attach {
+            self.refresh_after_attach = false;
+            self.restore_broadcast = self.session.broadcast_mix;
+            self.nvidia(Action::Refresh);
+        } else if self.waiting.is_none() && self.restore_broadcast {
+            self.restore_broadcast = false;
+            if !self.nv.transport.is_empty()
+                && !self.nv.through_mix()
+                && let Ok(action) = self.broadcast_mix()
+            {
+                self.nvidia(action);
+            }
+        }
+        if self.start_when_ready && self.attaching.is_none() && self.waiting.is_none() {
+            self.start_when_ready = false;
+            if self.error.is_empty() {
+                self.toggle();
+            }
+            draw = true;
+        }
+        if let Some(e) = &self.engine {
+            let mut stopped = false;
+            loop {
+                match e.report.try_recv() {
+                    Ok(Ok(stats)) => {
+                        draw = true;
+                        self.meters = stats;
+                        self.history.rotate_left(1);
+                        self.history[79] = self
+                            .meters
+                            .inputs
+                            .get(self.selected)
+                            .map(|m| m.levels[self.fx as usize])
+                            .unwrap_or_default()
+                    }
+                    Ok(Err(e)) => {
+                        self.error = format!("{e:#}");
+                        stopped = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.error = "Audio worker stopped".into();
+                        stopped = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if stopped {
+                self.engine = None;
+                if let Ok(devices) = audio::scan() {
+                    self.devices = devices;
+                }
+                self.meters = Meters::default();
+                self.history.fill(dsp::StageLevel::default());
+                draw = true
+            }
+        }
+        mcp::finish(self);
+        if self.save.is_some_and(|when| Instant::now() >= when) {
+            self.save = None;
+            if let Err(e) = self.session.save() {
+                self.error = e.to_string();
+                draw = true
+            }
+        }
+        if self.engine.is_some()
+            || self.waiting.is_some()
+            || self.save.is_some()
+            || self.attaching.is_some()
+        {
+            tx.wake_after(Duration::from_millis(35))
+        }
+        draw
+    }
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        if self.save.is_some() {
+            let _ = self.session.save();
+        }
+    }
+}
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--install-cli") {
+        match cli::install() {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("{e:#}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if std::env::args().any(|a| a == "--mcp-stdio") {
+        if mcp::stdio().is_err() {
+            std::process::exit(1)
+        }
+        return;
+    }
+    let _ = rune::set_app_icon(include_bytes!("../assets/voxarc.png").as_slice());
+    let app = rune::App::new(AppSpec {
+        min_size: Some((1070., 650.)),
+        poll: Some(State::poll),
+        scenes: &[
+            ("routing", |s| s.tab = 1),
+            ("signal", |s| s.tab = 4),
+            ("about", |s| s.tab = 5),
+            ("mcp", |s| s.tab = 3),
+            ("broadcast", |s| {
+                s.tab = 2;
+                if let Ok(nv) = broadcast::request(Broadcast::default(), Action::Refresh) {
+                    s.nv = nv;
+                    s.waiting = None
+                }
+            }),
+        ],
+        ..AppSpec::new("VoxArc", (1220., 810.), State::init, ui::view)
+    });
+    let handle = app.handle();
+    app.on_ready(move |_| {
+        let control = handle.clone();
+        handle.update(move |s, _| {
+            s.mcp.init(control);
+            if cfg!(windows) {
+                s.attach()
+            }
+        })
+    })
+    .on_quit(|s, _| {
+        s.engine = None;
+        s.mic = None;
+        if s.save.take().is_some() {
+            let _ = s.session.save();
+        }
+    })
+    .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn broadcast_return_is_never_sent_back_to_the_mix() {
+        let mut session = Session::default();
+        session.add_bus(Device::virtual_mic());
+        let nv = Broadcast {
+            devices: serde_json::json!({"microphones":[{"id":"mix","name":"Microphone (VoxArc Mic)","active":true},{"id":"mic","name":"Microphone (C-1U)","active":false}]}),
+            ..Default::default()
+        };
+        let mut input = Channel::new(
+            Device {
+                id: "nv".into(),
+                name: "Microphone (NVIDIA Broadcast)".into(),
+            },
+            1,
+        );
+        input.mute = true;
+        session.inputs.push(input);
+        assert!(State::session_feedback(&session, &nv, None));
+        assert!(!State::session_feedback(&session, &nv, Some("mic")));
+        session.inputs[0].sends[0] = false;
+        assert!(!State::session_feedback(&session, &nv, None));
+    }
+    #[test]
+    fn mouse_controls() {
+        thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut s = State::init();
+                s.select(0);
+                s.session = Session::default();
+                s.session.inputs.push(Channel::new(
+                    model::Device {
+                        name: "Input".into(),
+                        id: "mock".into(),
+                    },
+                    0,
+                ));
+                s.waiting = None;
+                s.session.add_bus(Device {
+                    name: "Headphones".into(),
+                    id: "phones".into(),
+                });
+                s.session.add_bus(Device::virtual_mic());
+                let mut rt = rune::Runtime::new(
+                    s,
+                    ui::view,
+                    (1220., 810.),
+                    rune::Env {
+                        system_dark: true,
+                        scale: 1.,
+                    },
+                );
+                rt.frame(0.);
+                let (x, y) = rt.find("stageGate").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.02);
+                rt.pointer_down(368., y);
+                rt.pointer_move(368., y + 51.);
+                rt.pointer_up(368., y + 51.);
+                rt.frame(0.02);
+                rt.state.save = None;
+                assert_eq!(rt.state.session.inputs[0].stages[5].kind, Fx::Gate);
+                let (x, y) = rt.find("paramGate0Track").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_move(x + 75., y);
+                rt.pointer_up(x + 75., y);
+                rt.frame(0.02);
+                rt.state.save = None;
+                assert!(rt.state.session.inputs[0].stages[5].values[0] > -40.);
+                let (x, y) = rt.find("inputMute0").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.02);
+                rt.state.save = None;
+                assert!(rt.state.session.inputs[0].mute);
+                for enabled in [true, false] {
+                    let (x, y) = rt.find("micSend0").unwrap();
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                    rt.frame(0.02);
+                    rt.state.save = None;
+                    let channel = &rt.state.session.inputs[0];
+                    assert_eq!(channel.sends, [false, enabled]);
+                    assert!(channel.mute);
+                }
+                for element in ["stageExpand", "paramExpand2"] {
+                    let (x, y) = rt.find(element).unwrap();
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                    rt.frame(0.02);
+                }
+                assert!(rt.find("numberField").is_some());
+                rt.key(rune::Key::Text("137.5".into()).into());
+                rt.key(rune::Key::Enter.into());
+                rt.frame(0.02);
+                rt.state.save = None;
+                assert_eq!(rt.state.session.inputs[0].stages[4].values[2], 137.5);
+                assert!(rt.state.number.is_none());
+                let (x, y) = rt.find("dynamicsGraph").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_move(x, y - 10.);
+                rt.pointer_up(x, y - 10.);
+                rt.frame(0.02);
+                rt.state.save = None;
+                assert!((rt.state.session.inputs[0].stages[4].values[0] + 30.).abs() < 1.);
+                let (x, y) = rt.find("stageEq").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.02);
+                let origin = rt.find("paramEq1Value").unwrap();
+                let track = rt.find("paramEq1Track").unwrap();
+                for (typed, action, expected) in [
+                    ("-0.5", "applyNumber", -0.5),
+                    ("1", "cancelNumber", -0.5),
+                    ("1", "applyNumber", 1.0),
+                ] {
+                    rt.pointer_down(origin.0, origin.1);
+                    rt.pointer_up(origin.0, origin.1);
+                    rt.frame(0.02);
+                    rt.key(rune::Key::Text(typed.into()).into());
+                    rt.frame(0.02);
+                    assert_eq!(rt.find("paramEq1Value"), Some(origin));
+                    assert_eq!(rt.find("paramEq1Track"), Some(track));
+                    let (x, y) = rt.find(action).unwrap();
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                    rt.frame(0.02);
+                    rt.state.save = None;
+                    assert!(rt.state.number.is_none());
+                    let eq = rt.state.session.inputs[0]
+                        .stages
+                        .iter()
+                        .find(|fx| fx.kind == Fx::Eq)
+                        .unwrap();
+                    assert_eq!(eq.values[1], expected);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+}

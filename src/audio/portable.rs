@@ -1,0 +1,191 @@
+//! Core Audio and ALSA devices share the same 48 kHz processing graph as WASAPI.
+use super::*;
+use cpal::{
+    Device as Endpoint, FromSample, Sample, SampleFormat, SizedSample, Stream,
+    SupportedStreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+pub fn init() -> Result<()> {
+    Ok(())
+}
+pub fn pressed(_: u8) -> bool {
+    false
+}
+pub fn set_volume(_: String, _: Option<f32>, _: Option<bool>) -> Result<Volume> {
+    anyhow::bail!("Use the output gain in Routing or your system volume controls.")
+}
+fn device(d: Endpoint) -> Option<Device> {
+    Some(Device {
+        id: d.id().ok()?.to_string(),
+        name: d.description().ok()?.name().to_owned(),
+    })
+}
+pub fn scan() -> Result<Devices> {
+    let host = cpal::default_host();
+    Ok(Devices {
+        inputs: host.input_devices()?.filter_map(device).collect(),
+        outputs: host.output_devices()?.filter_map(device).collect(),
+        ..Devices::default()
+    })
+}
+fn open(d: &Device, input: bool) -> Result<(Endpoint, SupportedStreamConfig)> {
+    let ep = cpal::default_host()
+        .device_by_id(&d.id.parse()?)
+        .context("Device disconnected")?;
+    let ranges: Vec<_> = if input {
+        ep.supported_input_configs()?.collect()
+    } else {
+        ep.supported_output_configs()?.collect()
+    };
+    let cfg = ranges
+        .into_iter()
+        .filter_map(|c| c.try_with_sample_rate(48000))
+        .filter(|c| {
+            matches!(
+                c.sample_format(),
+                SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+            ) && c.channels() > 0
+        })
+        .min_by_key(|c| {
+            (
+                c.channels().abs_diff(2),
+                c.sample_format() != SampleFormat::F32,
+            )
+        })
+        .context("Choose a device supporting 48 kHz float or 16-bit audio")?;
+    Ok((ep, cfg))
+}
+const LIMIT: usize = N * 12;
+type Queue = Arc<Mutex<VecDeque<Frame>>>;
+struct Port {
+    _stream: Stream,
+    frames: Queue,
+    errors: Receiver<cpal::StreamError>,
+}
+impl Port {
+    fn start(d: &Device, input: bool) -> Result<Self> {
+        let (ep, cfg) = open(d, input)?;
+        match cfg.sample_format() {
+            SampleFormat::F32 => Self::build::<f32>(ep, cfg, input),
+            SampleFormat::I16 => Self::build::<i16>(ep, cfg, input),
+            SampleFormat::U16 => Self::build::<u16>(ep, cfg, input),
+            _ => anyhow::bail!("Unsupported sample format"),
+        }
+    }
+    fn build<T: SizedSample + FromSample<f32>>(
+        ep: Endpoint,
+        cfg: SupportedStreamConfig,
+        input: bool,
+    ) -> Result<Self>
+    where
+        f32: FromSample<T>,
+    {
+        let channels = cfg.channels() as usize;
+        let frames = Arc::new(Mutex::new(VecDeque::<Frame>::with_capacity(LIMIT)));
+        let q = frames.clone();
+        let (tx, errors) = mpsc::sync_channel(1);
+        let err = move |e| {
+            let _ = tx.try_send(e);
+        };
+        let stream = if input {
+            ep.build_input_stream(
+                &cfg.config(),
+                move |data: &[T], _| {
+                    let Ok(mut buf) = q.try_lock() else { return };
+                    for frame in data.chunks_exact(channels) {
+                        let left = f32::from_sample(frame[0]);
+                        let right = frame.get(1).copied().map(f32::from_sample).unwrap_or(left);
+                        if buf.len() == LIMIT {
+                            buf.pop_front();
+                        }
+                        buf.push_back([left, right]);
+                    }
+                },
+                err,
+                None,
+            )?
+        } else {
+            ep.build_output_stream(
+                &cfg.config(),
+                move |data: &mut [T], _| {
+                    data.fill(T::EQUILIBRIUM);
+                    let Ok(mut buf) = q.try_lock() else { return };
+                    for frame in data.chunks_exact_mut(channels) {
+                        let Some([l, r]) = buf.pop_front() else { break };
+                        if channels == 1 {
+                            frame[0] = T::from_sample((l + r) * 0.5);
+                        } else {
+                            frame[0] = T::from_sample(l);
+                            frame[1] = T::from_sample(r);
+                        }
+                    }
+                },
+                err,
+                None,
+            )?
+        };
+        stream.play()?;
+        Ok(Self {
+            _stream: stream,
+            frames,
+            errors,
+        })
+    }
+    fn check(&self) -> Result<()> {
+        if let Ok(e) = self.errors.try_recv() {
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}
+pub(super) struct Source(Port);
+impl Source {
+    pub(super) fn new(d: &Device) -> Result<Self> {
+        Ok(Self(Port::start(d, true)?))
+    }
+    pub(super) fn read(&mut self) -> Result<Block> {
+        self.0.check()?;
+        let mut q = self.0.frames.lock().unwrap();
+        let mut block = SILENCE;
+        if q.len() >= N {
+            for frame in &mut block {
+                *frame = q.pop_front().unwrap();
+            }
+        }
+        Ok(block)
+    }
+}
+pub(super) struct Sink(Port, Instant);
+impl Sink {
+    pub(super) fn new(d: &Device) -> Result<Self> {
+        Ok(Self(Port::start(d, false)?, Instant::now()))
+    }
+    pub(super) fn wait(&mut self) -> Result<bool> {
+        self.0.check()?;
+        if self.0.frames.lock().unwrap().len() >= N * 3 {
+            ensure!(
+                self.1.elapsed() < Duration::from_secs(1),
+                "Playback stalled"
+            );
+            thread::sleep(Duration::from_millis(2));
+            return Ok(true);
+        }
+        self.1 = Instant::now();
+        Ok(false)
+    }
+    pub(super) fn write(&mut self, block: &Block) -> Result<()> {
+        self.0.check()?;
+        let mut q = self.0.frames.lock().unwrap();
+        if q.len() + N > LIMIT {
+            q.drain(..N);
+        }
+        q.extend(block);
+        Ok(())
+    }
+}

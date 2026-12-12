@@ -1,0 +1,377 @@
+use crate::{
+    dsp::*,
+    microphone::Feed,
+    model::{Bus, Channel, Device, Fx, Session},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::Arc,
+    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    thread,
+};
+#[cfg(all(windows, not(feature = "portable")))]
+#[path = "audio/windows.rs"]
+mod backend;
+#[cfg(any(not(windows), feature = "portable"))]
+#[path = "audio/portable.rs"]
+mod backend;
+use backend::{Sink, Source};
+pub use backend::{scan, set_volume};
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct Volume {
+    pub percent: f32,
+    pub mute: bool,
+}
+#[derive(Default)]
+pub struct Devices {
+    pub inputs: Vec<Device>,
+    pub outputs: Vec<Device>,
+    pub apps: Vec<Device>,
+    pub volumes: std::collections::BTreeMap<String, Volume>,
+}
+impl Devices {
+    pub fn loopbacks(&self) -> Vec<Device> {
+        if !cfg!(all(windows, not(feature = "portable"))) {
+            return vec![];
+        }
+        self.outputs
+            .iter()
+            .filter(|d| !d.cable() && !d.name.contains("16ch"))
+            .map(Device::loopback)
+            .collect()
+    }
+}
+enum Destination {
+    Playback(Sink),
+    #[cfg(windows)]
+    Virtual(crate::microphone::Writer),
+}
+impl Destination {
+    fn new(d: &Device, feed: Option<&Arc<Feed>>) -> Result<Self> {
+        if d.is_mixer() {
+            #[cfg(not(windows))]
+            {
+                let _ = feed;
+                anyhow::bail!("Use a physical or installed virtual playback destination");
+            }
+            #[cfg(windows)]
+            Ok(Self::Virtual(
+                feed.context("Wait for VoxArc Mic or retry in Routing")?
+                    .writer(),
+            ))
+        } else {
+            Ok(Self::Playback(Sink::new(d)?))
+        }
+    }
+    fn write(&mut self, block: &Block) -> Result<()> {
+        match self {
+            Self::Playback(sink) => sink.write(block),
+            #[cfg(windows)]
+            Self::Virtual(writer) => {
+                writer.write(block);
+                Ok(())
+            }
+        }
+    }
+}
+struct Input {
+    source: Source,
+    fx: Chain,
+    backup: bool,
+    block: Block,
+    raw: f32,
+    processed: f32,
+}
+impl Input {
+    fn new(c: &Channel) -> Result<Self> {
+        let (source, backup) = match Source::new(&c.source) {
+            Ok(s) => (s, false),
+            Err(err) => {
+                if let Some(d) = &c.fallback {
+                    (Source::new(d)?, true)
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        Ok(Self {
+            source,
+            fx: Chain::new(c)?,
+            backup,
+            block: SILENCE,
+            raw: 0.,
+            processed: 0.,
+        })
+    }
+    fn tick(&mut self, c: &Channel, solo: bool, reference: &Block) -> Result<bool> {
+        self.block = match self.source.read() {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(d) = &c.fallback
+                    && !self.backup
+                {
+                    self.source = Source::new(d)?;
+                    self.backup = true;
+                    self.fx = Chain::new(c)?;
+                    SILENCE
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+        self.raw = peak(&self.block);
+        self.fx.run(c, &mut self.block, reference)?;
+        self.processed = peak(&self.block);
+        let pressed = backend::pressed(c.key);
+        let audible = c.audible(solo, pressed);
+        if !audible {
+            self.block = SILENCE
+        }
+        Ok(audible)
+    }
+}
+// One envelope per output. A loud left sample must attenuate both channels equally.
+struct Ceiling(f32);
+impl Default for Ceiling {
+    fn default() -> Self {
+        Self(1.)
+    }
+}
+impl Ceiling {
+    fn mix<'a>(&mut self, bus: &Bus, sources: impl Iterator<Item = (&'a Block, f32)>) -> Block {
+        let mut out = SILENCE;
+        if bus.mute {
+            self.0 = 1.;
+            return out;
+        }
+        for (block, db) in sources {
+            let scale = amp(db);
+            for (y, x) in out.iter_mut().flatten().zip(block.iter().flatten()) {
+                *y += x * scale
+            }
+        }
+        let gain = amp(bus.gain);
+        let recovery = 1. - (-1f32 / (48. * 85.)).exp();
+        for frame in &mut out {
+            let peak = frame[0].abs().max(frame[1].abs()) * gain;
+            self.0 = (self.0 + recovery * (1. - self.0)).min(0.988 / peak.max(0.988));
+            for y in frame {
+                *y *= gain * self.0
+            }
+        }
+        out
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct InputMeter {
+    pub raw: f32,
+    pub processed: f32,
+    pub peak: f32,
+    pub gate_open: bool,
+    pub backup: bool,
+    pub audible: bool,
+    pub levels: StageLevels,
+}
+#[derive(Default, Clone)]
+pub struct Meters {
+    pub controls: Vec<std::sync::Arc<[(u32, String, f32)]>>,
+    pub inputs: Vec<InputMeter>,
+    pub outputs: Vec<f32>,
+    pub loudness: Vec<crate::signal::Loudness>,
+    pub frames: u64,
+}
+pub struct Engine {
+    pub update: Sender<Session>,
+    pub report: Receiver<Result<Meters>>,
+}
+pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
+    let (update, rx) = mpsc::channel();
+    let (tx, report) = mpsc::sync_channel(4);
+    thread::Builder::new()
+        .name("VoxArc mixer".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            if let Err(e) = run(session, rx, &tx, feed) {
+                let _ = tx.send(Err(e));
+            }
+        })
+        .expect("audio worker");
+    Engine { update, report }
+}
+fn topology(a: &Session, b: &Session) -> bool {
+    a.inputs.len() == b.inputs.len()
+        && a.outputs.len() == b.outputs.len()
+        && a.outputs
+            .iter()
+            .zip(&b.outputs)
+            .all(|(l, r)| l.device == r.device)
+        && a.inputs.iter().zip(&b.inputs).all(|(l, r)| {
+            l.source == r.source
+                && l.fallback == r.fallback
+                && l.plugin == r.plugin
+                && l.active(Fx::Plugin) == r.active(Fx::Plugin)
+                && l.active(Fx::Echo) == r.active(Fx::Echo)
+        })
+        && a.reference == b.reference
+}
+fn run(
+    mut s: Session,
+    rx: Receiver<Session>,
+    tx: &SyncSender<Result<Meters>>,
+    feed: Option<Arc<Feed>>,
+) -> Result<()> {
+    backend::init()?;
+    'setup: loop {
+        ensure!(!s.playback_cycle(), "Playback would feed back into itself");
+        ensure!(
+            !s.inputs.is_empty() && !s.outputs.is_empty(),
+            "Select at least one input and one output in Routing"
+        );
+        let mut reference = if s.inputs.iter().any(|c| c.active(Fx::Echo)) {
+            Some(
+                Source::new(
+                    s.reference
+                        .as_ref()
+                        .context("Choose an echo reference in Routing")?,
+                )
+                .context("Echo reference")?,
+            )
+        } else {
+            None
+        };
+        let mut inputs = s
+            .inputs
+            .iter()
+            .map(|ch| Input::new(ch).with_context(|| ch.source.name.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut sinks = s
+            .outputs
+            .iter()
+            .map(|b| {
+                Destination::new(&b.device, feed.as_ref()).with_context(|| b.device.name.clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let master = s
+            .outputs
+            .iter()
+            .position(|b| b.device.is_mixer())
+            .unwrap_or(0);
+        let mut meters = (0..sinks.len())
+            .map(|_| crate::signal::Analyzer::new())
+            .collect::<Result<Vec<_>>>()?;
+        let mut ceilings: Vec<_> = (0..sinks.len()).map(|_| Ceiling::default()).collect();
+        let mut stats = Meters {
+            loudness: vec![Default::default(); sinks.len()],
+            controls: inputs.iter().map(|i| i.fx.controls().into()).collect(),
+            inputs: vec![InputMeter::default(); inputs.len()],
+            outputs: vec![0.; sinks.len()],
+            frames: 0,
+        };
+        loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(next) => {
+                        let same = topology(&s, &next);
+                        s = next;
+                        if !same {
+                            continue 'setup;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            match &mut sinks[master] {
+                #[cfg(windows)]
+                Destination::Virtual(writer) => writer.pace(),
+                Destination::Playback(sink) => {
+                    if sink.wait()? {
+                        continue;
+                    }
+                }
+            }
+            let far = if let Some(r) = &mut reference {
+                r.read()?
+            } else {
+                SILENCE
+            };
+            let solo = s.inputs.iter().any(|c| c.solo);
+            for ((input, c), m) in inputs.iter_mut().zip(&s.inputs).zip(&mut stats.inputs) {
+                m.audible = input
+                    .tick(c, solo, &far)
+                    .with_context(|| c.source.name.clone())?;
+                m.raw = input.raw.max(m.raw * 0.94);
+                m.processed = input.processed.max(m.processed * 0.94);
+                m.peak = if m.audible {
+                    peak(&input.block).max(m.peak * 0.94)
+                } else {
+                    0.
+                };
+                m.gate_open = c.active(Fx::Gate) && input.fx.open;
+                m.backup = input.backup;
+                for (window, block) in m.levels.iter_mut().zip(&input.fx.levels) {
+                    window.before = window.before.max(block.before);
+                    window.after = window.after.max(block.after);
+                    window.reduction_db = window.reduction_db.max(block.reduction_db);
+                }
+            }
+            for (i, (sink, bus)) in sinks.iter_mut().zip(&s.outputs).enumerate() {
+                let block = ceilings[i].mix(
+                    bus,
+                    inputs
+                        .iter()
+                        .zip(&s.inputs)
+                        .filter(|(_, ch)| ch.sends[i])
+                        .map(|(x, ch)| (&x.block, ch.send_gain[i])),
+                );
+                stats.loudness[i] = meters[i].push(&block, ceilings[i].0)?;
+                stats.outputs[i] = peak(&block).max(stats.outputs[i] * 0.94);
+                sink.write(&block)
+                    .with_context(|| bus.device.name.clone())?;
+            }
+            stats.frames += N as u64;
+            if stats.frames.is_multiple_of(4 * N as u64) {
+                let _ = tx.try_send(Ok(stats.clone()));
+                for input in &mut stats.inputs {
+                    input.levels = StageLevels::default()
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sum_and_ceiling() {
+        let a = [[0.8, -0.1]; N];
+        let b = [[0.8, 0.3]; N];
+        let x = Ceiling::default().mix(&Bus::default(), [(&a, 0.), (&b, 0.)].into_iter());
+        assert!((peak(&x) - 0.988).abs() < 1e-5);
+        assert!((x[0][1] / x[0][0] - 0.125).abs() < 1e-5);
+        let mut ceiling = Ceiling::default();
+        let _ = ceiling.mix(&Bus::default(), [(&a, 12.)].into_iter());
+        let quiet = ceiling.mix(&Bus::default(), [(&a, 0.)].into_iter());
+        assert!(quiet[0][0] < quiet[N - 1][0] && quiet[N - 1][0] < a[0][0]);
+        assert_eq!(
+            ceiling.mix(
+                &Bus {
+                    mute: true,
+                    ..Default::default()
+                },
+                [(&a, 0.)].into_iter()
+            ),
+            SILENCE
+        );
+        assert!(
+            (Ceiling::default().mix(&Bus::default(), [(&a, -6.)].into_iter())[0][0] - 0.401).abs()
+                < 0.001
+        );
+        assert_eq!(
+            Ceiling::default().mix(&Bus::default(), [(&a, 0.)].into_iter()),
+            a
+        );
+    }
+}
