@@ -127,6 +127,23 @@ fn edit_effect(state: &Value, id: &str, on: bool, p: Value) -> Value {
     changes.push(change);
     json!({"effects":changes})
 }
+fn validate_target(cached: &Broadcast, fresh: &Value, kind: &str, id: &str) -> Result<()> {
+    let key = format!("{kind}s");
+    let device = fresh[&key]
+        .as_array()
+        .and_then(|list| list.iter().find(|d| d["id"] == id))
+        .context("Device disconnected")?;
+    if kind == "microphone" {
+        let name = device["name"].as_str().context("Unknown microphone")?;
+        ensure!(
+            cached.devices[&key]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|d| d["id"] == id && d["name"] == name)),
+            "Microphone changed. Refresh Broadcast before switching."
+        );
+    }
+    Ok(())
+}
 pub fn request(mut data: Broadcast, action: Action) -> Result<Broadcast> {
     let mut client = Client::open()?;
     data.transport = "HTTP".into();
@@ -168,11 +185,8 @@ pub fn request(mut data: Broadcast, action: Action) -> Result<Broadcast> {
             );
         }
         Action::Device(kind, id) => {
-            let mut devices = client.call("list_devices", json!({}))?;
-            let list = devices[format!("{kind}s")]
-                .as_array_mut()
-                .context("No devices")?;
-            ensure!(list.iter().any(|d| d["id"] == id), "Device disconnected");
+            let devices = client.call("list_devices", json!({}))?;
+            validate_target(&data, &devices, &kind, &id)?;
             let r = client.call("set_active_device", json!({"kind":kind,"deviceId":id}))?;
             ensure!(
                 !r["frameRateOptions"].is_array(),
@@ -202,6 +216,17 @@ pub fn request(mut data: Broadcast, action: Action) -> Result<Broadcast> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changed_default_is_rejected_before_switch() {
+        let cached = Broadcast {
+            devices: json!({"microphones":[{"id":"default","name":"System Default < C-1U >"}]}),
+            ..Default::default()
+        };
+        let fresh =
+            json!({"microphones":[{"id":"default","name":"System Default < VoxArc Mic >"}]});
+        assert!(validate_target(&cached, &fresh, "microphone", "default").is_err());
+        assert!(validate_target(&cached, &cached.devices, "microphone", "default").is_ok());
+    }
     #[test]
     fn explicit_mic_is_distinct_from_default_alias() {
         let b = Broadcast {

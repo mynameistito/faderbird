@@ -171,7 +171,10 @@ impl Sink {
             queue: VecDeque::with_capacity(8 * N),
         })
     }
-    pub(super) fn write(&mut self, b: &Block) -> Result<()> {
+    pub(super) fn period(&self) -> usize {
+        N
+    }
+    pub(super) fn write(&mut self, b: &Block, _master_period: usize) -> Result<()> {
         self.queue.extend(b);
         if self.queue.len() > N * 5 {
             self.queue.drain(..N);
@@ -369,7 +372,7 @@ mod cable_test {
                     *f = [0.01 * (j as f32 * std::f32::consts::TAU / 48.).sin(); 2]
                 }
             }
-            sink.write(&block).unwrap();
+            sink.write(&block, N).unwrap();
             app_peak = app_peak.max(peak(&app.read().unwrap()));
             let b = source.read().unwrap();
             let mut bins = [0f32; 2];

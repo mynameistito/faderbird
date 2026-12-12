@@ -74,12 +74,18 @@ fn target(period: usize) -> Result<usize> {
     );
     Ok(2 * period.max(N) + N)
 }
+fn queue_limit(period: usize, master_period: usize) -> Result<usize> {
+    // A secondary sink receives a whole master refill in one burst.
+    Ok((target(period.max(master_period))? + 3 * N).min(LIMIT))
+}
 #[test]
 fn refill_covers_large_device_periods() {
     assert_eq!(target(128).unwrap(), N * 3);
     for period in [512, 2048, 4096, 16384] {
         let fill = target(period).unwrap().div_ceil(N) * N;
         assert!(fill >= 2 * period && fill <= LIMIT);
+        assert!(queue_limit(N, period).unwrap() >= fill);
+        assert!(queue_limit(period, N).unwrap() >= fill);
     }
     assert!(target(LIMIT).is_err());
 }
@@ -205,10 +211,13 @@ impl Sink {
         self.1 = Instant::now();
         Ok(false)
     }
-    pub(super) fn write(&mut self, block: &Block) -> Result<()> {
+    pub(super) fn period(&self) -> usize {
+        self.0.period.load(Ordering::Relaxed)
+    }
+    pub(super) fn write(&mut self, block: &Block, master_period: usize) -> Result<()> {
         self.0.check()?;
         let mut q = self.0.frames.lock().unwrap();
-        if q.len() + N > (target(self.0.period.load(Ordering::Relaxed))? + 3 * N).min(LIMIT) {
+        if q.len() + N > queue_limit(self.period(), master_period)? {
             q.drain(..N);
         }
         q.extend(block);

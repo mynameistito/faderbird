@@ -64,9 +64,9 @@ impl Destination {
             Ok(Self::Playback(Sink::new(d)?))
         }
     }
-    fn write(&mut self, block: &Block) -> Result<()> {
+    fn write(&mut self, block: &Block, master_period: usize) -> Result<()> {
         match self {
-            Self::Playback(sink) => sink.write(block),
+            Self::Playback(sink) => sink.write(block, master_period),
             #[cfg(windows)]
             Self::Virtual(writer) => {
                 writer.write(block);
@@ -185,16 +185,13 @@ pub struct Meters {
 pub struct Engine {
     pub update: Sender<Session>,
     pub report: Receiver<Result<Meters>>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: thread::JoinHandle<()>,
 }
-impl Drop for Engine {
-    fn drop(&mut self) {
-        // Close both channels before joining, including a potentially blocked error send.
-        self.update = mpsc::channel().0;
-        self.report = mpsc::channel().1;
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+impl Engine {
+    // Dropping both channels requests shutdown and releases blocked sends.
+    // The UI only polls completion; device teardown can block indefinitely.
+    pub fn retire(self) -> thread::JoinHandle<()> {
+        self.worker
     }
 }
 pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
@@ -212,7 +209,7 @@ pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
     Engine {
         update,
         report,
-        worker: Some(worker),
+        worker,
     }
 }
 fn topology(a: &Session, b: &Session) -> bool {
@@ -298,15 +295,19 @@ fn run(
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
-            match &mut sinks[master] {
+            let master_period = match &mut sinks[master] {
                 #[cfg(windows)]
-                Destination::Virtual(writer) => writer.pace(),
+                Destination::Virtual(writer) => {
+                    writer.pace();
+                    N
+                }
                 Destination::Playback(sink) => {
                     if sink.wait()? {
                         continue;
                     }
+                    sink.period()
                 }
-            }
+            };
             let far = if let Some(r) = &mut reference {
                 r.read()?
             } else {
@@ -343,7 +344,7 @@ fn run(
                 );
                 stats.loudness[i] = meters[i].push(&block, ceilings[i].0)?;
                 stats.outputs[i] = peak(&block).max(stats.outputs[i] * 0.94);
-                sink.write(&block)
+                sink.write(&block, master_period)
                     .with_context(|| bus.device.name.clone())?;
             }
             stats.frames += N as u64;
@@ -401,10 +402,12 @@ fn stop_retires_writer_before_restart() {
         assert!(tx.send(Ok(Meters::default())).is_err());
         done.send(()).unwrap();
     });
-    drop(Engine {
+    let retiring = Engine {
         update,
         report,
-        worker: Some(worker),
-    });
+        worker,
+    }
+    .retire();
+    retiring.join().unwrap();
     retired.try_recv().unwrap();
 }

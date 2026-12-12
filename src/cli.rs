@@ -81,10 +81,17 @@ pub fn install() -> Result<String> {
 }
 pub fn open() -> Result<()> {
     #[cfg(target_os = "macos")]
-    Command::new("/usr/bin/osascript")
+    {
+        let output = Command::new("/usr/bin/osascript")
         .args(["-e", "on run argv", "-e", r#"tell application "Terminal" to do script ((quoted form of (item 1 of argv)) & " shell")"#, "-e", "end run", "--"])
         .arg(bundled()?)
-        .spawn()?;
+        .output()?;
+        ensure!(
+            output.status.success(),
+            "Terminal automation failed. Check System Settings → Privacy & Security → Automation. {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
     #[cfg(target_os = "linux")]
     Command::new("x-terminal-emulator")
         .arg("-e")

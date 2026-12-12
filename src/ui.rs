@@ -359,7 +359,13 @@ fn top(s: &State) -> El {
                         .radius(4.)
                         .fill(c(if live { GREEN } else { DIM })),
                 )
-                .child(fine(if live { "Live" } else { "Standby" })),
+                .child(fine(if live {
+                    "Live"
+                } else if s.retiring.is_some() {
+                    "Stopping"
+                } else {
+                    "Standby"
+                })),
         )
         .child(
             bar()

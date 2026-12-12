@@ -83,5 +83,4 @@ jobs:
           files=("VoxArc-$version-windows-x64-setup.exe" "VoxArc-$version-macos-arm64.pkg" "VoxArc-$version-linux-amd64.deb")
           sha256sum "${files[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "VoxArc $version" --notes-file ../RELEASE.md "${files[@]}" SHA256SUMS ../THIRD-PARTY-NOTICES.txt
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "VoxArc $version" --notes-file ../RELEASE.md "${files[@]}" SHA256SUMS ../THIRD-PARTY-NOTICES.txt

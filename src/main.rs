@@ -30,6 +30,7 @@ struct State {
     session: Session,
     devices: Devices,
     engine: Option<Engine>,
+    retiring: Option<thread::JoinHandle<()>>,
     mic: Option<Microphone>,
     attaching: Option<Receiver<anyhow::Result<Microphone>>>,
     mic_error: String,
@@ -160,6 +161,7 @@ impl State {
             mcp: mcp::Control::default(),
             session,
             engine: None,
+            retiring: None,
             mic: None,
             attaching: None,
             mic_error: String::new(),
@@ -338,18 +340,22 @@ impl State {
         else {
             return false;
         };
+        // System Default can silently change to either virtual endpoint even
+        // after confirmation. A Broadcast return requires a fixed physical mic.
+        let dynamic = name.contains("System Default");
         session.inputs.iter().any(|ch| {
             let is_nv = |d: &model::Device| d.name.contains("NVIDIA Broadcast");
             (is_nv(&ch.source) || ch.fallback.as_ref().is_some_and(is_nv))
                 && session.outputs.iter().zip(&ch.sends).any(|(b, &send)| {
-                    send && ((b.device.cable() && name.to_lowercase().contains("cable"))
-                        || (b.device.is_mixer() && name.contains(microphone::NAME)))
+                    send && ((b.device.cable()
+                        && (dynamic || name.to_lowercase().contains("cable")))
+                        || (b.device.is_mixer() && (dynamic || name.contains(microphone::NAME))))
                 })
         })
     }
     fn stop_feedback(&mut self) -> bool {
         if self.session.playback_cycle() {
-            self.engine = None;
+            self.retire_engine();
             self.meters = Meters::default();
             self.error = "Loop detected. Remove the return send in Routing.".into();
             return true;
@@ -357,7 +363,7 @@ impl State {
         if !self.feedback(&self.session) {
             return false;
         }
-        self.engine = None;
+        self.retire_engine();
         self.meters = Meters::default();
         self.error = "Feedback risk. Select a physical microphone in NVIDIA Broadcast.".into();
         true
@@ -372,12 +378,35 @@ impl State {
             let _ = engine.update.send(self.session.clone());
         }
     }
+    fn retire_engine(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            self.retiring = Some(engine.retire());
+        }
+    }
+    fn stopping(&mut self) -> bool {
+        if self
+            .retiring
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            self.retiring = None;
+        }
+        self.retiring.is_some()
+    }
     fn toggle(&mut self) {
         self.start_when_ready = false;
         self.error.clear();
         self.meters = Meters::default();
         self.history.fill(dsp::StageLevel::default());
-        if self.engine.take().is_none() && !self.stop_feedback() {
+        if self.engine.is_some() {
+            self.retire_engine();
+            return;
+        }
+        if self.stopping() {
+            self.error = "Audio devices are still closing. Try starting again in a moment.".into();
+            return;
+        }
+        if !self.stop_feedback() {
             if self.session.outputs.iter().any(|b| b.device.is_mixer()) && self.mic.is_none() {
                 self.tab = 1;
                 self.error = if self.attaching.is_some() {
@@ -412,7 +441,7 @@ impl State {
         self.plugins = plugins();
     }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
-        let mut draw = false;
+        let mut draw = self.retiring.is_some() && !self.stopping();
         if let Some(rx) = &self.attaching {
             match rx.try_recv() {
                 Ok(result) => {
@@ -518,7 +547,7 @@ impl State {
                 }
             }
             if stopped {
-                self.engine = None;
+                self.retire_engine();
                 if let Ok(devices) = audio::scan() {
                     self.devices = devices;
                 }
@@ -536,6 +565,7 @@ impl State {
             }
         }
         if self.engine.is_some()
+            || self.retiring.is_some()
             || self.waiting.is_some()
             || self.save.is_some()
             || self.attaching.is_some()
@@ -599,7 +629,7 @@ fn main() {
         })
     })
     .on_quit(|s, _| {
-        s.engine = None;
+        s.retire_engine();
         s.mic = None;
         if s.save.take().is_some() {
             let _ = s.session.save();
@@ -636,6 +666,11 @@ mod tests {
         assert!(!State::guarded_feedback(&session, &switching, None));
         assert!(State::guarded_feedback(&session, &switching, Some("mix")));
         assert!(State::guarded_feedback(&session, &nv, Some("mic")));
+        switching.devices["microphones"][0]["name"] = "System Default < C-1U >".into();
+        assert!(State::guarded_feedback(&session, &switching, Some("mix")));
+        switching.devices["microphones"][0]["active"] = true.into();
+        switching.devices["microphones"][1]["active"] = false.into();
+        assert!(State::guarded_feedback(&session, &switching, None));
         session.inputs[0].sends[0] = false;
         assert!(!State::guarded_feedback(&session, &switching, Some("mix")));
         assert!(!State::session_feedback(&session, &nv, None));
