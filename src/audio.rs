@@ -364,20 +364,23 @@ fn run(
                 match rx.try_recv() {
                     Ok((next, next_feed)) => {
                         feed = next_feed;
-                        let keep = can_keep_streams(&s, &next);
-                        s = next;
-                        if !keep {
+                        if !can_keep_streams(&s, &next) {
+                            s = next;
                             continue 'setup;
                         }
-                        if stats.setup.audition != s.audition {
-                            // Stream reuse preserves input order. Drop delayed preview audio
-                            // and held peaks before publishing committed readings.
-                            if let Some(i) = stats.setup.audition {
-                                inputs[i].fx.reset_capture(&s.inputs[i]);
+                        if s.audition != next.audition {
+                            // Stream reuse preserves input order. Compare the last audible
+                            // settings, which can change across consecutive previews.
+                            if let Some(i) = s.audition {
+                                inputs[i]
+                                    .fx
+                                    .finish_preview(&s.inputs[i], &next.inputs[i])
+                                    .with_context(|| next.inputs[i].source.name.clone())?;
                             }
-                            stats.setup = Arc::new(s.clone());
+                            stats.setup = Arc::new(next.clone());
                             stats.inputs.fill(InputMeter::default());
                         }
+                        s = next;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     Err(mpsc::TryRecvError::Empty) => break,
