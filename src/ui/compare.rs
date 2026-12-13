@@ -158,7 +158,12 @@ fn play(s: &mut State, after: bool) {
     if s.tab != TAB || !standby(s) || s.comparison.busy() {
         return;
     }
-    if poll(s) {
+    poll(s);
+    if s.comparison.busy() {
+        s.comparison.error = "Tuning changed. Press Play again when processing finishes.".into();
+        return;
+    }
+    if !s.comparison.lab.ready() || s.comparison.input.is_none() {
         return;
     }
     let Some(output) = s
@@ -495,6 +500,7 @@ mod tests {
                 rt.state.comparison.render();
                 finish(&mut rt);
                 let duration = rt.state.comparison.lab.duration();
+                rt.state.session.inputs[0].solo = true;
                 tap(&mut rt, "playBefore");
                 assert!(rt.state.comparison.error.contains("headphone"));
                 tap(&mut rt, "compareStageSome(Gate)");
@@ -510,7 +516,8 @@ mod tests {
                         stage.on = false;
                     }
                     s.session.inputs[0].delay = 100.;
-                    poll(s);
+                    play(s, true);
+                    assert!(s.comparison.error.contains("Press Play again"));
                 });
                 finish(&mut rt);
                 assert_eq!(rt.state.comparison.stage, None);

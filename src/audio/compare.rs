@@ -323,6 +323,7 @@ fn check_endpoint_name(name: &str) -> Result<()> {
             "bloodmixer",
             "cable",
             "loopback",
+            "monitor",
             "stereo mix"
         ]
         .iter()
@@ -721,6 +722,7 @@ mod tests {
             ("pid:stale", "Player"),
             ("loopback:local-id", "Headphones"),
             ("local-id", "Stereo Mix"),
+            ("local-id", "Monitor of Built-in Audio"),
         ] {
             let device = Device {
                 id: id.into(),
