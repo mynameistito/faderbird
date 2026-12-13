@@ -24,12 +24,12 @@ impl Desk {
         self.picker = None;
     }
 
-    fn selected(&self, outputs: &[crate::model::Bus]) -> Option<usize> {
-        outputs
+    fn selected(&self, session: &crate::model::Session) -> Option<usize> {
+        session
+            .outputs
             .iter()
             .position(|b| Some(b.device.id.as_str()) == self.destination.as_deref())
-            .or_else(|| outputs.iter().position(|b| b.device.is_mixer()))
-            .or_else(|| (!outputs.is_empty()).then_some(0))
+            .or_else(|| session.main_output())
     }
 }
 
@@ -401,7 +401,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
 }
 
 pub(super) fn view(s: &State, width: f32) -> El {
-    let bus = s.desk.selected(&s.session.outputs);
+    let bus = s.desk.selected(&s.session);
     let mut actions = bar()
         .child(title("Channels"))
         .child(mono(s.session.inputs.len().to_string(), MUTED))
@@ -550,17 +550,19 @@ mod tests {
             destination: Some("speaker".into()),
             ..Default::default()
         };
-        assert_eq!(desk.selected(&s.outputs), None);
+        assert_eq!(desk.selected(&s), None);
         s.add_bus(Device::default());
         s.add_bus(Device::virtual_mic());
         s.add_bus(Device {
             id: "speaker".into(),
             name: "Speakers".into(),
         });
-        assert_eq!(desk.selected(&s.outputs), Some(2));
+        assert_eq!(s.main_output(), Some(1));
+        assert_eq!(Desk::default().selected(&s), Some(1));
+        assert_eq!(desk.selected(&s), Some(2));
         s.remove_bus(0);
-        assert_eq!(desk.selected(&s.outputs), Some(1));
+        assert_eq!(desk.selected(&s), Some(1));
         s.remove_bus(1);
-        assert_eq!(desk.selected(&s.outputs), Some(0));
+        assert_eq!(desk.selected(&s), Some(0));
     }
 }

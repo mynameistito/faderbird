@@ -595,6 +595,15 @@ impl State {
                     Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
                     Ok(Ok(stats)) => {
                         draw = true;
+                        let source = |stats: &Meters| {
+                            stats
+                                .inputs
+                                .get(self.selected)
+                                .map(|m| (m.offline, m.backup))
+                        };
+                        if source(&self.meters) != source(&stats) {
+                            self.history.fill(Default::default());
+                        }
                         self.meters = stats;
                         self.history.rotate_left(1);
                         self.history[79] = self
@@ -819,9 +828,11 @@ mod tests {
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.02);
-                rt.pointer_down(368., y);
-                rt.pointer_move(368., y + 51.);
-                rt.pointer_up(368., y + 51.);
+                let (x, y) = rt.find("gripGate").unwrap();
+                let (_, next_y) = rt.find("gripExpand").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_move(x, next_y);
+                rt.pointer_up(x, next_y);
                 rt.frame(0.02);
                 rt.state.save = None;
                 assert_eq!(rt.state.session.inputs[0].stages[5].kind, Fx::Gate);

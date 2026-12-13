@@ -620,6 +620,7 @@ fn chain(s: &State, ch: &Channel) -> El {
             s.inspector = Inspector::Effect
         };
         let grip = el()
+            .key(format!("grip{kind:?}"))
             .size(26., 32.)
             .center()
             .radius(5.)
@@ -1884,15 +1885,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(label(&s.error, 13., 500., RED).grow(1.).wrap())
             .child(button("Dismiss", false, |s| s.error.clear()))
     } else {
-        let p = s.meters.outputs.first().copied().unwrap_or_default();
+        let main = s.session.main_output();
+        let p = main
+            .and_then(|i| s.meters.outputs.get(i))
+            .copied()
+            .unwrap_or_default();
         foot = foot
             .child(cap("MAIN OUT"))
-            .child(body(
-                s.session
-                    .outputs
-                    .first()
-                    .map_or("No output", |b| b.device.name.as_str()),
-            ))
+            .child(body(main.map_or("No output", |i| {
+                s.session.outputs[i].device.name.as_str()
+            })))
             .child(meter(p, 155.))
             .child(mono(readout(p), MUTED))
             .child(space())
@@ -1907,6 +1909,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(c(BG))
         .child(top(s))
-        .child(col().px(20.).grow(1.).child(main))
+        .child(
+            col()
+                .px(20.)
+                .grow(1.)
+                .child(main.key(format!("page{}", s.tab))),
+        )
         .child(foot)
 }

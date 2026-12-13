@@ -254,6 +254,12 @@ pub struct Session {
     pub broadcast_mix: bool,
 }
 impl Session {
+    pub fn main_output(&self) -> Option<usize> {
+        self.outputs
+            .iter()
+            .position(|b| b.device.is_mixer())
+            .or_else(|| (!self.outputs.is_empty()).then_some(0))
+    }
     /// Keep mix gain, mute, send indices and any headphone buses intact.
     pub fn migrate_main(&mut self) -> bool {
         if let Some(bus) = self

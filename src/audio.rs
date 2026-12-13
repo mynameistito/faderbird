@@ -274,11 +274,7 @@ fn run(
                 Destination::new(&b.device, feed.as_ref()).with_context(|| b.device.name.clone())
             })
             .collect::<Result<Vec<_>>>()?;
-        let master = s
-            .outputs
-            .iter()
-            .position(|b| b.device.is_mixer())
-            .unwrap_or(0);
+        let master = s.main_output().context("Choose an output in Routing")?;
         let mut meters = (0..sinks.len())
             .map(|_| crate::signal::Analyzer::new())
             .collect::<Result<Vec<_>>>()?;
