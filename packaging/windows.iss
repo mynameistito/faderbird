@@ -2,6 +2,8 @@
   #error Version must come from Cargo.toml
 #endif
 #define DesktopMutex "VoxArcDesktop-21C53983-176E-47E0-BCF7-AD463E2CC011"
+#define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+#define RunValue "VoxArc"
 #define DesktopHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarc.exe")
 #define CliHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarcctl.exe")
 [Setup]
@@ -44,12 +46,20 @@ Filename: "{app}\VoxArc.exe"; Parameters: "--setup"; Description: "Launch VoxArc
 Filename: "{app}\VoxArc.exe"; Parameters: "--updated"; Flags: nowait; Check: FromDesktop and Verified
 
 [Code]
+const
+  NativeHkcu = $80000001;
+  ReadRegSz = $02 or $10000000; // RRF_RT_REG_SZ or RRF_NOEXPAND
+
 var
   OldDesktop, OldCli: String;
   Installed: Boolean;
 
 function ReplaceImage(const Source, Dest: String; Flags: Cardinal): Boolean;
   external 'MoveFileExW@kernel32.dll stdcall';
+
+function ReadRegistryValue(Root: Cardinal; const Key, Name: String; Flags: Cardinal;
+  ValueType: Cardinal; Buffer: String; var Size: Cardinal): Integer;
+  external 'RegGetValueW@advapi32.dll stdcall uninstallonly';
 
 function Verified: Boolean;
 begin
@@ -178,4 +188,20 @@ begin
     CleanBackups(ExpandConstant('{app}\VoxArc.exe'));
     CleanBackups(ExpandConstant('{app}\voxarcctl.exe'));
   end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Command, Expected: String;
+  Size: Cardinal;
+begin
+  if CurUninstallStep <> usPostUninstall then exit;
+  // Read only a plain string so an expandable command cannot match by accident.
+  Expected := '"' + ExpandConstant('{app}\VoxArc.exe') + '" --login' + #0;
+  SetLength(Command, Length(Expected));
+  Size := Length(Expected) * 2;
+  if (ReadRegistryValue(NativeHkcu, '{#RunKey}', '{#RunValue}', ReadRegSz, 0, Command, Size) = 0) and
+      (Size = Length(Expected) * 2) and (Command = Expected) then
+    if not RegDeleteValue(HKCU, '{#RunKey}', '{#RunValue}') then
+      Log('Could not remove the VoxArc sign-in entry.');
 end;
