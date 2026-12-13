@@ -134,6 +134,29 @@ fn free_port() -> u16 {
         .port()
 }
 
+// Headers and JSON can arrive in separate TCP packets. Both requests on
+// this connection must receive a complete HTTP response, even on Windows.
+fn split_guest_post(port: u16) -> Result<()> {
+    use std::io::{Read, Write};
+    let mut socket = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    socket.set_nodelay(true)?;
+    let host = format!("127.0.0.1:{port}");
+    write!(
+        socket,
+        "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\n\r\n"
+    )?;
+    thread::sleep(Duration::from_millis(25));
+    write!(
+        socket,
+        "{{}}GET /mcp HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut replies = String::new();
+    socket.read_to_string(&mut replies)?;
+    assert_eq!(replies.matches("HTTP/1.1 401").count(), 2, "{replies}");
+    Ok(())
+}
+
 #[test]
 fn authenticated_http_and_rebind() -> Result<()> {
     let app = rune::App::new(rune::AppSpec::new(
@@ -157,6 +180,7 @@ fn authenticated_http_and_rebind() -> Result<()> {
         .into();
     let auth = format!("Bearer {}", server.config.token()?);
     let url = server.url();
+    split_guest_post(server.config.port).context("split guest request")?;
     let request = |url: &str| {
         agent
             .post(url)
