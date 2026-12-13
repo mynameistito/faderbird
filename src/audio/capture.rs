@@ -115,7 +115,12 @@ impl<S> Capture<S> {
     }
 
     pub fn error(&self) -> Option<&Arc<str>> {
-        self.primary.error.as_ref().or(self.backup.error.as_ref())
+        // Both slots set their own deadline to failure time + RETRY.
+        [&self.primary, &self.backup]
+            .into_iter()
+            .filter_map(|slot| slot.error.as_ref().map(|error| (slot.retry, error)))
+            .max_by_key(|(deadline, _)| *deadline)
+            .map(|(_, error)| error)
     }
 
     pub fn read(
@@ -305,7 +310,12 @@ mod tests {
         assert_eq!(tick(&mut input, 10), Path::Backup);
         assert_eq!(tick(&mut input, 1000), Path::Backup);
         assert_eq!(tick(&mut input, 1100), Path::Offline);
+        assert_eq!(input.error().map(|e| e.as_ref()), Some("backup detached"));
         assert_eq!(tick(&mut input, 2100), Path::Backup);
+        assert_eq!(
+            input.error().map(|e| e.as_ref()),
+            Some("48 kHz not supported")
+        );
         assert_eq!(tick(&mut input, 2600), Path::Primary);
         assert!(input.error().is_none());
     }
