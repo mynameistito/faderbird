@@ -1,4 +1,4 @@
-//! Keep failures local to a single input. A quiet packet is still a packet:
+//! Keep failures local to a single device. A quiet packet is still a packet:
 //! neither a noise gate nor a hardware mute should trigger the backup mic.
 use super::*;
 use std::time::{Duration, Instant};
@@ -13,16 +13,16 @@ pub(super) enum Path {
     Offline,
 }
 
-struct Slot<S> {
-    stream: Option<S>,
+pub(super) struct Slot<S> {
+    pub stream: Option<S>,
     last_packet: Instant,
     retry: Instant,
     ready: bool,
-    error: Option<Arc<str>>,
+    pub error: Option<Arc<str>>,
 }
 
 impl<S> Slot<S> {
-    fn idle(now: Instant) -> Self {
+    pub fn idle(now: Instant) -> Self {
         Self {
             stream: None,
             last_packet: now,
@@ -47,6 +47,27 @@ impl<S> Slot<S> {
                     self.last_packet = now;
                 }
                 Err(error) => self.failed(now, error),
+            }
+        }
+    }
+
+    // A monitor or a playback reference has no microphone warm-up phase.
+    // The first successful I/O confirms recovery for these devices.
+    pub fn use_stream<T>(
+        &mut self,
+        now: Instant,
+        open: impl FnOnce() -> Result<S>,
+        operation: impl FnOnce(&mut S) -> Result<T>,
+    ) -> Option<T> {
+        self.open(now, open);
+        match operation(self.stream.as_mut()?) {
+            Ok(value) => {
+                self.error = None;
+                Some(value)
+            }
+            Err(e) => {
+                self.failed(now, e);
+                None
             }
         }
     }
@@ -98,7 +119,7 @@ impl<S> Capture<S> {
                 primary.stream = Some(stream);
                 Path::Primary
             }
-            Err(e) if c.source.media() && c.fallback.is_none() => return Err(e),
+            Err(e) if c.source.app().is_some() && c.fallback.is_none() => return Err(e),
             Err(e) => {
                 primary.failed(now, e);
                 if let Some(d) = &c.fallback {
@@ -130,7 +151,17 @@ impl<S> Capture<S> {
         mut open: impl FnMut(&Device) -> Result<S>,
         mut read: impl FnMut(&mut S) -> Result<Option<Block>>,
     ) -> Result<Block> {
-        if c.source.media() {
+        if c.source.playback_id().is_some() {
+            // A playback endpoint has a stable ID. A paused endpoint can
+            // legitimately deliver no packets indefinitely.
+            if let Some(block) = self.primary.use_stream(now, || open(&c.source), &mut read) {
+                if self.path != Path::Primary {
+                    self.backup = Slot::idle(now);
+                }
+                self.path = Path::Primary;
+                return Ok(block.unwrap_or(SILENCE));
+            }
+        } else if c.source.app().is_some() {
             // No audio is normal during pauses. Never reconnect a process ID,
             // which may already have been reused by an unrelated application.
             if let Some(stream) = &mut self.primary.stream {
@@ -177,6 +208,56 @@ mod tests {
             name: "USB mic".into(),
         }
     }
+    #[test]
+    fn playback_retries_the_same_endpoint_and_accepts_a_quiet_stream() {
+        let ch = Channel::new(mic("headset").loopback(), 1);
+        let start = Instant::now();
+        let mut input = Capture::new(&ch, start, |_| Ok(())).unwrap();
+        input
+            .read(
+                &ch,
+                start,
+                |_| unreachable!(),
+                |_| anyhow::bail!("detached"),
+            )
+            .unwrap();
+        assert_eq!(input.path, Path::Offline);
+        assert_eq!(input.error().map(AsRef::as_ref), Some("detached"));
+        input
+            .read(
+                &ch,
+                start + RETRY / 2,
+                |_| unreachable!(),
+                |_| unreachable!(),
+            )
+            .unwrap();
+        input
+            .read(
+                &ch,
+                start + RETRY,
+                |d| {
+                    assert_eq!(d.playback_id(), Some("headset"));
+                    Ok(())
+                },
+                |_| Ok(None),
+            )
+            .unwrap();
+        assert_eq!(input.path, Path::Primary);
+        assert!(input.error().is_none());
+        let audio = [[0.2; 2]; N];
+        assert_eq!(
+            input
+                .read(
+                    &ch,
+                    start + RETRY + STALLED,
+                    |_| unreachable!(),
+                    |_| Ok(Some(audio))
+                )
+                .unwrap(),
+            audio
+        );
+    }
+
     #[test]
     fn unplug_silences_just_that_input_until_the_same_id_returns() {
         let ch = Channel::new(mic("one"), 1);

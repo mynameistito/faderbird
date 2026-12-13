@@ -50,7 +50,9 @@ The left meter shows processed audio before mute. The reading next to a live sen
 
 VoxArc keeps the mix running and retries the saved microphone ID once per second. While it is unavailable, the channel shows **Retrying** and contributes silence. If you configured a **Fallback mic** in **Tune → Edit**, the backup takes over and VoxArc switches back when the original starts delivering audio frames again. The mute, solo, effects and sends belong to the channel and survive the switch. A muted device that is still delivering frames stays selected.
 
-Use **Signal check** to distinguish a missing mic from a closed gate. Both `get_status` and `check_signal` expose `offline`, `using_fallback` and the latest `capture_error`. Auto-return applies to microphone inputs. Re-add an app or speaker capture if its stream fails. If the mic gets a new ID after changing USB ports, VoxArc waits for the saved ID. Choose a replacement explicitly before sending it to a call.
+Use **Signal check** to distinguish a missing mic from a closed gate. Both `get_status` and `check_signal` expose `offline`, `using_fallback` and the latest `capture_error`. Microphones and speaker captures return automatically. Re-add an app if its stream fails. If the mic gets a new ID after changing USB ports, VoxArc waits for the saved ID. Choose a replacement explicitly before sending it to a call.
+
+**Monitoring and reconnects.** When VoxArc Mic is connected, you can add it to a running playback mix. New sends stay off until you enable them. VoxArc Mic clocks the mix when present. Otherwise, keep the first playback output connected. If a secondary output disappears, its sends and levels stay saved while VoxArc retries the same device. Other outputs keep playing. If the missing device was also the echo reference, inputs using echo cancellation pause until it returns or you select a different reference. Signal check, CLI status and MCP show the affected devices and report `output_error` and `echo_reference_error`.
 
 ## Find a silent or distorted signal
 

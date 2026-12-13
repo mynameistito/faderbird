@@ -25,26 +25,47 @@ struct Access {
     token: watch::Receiver<String>,
 }
 
+async fn reject(request: Request, response: impl IntoResponse) -> Response {
+    // A client may write its headers and JSON separately. On Windows, closing
+    // with that second write outstanding can reset the connection before the
+    // client receives the rejection. Discard only bounded, already-sent data.
+    let headers = request.headers();
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+    if !headers.contains_key(header::EXPECT) && length.is_some_and(|n| (1..=LIMIT).contains(&n)) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            axum::body::to_bytes(request.into_body(), LIMIT),
+        )
+        .await;
+    }
+    response.into_response()
+}
+
 async fn authorize(Data(access): Data<Access>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     if value("host") != Some(&access.host) || headers.contains_key(header::ORIGIN) {
-        return StatusCode::FORBIDDEN.into_response();
+        return reject(request, StatusCode::FORBIDDEN).await;
     }
     let supplied = value("authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
     if !bool::from(supplied.as_bytes().ct_eq(access.token.borrow().as_bytes())) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
+        return reject(
+            request,
+            (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+            ),
         )
-            .into_response();
+        .await;
     }
     if headers.contains_key("mcp-protocol-version")
         && !value("mcp-protocol-version").is_some_and(|v| VERSIONS.contains(&v))
     {
-        return StatusCode::BAD_REQUEST.into_response();
+        return reject(request, StatusCode::BAD_REQUEST).await;
     }
     next.run(request).await
 }

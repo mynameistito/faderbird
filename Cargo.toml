@@ -31,6 +31,10 @@ cpal = "0.17.3"
 [features]
 portable = ["dep:cpal"]
 
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
+tower = { version = "0.5", features = ["util"] }
+
 [build-dependencies]
 embed-resource = "3"
 

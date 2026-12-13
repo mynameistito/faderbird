@@ -289,6 +289,68 @@ impl Drop for Microphone {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "portable"))]
+    #[test]
+    fn missing_headset_keeps_the_in_memory_virtual_output_running() {
+        use crate::model::{Channel, Device, Fx, Session};
+        let mut mix = Session::default();
+        let missing = Device {
+            id: "absent-headset".into(),
+            name: "Headset".into(),
+        };
+        mix.add_bus(Device::virtual_mic());
+        mix.add_bus(missing.clone());
+        mix.reference = Some(missing.clone());
+        let mut mic = Channel::new(
+            Device {
+                id: "absent-mic".into(),
+                name: "Mic".into(),
+            },
+            2,
+        );
+        mic.stages
+            .iter_mut()
+            .find(|s| s.kind == Fx::Echo)
+            .unwrap()
+            .on = true;
+        mix.inputs.push(mic);
+        mix.inputs.push(Channel::new(missing.loopback(), 2));
+        let feed = Arc::new(Feed::new());
+        let engine = crate::audio::start(mix.clone(), Some(feed.clone()));
+        let mut frames = 0;
+        let mut appended = false;
+        for i in 0..9 {
+            if i == 2 {
+                mix.add_bus(Device {
+                    id: "missing-speakers".into(),
+                    name: "Speakers".into(),
+                });
+                engine
+                    .update
+                    .send((mix.clone(), Some(feed.clone())))
+                    .unwrap();
+            }
+            let meters = engine
+                .report
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert!(meters.frames > frames);
+            frames = meters.frames;
+            assert!(meters.output_error(0).is_none());
+            assert!(meters.output_error(1).is_some());
+            assert_eq!(meters.outputs[1], 0.);
+            assert!(meters.reference_error.is_some());
+            assert!(meters.inputs[1].offline);
+            if meters.matches(&mix) && i >= 2 {
+                assert!(meters.output_error(2).is_some());
+                appended = true;
+            }
+        }
+        assert!(appended);
+        engine.retire().join().unwrap();
+    }
+
     #[test]
     fn detach_only_our_port() {
         let ports = "Port 01: in use\n  -> usbip://127.0.0.1:51234/1-1\nPort 02: in use\n  -> usbip://127.0.0.1:51235/1-1";

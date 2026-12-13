@@ -112,12 +112,13 @@ fn status(s: &State) -> Value {
         .map(|(i, o)| {
             json!({
                 "id":o.device.id,"name":o.device.name,"gain_db":o.gain,"mute":o.mute,
+                "offline":s.meters.output_error(i).is_some(),"output_error":s.meters.output_error(i),
                 "loudness":s.meters.loudness.get(i),"peak_db":db(s.meters.outputs.get(i).copied().unwrap_or_default())
             })
         })
         .collect();
     json!({"running":s.engine.is_some(),"frames":s.meters.frames,"inputs":inputs,"outputs":outputs,
-        "echo_reference":s.session.reference,"error":s.error,"microphone":{"connected":s.mic.is_some(),"connecting":s.attaching.is_some(),"error":s.mic_error},
+        "echo_reference":s.session.reference,"echo_reference_error":s.meters.reference_error.as_deref(),"error":s.error,"microphone":{"connected":s.mic.is_some(),"connecting":s.attaching.is_some(),"error":s.mic_error},
         "broadcast":s.nv.transport,"broadcast_detected":s.nv_detected,"broadcast_mix":s.nv.through_mix(),"mcp_url":s.mcp.url()})
 }
 fn input_index(session: &Session, id: &str) -> Result<usize> {
@@ -386,6 +387,7 @@ impl Tool {
                     if cfg!(windows)
                         && (a.output == Device::virtual_mic().id || a.output == "blood:mic")
                     {
+                        s.check_mic_output()?;
                         Device::virtual_mic()
                     } else {
                         playback(&a.output)?

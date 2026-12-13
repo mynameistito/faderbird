@@ -91,7 +91,7 @@ fn refill_covers_large_device_periods() {
 }
 type Queue = Arc<Mutex<VecDeque<Frame>>>;
 struct Port {
-    _stream: Stream,
+    _stream: Option<Stream>,
     frames: Queue,
     period: Arc<AtomicUsize>,
     errors: Receiver<cpal::StreamError>,
@@ -163,14 +163,21 @@ impl Port {
         };
         stream.play()?;
         Ok(Self {
-            _stream: stream,
+            _stream: Some(stream),
             frames,
             period,
             errors,
         })
     }
-    fn check(&self) -> Result<()> {
+    fn check(&mut self) -> Result<()> {
         if let Ok(e) = self.errors.try_recv() {
+            // CPAL 0.17's ALSA stream drop joins a writer that can still be
+            // retrying a failed device. Don't block the healthy mix on it.
+            #[cfg(target_os = "linux")]
+            if let Some(stream) = self._stream.take() {
+                self.frames.lock().unwrap().clear();
+                thread::spawn(move || drop(stream));
+            }
             return Err(e.into());
         }
         Ok(())
@@ -219,7 +226,13 @@ impl Sink {
         self.0.check()?;
         let mut q = self.0.frames.lock().unwrap();
         if q.len() + N > queue_limit(self.period(), master_period)? {
+            ensure!(
+                self.1.elapsed() < Duration::from_secs(1),
+                "Playback stalled"
+            );
             q.drain(..N);
+        } else {
+            self.1 = Instant::now();
         }
         q.extend(block);
         Ok(())
