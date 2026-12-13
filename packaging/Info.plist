@@ -6,8 +6,8 @@
   <key>CFBundleName</key><string>VoxArc</string>
   <key>CFBundleIconFile</key><string>VoxArc.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>0.4.1</string>
-  <key>CFBundleShortVersionString</key><string>0.4.1</string>
+  <key>CFBundleVersion</key><string>0.5.0</string>
+  <key>CFBundleShortVersionString</key><string>0.5.0</string>
   <key>NSAppleEventsUsageDescription</key><string>Open the VoxArc command prompt in Terminal when you choose Open CLI.</string>
   <key>NSMicrophoneUsageDescription</key><string>VoxArc mixes the microphone inputs you select with your other audio sources.</string>
   <key>NSHighResolutionCapable</key><true/>
