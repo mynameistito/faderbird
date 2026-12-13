@@ -11,6 +11,7 @@ pub(crate) struct Comparison {
     output: Option<String>,
     stage: Option<Fx>,
     pending: bool,
+    confirm_stop: bool,
     error: String,
 }
 
@@ -24,6 +25,7 @@ impl Comparison {
         self.input = None;
         self.output = None;
         self.stage = None;
+        self.confirm_stop = false;
         self.pending = false;
         self.error.clear();
     }
@@ -90,6 +92,10 @@ pub(crate) fn poll(s: &mut State) -> bool {
         return true;
     }
     let mut changed = false;
+    if cmp.confirm_stop && s.engine.is_none() {
+        cmp.confirm_stop = false;
+        changed = true;
+    }
     if let Some(old) = &cmp.input
         && let Some(current) = s
             .session
@@ -135,7 +141,14 @@ pub(crate) fn poll(s: &mut State) -> bool {
 }
 
 fn record(s: &mut State) {
-    if s.tab != TAB || !standby(s) || s.comparison.busy() {
+    if s.tab != TAB || s.comparison.busy() || s.comparison.lab.duration() > 0. {
+        return;
+    }
+    if s.engine.is_some() {
+        s.comparison.confirm_stop = true;
+        return;
+    }
+    if !standby(s) {
         return;
     }
     let cmp = &mut s.comparison;
@@ -315,9 +328,21 @@ pub(super) fn view(s: &State, width: f32) -> El {
         } else {
             actions = actions.child(mono("Processing…", MUTED))
         }
-    } else if !standby(s) {
-        actions =
-            actions.child(fine("Stop the mix and wait for standby to record or play.").wrap());
+    } else if cmp.confirm_stop && s.engine.is_some() {
+        actions = actions
+            .child(
+                button("Cancel", false, |s| s.comparison.confirm_stop = false)
+                    .key("cancelCompareStop"),
+            )
+            .child(
+                button("Stop mix", true, |s| {
+                    if s.tab == TAB && s.comparison.confirm_stop && s.engine.is_some() {
+                        s.comparison.confirm_stop = false;
+                        s.toggle();
+                    }
+                })
+                .key("confirmCompareStop"),
+            );
     } else if cmp.lab.duration() > 0. {
         actions = actions.child(
             button("Discard take", false, |s| {
@@ -331,6 +356,8 @@ pub(super) fn view(s: &State, width: f32) -> El {
         actions = actions
             .child(fine("Mic offline. Reconnect it, then refresh.").wrap())
             .child(button("Refresh", false, State::refresh_devices).key("compareReconnect"));
+    } else if !standby(s) && s.engine.is_none() {
+        actions = actions.child(mono("Waiting for audio devices…", MUTED));
     } else {
         actions = actions.child(button("Record take", true, record).key("recordTake"));
     }
@@ -394,16 +421,21 @@ pub(super) fn view(s: &State, width: f32) -> El {
     if !cmp.error.is_empty() {
         body = body.child(label(&cmp.error, 13., 600., RED).wrap().key("compareError"));
     }
-    let privacy = "Recording uses this mic even when muted. Your take stays in memory and clears when you leave.";
+    let privacy = if cmp.confirm_stop && s.engine.is_some() {
+        "Stopping silences all outputs, including calls. Then press Record take to start recording."
+    } else if s.engine.is_some() && cmp.lab.duration() > 0. {
+        "Stop the mix to play this take. Leaving Compare clears it."
+    } else if s.engine.is_some() {
+        "Recording requires standby. Record take asks before stopping your live mix."
+    } else {
+        "Recording uses this mic even when muted. Your take stays in memory and clears when you leave."
+    };
     let content = panel()
         .grow(1.)
         .gap(10.)
-        .child(
-            bar()
-                .child(title("Voice comparison"))
-                .child(space())
-                .child(label(&ch.source.name, 14., 600., MUTED).max_lines(1)),
-        )
+        .child(bar().child(title("Voice comparison")).child(space()).child(
+            label(format!("Record from: {}", ch.source.name), 14., 600., WHITE).max_lines(1),
+        ))
         .child(actions)
         .child(fine(privacy).wrap())
         .child(line())
@@ -445,6 +477,45 @@ mod tests {
             "{}",
             rt.state.comparison.error
         );
+    }
+
+    #[test]
+    fn live_record_requires_confirmation_and_a_separate_capture_click() {
+        let mut s = State::test_state();
+        let mic = Device {
+            id: "headset".into(),
+            name: "Microphone (G321 LIGHTSPEED)".into(),
+        };
+        s.devices.inputs.push(mic.clone());
+        s.session.inputs.push(Channel::new(mic, 0));
+        s.comparison.input = Some(s.session.inputs[0].clone());
+        s.engine = Some(crate::audio::test_engine());
+        s.tab = TAB;
+        let original = s.session.clone();
+        let mut rt = rune::Runtime::new(
+            s,
+            super::super::view,
+            (1070., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        tap(&mut rt, "recordTake");
+        assert!(rt.state.engine.is_some());
+        assert!(!rt.state.comparison.busy());
+        tap(&mut rt, "cancelCompareStop");
+        assert!(rt.state.engine.is_some());
+        tap(&mut rt, "recordTake");
+        tap(&mut rt, "confirmCompareStop");
+        assert!(rt.state.engine.is_none());
+        rt.state.retiring.take().unwrap().join().unwrap();
+        rt.update(|s, _| {
+            poll(s);
+        });
+        rt.frame(0.03);
+        assert!(rt.find("recordTake").is_some());
+        assert!(!rt.state.comparison.busy());
+        assert!(!rt.state.comparison.pending);
+        assert!(rt.state.session == original);
     }
 
     #[test]

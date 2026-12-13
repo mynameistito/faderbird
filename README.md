@@ -98,7 +98,7 @@ In **Mixer**, choose **Remove** on a channel or output, check the name and affec
 
 ### Hear what your effects change
 
-1. Stop the mix and choose **Tune** on your microphone. Open **Compare** above the signal chain.
+1. Choose **Tune** on your microphone and open **Compare** above the signal chain. Check **Record from**. If the mix is live, choose **Record take → Stop mix** when you can interrupt all outputs, including calls. This puts VoxArc in standby.
 2. Select **Record take** and speak for up to ten seconds. Recording uses the selected microphone even if you muted its channel. Stop early with **Stop recording**.
 3. Choose headphones under **Listen on**. The picker only lists recognized headphones and headsets. Check the destination before playing. If your device is unidentified, you can still compare the graphs. Use **Play Before** and **Play After** to compare the same performance.
 4. Choose **Whole chain** for raw versus processed audio, or select an enabled effect to hear its input and output. Both graphs share the same time and level scales. The comparison skips echo cancellation and VST3 inserts. Changing the tuning refreshes the same take. Whole-chain playback includes any sync delay after the recording ends.
