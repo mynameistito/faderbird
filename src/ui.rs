@@ -639,16 +639,14 @@ fn input_list(s: &State) -> El {
                 s.set_inspector(Inspector::Effect)
             }
         };
-        let mut head = bar()
-            .child(mono(
-                format!("{:02}", i + 1),
-                if selected { RED } else { DIM },
-            ))
-            .child(label(name, 15., 650., WHITE).grow(1.).wrap());
+        let mut heading = col()
+            .grow(1.)
+            .gap(3.)
+            .child(label(name, 15., 650., WHITE).wrap());
         if m.backup {
-            head = head.child(mono("BACKUP", RED))
+            heading = heading.child(mono("BACKUP", RED))
         } else if m.offline || missing_mic(s, ch) {
-            head = head.child(mono("OFFLINE", 0xf0c574))
+            heading = heading.child(mono("OFFLINE", 0xf0c574))
         }
         let mute_id = id.clone();
         let solo_id = id.clone();
@@ -661,19 +659,33 @@ fn input_list(s: &State) -> El {
             .fill(c(if selected { 0x272027 } else { RAISED }))
             .border(1., c(if selected { 0x994353 } else { LINE }))
             .child(
-                col()
-                    .gap(10.)
-                    .role("button")
-                    .label(name)
-                    .focusable(true)
-                    .on_press(select.clone())
-                    .child(head)
+                bar()
+                    .gap(8.)
                     .child(
                         bar()
-                            .child(meter(m.peak, 160.))
-                            .child(space())
-                            .child(mono(readout(m.peak), MUTED)),
-                    ),
+                            .grow(1.)
+                            .child(mono(
+                                format!("{:02}", i + 1),
+                                if selected { RED } else { DIM },
+                            ))
+                            .child(heading)
+                            .role("button")
+                            .label(name)
+                            .focusable(true)
+                            .on_press(select.clone()),
+                    )
+                    .child(source_edit::input_remove_button(
+                        ch,
+                        "Remove",
+                        format!("inputRemove{id}"),
+                    )),
+            )
+            .child(
+                bar()
+                    .on_press(select.clone())
+                    .child(meter(m.peak, 160.))
+                    .child(space())
+                    .child(mono(readout(m.peak), MUTED)),
             )
             .child(slider(
                 s,
@@ -2508,10 +2520,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         COMPARE => compare::view(s, cx.window_size().0),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
+            let confirm = source_edit::input_removal_confirm(s);
             if let Some(ch) = s.session.inputs.get(s.selected) {
-                mixer = mixer
-                    .child(chain(s, ch))
-                    .child(inspector(s, ch, cx.window_size().1 < 710.))
+                let details = inspector(s, ch, cx.window_size().1 < 710.);
+                let details = if let Some(confirm) = confirm {
+                    col()
+                        .w(362.)
+                        .gap(10.)
+                        .child(confirm)
+                        .child(details.grow(1.))
+                } else {
+                    details
+                };
+                mixer = mixer.child(chain(s, ch)).child(details);
             } else {
                 mixer = mixer.child(
                     panel()
@@ -2522,7 +2543,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.refresh_devices();
                             s.set_tab(1)
                         })),
-                )
+                );
+                if let Some(confirm) = confirm {
+                    mixer = mixer.child(col().w(362.).child(confirm));
+                }
             }
             mixer
         }

@@ -93,16 +93,15 @@ fn is_standby(s: &State) -> bool {
             .is_none_or(std::thread::JoinHandle::is_finished)
 }
 
-fn confirm_remove_input(s: &mut State) {
-    let Some(confirm) = s.source_edit.remove_input.take() else {
+fn confirm_remove_input(s: &mut State, id: &str) {
+    let Some(confirm) = s
+        .source_edit
+        .remove_input
+        .take_if(|confirm| confirm.target_id == id)
+    else {
         return;
     };
-    let Some(index) = s
-        .session
-        .inputs
-        .iter()
-        .position(|ch| ch.source.id == confirm.target_id)
-    else {
+    let Some(index) = input_index(s, id) else {
         s.error = format!("{} is no longer in the mix.", confirm.target_name);
         return;
     };
@@ -110,20 +109,32 @@ fn confirm_remove_input(s: &mut State) {
         s.error = LIVE_LAST_ERROR.into();
         return;
     }
-    let selected_id = s
-        .session
-        .inputs
-        .get(s.selected)
-        .map(|ch| ch.source.id.clone());
+    let keep_selected = s.selected != index && s.selected < s.session.inputs.len();
     s.session.inputs.remove(index);
-    let next_selected = selected_id
-        .filter(|id| *id != confirm.target_id)
-        .and_then(|id| s.session.inputs.iter().position(|ch| ch.source.id == id))
-        .unwrap_or_else(|| index.min(s.session.inputs.len().saturating_sub(1)));
-    s.select(next_selected);
-    s.inspector = Inspector::Effect;
+    let replace = s
+        .source_edit
+        .replace
+        .take()
+        .filter(|draft| draft.target_id != id);
+    // Card gain edits follow their own source; Inspector edits follow the selection.
+    let number = s
+        .number
+        .take()
+        .filter(|draft| match draft.key.strip_prefix("inputGain") {
+            Some(source_id) => input_index(s, source_id).is_some(),
+            None => keep_selected,
+        });
+    if keep_selected {
+        s.selected -= usize::from(index < s.selected);
+    } else {
+        s.inspector = Inspector::Effect;
+        s.preset_name = rune::TextEdit::new(String::new());
+        s.select(index.min(s.session.inputs.len().saturating_sub(1)));
+    }
+    s.source_edit.replace = replace;
     s.error.clear();
     s.changed();
+    s.number = number;
 }
 
 fn confirm_remove_output(s: &mut State) {
@@ -148,44 +159,49 @@ fn confirm_remove_output(s: &mut State) {
     s.changed();
 }
 
+fn request_remove_input(s: &mut State, id: &str) -> bool {
+    let Some(index) = input_index(s, id) else {
+        s.error = "That input is no longer in the mix.".into();
+        return false;
+    };
+    if s.engine.is_some() && s.session.inputs.len() <= 1 {
+        s.error = LIVE_LAST_ERROR.into();
+        return false;
+    }
+    s.error.clear();
+    s.source_edit.remove_input = Some(RemoveConfirm {
+        target_id: id.into(),
+        target_name: s.session.inputs[index].source.name.clone(),
+    });
+    true
+}
+
+pub(super) fn input_remove_button(ch: &Channel, caption: &str, key: impl Into<String>) -> El {
+    let id = ch.source.id.clone();
+    let key: String = key.into();
+    button(caption, false, |_| {})
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if request_remove_input(s, &id) {
+                tx.focus("cancelRemoveInput", true);
+            }
+        })
+        .label(format!("Remove {}", ch.source.name))
+        .key(key)
+}
+
 pub(super) fn input_removal(s: &State, ch: &Channel) -> El {
-    let live_last = s.engine.is_some() && s.session.inputs.len() <= 1;
-    let confirming = s
-        .source_edit
-        .remove_input
-        .as_ref()
-        .is_some_and(|confirm| confirm.target_id == ch.source.id);
-    if !confirming {
-        let id = ch.source.id.clone();
-        let name = ch.source.name.clone();
-        let mut block = col().key("inputRemovalIdle").gap(8.);
-        if live_last {
-            block = block.child(
-                fine("Stop the mix before removing the last input.")
-                    .key("inputRemovalLiveHint")
-                    .wrap(),
-            );
-        }
-        return block.child(
-            button("Remove input", false, |_| {})
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    s.source_edit.replace = None;
-                    if s.engine.is_some() && s.session.inputs.len() <= 1 {
-                        s.source_edit.remove_input = None;
-                        s.error = LIVE_LAST_ERROR.into();
-                        return;
-                    }
-                    s.error.clear();
-                    s.source_edit.remove_input = Some(RemoveConfirm {
-                        target_id: id.clone(),
-                        target_name: name.clone(),
-                    });
-                    tx.scroll_into_view("confirmRemoveInput");
-                })
-                .key("removeInput"),
+    let mut block = col().key("inputRemovalIdle").gap(8.);
+    if s.engine.is_some() && s.session.inputs.len() <= 1 {
+        block = block.child(
+            fine("Stop the mix before removing the last input.")
+                .key("inputRemovalLiveHint")
+                .wrap(),
         );
     }
+    block.child(input_remove_button(ch, "Remove input", "removeInput"))
+}
 
+fn input_removal_impact(s: &State, ch: &Channel) -> String {
     let active_fx = ch.stages.iter().filter(|st| st.on).count();
     let routed: Vec<&str> = s
         .session
@@ -195,7 +211,7 @@ pub(super) fn input_removal(s: &State, ch: &Channel) -> El {
         .filter(|(_, on)| **on)
         .map(|(bus, _)| bus.device.name.as_str())
         .collect();
-    let impact = if routed.is_empty() {
+    if routed.is_empty() {
         format!(
             "Removes this channel, its signal chain ({active_fx} active), and saved settings. No active sends."
         )
@@ -204,18 +220,31 @@ pub(super) fn input_removal(s: &State, ch: &Channel) -> El {
             "Removes this channel, its signal chain ({active_fx} active), settings, and sends to {}.",
             routed.join(", ")
         )
-    };
+    }
+}
+
+pub(super) fn input_removal_confirm(s: &State) -> Option<El> {
+    let confirm = s.source_edit.remove_input.as_ref()?;
+    let id = &confirm.target_id;
+    let ch = input_index(s, id).map(|index| &s.session.inputs[index]);
+    let name = ch.map_or(&confirm.target_name, |ch| &ch.source.name);
     let mut card = col()
-        .key("inputRemovalConfirm")
+        .key(format!("inputRemovalConfirm{id}"))
         .padding(12.)
         .gap(8.)
         .radius(9.)
         .fill(c(BG))
         .border(1., c(0x75404b))
-        .child(cap("CONFIRM REMOVAL"))
-        .child(body(format!("Remove {}?", ch.source.name)).wrap())
-        .child(fine(impact).wrap());
-    if ch.solo && s.session.inputs.len() > 1 {
+        .child(body(format!("Remove {name}?")).wrap().max_lines(3));
+    card = card.child(
+        fine(ch.map_or_else(
+            || "This input is no longer in the mix.".into(),
+            |ch| input_removal_impact(s, ch),
+        ))
+        .wrap()
+        .max_lines(4),
+    );
+    if ch.is_some_and(|ch| ch.solo) && s.session.inputs.len() > 1 {
         card = card.child(
             label(
                 "Solo is active on this input. Removing it changes which other inputs are audible.",
@@ -227,29 +256,40 @@ pub(super) fn input_removal(s: &State, ch: &Channel) -> El {
             .wrap(),
         );
     }
-    if live_last {
+    if s.engine.is_some() && s.session.inputs.len() <= 1 && ch.is_some() {
         card = card.child(
             label(LIVE_LAST_ERROR, 12., 550., RED)
                 .key("inputRemovalLiveError")
                 .wrap(),
         );
     }
-    card.child(
-        bar()
-            .key("inputRemovalActions")
-            .gap(8.)
-            .child(
-                button("Cancel", false, |s| {
-                    s.source_edit.remove_input = None;
-                    s.error.clear();
-                })
-                .key("cancelRemoveInput"),
-            )
-            .child(
-                button("Remove", true, confirm_remove_input)
-                    .label(format!("Confirm remove {}", ch.source.name))
+    let cancel_id = id.clone();
+    let confirm_id = id.clone();
+    Some(
+        card.child(
+            bar()
+                .key("inputRemovalActions")
+                .gap(8.)
+                .child(
+                    button("Cancel", false, move |s| {
+                        if s.source_edit
+                            .remove_input
+                            .take_if(|confirm| confirm.target_id == cancel_id)
+                            .is_some()
+                        {
+                            s.error.clear();
+                        }
+                    })
+                    .key("cancelRemoveInput"),
+                )
+                .child(
+                    button("Remove", true, move |s| {
+                        confirm_remove_input(s, &confirm_id)
+                    })
+                    .label(format!("Confirm remove {name}"))
                     .key("confirmRemoveInput"),
-            ),
+                ),
+        ),
     )
 }
 
@@ -563,7 +603,6 @@ pub(super) fn replace_section(s: &State, ch: &Channel) -> Option<El> {
                     s.error = LIVE_REPLACE_ERROR.into();
                     return;
                 }
-                s.source_edit.remove_input = None;
                 s.error.clear();
                 s.source_edit.replace = Some(ReplaceDraft {
                     target_id: target_id.clone(),
@@ -959,6 +998,179 @@ mod tests {
     }
 
     #[test]
+    fn tune_cards_cancel_and_persist_offline_input_removal() {
+        run_ui_test(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("session.json");
+            let mut s = State::test_state();
+            s.session_store = crate::session_store::SessionStore::open(path.clone()).0;
+            s.session.add_bus(Device::virtual_mic());
+            s.session.inputs = [
+                ("desk", "Desk Mic"),
+                ("headset", "Headset"),
+                ("g321", "G321"),
+                ("c1u", "C-1U"),
+            ]
+            .map(|(id, name)| {
+                Channel::new(
+                    Device {
+                        id: id.into(),
+                        name: name.into(),
+                    },
+                    1,
+                )
+            })
+            .into();
+            s.devices.inputs = s.session.inputs[2..]
+                .iter()
+                .map(|ch| ch.source.clone())
+                .collect();
+            s.session.inputs[0].sends[0] = true;
+            s.session_store.save(&s.session).unwrap();
+            s.engine = Some(dummy_engine());
+            s.meters = crate::audio::Meters::for_session(&s.session);
+            s.meters.inputs[0].offline = true;
+            s.meters.inputs[1].offline = true;
+            s.tab = TUNE;
+            s.selected = 2;
+            s.inspector = Inspector::Input;
+            let draft = ReplaceDraft {
+                target_id: "g321".into(),
+                candidate: None,
+                preview_sends: Vec::new(),
+                restore_sends: false,
+                show_paused: false,
+            };
+            let output_confirm = RemoveConfirm {
+                target_id: "voxarc:mic".into(),
+                target_name: "VoxArc Mic".into(),
+            };
+            s.source_edit.replace = Some(draft.clone());
+            s.source_edit.remove_output = Some(output_confirm.clone());
+            let mut rt = rune::Runtime::new(
+                s,
+                super::super::view,
+                (1070., 650.),
+                rune::Env::new(true, 1.),
+            );
+
+            rt.click("inputRemoveheadset");
+            assert!(rt.find_by_role("button", "Confirm remove Headset").is_ok());
+            rt.click("cancelRemoveInput");
+            assert_eq!(rt.state.session.inputs.len(), 4);
+            assert!(rt.state.save.is_none());
+            assert!(rt.find("confirmRemoveInput").is_none());
+
+            rt.update(|_, tx| tx.scroll_into_view("inputRemovec1u"));
+            rt.click("inputRemovec1u");
+            assert!(rt.find_by_role("button", "Confirm remove C-1U").is_ok());
+            rt.click("cancelRemoveInput");
+
+            rt.update(|_, tx| tx.scroll_into_view("inputRemovedesk"));
+            rt.click("inputGainheadset");
+            rt.click("inputRemovedesk");
+            assert!(rt.find_by_role("button", "Confirm remove Desk Mic").is_ok());
+            rt.click("confirmRemoveInput");
+            assert_eq!(rt.state.session.inputs[rt.state.selected].source.id, "g321");
+            assert!(rt.state.inspector == Inspector::Input);
+            assert_eq!(rt.state.source_edit.replace.as_ref(), Some(&draft));
+            assert_eq!(rt.state.number.as_ref().unwrap().key, "inputGainheadset");
+            assert_eq!(
+                rt.state.source_edit.remove_output.as_ref(),
+                Some(&output_confirm)
+            );
+            assert!(rt.find("inputRemovedesk").is_none());
+
+            let flush = |s: &mut State, _: &mut rune::Tx| {
+                assert!(s.save.is_some());
+                s.session_store.flush_now(&mut s.save, &s.session).unwrap();
+            };
+            let reload = || {
+                let mut devices = crate::audio::Devices::default();
+                devices.inputs.push(Device {
+                    id: "desk".into(),
+                    name: "Desk Mic".into(),
+                });
+                State::init_from(path.clone(), devices, Default::default(), String::new())
+            };
+            rt.update(flush);
+            let saved = reload();
+            let ids: Vec<_> = saved
+                .session
+                .inputs
+                .iter()
+                .map(|ch| ch.source.id.as_str())
+                .collect();
+            assert_eq!(ids, ["headset", "g321", "c1u"]);
+
+            rt.update(|s, _| s.engine = None);
+            for id in ["headset", "g321", "c1u"] {
+                rt.click(&format!("inputRemove{id}"));
+                rt.click("confirmRemoveInput");
+                assert!(rt.state.number.is_none());
+            }
+            assert!(rt.state.session.inputs.is_empty());
+            assert_eq!(rt.state.selected, 0);
+            assert!(rt.find("inputRemovec1u").is_none());
+            rt.update(flush);
+            assert!(reload().session.inputs.is_empty());
+        });
+    }
+
+    #[test]
+    fn tune_card_removal_revalidates_the_live_guard_and_source_id() {
+        run_ui_test(|| {
+            let mut s = State::test_state();
+            let channel = |id: &str| {
+                Channel::new(
+                    Device {
+                        id: id.into(),
+                        name: id.into(),
+                    },
+                    0,
+                )
+            };
+            s.session.inputs = vec![channel("mic-a"), channel("mic-b")];
+            s.tab = TUNE;
+            let mut rt = rune::Runtime::new(
+                s,
+                super::super::view,
+                (1070., 650.),
+                rune::Env::new(true, 1.),
+            );
+
+            rt.click("inputRemovemic-a");
+            rt.update(|s, _| {
+                s.session.inputs.pop();
+                s.engine = Some(dummy_engine());
+            });
+            rt.click("confirmRemoveInput");
+            assert_eq!(rt.state.session.inputs[0].source.id, "mic-a");
+            assert_eq!(rt.state.error, LIVE_LAST_ERROR);
+            rt.click("inputRemovemic-a");
+            assert!(rt.find("confirmRemoveInput").is_none());
+            assert_eq!(rt.state.error, LIVE_LAST_ERROR);
+
+            rt.update(|s, _| {
+                s.engine = None;
+                s.session.inputs.push(channel("mic-b"));
+            });
+            rt.click("inputRemovemic-a");
+            rt.click("inputRemovemic-b");
+            rt.update(|s, _| {
+                confirm_remove_input(s, "mic-a");
+                assert_eq!(s.session.inputs.len(), 2);
+                s.session.inputs.pop();
+                assert!(!request_remove_input(s, "mic-b"));
+            });
+            rt.click("confirmRemoveInput");
+            assert_eq!(rt.state.session.inputs.len(), 1);
+            assert_eq!(rt.state.session.inputs[0].source.id, "mic-a");
+            assert_eq!(rt.state.error, "mic-b is no longer in the mix.");
+        });
+    }
+
+    #[test]
     fn input_and_output_removals_confirm_cancel_and_revalidate_live_guards() {
         run_ui_test(|| {
             let mut s = State::test_state();
@@ -1046,7 +1258,7 @@ mod tests {
                 s.selected = 0;
             });
             // Confirming directly via state revalidation must detect missing mic-a.
-            rt.update(|s, _| confirm_remove_input(s));
+            rt.update(|s, _| confirm_remove_input(s, "mic-a"));
             assert_eq!(rt.state.session.inputs.len(), 1);
             assert_eq!(rt.state.session.inputs[0].source.id, "mic-b");
             assert!(rt.state.error.contains("no longer in the mix"));
