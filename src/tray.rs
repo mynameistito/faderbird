@@ -1,21 +1,7 @@
 //! Windows notification-area integration for the primary Rune window.
 //!
-//! Keep a `#[cfg(windows)] tray: Option<tray::Tray>` in app state. In the existing
-//! `App::on_ready`, clone its `WindowHandle` and the app handle into the
-//! `AppHandle::update` callback, then assign `tray::install(&window, &app).ok()`.
-//! Apply the current setting with `set_close_to_tray` and call `set_live` when
-//! the mix changes. Use Rune's default retained native window so the tray
-//! stays attached while hidden. An installed tray can be temporarily unavailable.
-//!
-//! In `App::on_close_request`, return `CloseResponse::Defer` when
-//! `tray.as_ref().is_some_and(tray::Tray::hide_on_close)` is true, and
-//! `CloseResponse::Close` otherwise. Keep the existing `on_quit` hook for
-//! session and audio cleanup. Native window destruction releases the tray,
-//! including during updates or system sign-out.
-//!
-//! For a regular graphical launch, call `restore_existing()` after handling
-//! CLI modes and before building the app or touching session state. A true
-//! result means the existing app accepted the open request.
+//! The icon belongs to the retained Rune window. Close only hides it after
+//! Explorer confirms registration. Quit and updates use Rune's shutdown path.
 
 use std::{
     cell::{Cell, RefCell},
@@ -160,6 +146,10 @@ pub(crate) fn install<S: 'static>(window: &WindowHandle, app: &AppHandle<S>) -> 
 }
 
 impl Tray {
+    pub(crate) fn available(&self) -> bool {
+        self.0.registered.get()
+    }
+
     pub(crate) fn set_close_to_tray(&self, enabled: bool) {
         self.0.close_to_tray.set(enabled);
         if !enabled {

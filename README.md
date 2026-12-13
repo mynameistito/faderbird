@@ -24,7 +24,13 @@ Get the installer for your system and `SHA256SUMS` from the [latest release](htt
 
 - **0.4.1 and later** — Open **Settings → About → Check for updates**.
 - **0.2.0 through 0.4.0** — Open **About → Check for updates**.
-- **0.1.0 or any manual upgrade** — Download the [latest installer](https://github.com/mynameistito/voxarc/releases/latest), close VoxArc and any CLI bridges, then run the installer.
+- **0.1.0 or any manual upgrade** — Download the [latest installer](https://github.com/mynameistito/voxarc/releases/latest), quit VoxArc and any CLI bridges, then run the installer.
+
+### Keep VoxArc running on Windows
+
+Closing the window keeps your mix running in the system tray. Click the VoxArc icon near the clock to reopen it. If the icon is hidden, check the overflow menu. To stop audio and exit completely, right-click the icon and choose **Quit** or use **Settings → General → Quit VoxArc**. Quit before running a manual installer.
+
+In **Settings → General**, turn off **Close to system tray** if you prefer the window’s close button to quit. **Start VoxArc when I sign in** is optional and off by default. It opens the app in standby for your Windows account. You still choose when to start the mix.
 
 <details>
 <summary>Upgrade, verification and recovery</summary>
@@ -37,7 +43,7 @@ VoxArc checks for updates only when you ask. Public releases download directly o
 2. On Windows, end your call before choosing **Install and restart**. Setup updates the per-user installation, and VoxArc reopens in standby. Existing CLI and stdio sessions can keep using the previous program image. Reopen them to load the new tool catalog. On macOS and Linux, select **Open installer**, close VoxArc and complete the installation with your system package manager. On Linux, if the installer does not open, paste the provided APT command into a terminal before closing VoxArc and run it after closing.
 3. Check your saved microphones, effects and sends before starting the mix again. App channels are session-only. Add them again in **Mixer**. VST3 inserts load bypassed until you enable them.
 
-After handoff, VoxArc keeps the installer for the operating system. Manual checks remove staged installers older than seven days. If a check or verification fails, choose **Check again**. If setup was interrupted, reopen VoxArc from Start or Applications. You can rerun the matching [installer](https://github.com/mynameistito/voxarc/releases/latest) over the existing installation. Close any open VoxArc windows first. Your mix and presets live separately from the program files.
+After handoff, VoxArc keeps the installer for the operating system. Manual checks remove staged installers older than seven days. If a check or verification fails, choose **Check again**. If setup was interrupted, reopen VoxArc from Start or Applications. You can rerun the matching [installer](https://github.com/mynameistito/voxarc/releases/latest) over the existing installation. Quit VoxArc first, including any copy running in the Windows system tray. Your mix and presets live separately from the program files.
 
 </details>
 
@@ -372,7 +378,7 @@ cargo run -- --snap target/mixer.png --tree target/tree.json
 .\Install.ps1
 ```
 
-Close VoxArc before reinstalling. With Inno Setup 6 installed, run `.\packaging\windows.ps1` to build the per-user EXE under `dist`. On first launch VoxArc adds physical microphones and mutes all but the first. Settings are saved to `%LOCALAPPDATA%\VoxArc\session.json`. To reset, close VoxArc and rename that file.
+Quit VoxArc before reinstalling. With Inno Setup 6 installed, run `.\packaging\windows.ps1` to build the per-user EXE under `dist`. On first launch VoxArc adds physical microphones and mutes all but the first. Settings are saved to `%LOCALAPPDATA%\VoxArc\session.json`. To reset, quit VoxArc and rename that file.
 
 The separate developer helper `.\Install.ps1` copies the local build and creates a Start menu shortcut. It imports a legacy Blood session and MCP configuration only when the corresponding VoxArc file is absent. It migrates the main cable bus to VoxArc Mic while retaining sends and headphone buses.
 

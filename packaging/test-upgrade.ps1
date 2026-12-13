@@ -58,3 +58,30 @@ try {
     $proxy.StandardInput.Close()
     if (!$proxy.WaitForExit(10000)) { throw 'The proxy did not exit on EOF.' }
 }
+
+# Only the disposable hosted runner above may exercise the real uninstall hook.
+function Uninstall-TestVoxArc {
+    $uninstaller = Join-Path $folder 'unins000.exe'
+    $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -WindowStyle Hidden -PassThru -Wait
+    if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath $info.FileName)) {
+        throw 'Silent uninstallation failed.'
+    }
+}
+
+$run = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+try {
+    if ($run.GetValueNames() -contains 'VoxArc') { throw 'Unexpected sign-in registration after installation.' }
+    $command = '"' + $info.FileName + '" --login'
+    $run.SetValue('VoxArc', $command)
+    Uninstall-TestVoxArc
+    if ($run.GetValueNames() -contains 'VoxArc') { throw 'Uninstall left an orphaned sign-in registration.' }
+
+    $foreign = '"' + (Join-Path $folder 'Other\VoxArc.exe') + '" --login'
+    $run.SetValue('VoxArc', $foreign)
+    Install-TestVoxArc
+    Uninstall-TestVoxArc
+    if ($run.GetValue('VoxArc') -cne $foreign) { throw 'A different installation lost its sign-in registration.' }
+} finally {
+    if ($foreign -and $run.GetValue('VoxArc') -ceq $foreign) { $run.DeleteValue('VoxArc') }
+    $run.Dispose()
+}

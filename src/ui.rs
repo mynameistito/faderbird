@@ -7,6 +7,8 @@ pub(super) use desk::Desk;
 pub(super) const TUNE: usize = 6;
 pub(super) const PROFILES: usize = 7;
 mod equalizer;
+#[cfg(windows)]
+mod general;
 mod guide;
 pub(super) use credits::Credits;
 pub(super) use guide::{Guide, observe as observe_guide};
@@ -91,6 +93,9 @@ fn scroll(id: &str) -> El {
         .scroll(ScrollSpec::default())
 }
 fn button(s: impl Into<String>, active: bool, f: impl Fn(&mut State) + 'static) -> El {
+    button_base(s, active).on_press(f)
+}
+fn button_base(s: impl Into<String>, active: bool) -> El {
     let name = s.into();
     bar()
         .px(12.)
@@ -103,7 +108,6 @@ fn button(s: impl Into<String>, active: bool, f: impl Fn(&mut State) + 'static) 
         .role("button")
         .label(&name)
         .focusable(true)
-        .on_press(f)
         .child(label(name, 13., 600., if active { RED } else { WHITE }))
 }
 fn toggle(name: &str, on: bool, f: impl Fn(&mut State) + 'static) -> El {
@@ -560,6 +564,10 @@ fn navigation_button(tab: usize, name: &str, active: bool) -> El {
 }
 
 fn settings_open(s: &State) -> bool {
+    #[cfg(windows)]
+    if s.tab == general::TAB {
+        return true;
+    }
     matches!(s.tab, 1 | 2 | 3 | 5)
 }
 
@@ -635,6 +643,14 @@ fn top(s: &State) -> El {
         .px(20.)
         .gap(4.)
         .child(navigation_button(1, "Routing", s.tab == 1).key("settingsRouting"));
+    #[cfg(windows)]
+    {
+        sections = sections.child(navigation_button(
+            general::TAB,
+            "General",
+            s.tab == general::TAB,
+        ));
+    }
     for (tab, name) in [(2, "NVIDIA Broadcast"), (3, "MCP"), (5, "About")] {
         if tab != 2 || s.nv_detected {
             sections = sections.child(navigation_button(tab, name, s.tab == tab));
@@ -2523,6 +2539,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         3 => mcp_settings(s),
         4 => signal_view(s),
         5 => credits::view(s),
+        #[cfg(windows)]
+        general::TAB => general::view(s),
         PROFILES => profiles::view(s),
         guide::TAB => guide::view(s),
         COMPARE => compare::view(s, cx.window_size()),
