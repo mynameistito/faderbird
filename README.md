@@ -322,7 +322,7 @@ After a PR merges into `main`, **Prepare release** updates one generated PR from
 
 | Change | Automatic bump | Override label |
 | --- | --- | --- |
-| Breaking change (`breaking` label or `feat!:` title) | Major | `release:major` |
+| Breaking change (`breaking` label or a `type!:` or `type(scope)!:` title such as `fix!:`) | Major | `release:major` |
 | Feature (`feat/`, `feature/`, `feat:` or `enhancement`) | Minor | `release:minor` |
 | Fix or other change | Patch | `release:patch` |
 | Documentation or CI (`docs/`, `ci/`, `docs:`, `ci:` or `documentation`) | None | `release:none` |

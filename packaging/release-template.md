@@ -1,7 +1,7 @@
 # VoxArc {version}
 
 > [!IMPORTANT]
-> These installers have no publisher certificate. The Mac app is ad hoc signed and the PKG is unnotarized. SmartScreen or Gatekeeper may block installation. The Windows virtual microphone still uses a prototype USB identity. This release has automated audio and packaging tests, but live hardware and call apps have not been verified for 0.3.0. A full distribution license review is still pending.
+> These installers have no publisher certificate. The Mac app is ad hoc signed and the PKG is unnotarized. SmartScreen or Gatekeeper may block installation. The Windows virtual microphone still uses a prototype USB identity. This release has automated audio and packaging tests, but live hardware and call apps have not been verified for {version}. A full distribution license review is still pending.
 
 ## What changed since {previous}
 
