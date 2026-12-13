@@ -4,7 +4,7 @@ license = "MIT"
 repository = "https://github.com/mynameistito/voxarc"
 description = "A native desktop audio mixer with per-source processing and local automation"
 publish = false
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 default-run = "voxarc"
 
