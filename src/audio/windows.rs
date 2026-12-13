@@ -3,7 +3,7 @@ use crate::microphone::NAME;
 use std::collections::VecDeque;
 use wasapi::{
     AudioCaptureClient, AudioClient, AudioRenderClient, DeviceEnumerator, Direction, Handle,
-    SampleType, StreamMode, WaveFormat,
+    SampleType, SessionState, StreamMode, WaveFormat,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
@@ -39,6 +39,11 @@ pub fn scan() -> Result<Devices> {
                     .and_then(|m| m.get_audiosessionenumerator())
                 {
                     for ctrl in (&sessions).into_iter().flatten() {
+                        // Apps such as Spotify can leave idle helper sessions on
+                        // the same endpoint. Only offer processes rendering now.
+                        if !matches!(ctrl.get_state(), Ok(SessionState::Active)) {
+                            continue;
+                        }
                         let Ok(pid) = ctrl.get_process_id() else {
                             continue;
                         };
@@ -64,6 +69,7 @@ pub fn scan() -> Result<Devices> {
                 }
             }
         }
+        result.apps.sort_by_cached_key(|d| d.name.to_lowercase());
         Ok(result)
     })
     .join()
