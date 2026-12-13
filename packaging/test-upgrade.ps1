@@ -89,6 +89,15 @@ try {
     Uninstall-TestVoxArc
     if ($run.GetValueNames() -contains 'VoxArc') { throw 'Junction uninstall left a sign-in registration.' }
 
+    $folder = $realFolder + ' missing image'
+    New-Item -ItemType Directory -Path $realFolder -Force | Out-Null
+    New-Item -ItemType Junction -Path $folder -Target $realFolder | Out-Null
+    Install-TestVoxArc
+    $run.SetValue('VoxArc', $command)
+    Remove-Item -LiteralPath $info.FileName
+    Uninstall-TestVoxArc
+    if ($run.GetValueNames() -contains 'VoxArc') { throw 'Missing executable left a sign-in registration.' }
+
     $folder = $realFolder + ' separate'
     $info.FileName = Join-Path $folder 'VoxArc.exe'
     $foreign = '"' + (Join-Path $folder 'Other\VoxArc.exe') + '" --login'

@@ -199,14 +199,15 @@ function CloseInstalledFile(FileHandle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall uninstallonly';
 
 // Match Rust canonicalize, including installs under a junction or short path.
-// Only open the installed image, never a path taken from the Run key.
-function InstalledImage: String;
+// Only open installation paths, never a path taken from the Run key.
+function ResolvedPath(const Path: String): String;
 var
   Image: THandle;
   Count: Cardinal;
 begin
   Result := '';
-  Image := OpenInstalledFile(ExpandConstant('{app}\VoxArc.exe'), 0, 7, 0, 3, 0, 0);
+  // FILE_FLAG_BACKUP_SEMANTICS also permits opening a directory.
+  Image := OpenInstalledFile(Path, 0, 7, 0, 3, $02000000, 0);
   if Image = THandle(-1) then exit;
   try
     SetLength(Result, 32768);
@@ -231,8 +232,13 @@ var
   Size: Cardinal;
 begin
   if CurUninstallStep <> usUninstall then exit;
-  Expected := InstalledImage;
-  if Expected = '' then exit;
+  Expected := ResolvedPath(ExpandConstant('{app}\VoxArc.exe'));
+  if Expected = '' then begin
+    // The user may have removed the executable before running uninstall.
+    Expected := ResolvedPath(ExpandConstant('{app}'));
+    if Expected = '' then Expected := ExpandConstant('{app}');
+    Expected := AddBackslash(Expected) + 'VoxArc.exe';
+  end;
   // Read only a plain string so an expandable command cannot match by accident.
   Expected := '"' + Expected + '" --login' + #0;
   SetLength(Command, Length(Expected));
