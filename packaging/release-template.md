@@ -9,7 +9,13 @@
 
 ## Upgrading and recovery
 
-Use **Settings → About → Check for updates** (open **About** directly in 0.4.0 and earlier) or close VoxArc before running a downloaded installer. The app opens in standby. Check your routes, add app audio again and enable any VST3 inserts you want to use. Profiles exclude app channels, A/B comparisons and NVIDIA Broadcast settings.
+End your call before upgrading.
+
+- **0.4.1 and later** — Open **Settings → About → Check for updates**.
+- **0.2.0 through 0.4.0** — Open **About → Check for updates**.
+- **0.1.0 or any manual upgrade** — Download the installer for your system below, close VoxArc and any CLI bridges, then run the installer.
+
+The app opens in standby. Check your routes, add app audio again and enable any VST3 inserts you want to use. Profiles exclude app channels, A/B comparisons and NVIDIA Broadcast settings.
 
 If a saved session is unreadable or contains duplicate device IDs, VoxArc pauses autosave. Stop the mix and wait for standby. Repair the file and choose **Retry load**, or use **Back up & replace** to preserve the original before saving the current mix.
 
