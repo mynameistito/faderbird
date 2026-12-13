@@ -1111,6 +1111,20 @@ mod tests {
         assert_eq!(remaining.source.id, "active");
         assert_eq!(remaining.sends, [true]);
         assert_eq!(remaining.send_gain, [-3.]);
+
+        // Starting without an input redirects to Routing. Do not carry a
+        // pending output removal into the device setup screen.
+        rt.update(|s, _| {
+            s.session.inputs.clear();
+            s.session.remove_bus(0);
+            s.session.add_bus(device("phones", "Headphones"));
+        });
+        rt.click("removeOutputphones");
+        assert!(rt.find("confirmRemoveOutputphones").is_some());
+        rt.click("headerAction");
+        assert_eq!(rt.state.tab, 1);
+        assert!(rt.find("confirmRemoveOutputphones").is_none());
+        assert_eq!(rt.state.session.outputs[0].device.id, "phones");
     }
 
     #[test]

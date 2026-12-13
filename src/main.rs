@@ -809,7 +809,7 @@ impl State {
             return;
         }
         if let Some(guidance) = self.incomplete_mix() {
-            self.tab = 1;
+            self.set_tab(1);
             self.error = guidance.into();
             return;
         }
