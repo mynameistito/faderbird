@@ -233,6 +233,7 @@ impl State {
             mcp: mcp::Control::default(),
             session,
             session_store,
+            devices,
             discovery: discovery::Discovery::new(),
             engine: None,
             retiring: None,
