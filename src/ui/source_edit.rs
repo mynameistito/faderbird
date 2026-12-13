@@ -1118,59 +1118,6 @@ mod tests {
     }
 
     #[test]
-    fn tune_card_removal_revalidates_the_live_guard_and_source_id() {
-        run_ui_test(|| {
-            let mut s = State::test_state();
-            let channel = |id: &str| {
-                Channel::new(
-                    Device {
-                        id: id.into(),
-                        name: id.into(),
-                    },
-                    0,
-                )
-            };
-            s.session.inputs = vec![channel("mic-a"), channel("mic-b")];
-            s.tab = TUNE;
-            let mut rt = rune::Runtime::new(
-                s,
-                super::super::view,
-                (1070., 650.),
-                rune::Env::new(true, 1.),
-            );
-
-            rt.click("inputRemovemic-a");
-            rt.update(|s, _| {
-                s.session.inputs.pop();
-                s.engine = Some(dummy_engine());
-            });
-            rt.click("confirmRemoveInput");
-            assert_eq!(rt.state.session.inputs[0].source.id, "mic-a");
-            assert_eq!(rt.state.error, LIVE_LAST_ERROR);
-            rt.click("inputRemovemic-a");
-            assert!(rt.find("confirmRemoveInput").is_none());
-            assert_eq!(rt.state.error, LIVE_LAST_ERROR);
-
-            rt.update(|s, _| {
-                s.engine = None;
-                s.session.inputs.push(channel("mic-b"));
-            });
-            rt.click("inputRemovemic-a");
-            rt.click("inputRemovemic-b");
-            rt.update(|s, _| {
-                confirm_remove_input(s, "mic-a");
-                assert_eq!(s.session.inputs.len(), 2);
-                s.session.inputs.pop();
-                assert!(!request_remove_input(s, "mic-b"));
-            });
-            rt.click("confirmRemoveInput");
-            assert_eq!(rt.state.session.inputs.len(), 1);
-            assert_eq!(rt.state.session.inputs[0].source.id, "mic-a");
-            assert_eq!(rt.state.error, "mic-b is no longer in the mix.");
-        });
-    }
-
-    #[test]
     fn input_and_output_removals_confirm_cancel_and_revalidate_live_guards() {
         run_ui_test(|| {
             let mut s = State::test_state();
@@ -1211,6 +1158,13 @@ mod tests {
                 },
             );
             rt.frame(0.);
+
+            // A stale confirm must not remove either input after switching targets.
+            tap(&mut rt, "inputRemovemic-b");
+            tap(&mut rt, "inputRemovemic-a");
+            rt.update(|s, _| confirm_remove_input(s, "mic-b"));
+            assert_eq!(rt.state.session.inputs.len(), 2);
+            tap(&mut rt, "cancelRemoveInput");
 
             // Input removal requires confirmation and supports cancel.
             tap(&mut rt, "removeInput");

@@ -9,6 +9,32 @@ use wasapi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
+pub(super) fn headphones(id: &str) -> Result<bool> {
+    use windows::{
+        Win32::{
+            Media::Audio::{
+                Headphones, Headset, IMMDeviceEnumerator, MMDeviceEnumerator,
+                PKEY_AudioEndpoint_FormFactor,
+            },
+            System::Com::{
+                CLSCTX_ALL, CoCreateInstance, STGM_READ, StructuredStorage::PropVariantToUInt32,
+            },
+        },
+        core::HSTRING,
+    };
+    // SAFETY: discovery and playback initialize COM on their own threads.
+    // The endpoint ID lives through GetDevice and PROPVARIANT owns the returned value.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = enumerator.GetDevice(&HSTRING::from(id))?;
+        let properties = device.OpenPropertyStore(STGM_READ)?;
+        let value = properties.GetValue(&PKEY_AudioEndpoint_FormFactor)?;
+        let form = PropVariantToUInt32(&value)? as i32;
+        Ok(form == Headphones.0 || form == Headset.0)
+    }
+}
+
 pub fn scan() -> Result<Devices> {
     thread::spawn(|| {
         wasapi::initialize_mta().ok()?;
@@ -35,6 +61,9 @@ pub fn scan() -> Result<Devices> {
                 }
                 if let Ok(volume) = master(&dev, None, None) {
                     result.volumes.insert(d.id.clone(), volume);
+                }
+                if headphones(&d.id).unwrap_or(false) {
+                    result.headphones.insert(d.id.clone());
                 }
                 result.outputs.push(d);
                 if let Ok(sessions) = dev

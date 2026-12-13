@@ -250,6 +250,9 @@ impl Lab {
                 started.elapsed().min(RECORD_LIMIT).as_secs_f32()
             });
         }
+        if let Some(pair) = &self.rendered {
+            return seconds(pair.after.len());
+        }
         self.take.as_ref().map_or(0., |take| seconds(take.len()))
     }
 
@@ -342,17 +345,26 @@ fn check_endpoint(device: &Device, input: bool) -> Result<()> {
         endpoint.get_direction() == direction,
         "Choose an endpoint for the requested audio direction"
     );
+    ensure!(
+        input || backend::headphones(&device.id)?,
+        "Reconnect headphones and refresh devices"
+    );
     check_endpoint_name(&endpoint.get_friendlyname()?)
 }
 
 #[cfg(any(not(windows), feature = "portable"))]
-fn check_endpoint(device: &Device, _input: bool) -> Result<()> {
+fn check_endpoint(device: &Device, input: bool) -> Result<()> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let endpoint = cpal::default_host()
         .device_by_id(&device.id.parse()?)
         .context("Device disconnected")?;
     // Source and Sink open only their respective stream direction on this backend.
-    check_endpoint_name(endpoint.description()?.name())
+    let desc = endpoint.description()?;
+    ensure!(
+        input || backend::headphones(&desc),
+        "Reconnect headphones and refresh devices"
+    );
+    check_endpoint_name(desc.name())
 }
 
 struct AudioThread;
@@ -443,6 +455,15 @@ fn render_take(
     after: &Channel,
     control: &Control,
 ) -> Result<Comparison> {
+    // Flush the channel delay without extending the original take on later renders.
+    let delay = crate::dsp::delay_frames(after);
+    let raw = if delay == 0 {
+        raw
+    } else {
+        let mut padded = raw.to_vec();
+        padded.resize(raw.len() + delay, [0.; 2]);
+        padded.into()
+    };
     let after = process(&raw, after, control)?;
     let before = match before {
         Some(channel) => process(&raw, channel, control)?,
@@ -592,10 +613,11 @@ mod tests {
         lab.render(&channel, None)?;
         finish(&mut lab)?;
         let rendered = lab.rendered.as_ref().unwrap();
-        assert!(Arc::ptr_eq(&raw, &rendered.before));
+        assert_eq!(lab.duration(), 1.25);
+        assert_eq!(&rendered.before[..RATE], &*raw);
         assert!(Arc::ptr_eq(&raw, lab.take.as_ref().unwrap()));
         assert!(lab.peaks()[0][0] > 0.);
-        assert_eq!(lab.peaks()[100][1], 0.);
+        assert_eq!(lab.peaks()[90][1], 0.);
         assert!(lab.peaks()[130][1] > 0.);
         assert!(
             rendered.after[RATE / 2..]
@@ -725,6 +747,17 @@ mod tests {
         let rendered = render_take(raw, None, &channel, &Control::new(RECORD_LIMIT))?;
         assert_eq!(rendered.peaks, [[0.1, 1.], [0., 0.]]);
         assert_eq!(rendered.playback_gain, 0.25);
+        channel.delay = 1000.;
+        let delayed = render_take(
+            rendered.before.clone(),
+            None,
+            &channel,
+            &Control::new(RECORD_LIMIT),
+        )?;
+        assert_eq!(delayed.before.len(), RATE + 2);
+        assert_eq!(delayed.after.len(), delayed.before.len());
+        assert_eq!(&delayed.after[RATE..], &*rendered.after);
+        assert_eq!(linear_peak(&delayed.before[2..]), 0.);
         let before = playback_block(&rendered.before, rendered.playback_gain);
         let after = playback_block(&rendered.after, rendered.playback_gain);
         assert_eq!(before[0], [0.025, -0.00625]);

@@ -32,13 +32,48 @@ fn device(d: Endpoint) -> Option<Device> {
         name: d.description().ok()?.name().to_owned(),
     })
 }
+pub(super) fn headphones(desc: &cpal::DeviceDescription) -> bool {
+    use cpal::{DeviceType, InterfaceType};
+    if matches!(
+        desc.interface_type(),
+        InterfaceType::Virtual | InterfaceType::Aggregate
+    ) {
+        return false;
+    }
+    match desc.device_type() {
+        DeviceType::Headphones | DeviceType::Headset => true,
+        // Core Audio and ALSA often expose only a descriptive endpoint name.
+        DeviceType::Unknown if !cfg!(windows) => {
+            let name = desc.name().to_lowercase();
+            ["headphones", "headset", "earbuds"]
+                .iter()
+                .any(|kind| name.contains(kind))
+                && !["virtual", "monitor", "sink"]
+                    .iter()
+                    .any(|kind| name.contains(kind))
+        }
+        _ => false,
+    }
+}
 pub fn scan() -> Result<Devices> {
     let host = cpal::default_host();
-    Ok(Devices {
+    let mut devices = Devices {
         inputs: host.input_devices()?.filter_map(device).collect(),
-        outputs: host.output_devices()?.filter_map(device).collect(),
         ..Devices::default()
-    })
+    };
+    for endpoint in host.output_devices()? {
+        if let (Ok(id), Ok(desc)) = (endpoint.id(), endpoint.description()) {
+            let id = id.to_string();
+            if headphones(&desc) {
+                devices.headphones.insert(id.clone());
+            }
+            devices.outputs.push(Device {
+                id,
+                name: desc.name().to_owned(),
+            });
+        }
+    }
+    Ok(devices)
 }
 fn open(d: &Device, input: bool) -> Result<(Endpoint, SupportedStreamConfig)> {
     let ep = cpal::default_host()

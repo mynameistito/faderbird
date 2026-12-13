@@ -50,8 +50,10 @@ fn eligible(d: &Device) -> bool {
     crate::audio::compare::check_selection(d).is_ok()
 }
 
-fn listen_output(d: &Device) -> bool {
-    eligible(d) && !d.name.to_lowercase().contains("nvidia broadcast")
+fn listen_output(s: &State, d: &Device) -> bool {
+    s.devices.headphones.contains(&d.id)
+        && eligible(d)
+        && !d.name.to_lowercase().contains("nvidia broadcast")
 }
 
 pub(super) fn open_button(ch: &Channel) -> El {
@@ -87,8 +89,37 @@ pub(crate) fn poll(s: &mut State) -> bool {
         }
         return true;
     }
+    let mut changed = false;
+    if let Some(old) = &cmp.input
+        && let Some(current) = s
+            .session
+            .inputs
+            .iter()
+            .find(|c| c.source.id == old.source.id)
+        && current != old
+    {
+        if current.stages != old.stages
+            || current.gain != old.gain
+            || current.mono != old.mono
+            || current.pan != old.pan
+            || current.delay != old.delay
+        {
+            if cmp
+                .stage
+                .is_some_and(|fx| !current.stages.iter().any(|st| st.on && st.kind == fx))
+            {
+                cmp.stage = None;
+            }
+            if !cmp.lab.recording() {
+                cmp.lab.stop();
+                cmp.pending = cmp.lab.duration() > 0.;
+            }
+        }
+        cmp.input = Some(current.clone());
+        changed = true;
+    }
     if !cmp.busy() && !cmp.pending {
-        return false;
+        return changed;
     }
     if let Err(e) = cmp.lab.poll() {
         cmp.error = format!("{e:#}");
@@ -127,16 +158,19 @@ fn play(s: &mut State, after: bool) {
     if s.tab != TAB || !standby(s) || s.comparison.busy() {
         return;
     }
-    let cmp = &mut s.comparison;
+    if poll(s) {
+        return;
+    }
     let Some(output) = s
         .devices
         .outputs
         .iter()
-        .find(|d| listen_output(d) && Some(&d.id) == cmp.output.as_ref())
+        .find(|d| listen_output(s, d) && Some(&d.id) == s.comparison.output.as_ref())
     else {
-        cmp.error = "Choose a connected headphone output before playing the take.".into();
+        s.comparison.error = "Choose a connected headphone output before playing the take.".into();
         return;
     };
+    let cmp = &mut s.comparison;
     cmp.error.clear();
     if let Err(e) = cmp.lab.play(output, after) {
         cmp.error = format!("{e:#}")
@@ -168,7 +202,7 @@ fn controls(s: &State, ch: &Channel) -> El {
     }
     let mut outputs = scroll("compareOutputs").gap(6.);
     let mut count = 0;
-    for d in s.devices.outputs.iter().filter(|d| listen_output(d)) {
+    for d in s.devices.outputs.iter().filter(|d| listen_output(s, d)) {
         let id = d.id.clone();
         count += 1;
         outputs = outputs.child(
@@ -182,7 +216,8 @@ fn controls(s: &State, ch: &Channel) -> El {
         );
     }
     if count == 0 {
-        outputs = outputs.child(fine("Connect headphones, then refresh.").wrap())
+        outputs =
+            outputs.child(fine("No headphones detected. Connect a headset and refresh.").wrap())
     }
     panel()
         .w(296.)
@@ -198,7 +233,7 @@ fn controls(s: &State, ch: &Channel) -> El {
         )))
         .child(outputs)
         .child(
-            fine("Choose headphones. Avoid virtual routes that could send playback to a call.")
+            fine("Only detected headphones and headsets appear. Check the output before playing.")
                 .wrap(),
         )
 }
@@ -318,7 +353,11 @@ pub(super) fn view(s: &State, width: f32) -> El {
     }
     actions = actions
         .child(mono(
-            format!("{:.1} s / 10 s", cmp.lab.duration()),
+            if cmp.lab.ready() {
+                format!("{:.1} s", cmp.lab.duration())
+            } else {
+                format!("{:.1} s / 10 s", cmp.lab.duration())
+            },
             if cmp.lab.recording() { RED } else { MUTED },
         ))
         .child(space())
@@ -426,6 +465,10 @@ mod tests {
                     id: "nv".into(),
                     name: "Speakers (NVIDIA Broadcast)".into(),
                 });
+                s.devices.outputs.push(Device {
+                    id: "feed".into(),
+                    name: "Call Feed".into(),
+                });
                 s.tab = TUNE;
                 let original = s.session.clone();
                 let mut rt = rune::Runtime::new(
@@ -442,6 +485,7 @@ mod tests {
                 assert_eq!(rt.state.tab, TAB);
                 assert!(rt.find("compareOutvoxarc:mic").is_none());
                 assert!(rt.find("compareOutnv").is_none());
+                assert!(rt.find("compareOutfeed").is_none());
                 assert!(rt.find("compareReconnect").is_some());
                 assert!(rt.find("recordTake").is_none());
                 record(&mut rt.state);
@@ -459,6 +503,25 @@ mod tests {
                 assert_eq!(rt.state.comparison.lab.duration(), duration);
                 tap(&mut rt, "compareStageNone");
                 finish(&mut rt);
+                tap(&mut rt, "compareStageSome(Gate)");
+                finish(&mut rt);
+                rt.update(|s, _| {
+                    for stage in &mut s.session.inputs[0].stages {
+                        stage.on = false;
+                    }
+                    s.session.inputs[0].delay = 100.;
+                    poll(s);
+                });
+                finish(&mut rt);
+                assert_eq!(rt.state.comparison.stage, None);
+                assert!(rt.find("compareStageSome(Gate)").is_none());
+                assert_eq!(rt.state.comparison.lab.duration(), duration + 0.1);
+                rt.update(|s, _| {
+                    s.session = original.clone();
+                    poll(s);
+                });
+                finish(&mut rt);
+                assert_eq!(rt.state.comparison.lab.duration(), duration);
                 tap(&mut rt, "nav0");
                 assert_eq!(rt.state.tab, 0);
                 assert!(rt.state.comparison.input.is_none());

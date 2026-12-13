@@ -32,6 +32,7 @@ pub struct Volume {
 pub struct Devices {
     pub inputs: Vec<Device>,
     pub outputs: Vec<Device>,
+    pub headphones: std::collections::BTreeSet<String>,
     pub apps: Vec<Device>,
     pub paused_apps: Vec<Device>,
     pub volumes: std::collections::BTreeMap<String, Volume>,
