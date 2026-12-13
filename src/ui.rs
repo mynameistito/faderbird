@@ -812,7 +812,9 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         .outputs
         .iter()
         .position(|bus| bus.device.is_mixer());
-    let warning = if m.offline {
+    let warning = if m.offline && ch.source.playback_id().is_some() {
+        Some("Playback offline. Retrying automatically.")
+    } else if m.offline {
         Some("Mic unavailable. Retrying automatically.")
     } else if missing_mic(s, ch) && ch.fallback.is_none() {
         Some("Mic offline. VoxArc will retry while the mix is live.")
@@ -826,6 +828,8 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         Some("Input muted")
     } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
         Some("Another input is soloed")
+    } else if ch.active(Fx::Echo) && s.meters.reference_error.is_some() {
+        Some("Echo reference offline. Check Routing.")
     } else if ch.key != 0 && !m.audible {
         Some("Push key is blocking audio")
     } else if mixer.is_some_and(|j| !ch.sends[j]) {

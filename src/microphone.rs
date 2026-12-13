@@ -315,9 +315,21 @@ mod tests {
             .on = true;
         mix.inputs.push(mic);
         mix.inputs.push(Channel::new(missing.loopback(), 2));
-        let engine = crate::audio::start(mix, Some(Arc::new(Feed::new())));
+        let feed = Arc::new(Feed::new());
+        let engine = crate::audio::start(mix.clone(), Some(feed.clone()));
         let mut frames = 0;
-        for _ in 0..3 {
+        let mut appended = false;
+        for i in 0..9 {
+            if i == 2 {
+                mix.add_bus(Device {
+                    id: "missing-speakers".into(),
+                    name: "Speakers".into(),
+                });
+                engine
+                    .update
+                    .send((mix.clone(), Some(feed.clone())))
+                    .unwrap();
+            }
             let meters = engine
                 .report
                 .recv_timeout(Duration::from_secs(5))
@@ -330,7 +342,12 @@ mod tests {
             assert_eq!(meters.outputs[1], 0.);
             assert!(meters.reference_error.is_some());
             assert!(meters.inputs[1].offline);
+            if meters.matches(&mix) && i >= 2 {
+                assert!(meters.output_error(2).is_some());
+                appended = true;
+            }
         }
+        assert!(appended);
         engine.retire().join().unwrap();
     }
 

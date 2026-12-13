@@ -239,8 +239,14 @@ pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
     }
 }
 fn topology(a: &Session, b: &Session) -> bool {
+    a.outputs.len() == b.outputs.len() && can_keep_streams(a, b)
+}
+
+// New outputs are appended with their sends disabled. Existing capture,
+// DSP and playback streams can stay open, even when the clock changes.
+fn can_keep_streams(a: &Session, b: &Session) -> bool {
     a.inputs.len() == b.inputs.len()
-        && a.outputs.len() == b.outputs.len()
+        && a.outputs.len() <= b.outputs.len()
         && a.outputs
             .iter()
             .zip(&b.outputs)
@@ -262,7 +268,6 @@ fn run(
 ) -> Result<()> {
     backend::init()?;
     'setup: loop {
-        ensure!(!s.playback_cycle(), "Playback would feed back into itself");
         ensure!(
             !s.inputs.is_empty() && !s.outputs.is_empty(),
             "Select at least one input and one output in Routing"
@@ -281,21 +286,10 @@ fn run(
             .iter()
             .map(|ch| Input::new(ch).with_context(|| ch.source.name.clone()))
             .collect::<Result<Vec<_>>>()?;
-        let master = s.main_output().context("Choose an output in Routing")?;
-        let mut sinks: Vec<_> = s
-            .outputs
-            .iter()
-            .map(|_| Slot::idle(Instant::now()))
-            .collect();
-        // Only the clock source is required. Secondary devices open and
-        // recover independently without changing their configured sends.
-        let device = &s.outputs[master].device;
-        sinks[master].stream =
-            Some(Destination::new(device, feed.as_ref()).with_context(|| device.name.clone())?);
-        let mut meters = (0..sinks.len())
-            .map(|_| crate::signal::Analyzer::new())
-            .collect::<Result<Vec<_>>>()?;
-        let mut ceilings: Vec<_> = (0..sinks.len()).map(|_| Ceiling::default()).collect();
+        let mut master = 0;
+        let mut sinks = Vec::new();
+        let mut meters = Vec::new();
+        let mut ceilings = Vec::new();
         let mut stats = Meters {
             controls: inputs.iter().map(|i| i.fx.controls().into()).collect(),
             ..Meters::for_session(&s)
@@ -305,14 +299,36 @@ fn run(
                 match rx.try_recv() {
                     Ok((next, next_feed)) => {
                         feed = next_feed;
-                        let same = topology(&s, &next);
+                        let keep = can_keep_streams(&s, &next);
                         s = next;
-                        if !same {
+                        if !keep {
                             continue 'setup;
                         }
                     }
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if sinks.len() < s.outputs.len() {
+                ensure!(!s.playback_cycle(), "Playback would feed back into itself");
+                master = s.main_output().context("Choose an output in Routing")?;
+                for (i, bus) in s.outputs.iter().enumerate().skip(sinks.len()) {
+                    let mut slot = Slot::idle(Instant::now());
+                    if i == master {
+                        slot.stream = Some(
+                            Destination::new(&bus.device, feed.as_ref())
+                                .with_context(|| bus.device.name.clone())?,
+                        );
+                    }
+                    sinks.push(slot);
+                    meters.push(crate::signal::Analyzer::new()?);
+                    ceilings.push(Ceiling::default());
+                }
+                if stats.outputs.len() != sinks.len() {
+                    stats.setup = Arc::new(s.clone());
+                    stats.outputs.resize(sinks.len(), 0.);
+                    stats.loudness.resize(sinks.len(), Default::default());
+                    stats.output_errors.resize(sinks.len(), None);
                 }
             }
             let master_period = match sinks[master]
