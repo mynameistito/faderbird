@@ -1,5 +1,8 @@
 use super::{Action, Inspector, State};
 mod credits;
+mod desk;
+pub(super) use desk::Desk;
+pub(super) const TUNE: usize = 6;
 mod equalizer;
 pub(super) use credits::Credits;
 mod preset_view;
@@ -118,6 +121,17 @@ fn slider(
     width: f32,
     apply: impl Fn(&mut State, f32) + Copy + 'static,
 ) -> El {
+    fader(s, key, p, v, width, None, apply)
+}
+fn fader(
+    s: &State,
+    key: String,
+    p: Param,
+    v: f32,
+    width: f32,
+    caption: Option<(El, bool)>,
+    apply: impl Fn(&mut State, f32) + Copy + 'static,
+) -> El {
     let (name, lo, hi, _, unit) = p;
     let step = if hi - lo >= 30. || unit == "st" {
         1.
@@ -226,10 +240,25 @@ fn slider(
         apply(s, ((u / step).round() * step).clamp(lo, hi));
         s.changed()
     };
+    let dimmed = caption.as_ref().is_some_and(|(_, active)| !active);
+    let unity = if caption.is_some() && lo < 0. && hi > 0. {
+        // 0 dB is the same reference level on every channel in this column.
+        el().size(2., 10.)
+            .radius(1.)
+            .fill(c(MUTED))
+            .absolute(5. + (-lo / (hi - lo)) * (width - 12.), 5.)
+    } else {
+        el()
+    };
+    let caption = match caption {
+        Some(_) if editing.is_some() => space(),
+        Some((caption, _)) => caption.grow(1.),
+        None => body(name).grow(1.).wrap(),
+    };
     let mut field = col()
         .gap(4.)
         .w(width)
-        .child(bar().gap(4.).child(body(name).grow(1.).wrap()).child(value))
+        .child(bar().gap(4.).child(caption).child(value))
         .child(
             el().size(width, 20.)
                 .key(track_key)
@@ -258,13 +287,14 @@ fn slider(
                 .child(
                     el().size(x + 6., 4.)
                         .radius(2.)
-                        .fill(c(RED))
+                        .fill(c(if dimmed { 0x646876 } else { RED }))
                         .absolute(0., 8.),
                 )
+                .child(unity)
                 .child(
                     el().size(12., 12.)
                         .radius(6.)
-                        .fill(c(WHITE))
+                        .fill(c(if dimmed { MUTED } else { WHITE }))
                         .absolute(x, 4.),
                 ),
         );
@@ -308,31 +338,31 @@ fn logo() -> El {
 fn top(s: &State) -> El {
     let mut tabs = bar().gap(4.);
     for (i, name) in [
-        "Mixer",
-        "Routing",
-        "NVIDIA Broadcast",
-        "MCP",
-        "Signal check",
-        "About",
-    ]
-    .iter()
-    .enumerate()
-    {
+        (0, "Mixer"),
+        (TUNE, "Tune"),
+        (1, "Routing"),
+        (4, "Signal check"),
+        (2, "NVIDIA Broadcast"),
+        (3, "MCP"),
+        (5, "About"),
+    ] {
         if i == 2 && !s.nv_detected {
             continue;
         }
         tabs = tabs.child(
             bar()
+                .key(format!("nav{i}"))
                 .h(36.)
-                .px(12.)
+                .px(10.)
                 .radius(8.)
                 .fill(c(if i == s.tab { 0x2b2c35 } else { BG }))
                 .hover(c(RAISED))
                 .role("button")
-                .label(*name)
+                .label(name)
                 .focusable(true)
                 .on_press(move |s: &mut State| {
                     s.number = None;
+                    s.desk.close_picker();
                     s.tab = i;
                     if i == 1 {
                         s.refresh()
@@ -341,7 +371,7 @@ fn top(s: &State) -> El {
                     }
                 })
                 .child(label(
-                    *name,
+                    name,
                     14.,
                     600.,
                     if i == s.tab { WHITE } else { MUTED },
@@ -354,7 +384,7 @@ fn top(s: &State) -> El {
     bar()
         .h(74.)
         .px(24.)
-        .gap(30.)
+        .gap(16.)
         .child(logo())
         .child(tabs)
         .child(space())
@@ -1079,7 +1109,7 @@ fn signal_view(s: &State) -> El {
         .child(fine("Check the raw signal, even while muted.").wrap())
         .child(sources)
         .child(button("Tune selected input", false, |s| {
-            s.tab = 0;
+            s.tab = TUNE;
             s.inspector = Inspector::Effect;
         }));
     let mut path = scroll("check-path");
@@ -1127,7 +1157,7 @@ fn signal_view(s: &State) -> El {
                 .focusable(true)
                 .label(kind.name())
                 .on_press(move |s: &mut State| {
-                    s.tab = 0;
+                    s.tab = TUNE;
                     s.fx = kind;
                     s.inspector = Inspector::Effect;
                     s.history.fill(Default::default());
@@ -1260,8 +1290,8 @@ fn routing(s: &State) -> El {
     let loopbacks = s.devices.loopbacks();
     for (group, items) in [
         ("MICROPHONES", &s.devices.inputs),
-        ("SPEAKER AUDIO", &loopbacks),
         ("APP AUDIO", &s.devices.apps),
+        ("SPEAKER AUDIO", &loopbacks),
     ] {
         if group != "MICROPHONES" {
             if items.is_empty() && (group == "SPEAKER AUDIO" || !cfg!(windows)) {
@@ -1299,7 +1329,7 @@ fn routing(s: &State) -> El {
                     if let Some(i) = added {
                         s.select(i);
                         s.inspector = Inspector::Effect;
-                        s.tab = 0
+                        s.tab = TUNE
                     } else {
                         add_input(s, &dev)
                     }
@@ -1821,6 +1851,7 @@ fn mcp_settings(s: &State) -> El {
 }
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = match s.tab {
+        0 => desk::view(s, cx.window_size().0),
         1 => routing(s),
         2 => broadcast(s),
         3 => mcp_settings(s),

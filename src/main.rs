@@ -46,6 +46,7 @@ struct State {
     start_when_ready: bool,
     meters: Meters,
     tab: usize,
+    desk: ui::Desk,
     credits: ui::Credits,
     selected: usize,
     fx: Fx,
@@ -182,6 +183,7 @@ impl State {
             start_when_ready: std::env::args().any(|a| a == "--start-mix"),
             meters: Meters::default(),
             tab: 0,
+            desk: ui::Desk::default(),
             credits: ui::Credits::default(),
             selected,
             fx: Fx::Compress,
@@ -675,7 +677,11 @@ fn main() {
         scenes: &[
             ("routing", |s| s.tab = 1),
             ("signal", |s| s.tab = 4),
-            ("presets", |s| s.inspector = Inspector::Presets),
+            ("tune", |s| s.tab = ui::TUNE),
+            ("presets", |s| {
+                s.tab = ui::TUNE;
+                s.inspector = Inspector::Presets
+            }),
             ("about", |s| s.tab = 5),
             ("mcp", |s| s.tab = 3),
             ("broadcast", |s| {
@@ -804,6 +810,11 @@ mod tests {
                     },
                 );
                 rt.frame(0.);
+                let (x, y) = rt.find("deskTune0").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.02);
+                assert_eq!(rt.state.tab, ui::TUNE);
                 let (x, y) = rt.find("stageGate").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
