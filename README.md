@@ -103,7 +103,7 @@ In **Mixer**, choose **Remove** on a channel or output, check the name and affec
 3. Choose headphones under **Listen on**. The picker only lists recognized headphones and headsets. Check the destination before playing. Live playback is blocked if VoxArc captures that output. Other apps recording system audio may hear playback. If your device is unidentified, you can still compare the graphs. Use **Play Before** and **Play After** to compare the same performance.
 4. Choose **Whole chain** for raw versus processed audio, or select an enabled effect to hear its input and output. Both graphs share the same time and level scales. The comparison skips echo cancellation and VST3 inserts. Changing the tuning refreshes the same take. Whole-chain playback includes any sync delay after the recording ends.
 
-The take stays in memory. Leaving Compare or choosing **Record again** clears it. The comparison never enables a send or starts the live mix.
+The take stays in memory. Use **Discard take** to clear it and stay in Compare. Leaving Compare or choosing **Record again** also clears it. The comparison never enables a send or starts the live mix.
 
 ### Save a mix or switch setups
 

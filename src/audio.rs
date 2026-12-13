@@ -134,8 +134,52 @@ impl Source {
         Ok(self.packet()?.unwrap_or(SILENCE))
     }
 }
+// A mixer loopback and comparison playback must never own the same
+// endpoint, even while routing edits or cancellation are in flight.
+// Only open/close operations use the registry. No lock crosses device I/O.
+static MONITORS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+struct MonitorLease(String);
+
+impl MonitorLease {
+    fn claim(id: &str) -> Result<Self> {
+        let mut active = MONITORS.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            active.insert(id.to_owned()),
+            "Headphones in use by speaker capture or comparison playback. Try again shortly."
+        );
+        Ok(Self(id.to_owned()))
+    }
+}
+
+impl Drop for MonitorLease {
+    fn drop(&mut self) {
+        MONITORS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+struct InputStream {
+    // Fields drop in declaration order. Close capture before releasing the ID.
+    source: Source,
+    _monitor: Option<MonitorLease>,
+}
+
+impl InputStream {
+    fn open(device: &Device) -> Result<Self> {
+        let monitor = device.playback_id().map(MonitorLease::claim).transpose()?;
+        Ok(Self {
+            source: Source::new(device)?,
+            _monitor: monitor,
+        })
+    }
+}
+
 struct Input {
-    capture: Capture<Source>,
+    capture: Capture<InputStream>,
     fx: Chain,
     block: Block,
     raw: f32,
@@ -144,7 +188,7 @@ struct Input {
 impl Input {
     fn new(c: &Channel) -> Result<Self> {
         Ok(Self {
-            capture: Capture::new(c, Instant::now(), Source::new),
+            capture: Capture::new(c, Instant::now(), InputStream::open),
             fx: Chain::new(c)?,
             block: SILENCE,
             raw: 0.,
@@ -159,11 +203,21 @@ impl Input {
         tap: &mut Option<compare::LiveTap>,
     ) -> Result<bool> {
         let before = self.capture.path;
+        let mut received = false;
         self.block = self
             .capture
-            .read(c, Instant::now(), Source::new, Source::packet);
-        // Copy only the requested physical input, before any processing or sends.
-        compare::LiveTap::offer(tap, &c.source.id, self.capture.path, &self.block);
+            .read(c, Instant::now(), InputStream::open, |stream| {
+                let packet = stream.source.packet()?;
+                received = packet.is_some();
+                Ok(packet)
+            });
+        // Do not mistake the mixer's clock padding for a microphone packet.
+        compare::LiveTap::offer(
+            tap,
+            &c.source.id,
+            self.capture.path,
+            received.then_some(&self.block),
+        );
         if self.capture.path == Path::Offline {
             return Ok(false);
         }

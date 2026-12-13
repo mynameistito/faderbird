@@ -357,7 +357,19 @@ pub(super) fn view(s: &State, (width, height): (f32, f32)) -> El {
                 .child(button("Play Before", false, |s| play(s, false)).key("playBefore"))
                 .child(button("Play After", true, |s| play(s, true)).key("playAfter"));
         }
-        actions = actions.child(button("Record again", false, record).key("recordAgain"));
+        actions = actions
+            .child(button("Record again", false, record).key("recordAgain"))
+            .child(
+                button("Discard take", false, |s| {
+                    let cmp = &mut s.comparison;
+                    if !cmp.busy() {
+                        cmp.lab.clear();
+                        cmp.pending = false;
+                        cmp.error.clear();
+                    }
+                })
+                .key("discardTake"),
+            );
     } else if !s
         .devices
         .inputs
@@ -522,6 +534,11 @@ mod tests {
         tap(&mut rt, "playAfter");
         assert!(rt.state.comparison.error.contains("captured"));
         assert!(rt.find("recordAgain").is_some());
+        assert!(rt.find("compareExit").unwrap().0 < 1070.);
+        tap(&mut rt, "discardTake");
+        assert_eq!(rt.state.tab, TAB);
+        assert_eq!(rt.state.comparison.lab.duration(), 0.);
+        assert!(rt.find("recordTake").is_some());
         assert!(rt.state.engine.is_some());
         assert!(!rt.state.comparison.busy());
         assert!(rt.state.session == original);
