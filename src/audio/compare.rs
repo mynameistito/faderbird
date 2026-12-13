@@ -8,8 +8,11 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
+        Arc,
+        atomic::{
+            AtomicBool, AtomicU32, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         mpsc::{self, Receiver, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -60,8 +63,7 @@ enum Completed {
 struct Control {
     deadline: Instant,
     stopped: AtomicBool,
-    capture_started: OnceLock<Instant>,
-    submitted: AtomicUsize,
+    progress_frames: AtomicUsize,
     capture_peaks: [AtomicU32; MAX_PEAKS],
 }
 
@@ -70,8 +72,7 @@ impl Control {
         Self {
             deadline: Instant::now() + timeout,
             stopped: AtomicBool::new(false),
-            capture_started: OnceLock::new(),
-            submitted: AtomicUsize::new(0),
+            progress_frames: AtomicUsize::new(0),
             capture_peaks: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -324,9 +325,7 @@ impl Lab {
         if let Some(job) = self.active_job()
             && matches!(job.operation, Operation::Record)
         {
-            return job.control.capture_started.get().map_or(0., |started| {
-                started.elapsed().min(RECORD_LIMIT).as_secs_f32()
-            });
+            return seconds(job.control.progress_frames.load(Acquire));
         }
         if let Some(pair) = &self.rendered {
             return seconds(pair.after.len());
@@ -339,15 +338,20 @@ impl Lab {
         if let Some(job) = self.active_job()
             && matches!(job.operation, Operation::Play(_))
         {
-            return seconds(job.control.submitted.load(Relaxed));
+            return seconds(job.control.progress_frames.load(Relaxed));
         }
         0.
     }
 
-    pub fn recording_peaks(&self) -> Option<[f32; MAX_PEAKS]> {
+    pub fn recording_peaks(&self) -> Option<impl ExactSizeIterator<Item = f32> + '_> {
         let job = self.active_job()?;
         matches!(job.operation, Operation::Record).then(|| {
-            std::array::from_fn(|i| f32::from_bits(job.control.capture_peaks[i].load(Relaxed)))
+            // Publish only bins already reached, including genuine silence.
+            let frames = job.control.progress_frames.load(Acquire);
+            let count = (frames * MAX_PEAKS).div_ceil(MAX_FRAMES);
+            job.control.capture_peaks[..count]
+                .iter()
+                .map(|p| f32::from_bits(p.load(Relaxed)))
         })
     }
 
@@ -509,13 +513,16 @@ fn collect_take(
     control: &Control,
     mut packet: impl FnMut() -> Result<Option<Block>>,
 ) -> Result<Option<Take>> {
-    let opened = control.capture_started.get_or_init(Instant::now);
+    let opened = Instant::now();
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     while frames.len() < MAX_FRAMES && opened.elapsed() < RECORD_LIMIT && control.running()? {
         if let Some(block) = packet()? {
-            let bin = frames.len() * MAX_PEAKS / MAX_FRAMES;
+            // Assign a block to the bin containing its last sample, so the
+            // rightmost displayed bin always contains recorded data.
+            let bin = (frames.len() + block.len() - 1) * MAX_PEAKS / MAX_FRAMES;
             control.capture_peaks[bin].fetch_max(linear_peak(&block).to_bits(), Relaxed);
             frames.extend_from_slice(&block);
+            control.progress_frames.store(frames.len(), Release);
         } else {
             thread::sleep(Duration::from_millis(2));
         }
@@ -651,7 +658,7 @@ fn play_take(device: &Device, take: &[Frame], gain: f32, control: &Control) -> R
         if !write_when_ready(&mut sink, &playback_block(frames, gain), control)? {
             break;
         }
-        control.submitted.fetch_add(frames.len(), Relaxed);
+        control.progress_frames.fetch_add(frames.len(), Relaxed);
     }
     // The sink has no drain API. Refill with silence long enough for both
     // its software queue and the endpoint's buffered audio to run out.
@@ -759,13 +766,31 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let block = [[0.2, -0.12]; N];
         LiveTap::offer(&mut tap, "desk", super::super::Path::Primary, Some(&block));
-        while lab.recording_peaks().unwrap()[0] != 0.2 {
+        while lab.recording_peaks().unwrap().next() != Some(0.2) {
             ensure!(Instant::now() < deadline);
             thread::yield_now();
         }
+        assert_eq!(lab.recording_peaks().unwrap().len(), 1);
+        assert_eq!(lab.duration(), 0.01);
+        for _ in 0..6 {
+            LiveTap::offer(
+                &mut tap,
+                "desk",
+                super::super::Path::Primary,
+                Some(&SILENCE),
+            );
+        }
+        while lab.recording_peaks().unwrap().len() < 2 {
+            ensure!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(
+            lab.recording_peaks().unwrap().collect::<Vec<_>>(),
+            [0.2, 0.]
+        );
         lab.stop();
         finish(&mut lab)?;
-        assert_eq!(lab.take.as_ref().unwrap().as_ref(), &block);
+        assert_eq!(&lab.take.as_ref().unwrap()[..N], &block);
         let channel = Channel::new(
             Device {
                 id: "desk".into(),
@@ -990,7 +1015,7 @@ mod tests {
         let mut lab = Lab::default();
         let (tx, rx) = mpsc::channel();
         lab.start(Operation::Play(true), RECORD_LIMIT, move |control| {
-            control.submitted.store(N, Relaxed);
+            control.progress_frames.store(N, Relaxed);
             tx.send(())?;
             while control.running()? {
                 thread::sleep(Duration::from_millis(1));

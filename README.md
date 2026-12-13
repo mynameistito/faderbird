@@ -98,7 +98,7 @@ In **Mixer**, choose **Remove** on a channel or output, check the name and affec
 
 ### Hear what your effects change
 
-1. Choose **Tune** on your microphone and open **Compare** above the signal chain. Check **Record from**. You can record while live or in standby. Live recording uses the selected mic before effects and stops if it disconnects or switches to a fallback.
+1. Choose **Tune** on your microphone and open **Compare** above the signal chain. Confirm the microphone shown next to **Record from**. To change it, go back to **Tune** and select another mic. You can record while live or in standby. Live recording uses the selected mic before effects and stops if it disconnects or switches to a fallback.
 2. Select **Record take** and speak for up to ten seconds. Recording uses the selected microphone even if you muted its channel. Stop early with **Stop recording**.
 3. Choose headphones under **Listen on**. The picker only lists recognized headphones and headsets. Check the destination before playing. Live playback is blocked if VoxArc captures that output for speaker audio or active echo cancellation. Other apps recording system audio may hear playback. If your device is unidentified, you can still compare the graphs. Use **Play Before** and **Play After** to compare the same performance.
 4. Choose **Whole chain** for raw versus processed audio, or select an enabled effect to hear its input and output. Both graphs share the same time and level scales. The comparison skips echo cancellation and VST3 inserts. Changing the tuning refreshes the same take. Whole-chain playback includes any sync delay after the recording ends.

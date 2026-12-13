@@ -294,8 +294,11 @@ fn trace(cmp: &Comparison, width: f32, height: f32, after: bool) -> El {
     if cmp.lab.ready() || recording.is_some() {
         let count = recording.as_ref().map_or(peaks.len(), |p| p.len());
         let dx = width / count.max(1) as f32;
-        for i in 0..count {
-            let value = recording.as_ref().map_or_else(|| peaks[i][index], |p| p[i]);
+        let values = recording
+            .into_iter()
+            .flatten()
+            .chain(peaks.iter().map(|p| p[index]));
+        for (i, value) in values.enumerate() {
             let h = ((db(value) + 72.) / 72.).clamp(0., 1.) * (height / 2. - 2.);
             if h > 0. {
                 chart = chart.child(
@@ -553,7 +556,7 @@ mod tests {
         tap(&mut rt, "recordTake");
         assert!(rt.state.engine.is_some());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while rt.state.comparison.lab.recording_peaks().unwrap()[0] == 0. {
+        while rt.state.comparison.lab.recording_peaks().unwrap().len() == 0 {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
