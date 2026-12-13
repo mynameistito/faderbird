@@ -9,7 +9,7 @@ Save separate mixes for calls and streaming, try voice presets without losing yo
 
 - **Mixer → First call** walks you through choosing a mic, routing it, and checking the signal. You decide when to unmute and start the mix.
 - **Signal check → Why silent?** shows what is blocking the selected route and takes you to the relevant control. **Run self-test** checks seven parts of the audio engine offline. You can also run `voxarc --self-test`.
-- **Mixer → Profiles** saves a named mix, including its effects, hotkeys, destinations and send levels. Stop the mix to review missing devices and recall a profile. Save the current setup first if you want to return to it.
+- **Mixer → Profiles** saves a named mix, including its effects, hotkeys, destinations and send levels. Stop the mix to review missing devices and recall a profile. VST3 inserts load bypassed after recall. Save the current setup first if you want to return to it.
 - **Tune → Presets** lets you preview several sounds, then **Keep** one or **Revert** to your original tuning. While mixing, listeners on active sends can hear the preview.
 - **Tune → Edit → Replace source** lets you swap a disconnected mic or restarted app in standby. Tuning and levels stay in place. Sends stay off unless you explicitly restore them.
 - **Routing** now lets you set levels before enabling a send and find paused apps on Windows. Device refresh runs separately from plug-in scans. Controls stay bound to the original device when the list changes.
@@ -18,7 +18,7 @@ Save separate mixes for calls and streaming, try voice presets without losing yo
 
 Use **About → Check for updates** or close VoxArc before running a downloaded installer. The app opens in standby. Check your routes, add app audio again and enable any VST3 inserts you want to use. Profiles exclude app channels, A/B comparisons and NVIDIA Broadcast settings.
 
-If a saved session is unreadable or contains duplicate device IDs, VoxArc pauses autosave. Repair the file and choose **Retry load**, or use **Back up & replace** to preserve the original before saving the current mix.
+If a saved session is unreadable or contains duplicate device IDs, VoxArc pauses autosave. Stop the mix and wait for standby. Repair the file and choose **Retry load**, or use **Back up & replace** to preserve the original before saving the current mix.
 
 ## Choose a download
 
