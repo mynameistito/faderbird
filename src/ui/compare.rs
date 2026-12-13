@@ -50,6 +50,10 @@ fn eligible(d: &Device) -> bool {
     !d.media() && !d.is_mixer() && !d.cable()
 }
 
+fn listen_output(d: &Device) -> bool {
+    eligible(d) && !d.name.to_lowercase().contains("nvidia broadcast")
+}
+
 pub(super) fn open_button(ch: &Channel) -> El {
     if !eligible(&ch.source) {
         return fine(format!(
@@ -124,7 +128,7 @@ fn play(s: &mut State, after: bool) {
         .devices
         .outputs
         .iter()
-        .find(|d| eligible(d) && Some(&d.id) == cmp.output.as_ref())
+        .find(|d| listen_output(d) && Some(&d.id) == cmp.output.as_ref())
     else {
         cmp.error = "Choose a connected headphone output before playing the take.".into();
         return;
@@ -160,7 +164,7 @@ fn controls(s: &State, ch: &Channel) -> El {
     }
     let mut outputs = scroll("compareOutputs").gap(6.);
     let mut count = 0;
-    for d in s.devices.outputs.iter().filter(|d| eligible(d)) {
+    for d in s.devices.outputs.iter().filter(|d| listen_output(d)) {
         let id = d.id.clone();
         count += 1;
         outputs = outputs.child(
@@ -279,6 +283,10 @@ pub(super) fn view(s: &State, width: f32) -> El {
             })
             .key("discardTake"),
         );
+    } else if !s.devices.inputs.iter().any(|d| d.id == ch.source.id) {
+        actions = actions
+            .child(fine("Mic offline. Reconnect it, then refresh.").wrap())
+            .child(button("Refresh", false, State::refresh_devices).key("compareReconnect"));
     } else {
         actions = actions.child(button("Record take", true, record).key("recordTake"));
     }
@@ -338,11 +346,20 @@ pub(super) fn view(s: &State, width: f32) -> El {
     if !cmp.error.is_empty() {
         body = body.child(label(&cmp.error, 13., 600., RED).wrap().key("compareError"));
     }
-    let content=panel().grow(1.).gap(10.)
-        .child(bar().child(title("Voice comparison")).child(space()).child(label(&ch.source.name,14.,600.,MUTED).max_lines(1)))
+    let privacy = "Recording uses this mic even when muted. Your take stays in memory and clears when you leave.";
+    let content = panel()
+        .grow(1.)
+        .gap(10.)
+        .child(
+            bar()
+                .child(title("Voice comparison"))
+                .child(space())
+                .child(label(&ch.source.name, 14., 600., MUTED).max_lines(1)),
+        )
         .child(actions)
-        .child(fine("Record captures this mic even when muted. The take stays in memory and is erased when you leave.").wrap())
-        .child(line()).child(body);
+        .child(fine(privacy).wrap())
+        .child(line())
+        .child(body);
     row()
         .grow(1.)
         .gap(14.)
@@ -399,6 +416,10 @@ mod tests {
                 mic.mute = true;
                 s.session.inputs.push(mic);
                 s.devices.outputs.push(Device::virtual_mic());
+                s.devices.outputs.push(Device {
+                    id: "nv".into(),
+                    name: "Speakers (NVIDIA Broadcast)".into(),
+                });
                 s.tab = TUNE;
                 let original = s.session.clone();
                 let mut rt = rune::Runtime::new(
@@ -414,7 +435,10 @@ mod tests {
                 tap(&mut rt, "openCompare");
                 assert_eq!(rt.state.tab, TAB);
                 assert!(rt.find("compareOutvoxarc:mic").is_none());
-                tap(&mut rt, "recordTake");
+                assert!(rt.find("compareOutnv").is_none());
+                assert!(rt.find("compareReconnect").is_some());
+                assert!(rt.find("recordTake").is_none());
+                record(&mut rt.state);
                 assert!(rt.state.comparison.error.contains("unavailable"));
                 assert!(!rt.state.comparison.busy());
                 rt.state.comparison.lab.test_take();
