@@ -316,7 +316,24 @@ Use Python 3.11 or newer, stable Rust with rustfmt and Clippy, and the native de
 - `python tools/preflight.py --test` runs Clippy and tests for the current platform.
 - Before tagging, pass `--tag vX.Y.Z` with the intended version. After packaging, pass `--package Windows`, `--package macOS` or `--package Linux` to verify the expected filename and file header in `dist`. Use `--package all` for the combined download.
 
-Pull requests and pushes to `main` run formatting, strict Clippy, tests, release builds and native packaging on Windows, macOS and Ubuntu. The [workflow](.github/workflows/build.yml) uploads each installer as a build artifact. After merging a reviewed change, update the package version and [release notes](RELEASE.md) as needed in a reviewed commit. Push a tag matching the package version, such as `v0.3.0`, on the tested commit. The release job verifies all three filenames and checksums, then publishes the installers, SHA-256 manifest and dependency notices in the repository. It uses GitHub's built-in workflow token.
+### Prepare a desktop release
+
+After a PR merges into `main`, **Prepare release** updates one generated PR from all merged PRs since the current version tag. Use a short, user-facing PR title. It becomes a release note. The highest bump wins.
+
+| Change | Automatic bump | Override label |
+| --- | --- | --- |
+| Breaking change (`breaking` label or `feat!:` title) | Major | `release:major` |
+| Feature (`feat/`, `feature/`, `feat:` or `enhancement`) | Minor | `release:minor` |
+| Fix or other change | Patch | `release:patch` |
+| Documentation or CI (`docs/`, `ci/`, `docs:`, `ci:` or `documentation`) | None | `release:none` |
+
+Use one override label per PR. `skip-changelog` hides the note while retaining the bump. Direct pushes do not contribute PR notes. If you change labels after merging, run **Prepare release** again.
+
+**Manual bump** — Open **Actions → Prepare release → Run workflow**, select `main`, then choose `patch`, `minor` or `major`. An exact version such as `0.4.2` takes priority. The override persists across merges for this release. Choose `auto` with the version field empty to recalculate from PRs. You can also use `gh workflow run prepare-release.yml --ref main -f bump=patch`.
+
+Review the version and [release notes](RELEASE.md) in the generated PR. Change the source PR titles or labels and regenerate to correct individual entries. Edit the [template](packaging/release-template.md) on main for standing guidance. Avoid committing to the generated branch. The workflow stops if it detects manual edits.
+
+**Merging the generated PR publishes the release.** The [desktop workflow](.github/workflows/build.yml) runs strict linting, tests, the native self-test and packaging on Windows, macOS and Ubuntu. After all three builds pass, it tags the merge commit and publishes the installers, SHA-256 manifest and dependency notices. A matching manually pushed version tag still supports recovery. Never move an existing release tag.
 
 Run `python tools/notices.py` after changing dependencies and review the resulting notices and About inventory. Before public distribution, test on native hardware, arrange signing, review licenses and replace the prototype USB identity. CI does not install drivers.
 
