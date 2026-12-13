@@ -1,4 +1,6 @@
 use super::{Action, Inspector, State};
+mod compare;
+pub(super) use compare::{Comparison, TAB as COMPARE, poll as poll_comparison};
 mod credits;
 mod desk;
 pub(super) use desk::Desk;
@@ -527,7 +529,7 @@ fn top(s: &State) -> El {
         if i == 2 && !s.nv_detected {
             continue;
         }
-        let active = i == s.tab || (i == 0 && s.tab == PROFILES);
+        let active = i == s.tab || (i == 0 && s.tab == PROFILES) || (i == TUNE && s.tab == COMPARE);
         tabs = tabs.child(
             bar()
                 .key(format!("nav{i}"))
@@ -1000,10 +1002,8 @@ fn chain(s: &State, ch: &Channel) -> El {
             bar()
                 .child(title("Signal chain"))
                 .child(space())
-                .child(fine(format!(
-                    "{} active",
-                    ch.stages.iter().filter(|x| x.on).count()
-                )))
+                .gap(6.)
+                .child(compare::open_button(ch))
                 .child(
                     button("Presets", s.inspector == Inspector::Presets, |s| {
                         s.number = None;
@@ -2381,6 +2381,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         5 => credits::view(s),
         PROFILES => profiles::view(s),
         guide::TAB => guide::view(s),
+        COMPARE => compare::view(s, cx.window_size().0),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
             if let Some(ch) = s.session.inputs.get(s.selected) {
