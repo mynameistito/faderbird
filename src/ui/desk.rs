@@ -1062,6 +1062,43 @@ mod tests {
     }
 
     #[test]
+    fn output_removal_scrolls_all_senders_without_moving_actions() {
+        let mut s = State::test_state();
+        s.session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        for i in 0..16 {
+            let mut ch = Channel::new(
+                Device {
+                    id: format!("mic{i}"),
+                    name: format!("Studio microphone {i} with a long endpoint name"),
+                },
+                1,
+            );
+            ch.sends[0] = true;
+            s.session.inputs.push(ch);
+        }
+        let mut rt = rune::Runtime::new(
+            s,
+            super::super::view,
+            (1070., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.click("removeOutputphones");
+        let actions = rt.find("confirmRemoveOutputphones").unwrap();
+        let top = rt.find("outputRemovalSendersphones").unwrap().1;
+        rt.update(|_, tx| tx.scroll_into_view("outputRemovalSendermic15"));
+        rt.frame(0.3);
+        let last = rt.find("outputRemovalSendermic15").unwrap().1;
+        assert!((last - top).abs() < 33.);
+        assert_eq!(rt.find("confirmRemoveOutputphones"), Some(actions));
+        assert!(actions.1 < 650.);
+        rt.click("cancelRemoveOutputphones");
+        assert_eq!(rt.state.session.outputs.len(), 1);
+    }
+
+    #[test]
     fn removing_from_mixer_keeps_the_other_destination_and_sends() {
         let mut s = State::test_state();
         s.session.add_bus(Device {

@@ -525,7 +525,9 @@ fn navigate(s: &mut State, tab: usize) {
     s.number = None;
     s.desk.close_picker();
     s.source_edit.clear();
-    s.self_test.close();
+    if tab != 4 {
+        s.self_test.close();
+    }
     s.profiles_ui.clear_confirmations();
     if tab == 4
         && s.tab != 4

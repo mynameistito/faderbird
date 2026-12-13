@@ -340,23 +340,29 @@ pub(super) fn output_removal_confirm(s: &State, i: usize, bus: &Bus) -> Option<E
         return None;
     }
     let confirm_id = bus.device.id.clone();
-    let senders: Vec<&str> = s
-        .session
-        .inputs
-        .iter()
-        .filter(|ch| ch.sends.get(i).copied().unwrap_or(false))
-        .map(|ch| ch.source.name.as_str())
-        .collect();
-    let impact = if senders.is_empty() {
-        "Removes this output mix and its send levels. No inputs are currently routed here.".into()
-    } else {
-        format!(
-            "Removes this output mix and drops {} active {} ({}) along with their send levels.",
-            senders.len(),
-            if senders.len() == 1 { "send" } else { "sends" },
-            senders.join(", ")
-        )
+    let mut senders = col()
+        .key(format!("outputRemovalSenders{}", bus.device.id))
+        .gap(4.)
+        .scroll(ScrollSpec::default());
+    let mut count = 0;
+    for ch in &s.session.inputs {
+        if ch.sends.get(i).copied().unwrap_or(false) {
+            count += 1;
+            senders = senders.child(
+                fine(format!("{count}. {}", ch.source.name))
+                    .key(format!("outputRemovalSender{}", ch.source.id))
+                    .wrap(),
+            );
+        }
+    }
+    let mut impact = match count {
+        0 => "No inputs are routed here. Saved send levels will be removed.".into(),
+        1 => "This active send and its saved level will be removed.".into(),
+        _ => format!("{count} active sends and their saved levels will be removed."),
     };
+    if count > 3 {
+        impact.push_str(" Scroll to review all senders.");
+    }
     let mut card = col()
         .key(format!("outputRemovalConfirm{}", bus.device.id))
         .padding(12.)
@@ -369,7 +375,10 @@ pub(super) fn output_removal_confirm(s: &State, i: usize, bus: &Bus) -> Option<E
                 .wrap()
                 .max_lines(3),
         )
-        .child(fine(impact).wrap().max_lines(4));
+        .child(fine(impact).wrap());
+    if count > 0 {
+        card = card.child(senders.h(19. * count.min(3) as f32));
+    }
     if bus.device.is_mixer() && s.session.broadcast_mix {
         card = card.child(
             label(
