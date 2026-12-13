@@ -1,11 +1,45 @@
-"""Exercise the release gate with temporary metadata and broken downloads."""
+"""Exercise backend selection, release metadata and installer validation."""
 
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import call, patch
 
-from preflight import PACKAGES, package_path, version_info
+from preflight import PACKAGES, main, package_path, version_info
+
+
+class BackendChecks(unittest.TestCase):
+    def test_cli_runs_strict_checks_for_the_selected_backends(self):
+        default_checks = [
+            call("cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"),
+            call("cargo", "test", "--locked"),
+        ]
+        portable_checks = [
+            call(
+                "cargo", "clippy", "--locked", "--all-targets", "--features", "portable", "--", "-D", "warnings"
+            ),
+            call("cargo", "test", "--locked", "--features", "portable"),
+        ]
+        for platform, arguments, expected in (
+            ("win32", [], default_checks + portable_checks),
+            ("win32", ["--test"], default_checks + portable_checks),
+            ("win32", ["--test", "default"], default_checks),
+            ("win32", ["--test", "portable"], portable_checks),
+            ("linux", ["--test"], default_checks),
+            ("darwin", ["--test", "default"], default_checks),
+        ):
+            with self.subTest(platform=platform, arguments=arguments):
+                with (
+                    patch("preflight.sys.platform", platform),
+                    patch("preflight.sys.argv", ["preflight.py", *arguments]),
+                    patch("preflight.version_info"),
+                    patch("preflight.quick") as quick,
+                    patch("preflight.run") as run,
+                ):
+                    main()
+                self.assertEqual(quick.call_count, int(not arguments))
+                self.assertEqual(run.call_args_list, expected)
 
 
 class ReleaseGate(unittest.TestCase):

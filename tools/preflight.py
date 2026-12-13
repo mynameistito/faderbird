@@ -80,9 +80,11 @@ def quick():
         print("Local workflow lint skipped. Install actionlint to run it locally.")
 
 
-def test():
-    configurations = [()]
-    if sys.platform == "win32":
+def test(backend="all"):
+    configurations = []
+    if backend != "portable":
+        configurations.append(())
+    if backend == "portable" or (backend == "all" and sys.platform == "win32"):
         configurations.append(("--features", "portable"))
     for extra in configurations:
         run("cargo", "clippy", "--locked", "--all-targets", *extra, "--", "-D", "warnings")
@@ -93,7 +95,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--quick", action="store_true", help="Check metadata, notices and formatting")
-    stage.add_argument("--test", action="store_true", help="Run strict Clippy and Rust tests")
+    stage.add_argument(
+        "--test",
+        nargs="?",
+        const="all",
+        choices=("all", "default", "portable"),
+        help="Run strict Clippy and Rust tests for all supported or one selected backend",
+    )
     stage.add_argument("--package", choices=[*PACKAGES, "all"], help="Validate installers in dist")
     parser.add_argument("--tag", help="Require this tag to match the package version")
     args = parser.parse_args()
@@ -109,7 +117,7 @@ def main():
         if not args.test:
             quick()
         if not args.quick:
-            test()
+            test(args.test or "all")
 
 
 if __name__ == "__main__":

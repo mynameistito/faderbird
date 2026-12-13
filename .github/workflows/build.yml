@@ -54,7 +54,6 @@ jobs:
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$(go env GOPATH)/bin/actionlint"
   build:
-    needs: preflight
     name: Test and package ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
@@ -83,10 +82,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Lint and test supported audio backends
+      - name: Lint and test the default audio backend
         env:
           RUSTUP_TOOLCHAIN: stable
-        run: python tools/preflight.py --test
+        run: python tools/preflight.py --test default
       - run: cargo +stable build --release --locked
       - name: Run release self-test
         run: python -c "import pathlib, subprocess, sys; subprocess.run([pathlib.Path('target', 'release', 'voxarc' + ('.exe' if sys.platform == 'win32' else '')).resolve(strict=True), '--self-test'], check=True, timeout=30)"
@@ -113,8 +112,43 @@ jobs:
           name: VoxArc-${{ runner.os }}
           path: dist/VoxArc-*
           if-no-files-found: error
+  windows-portable:
+    name: Lint and test Windows portable audio
+    runs-on: windows-2025
+    timeout-minutes: 75
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install the stable Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Cache portable test dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          cache-targets: false
+          cache-directories: target/CACHEDIR.TAG target/debug
+      # Use the build job's key only when the portable cache restored no target directory.
+      - name: Seed an empty portable cache from the Windows build cache
+        if: hashFiles('target/CACHEDIR.TAG') == ''
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build
+          save-if: false
+          cache-on-failure: true
+      - name: Lint and test the portable audio backend
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: python tools/preflight.py --test portable
   release:
-    needs: [preflight, build]
+    needs: [preflight, build, windows-portable]
     if: needs.preflight.outputs.tag != ''
     concurrency: publish-${{ needs.preflight.outputs.tag }}
     runs-on: ubuntu-latest
