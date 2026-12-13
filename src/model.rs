@@ -474,9 +474,6 @@ impl Session {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
             .join("VoxArc/session.json")
     }
-    pub fn save(&self) -> anyhow::Result<()> {
-        crate::session_store::save_to(&Self::path(), self)
-    }
     pub(crate) fn validate_and_normalize(&mut self) -> anyhow::Result<()> {
         for ch in &mut self.inputs {
             anyhow::ensure!(

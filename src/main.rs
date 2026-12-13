@@ -540,6 +540,8 @@ impl State {
         self.meters = Meters::default();
         self.start_when_ready = false;
         self.desk.reset();
+        self.source_edit.clear();
+        self.guide = ui::Guide::default();
         self.profiles_ui.reset_after_recall();
         self.tab = 0;
         self.error.clear();
@@ -640,9 +642,17 @@ impl State {
             .flatten()
     }
     fn retry_session_load(&mut self) {
+        if self.engine.is_some() || self.stopping() {
+            self.error = "Stop the mix before loading the saved session.".into();
+            return;
+        }
         match self.session_store.retry_load() {
             session_store::LoadOutcome::Loaded(session) => {
                 self.session = session;
+                self.desk.reset();
+                self.source_edit.clear();
+                self.guide = ui::Guide::default();
+                self.meters = Meters::default();
                 self.save = None;
                 self.select(Self::initial_selected(&self.session));
                 self.inspector = Inspector::Effect;

@@ -813,6 +813,7 @@ fn output_ready(s: &State, j: usize) -> bool {
         cfg!(windows) && s.mic.is_some()
     } else {
         s.meters.output_error(j).is_none()
+            && (s.engine.is_some() || s.devices.outputs.iter().any(|d| d.id == bus.device.id))
     }
 }
 
@@ -843,7 +844,12 @@ fn signal_verified(s: &State, i: usize, j: usize) -> (bool, bool, bool) {
 
 fn step_ready(s: &State, step: Step, input: Option<usize>, output: Option<usize>) -> bool {
     match step {
-        Step::ChooseMic => input.is_some(),
+        Step::ChooseMic => input.is_some_and(|i| {
+            let ch = &s.session.inputs[i];
+            !ch.source.media()
+                && !missing_mic(s, ch)
+                && !s.meters.inputs.get(i).is_some_and(|m| m.offline)
+        }),
         Step::ConnectOutput => output.is_some_and(|j| output_ready(s, j)),
         Step::ReviewRouting => match (input, output) {
             (Some(i), Some(j)) => routing_ready(s, i, j),
@@ -1001,7 +1007,7 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
         } else if !crate::microphone::installed() {
             content = content
                 .child(
-                    fine("Install the signed USBip driver once to connect VoxArc Mic. Nothing installs until you click below.")
+                    fine("Windows will ask for administrator approval. USB devices briefly reconnect. Finish calls and file transfers before installing the driver.")
                         .wrap(),
                 )
                 .child(
@@ -1696,7 +1702,7 @@ pub(super) fn view(s: &State) -> El {
         } else if active {
             ("NOW", AMBER)
         } else {
-            ("TODO", DIM)
+            ("PENDING", DIM)
         };
         steps = steps.child(
             bar()
@@ -1759,25 +1765,10 @@ pub(super) fn view(s: &State) -> El {
         Step::SelectInCallApp => step_select_call_app(s, input, output),
     };
 
-    let mut footer = bar().child(
-        button(
-            if current.prev().is_some() {
-                "Back"
-            } else {
-                "Exit"
-            },
-            false,
-            move |s| {
-                if let Some(prev) = current.prev() {
-                    s.guide.step = prev;
-                } else {
-                    s.tab = 0;
-                }
-            },
-        )
-        .key("guideBack"),
-    );
-
+    let mut footer = bar();
+    if let Some(prev) = current.prev() {
+        footer = footer.child(button("Back", false, move |s| s.guide.step = prev).key("guideBack"));
+    }
     footer = footer.child(space());
 
     if let Some(next) = current.next() {
@@ -1900,6 +1891,10 @@ mod tests {
                 assert_eq!(rt.state.session.inputs[0].source.id, "mic-a");
                 assert!(rt.state.session.inputs[0].sends.is_empty());
                 assert!(rt.state.engine.is_none());
+                assert!(step_ready(&rt.state, Step::ChooseMic, Some(0), None));
+                let mic = rt.state.devices.inputs.remove(0);
+                assert!(!step_ready(&rt.state, Step::ChooseMic, Some(0), None));
+                rt.state.devices.inputs.insert(0, mic);
                 tap(&mut rt, "guideNext");
                 assert_eq!(rt.state.guide.step, Step::ConnectOutput);
 

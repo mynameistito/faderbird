@@ -213,38 +213,23 @@ pub(super) fn view(s: &State, ch: &Channel) -> El {
             format!("{} active effects", preset.effects().count())
         };
         entry = entry.child(head).child(fine(note).wrap());
-        if !active && !confirming_delete {
-            let actions = if is_preview {
-                bar()
-                    .gap(6.)
-                    .child(
-                        button("Keep", true, State::keep_preset_preview)
-                            .label(format!("Keep {name}"))
-                            .key(format!("keepPreset{i}")),
-                    )
-                    .child(
-                        button("Revert", false, State::cancel_preset_preview)
-                            .label(format!("Revert {name}"))
-                            .key(format!("revertPreset{i}")),
-                    )
-            } else {
-                let preview_target = name.clone();
-                let apply_target = name.clone();
-                bar()
-                    .gap(6.)
-                    .child(
-                        button("Preview", false, move |s| {
-                            s.start_preset_preview(&preview_target)
-                        })
-                        .label(format!("Preview {name}"))
-                        .key(format!("previewPreset{i}")),
-                    )
-                    .child(
-                        button("Apply", false, move |s| apply(s, Some(&apply_target)))
-                            .label(format!("Apply {name}"))
-                            .key(format!("applyPreset{i}")),
-                    )
-            };
+        if !active && !confirming_delete && !is_preview {
+            let preview_target = name.clone();
+            let apply_target = name.clone();
+            let actions = bar()
+                .gap(6.)
+                .child(
+                    button("Preview", false, move |s| {
+                        s.start_preset_preview(&preview_target)
+                    })
+                    .label(format!("Preview {name}"))
+                    .key(format!("previewPreset{i}")),
+                )
+                .child(
+                    button("Apply", false, move |s| apply(s, Some(&apply_target)))
+                        .label(format!("Apply {name}"))
+                        .key(format!("applyPreset{i}")),
+                );
             entry = entry.child(actions);
         }
         list = list.child(entry);
