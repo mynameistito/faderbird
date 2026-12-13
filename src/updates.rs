@@ -95,6 +95,57 @@ impl Release {
     }
 }
 
+fn cache_dir() -> PathBuf {
+    crate::model::Session::path().with_file_name("updates")
+}
+
+// Handed-off installers must survive app exit. On the next manual check,
+// expire only week-old installer files in VoxArc's own staging folders.
+fn expire_packages(root: &Path) {
+    let (Ok(entries), Ok((platform, _))) = (std::fs::read_dir(root), platform()) else {
+        return;
+    };
+    for dir in entries.flatten() {
+        if !dir
+            .file_name()
+            .to_string_lossy()
+            .starts_with("voxarc-update-")
+            || !dir.file_type().is_ok_and(|ty| ty.is_dir())
+        {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
+        let mut removed = false;
+        for entry in contents.flatten() {
+            let name = entry.file_name();
+            let Some(version) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("VoxArc-"))
+                .and_then(|s| s.strip_suffix(platform))
+                .and_then(|s| s.strip_suffix('-'))
+            else {
+                continue;
+            };
+            if Version::parse(version).is_ok()
+                && entry.file_type().is_ok_and(|ty| ty.is_file())
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() >= 7 * 86400)
+            {
+                removed |= std::fs::remove_file(entry.path()).is_ok();
+            }
+        }
+        if removed {
+            let _ = std::fs::remove_dir(dir.path());
+        }
+    }
+}
+
 pub struct Package {
     pub offer: Offer,
     folder: tempfile::TempDir,
@@ -113,7 +164,9 @@ impl Offer {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let folder = builder.prefix("voxarc-update-").tempdir()?;
+        let cache = cache_dir();
+        std::fs::create_dir_all(&cache)?;
+        let folder = builder.prefix("voxarc-update-").tempdir_in(cache)?;
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -176,43 +229,92 @@ impl Package {
         Ok(input.into_inner())
     }
 
-    fn install(self) -> Result<Screen> {
-        let _verified = self.verify()?;
+    fn install(self) -> Result<Completed> {
+        let verified = self.verify()?;
+        if cfg!(windows) {
+            // The final save must observe edits made while hashing. Keep the
+            // verified handle locked until the UI hands off to Windows setup.
+            return Ok(Completed::Launch(self, verified));
+        }
+        // macOS and Linux wait for the OS launcher on this worker.
+        Ok(Completed::Show(self.launch()?))
+    }
+
+    fn launch(self) -> Result<Screen> {
         let path = self.path();
         #[cfg(windows)]
         installer(&path)
             .spawn()
             .context("Could not start Windows setup")?;
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            let status = installer(&path).status().context("Could not open the system installer. Download the package from Releases on GitHub.")?;
+            let status = Command::new("/usr/bin/open").arg(&path).status()
+                .context("Could not open the system installer. Download the package from Releases on GitHub.")?;
             ensure!(
                 status.success(),
                 "Your desktop could not open the package. Use Releases on GitHub to install it manually."
             );
         }
+        #[cfg(target_os = "linux")]
+        open_deb(&path);
         // The platform installer still needs the file after this process exits.
         let _ = self.folder.keep();
         Ok(Screen::Started(path))
     }
 }
 
+#[cfg(windows)]
 fn installer(path: &Path) -> Command {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new(path);
-        cmd.args(["/SP-", "/SILENT", "/NORESTART", "/VOXARCUPDATE=1"]);
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        let mut cmd = Command::new(if cfg!(target_os = "macos") {
-            "/usr/bin/open"
-        } else {
-            "/usr/bin/xdg-open"
+    let mut cmd = Command::new(path);
+    cmd.args(["/SP-", "/SILENT", "/NORESTART", "/VOXARCUPDATE=1"]);
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn open_deb(path: &Path) {
+    let mut argument = std::ffi::OsString::from("--local-filename=");
+    argument.push(path);
+    let launched = Command::new("/usr/bin/gnome-software")
+        .arg(argument)
+        .spawn()
+        .or_else(|_| Command::new("/usr/bin/gdebi-gtk").arg(path).spawn());
+    // A desktop installer may stay open for the entire install. Show the
+    // fallback command immediately so the user can quit VoxArc at any time.
+    if let Ok(mut child) = launched {
+        thread::spawn(move || {
+            let _ = child.wait();
         });
-        cmd.arg(path);
-        cmd
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn apt_command(path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let filename = path.to_str()?;
+    if filename.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!(
+        "sudo apt install {}",
+        shlex::try_quote(filename).ok()?
+    ))
+}
+
+enum Completed {
+    Show(Screen),
+    Launch(Package, File),
+}
+impl Completed {
+    fn finish(self, save: impl FnOnce() -> Result<()>) -> Result<Screen> {
+        match self {
+            Self::Show(screen) => Ok(screen),
+            Self::Launch(package, _verified) => {
+                save().context("Could not save the mix. Update canceled.")?;
+                package.launch()
+            }
+        }
     }
 }
 
@@ -229,9 +331,11 @@ pub enum Screen {
 }
 #[derive(Default)]
 pub struct Updates {
+    #[cfg(target_os = "linux")]
+    pub clipboard: Option<arboard::Clipboard>,
     pub visible: bool,
     pub screen: Screen,
-    task: Option<Receiver<Result<Screen>>>,
+    task: Option<Receiver<Result<Completed>>>,
 }
 
 impl Updates {
@@ -251,7 +355,7 @@ impl Updates {
     fn start(
         &mut self,
         label: &'static str,
-        action: impl FnOnce() -> Result<Screen> + Send + 'static,
+        action: impl FnOnce() -> Result<Completed> + Send + 'static,
     ) {
         let (tx, rx) = mpsc::channel();
         self.task = Some(rx);
@@ -266,11 +370,14 @@ impl Updates {
             return;
         }
         self.start("Checking GitHub for a stable release…", || {
+            expire_packages(&cache_dir());
             let current = Version::parse(CURRENT)?;
-            Ok(match github::latest()?.offer(&current)? {
-                Some(offer) => Screen::Available(offer),
-                None => Screen::Current,
-            })
+            Ok(Completed::Show(
+                match github::latest()?.offer(&current)? {
+                    Some(offer) => Screen::Available(offer),
+                    None => Screen::Current,
+                },
+            ))
         });
     }
     pub fn download(&mut self) {
@@ -278,7 +385,7 @@ impl Updates {
             && let Screen::Available(offer) = std::mem::take(&mut self.screen)
         {
             self.start("Downloading and verifying the installer…", move || {
-                Ok(Screen::Ready(offer.download()?))
+                Ok(Completed::Show(Screen::Ready(offer.download()?)))
             });
         }
     }
@@ -291,7 +398,7 @@ impl Updates {
             });
         }
     }
-    pub fn poll(&mut self, tx: &mut rune::Tx) -> bool {
+    pub fn poll(&mut self, tx: &mut rune::Tx, save: impl FnOnce() -> Result<()>) -> bool {
         let Some(rx) = self.task.as_ref() else {
             return false;
         };
@@ -300,8 +407,9 @@ impl Updates {
             Err(TryRecvError::Disconnected) => {
                 Screen::Error("Update worker stopped. Please try again.".into())
             }
-            Ok(Err(error)) => Screen::Error(format!("{error:#}")),
-            Ok(Ok(screen)) => screen,
+            Ok(result) => result
+                .and_then(|done| done.finish(save))
+                .unwrap_or_else(|error| Screen::Error(format!("{error:#}"))),
         };
         self.task = None;
         if cfg!(windows) && matches!(self.screen, Screen::Started(_)) {

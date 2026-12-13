@@ -84,3 +84,67 @@ fn verify_published_installer() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn failed_autosave_blocks_install_until_a_retry_succeeds() -> Result<()> {
+    let mut pending = Some(std::time::Instant::now());
+    assert!(crate::save_pending(&mut pending, || bail!("test disk full")).is_err());
+    assert!(pending.is_some_and(|t| t > std::time::Instant::now()));
+
+    let package = Package {
+        offer: offer(fixture())?.unwrap(),
+        folder: tempfile::tempdir()?,
+    };
+    let path = package.path();
+    std::fs::write(&path, data())?;
+    let verified = package.verify()?;
+    let result = Completed::Launch(package, verified)
+        .finish(|| crate::save_pending(&mut pending, || bail!("test disk still full")));
+    assert!(matches!(result, Err(e) if e.to_string().contains("Could not save")));
+    assert!(pending.is_some());
+    assert!(!path.exists());
+    crate::save_pending(&mut pending, || Ok(()))?;
+    assert!(pending.is_none());
+    crate::save_pending(&mut pending, || panic!("saved twice"))?;
+    Ok(())
+}
+
+#[test]
+fn apt_fallback_quotes_the_verified_path_as_one_argument() {
+    let path = std::env::temp_dir().join("VoxArc's local package $test.deb");
+    let command = apt_command(&path).unwrap();
+    assert_eq!(
+        shlex::split(&command).unwrap(),
+        ["sudo", "apt", "install", path.to_str().unwrap()]
+    );
+    assert!(apt_command(Path::new("relative.deb")).is_none());
+    assert!(apt_command(&std::env::temp_dir().join("multi\nline.deb")).is_none());
+}
+
+#[test]
+fn cleanup_preserves_recent_packages_and_unrelated_files() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let staging = cache.path().join("voxarc-update-empty");
+    std::fs::create_dir(&staging)?;
+    let older = cache.path().join("voxarc-update-older");
+    let newer = cache.path().join("voxarc-update-newer");
+    let other = cache.path().join("other");
+    let file = format!("VoxArc-0.10.0-{}", platform()?.0);
+    for folder in [&older, &newer, &other] {
+        std::fs::create_dir(folder)?;
+        let artifact = File::create(folder.join(&file))?;
+        if folder != &newer {
+            artifact.set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400),
+            )?;
+        }
+    }
+    std::fs::write(older.join("user.txt"), "keep")?;
+    expire_packages(cache.path());
+    assert!(!older.join(&file).exists());
+    assert!(staging.is_dir());
+    assert!(newer.join(&file).is_file());
+    assert!(other.join(&file).is_file());
+    assert!(older.join("user.txt").is_file());
+    Ok(())
+}

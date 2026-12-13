@@ -393,12 +393,9 @@ fn updates(s: &State) -> El {
                     },
                     true,
                     |s| {
-                        if s.save.is_some() {
-                            if let Err(error) = s.session.save() {
-                                s.error = format!("Could not save your mix. {error}");
-                                return;
-                            }
-                            s.save = None;
+                        if let Err(error) = crate::save_pending(&mut s.save, || s.session.save()) {
+                            s.error = format!("Could not save your mix. {error}");
+                            return;
                         }
                         s.updates.install();
                     },
@@ -407,9 +404,37 @@ fn updates(s: &State) -> El {
             );
         }
         Screen::Started(path) => {
-            content = content
-                .child(body("Complete the update in your system installer."))
-                .child(fine(path.display().to_string()).wrap());
+            #[cfg(target_os = "linux")]
+            {
+                content = content.child(body("If a package installer opened, finish there. Otherwise paste this command into a terminal, close VoxArc and run the command.").wrap());
+                if let Some(command) = crate::updates::apt_command(path) {
+                    let copy = if s.updates.clipboard.is_some() {
+                        "Copied · Copy again"
+                    } else {
+                        "Copy install command"
+                    };
+                    content = content.child(body(&command).wrap()).child(
+                        button(copy, false, move |s| {
+                            match arboard::Clipboard::new().and_then(|mut clipboard| {
+                                clipboard.set_text(command.clone())?;
+                                Ok(clipboard)
+                            }) {
+                                Ok(clipboard) => s.updates.clipboard = Some(clipboard),
+                                Err(_) => s.error = "Could not copy the install command.".into(),
+                            }
+                        })
+                        .key("copyInstallCommand"),
+                    );
+                } else {
+                    content = content.child(fine(path.display().to_string()).wrap());
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                content = content
+                    .child(body("Complete the update in your system installer."))
+                    .child(fine(path.display().to_string()).wrap());
+            }
         }
     }
     let mut actions = bar()

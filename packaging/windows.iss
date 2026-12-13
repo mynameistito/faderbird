@@ -2,6 +2,8 @@
   #error Version must come from Cargo.toml
 #endif
 #define DesktopMutex "VoxArcDesktop-21C53983-176E-47E0-BCF7-AD463E2CC011"
+#define DesktopHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarc.exe")
+#define CliHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarcctl.exe")
 [Setup]
 AppId={{21C53983-176E-47E0-BCF7-AD463E2CC011}
 AppName=VoxArc
@@ -38,13 +40,29 @@ Source: "..\assets\voxarc.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 [Icons]
 Name: "{userprograms}\VoxArc"; Filename: "{app}\VoxArc.exe"; WorkingDir: "{app}"
 [Run]
-Filename: "{app}\VoxArc.exe"; Parameters: "--setup"; Description: "Launch VoxArc"; Flags: postinstall nowait skipifsilent
-Filename: "{app}\VoxArc.exe"; Parameters: "--updated"; Flags: nowait; Check: FromDesktop
+Filename: "{app}\VoxArc.exe"; Parameters: "--setup"; Description: "Launch VoxArc"; Flags: postinstall nowait skipifsilent; Check: Verified
+Filename: "{app}\VoxArc.exe"; Parameters: "--updated"; Flags: nowait; Check: FromDesktop and Verified
 
 [Code]
 var
   OldDesktop, OldCli: String;
   Installed: Boolean;
+
+function ReplaceImage(const Source, Dest: String; Flags: Cardinal): Boolean;
+  external 'MoveFileExW@kernel32.dll stdcall';
+
+function Verified: Boolean;
+begin
+  // Silent Run entries can be evaluated before ssPostInstall.
+  try
+    Result :=
+      (CompareText(GetSHA256OfFile(ExpandConstant('{app}\VoxArc.exe')), '{#DesktopHash}') = 0) and
+      (CompareText(GetSHA256OfFile(ExpandConstant('{app}\voxarcctl.exe')), '{#CliHash}') = 0);
+  except
+    Log(GetExceptionMessage);
+    Result := False;
+  end;
+end;
 
 function FromDesktop: Boolean;
 begin
@@ -120,17 +138,35 @@ begin
   if Installed then begin
     if not DeleteFile(Backup) then
       Log('A running client still uses the previous version. Cleanup will retry at the next upgrade.');
-  end else if not FileExists(Path) then
-    RenameFile(Backup, Path);
+  end else if FileExists(Backup) and not ReplaceImage(Backup, Path, 1) then
+    SuppressibleMsgBox('Could not restore ' + Name + '. The previous copy is at ' +
+      Backup + '.', mbError, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then begin
-    Stage('VoxArc.exe', OldDesktop);
-    Stage('voxarcctl.exe', OldCli);
-  end else if CurStep = ssPostInstall then
-    Installed := True;
+    try
+      Stage('VoxArc.exe', OldDesktop);
+      Stage('voxarcctl.exe', OldCli);
+    except
+      SuppressibleMsgBox(GetExceptionMessage, mbError, MB_OK, IDOK);
+      Abort;
+    end;
+  end else if CurStep = ssPostInstall then begin
+    // The wizard can reach this point after an ignored copy error.
+    // Never launch a partial installation or discard a usable previous image.
+    Installed := Verified;
+    if not Installed then
+      SuppressibleMsgBox('VoxArc setup could not verify both programs. ' +
+          'Close setup to restore any previous version, then try again.',
+          mbError, MB_OK, IDOK);
+  end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  if Installed then Result := 0 else Result := 12;
 end;
 
 procedure DeinitializeSetup;

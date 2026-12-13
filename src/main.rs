@@ -74,6 +74,22 @@ struct State {
     history: [dsp::StageLevel; 80],
     number: Option<ui::NumberEdit>,
 }
+// A failed autosave still represents unsaved user edits. Keep it pending
+// with a backoff, including when an update needs to flush it immediately.
+fn save_pending(
+    pending: &mut Option<Instant>,
+    save: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if pending.is_some() {
+        if let Err(error) = save() {
+            *pending = Some(Instant::now() + Duration::from_secs(5));
+            return Err(error);
+        }
+        *pending = None;
+    }
+    Ok(())
+}
+
 fn plugins() -> Vec<PathBuf> {
     fn walk(path: PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
         if depth == 0 {
@@ -545,7 +561,9 @@ impl State {
     }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
         let mut draw = self.retiring.is_some() && !self.stopping();
-        draw |= self.updates.poll(tx);
+        draw |= self
+            .updates
+            .poll(tx, || save_pending(&mut self.save, || self.session.save()));
         if let Some(rx) = &self.attaching {
             match rx.try_recv() {
                 Ok(result) => {
@@ -672,12 +690,11 @@ impl State {
             }
         }
         mcp::finish(self);
-        if self.save.is_some_and(|when| Instant::now() >= when) {
-            self.save = None;
-            if let Err(e) = self.session.save() {
-                self.error = e.to_string();
-                draw = true
-            }
+        if self.save.is_some_and(|when| Instant::now() >= when)
+            && let Err(e) = save_pending(&mut self.save, || self.session.save())
+        {
+            self.error = format!("Changes not saved. Retrying in 5 seconds. {e}");
+            draw = true;
         }
         if self.engine.is_some()
             || self.updates.busy()
@@ -754,9 +771,7 @@ fn main() {
     .on_quit(|s, _| {
         s.retire_engine();
         s.mic = None;
-        if s.save.take().is_some() {
-            let _ = s.session.save();
-        }
+        let _ = save_pending(&mut s.save, || s.session.save());
     })
     .run()
 }
