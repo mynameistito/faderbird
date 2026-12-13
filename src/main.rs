@@ -59,6 +59,7 @@ struct State {
     tab: usize,
     desk: ui::Desk,
     guide: ui::Guide,
+    self_test: ui::SelfTest,
     credits: ui::Credits,
     updates: updates::Updates,
     selected: usize,
@@ -283,6 +284,7 @@ impl State {
             tab: 0,
             desk: ui::Desk::default(),
             guide: ui::Guide::default(),
+            self_test: ui::SelfTest::default(),
             credits: ui::Credits::default(),
             updates: updates::Updates::default(),
             selected,
@@ -985,6 +987,9 @@ fn main() {
             std::process::exit(1)
         }
         return;
+    }
+    if std::env::args().any(|a| a == "--self-test") {
+        std::process::exit(audio::self_test::run_cli());
     }
     #[cfg(windows)]
     let _desktop = updates::desktop_lock();

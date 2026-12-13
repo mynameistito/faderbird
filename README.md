@@ -74,6 +74,18 @@ In `check_signal`, `passing` means the path is open. `signal_present` means this
 
 Full mix readings include every source sent to that mix. Momentary loudness covers 400 ms and short-term loudness covers 3 seconds. Allow a few seconds for the meters to fill. A true peak near or above 0 dBTP can indicate inter-sample clipping even when the sample limiter is working. Reduce the output gain if needed. Run `voxarcctl check --input C1U` or call `check_signal` with the exact device ID to inspect the same path without recording audio.
 
+### Native audio self-test
+
+To verify VoxArc's audio engine natively without audio hardware, open **Signal check** and select **Run self-test** (available both with configured inputs and in the empty state). You can also run the same test directly from the command line before any audio devices, desktop window, or MCP server initialize:
+
+```powershell
+cargo run --locked --bin voxarc -- --self-test
+```
+
+On an installed binary, run `voxarc --self-test` (on Windows release builds, pipe output such as `& "$env:LOCALAPPDATA\Programs\VoxArc\VoxArc.exe" --self-test | Out-Host` to display console text). The command prints a per-check `PASS`/`FAIL` report and exits with code `0` when every check passes or `1` if any check fails.
+
+The self-test feeds deterministic 48 kHz stereo test signals in memory through VoxArc's real DSP chain (`HighPass`, `Gate`, `Eq`, `Compress`, `Limit`), actual bus mixer (`Ceiling`), send routing, input/send/output gain, input and bus mute, solo isolation, multi-input summing with EBU R128 loudness analysis, and stereo-linked output limiting. It has no live routing, recording, driver, VST3 plug-in, network, or device side effects. **Limitation:** because it runs purely on synthetic in-memory signals, it does not verify physical microphones, speakers, virtual mic drivers, VST3 plug-ins, network connections, or OS audio endpoints.
+
 ## Voice setup
 
 Choose **Tune** on a microphone or other input, then select a stage. Selecting or editing the G321 leaves the C-1U chain unchanged. **Tune** never unmutes a source. Click a numeric value such as **120 ms**, type a number such as **137.5**, then press Enter or click the check mark. The unit stays fixed. Use the × to cancel. The level graph shows the last 3.2 seconds of stage input in pink and stage output in green, before channel mute and routing. Its vertical scale runs from −80 to 0 dB. Drag the gold line to adjust the threshold or limiter ceiling. A gate earlier in the chain can silence the input to later stages.

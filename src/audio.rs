@@ -17,6 +17,7 @@ mod backend;
 #[path = "audio/portable.rs"]
 mod backend;
 mod capture;
+pub mod self_test;
 use backend::{Sink, Source};
 pub use backend::{scan, set_volume};
 use capture::{Capture, Path, Slot};

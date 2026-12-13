@@ -10,12 +10,14 @@ pub(super) use credits::Credits;
 pub(super) use guide::{Guide, observe as observe_guide};
 mod preset_view;
 mod profiles;
+mod self_test;
 use crate::{
     dsp::db,
     model::{Channel, Device, Fx, Param, Stage},
 };
 pub(super) use profiles::Profiles;
 use rune::{Color, Cx, Drag, El, Phase, ScrollSpec, col, el, row, text, tok::TextStyle};
+pub(super) use self_test::SelfTest;
 use serde_json::{Value, json};
 
 const BG: u32 = 0x101115;
@@ -399,6 +401,9 @@ fn top(s: &State) -> El {
                 .on_press(move |s: &mut State| {
                     s.number = None;
                     s.desk.close_picker();
+                    if i != 4 {
+                        s.self_test.close();
+                    }
                     s.profiles_ui.clear_confirmations();
                     s.set_tab(i);
                     if i == 1 {
@@ -1114,16 +1119,27 @@ fn input_editor(s: &State, ch: &Channel) -> El {
 }
 fn signal_view(s: &State) -> El {
     let Some(ch) = s.session.inputs.get(s.selected) else {
-        return panel()
+        return row()
             .grow(1.)
-            .center()
-            .child(title("Add an input to check its signal"))
+            .gap(14.)
             .child(
-                bar()
-                    .child(button("Open routing", true, |s| s.tab = 1))
-                    .child(button("First call", false, guide::open).key("signalFirstCall")),
-            );
+                panel()
+                    .w(320.)
+                    .center()
+                    .child(title("Add an input to check its signal").wrap()).child(button("First call", false, guide::open).key("signalFirstCall"))
+                    .child(
+                        fine("Add a microphone or app in Routing for live meters, or run the in-memory self-test without audio hardware.")
+                            .wrap(),
+                    )
+                    .child(
+                        button("Open routing", true, |s| s.tab = 1).key("emptyOpenRouting"),
+                    ),
+            )
+            .child(self_test::panel(s, false));
     };
+    if s.self_test.open() {
+        return self_test::panel(s, true);
+    }
     let mut sources = scroll("check-inputs");
     for (i, input) in s.session.inputs.iter().enumerate() {
         let level = s.meters.inputs.get(i).cloned().unwrap_or_default();
@@ -1352,12 +1368,14 @@ fn signal_view(s: &State) -> El {
             s.refresh();
             s.tab = 1;
         }));
-    row()
-        .grow(1.)
-        .gap(14.)
-        .child(left)
-        .child(center)
-        .child(right)
+    col().grow(1.).gap(10.).child(self_test::strip(s)).child(
+        row()
+            .grow(1.)
+            .gap(14.)
+            .child(left)
+            .child(center)
+            .child(right),
+    )
 }
 fn routing(s: &State) -> El {
     let mut sources = scroll("source-picker");
