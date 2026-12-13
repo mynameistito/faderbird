@@ -1,0 +1,87 @@
+from pathlib import Path
+import shutil
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+from release import BRANCH, FILES, ROOT, bump, plan, publication_tag, render
+
+
+def pr(number, branch, *labels):
+    return dict(number=number, title=f"Change {number}", head={"ref": branch},
+                labels=[{"name": name} for name in labels])
+
+
+class DesktopRelease(unittest.TestCase):
+    def test_highest_bump_and_hidden_changes(self):
+        prs = [pr(1, "docs/install"), pr(2, "fix/mic"), pr(3, "feat/mixer"),
+               pr(4, "ci/build"), pr(5, "fix/hidden", "skip-changelog")]
+        version, notes = plan("0.3.0", prs)
+        self.assertEqual(version, "0.4.0")
+        self.assertIn("(#2)", notes)
+        self.assertIn("(#3)", notes)
+        for number in [1, 4, 5]:
+            self.assertNotIn(f"(#{number})", notes)
+        self.assertEqual(plan("0.3.0", prs + [pr(6, "other", "release:major")])[0], "1.0.0")
+        self.assertIsNone(plan("0.3.0", [pr(1, "feat/foo", "release:none")]))
+
+    def test_manual_release_and_version_bounds(self):
+        self.assertEqual(plan("0.3.0", [], "patch")[0], "0.3.1")
+        self.assertEqual(plan("0.3.0", [pr(1, "fix/a")], "0.6.1")[0], "0.6.1")
+        for choice in ["0.2.9", "0.3.0", "v0.3.1", "0.03.1", "0.3.1-rc.1", "0.3.65536"]:
+            with self.assertRaises(ValueError):
+                bump("0.3.0", choice)
+        with self.assertRaises(ValueError):
+            bump("0.3.65535", "patch")
+
+    def test_render_matches_installers_and_only_bumps_our_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "packaging").mkdir()
+            for name in FILES + ["packaging/release-template.md"]:
+                shutil.copy(ROOT / name, root / name)
+            old = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
+            new = bump(old, "minor")
+            lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf8"))
+            render(root, old, new, "A fix (#7)")
+            for package in lock["package"]:
+                if package["name"] == "voxarc":
+                    package["version"] = new
+            self.assertEqual(tomllib.loads((root / "Cargo.lock").read_text(encoding="utf8")), lock)
+            notes = (root / "RELEASE.md").read_text(encoding="utf8")
+            for suffix in ["windows-x64-setup.exe", "macos-arm64.pkg", "linux-amd64.deb"]:
+                self.assertIn(f"VoxArc-{new}-{suffix}", notes)
+            self.assertIn("A fix (#7)", notes)
+            self.assertIn(f"compare/v{old}...v{new}", notes)
+            path = root / "Cargo.toml"
+            with path.open("a", encoding="utf8") as stream:
+                stream.write('\n[dependencies.example]\nversion = "0.12.0"\n')
+            render(root, new, "0.12.0", "Match a dependency")
+            render(root, "0.12.0", "0.12.1", "Patch")
+            manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))
+            self.assertEqual(manifest["dependencies"]["example"]["version"], "0.12.0")
+
+    @patch("release.api")
+    def test_only_bot_release_merge_can_publish(self, api):
+        item = pr(1, BRANCH)
+        item.update(merged_at="today", merge_commit_sha="abc", base={"ref": "main"},
+                    user={"login": "github-actions[bot]"})
+        item["head"]["repo"] = {"full_name": "owner/repo"}
+        item["head"]["sha"] = "generated"
+        api.return_value = {"parents": [{"sha": "base"}]}
+
+        def tag():
+            return publication_tag("owner/repo", "abc", [item], "0.4.0")
+        self.assertEqual(tag(), "v0.4.0")
+        api.side_effect = [{"parents": [{"sha": "base"}]}, {"parents": [{"sha": "stale"}]}]
+        with self.assertRaisesRegex(ValueError, "stale"):
+            tag()
+        for obj, field, value in [(item, "merge_commit_sha", "other"), (item, "merged_at", None),
+                                  (item["head"], "ref", "feat/foo"), (item["user"], "login", "other"),
+                                  (item["head"]["repo"], "full_name", "fork/repo")]:
+            with self.subTest(field=field):
+                original = obj[field]
+                obj[field] = value
+                self.assertIsNone(tag())
+                obj[field] = original

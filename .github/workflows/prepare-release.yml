@@ -1,0 +1,46 @@
+name: Prepare release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump or reset a previous override with auto
+        type: choice
+        options: [keep, auto, patch, minor, major]
+        default: auto
+      version:
+        description: Optional exact version such as 0.4.2 (overrides bump)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # An automatic refresh must never evict a pending manual override.
+  group: voxarc-release-${{ (inputs.version || (inputs.bump && inputs.bump != 'keep')) && 'manual' || 'refresh' }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    # Only one run from each lane can reach this lock. With one running and
+    # at most one waiting, both share the release branch without races.
+    concurrency: voxarc-release-branch
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Update the release PR and run desktop checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.version || (inputs.bump != 'keep' && inputs.bump) || '' }}
+        run: python3 -B tools/release.py

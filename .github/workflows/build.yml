@@ -12,6 +12,11 @@ permissions:
 jobs:
   preflight:
     name: Preflight
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -23,6 +28,27 @@ jobs:
           python-version: "3.13"
       - name: Check versions, formatting and license inventory
         run: python tools/preflight.py --quick
+      - name: Verify generated notes cover the current main branch
+        if: >-
+          (github.event.pull_request.head.repo.full_name == github.repository &&
+           github.head_ref == 'automation/voxarc-release') ||
+          github.ref == 'refs/heads/automation/voxarc-release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 -B tools/release.py fresh
+      - name: Identify a release tag or a merged release PR
+        id: publish
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            python3 -B tools/release.py publish >> "$GITHUB_OUTPUT"
+          fi
       - name: Lint workflows
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
@@ -88,8 +114,9 @@ jobs:
           path: dist/VoxArc-*
           if-no-files-found: error
   release:
-    needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [preflight, build]
+    if: needs.preflight.outputs.tag != ''
+    concurrency: publish-${{ needs.preflight.outputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -104,13 +131,29 @@ jobs:
           merge-multiple: true
       - name: Verify files and publish
         env:
+          TAG: ${{ needs.preflight.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
-          python3 tools/preflight.py --package all
+          python3 tools/preflight.py --tag "$TAG" --package all
           cd dist
           files=("VoxArc-$version-windows-x64-setup.exe" "VoxArc-$version-macos-arm64.pkg" "VoxArc-$version-linux-amd64.deb")
           sha256sum "${files[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "VoxArc $version" --notes-file ../RELEASE.md "${files[@]}" SHA256SUMS ../THIRD-PARTY-NOTICES.txt
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"; then
+              test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
+            fi
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "VoxArc $version" --notes-file ../RELEASE.md "${files[@]}" SHA256SUMS ../THIRD-PARTY-NOTICES.txt
+  refresh:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Include PRs merged while the installers were building
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run prepare-release.yml --repo "$GITHUB_REPOSITORY" --ref main -f bump=keep

@@ -1,0 +1,235 @@
+"""Prepare a single reviewable desktop release from merged pull requests."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from preflight import ROOT, version_info
+
+BRANCH = "automation/voxarc-release"
+LEVELS = ("none", "patch", "minor", "major")
+FILES = ["Cargo.toml", "Cargo.lock", "packaging/Info.plist", "RELEASE.md"]
+
+
+def command(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True, encoding="utf8").strip()
+
+
+def api(path, *args):
+    repo = os.environ["GITHUB_REPOSITORY"]
+    return json.loads(command("gh", "api", f"repos/{repo}/{path}", *args))
+
+
+def version_tuple(value):
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", value):
+        raise ValueError(f"Expected X.Y.Z, got {value!r}")
+    parts = tuple(map(int, value.split(".")))
+    if max(parts) > 65535:
+        raise ValueError("Installer version exceeds 65535")
+    return parts
+
+
+def bump(previous, choice):
+    current = version_tuple(previous)
+    if choice in LEVELS[1:]:
+        index = 3 - LEVELS.index(choice)
+        parts = list(current)
+        parts[index] += 1
+        parts[index + 1:] = [0] * (2 - index)
+        choice = ".".join(map(str, parts))
+    if version_tuple(choice) <= current:
+        raise ValueError(f"Version must be newer than {previous}")
+    return choice
+
+
+def classify(pr):
+    labels = {label["name"].lower() for label in pr["labels"]}
+    branch = pr["head"]["ref"].split("/")[0].lower()
+    title = pr["title"].lower()
+    if "release:none" in labels:
+        return "none"
+    for level in reversed(LEVELS[1:]):
+        if f"release:{level}" in labels:
+            return level
+    if "breaking" in labels or re.match(r"\w+(?:\([^)]*\))?!:", title):
+        return "major"
+    if "enhancement" in labels or branch in {"feat", "feature"} or title.startswith("feat:"):
+        return "minor"
+    if "bug" in labels or branch == "fix":
+        return "patch"
+    if "documentation" in labels or branch in {"docs", "ci"} or title.startswith(("docs:", "ci:")):
+        return "none"
+    return "patch"
+
+
+def plan(previous, prs, override="auto"):
+    groups = {level: [] for level in LEVELS[1:]}
+    highest = 0
+    for pr in prs:
+        level = classify(pr)
+        highest = max(highest, LEVELS.index(level))
+        if level == "none" or any(x["name"] == "skip-changelog" for x in pr["labels"]):
+            continue
+        title = " ".join(pr["title"].split())
+        title = re.sub(r"([\\`*_[\]<>])", r"\\\1", title)
+        groups[level].append(f"- {title} (#{pr['number']})")
+    if override == "auto" and not highest:
+        return None
+    version = bump(previous, LEVELS[highest] if override == "auto" else override)
+    sections = []
+    for level, heading in [("major", "Breaking changes"), ("minor", "New features"),
+                           ("patch", "Fixes and improvements")]:
+        if groups[level]:
+            sections.append(f"### {heading}\n\n" + "\n".join(groups[level]))
+    return version, "\n\n".join(sections) or "Maintenance release."
+
+
+def render(root, previous, version, changes):
+    manifest = root / "Cargo.toml"
+    text = manifest.read_text(encoding="utf8")
+    before, header, rest = text.partition("[package]")
+    package, next_section, tail = rest.partition("\n[")
+    field = f'version = "{previous}"'
+    if not header or package.splitlines().count(field) != 1:
+        raise ValueError("Expected a single package version in Cargo.toml")
+    package = package.replace(field, f'version = "{version}"', 1)
+    manifest.write_text(before + header + package + next_section + tail, encoding="utf8", newline="\n")
+    for name, prefix, suffix, count in [
+        ("Cargo.lock", 'name = "voxarc"\nversion = "', '"', 1),
+        ("packaging/Info.plist", "<string>", "</string>", 2),
+    ]:
+        path = root / name
+        text = path.read_text(encoding="utf8")
+        needle = prefix + previous + suffix
+        if text.count(needle) != count:
+            raise ValueError(f"Unexpected version fields in {name}")
+        path.write_text(text.replace(needle, prefix + version + suffix), encoding="utf8", newline="\n")
+    template = (root / "packaging/release-template.md").read_text(encoding="utf8")
+    notes = template.format(previous=previous, version=version, changes=changes)
+    (root / "RELEASE.md").write_text(notes, encoding="utf8", newline="\n")
+    version_info(root, "v" + version)
+
+
+def merged_prs(previous):
+    commits = command("git", "rev-list", "--first-parent", f"v{previous}..HEAD").splitlines()
+    seen = set()
+    for sha in commits:
+        for pr in api(f"commits/{sha}/pulls"):
+            if (pr["merged_at"] and pr["base"]["ref"] == "main"
+                    and pr["merge_commit_sha"] == sha and pr["number"] not in seen):
+                seen.add(pr["number"])
+                yield pr
+
+
+def require_fresh(head, base):
+    if api(f"commits/{head}")["parents"][0]["sha"] != base:
+        raise ValueError("Release notes are stale. Regenerate the PR against current main.")
+
+
+def prepare():
+    # Recompute against a moving base before touching the generated branch.
+    # The queued push refresh inherits the override even if main moves again.
+    for attempt in range(3):
+        if prepare_once(attempt == 2):
+            return
+
+
+def require_open(pr):
+    if pr["state"] != "open":
+        raise ValueError("Release PR closed during preparation. Check the published version "
+                         "before requesting a new bump.")
+
+
+def prepare_once(final_attempt):
+    previous = version_info(ROOT)
+    manual = os.environ.get("BUMP", "")
+    repo = os.environ["GITHUB_REPOSITORY"]
+    owner = repo.split("/")[0]
+    if not command("git", "tag", "--list", f"v{previous}"):
+        if manual:
+            raise ValueError(f"Wait for v{previous} to publish before preparing another version")
+        print(f"Waiting for v{previous}")
+        return True
+    remote = command("git", "ls-remote", "--heads", "origin", f"refs/heads/{BRANCH}")
+    old = remote.split()[0] if remote else ""
+    prs = api(f"pulls?state=open&base=main&head={owner}:{BRANCH}")
+    if prs and (prs[0]["user"]["login"] != "github-actions[bot]" or prs[0]["head"]["sha"] != old):
+        raise ValueError("Expected the current bot-managed release PR")
+    override = manual or "auto"
+    if old:
+        command("git", "fetch", "origin", BRANCH)
+        message = command("git", "log", "-1", "--format=%B", old)
+        match = re.fullmatch(r"Prepare VoxArc [0-9.]+\n\nBase: ([0-9.]+)\nBump: ([a-z0-9.]+)", message)
+        if not match:
+            raise ValueError(f"Refusing to overwrite manual edits on {BRANCH}")
+        if prs and match[1] == previous and not manual:
+            override = match[2]
+    result = plan(previous, merged_prs(previous), override)
+    if not final_attempt and api("git/ref/heads/main")["object"]["sha"] != command("git", "rev-parse", "HEAD"):
+        command("git", "fetch", "--tags", "origin", "main")
+        command("git", "switch", "--detach", "FETCH_HEAD")
+        return False
+    if not result:
+        if prs:
+            # Closing the bot PR also clears its override. Never delete a branch.
+            closed = api(f"pulls/{prs[0]['number']}", "-X", "PATCH", "-f", "state=closed")
+            if closed["merged_at"]:
+                raise ValueError("Release already merged. Cannot reset its bump.")
+        print("No release needed")
+        return True
+    version, changes = result
+    if command("git", "tag", "--list", f"v{version}"):
+        raise ValueError(f"v{version} already exists")
+    render(ROOT, previous, version, changes)
+    command("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1")
+    title = f"Prepare VoxArc {version}"
+    message = f"{title}\n\nBase: {previous}\nBump: {override}"
+    command("git", "add", "--", *FILES)
+    command("git", "-c", "user.name=github-actions[bot]", "-c",
+            "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit", "-m", message)
+    command("git", "push", f"--force-with-lease=refs/heads/{BRANCH}:{old}",
+            "origin", f"HEAD:refs/heads/{BRANCH}")
+    body = (f"Merging publishes v{version} after all desktop builds pass. "
+            "Review RELEASE.md before merging. This branch is generated.\n\n" + changes)
+    fields = ("-f", f"title={title}", "-f", f"body={body}")
+    if prs:
+        path = f"pulls/{prs[0]['number']}"
+        require_open(api(path))
+        pr = api(path, "-X", "PATCH", *fields)
+    else:
+        pr = api("pulls", "-f", f"head={BRANCH}", "-f", "base=main", *fields)
+    require_open(pr)
+    print(pr["html_url"])
+    command("gh", "workflow", "run", "build.yml", "--ref", BRANCH)
+    return True
+
+
+def publication_tag(repo, sha, prs, version):
+    for pr in prs:
+        if (pr["merged_at"] and pr["merge_commit_sha"] == sha
+                and pr["base"]["ref"] == "main" and pr["head"]["ref"] == BRANCH
+                and pr["head"]["repo"] and pr["head"]["repo"]["full_name"] == repo
+                and pr["user"]["login"] == "github-actions[bot]"):
+            # Squash and merge commits both have the previous main tip as first parent.
+            require_fresh(pr["head"]["sha"], api(f"commits/{sha}")["parents"][0]["sha"])
+            return f"v{version}"
+    return None
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["fresh"]:
+        require_fresh(os.environ["RELEASE_HEAD"], api("git/ref/heads/main")["object"]["sha"])
+        sys.exit(0)
+    if os.environ.get("GITHUB_REF") != "refs/heads/main":
+        sys.exit("Run Prepare release on main")
+    if sys.argv[1:] == ["publish"]:
+        sha = os.environ["GITHUB_SHA"]
+        tag = publication_tag(os.environ["GITHUB_REPOSITORY"], sha,
+                              api(f"commits/{sha}/pulls"), version_info(ROOT))
+        if tag:
+            print(f"tag={tag}")
+    else:
+        prepare()
