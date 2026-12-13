@@ -521,53 +521,64 @@ fn logo() -> El {
             .color(c(WHITE)),
     )
 }
-fn top(s: &State) -> El {
-    let mut tabs = bar().gap(4.);
-    for (i, name) in [
-        (0, "Mixer"),
-        (TUNE, "Tune"),
-        (1, "Routing"),
-        (4, "Signal check"),
-        (2, "NVIDIA Broadcast"),
-        (3, "MCP"),
-        (5, "About"),
-    ] {
-        if i == 2 && !s.nv_detected {
-            continue;
-        }
-        let active = i == s.tab || (i == 0 && s.tab == PROFILES) || (i == TUNE && s.tab == COMPARE);
-        tabs = tabs.child(
-            bar()
-                .key(format!("nav{i}"))
-                .h(36.)
-                .px(10.)
-                .radius(8.)
-                .fill(c(if active { 0x2b2c35 } else { BG }))
-                .hover(c(RAISED))
-                .role("button")
-                .label(name)
-                .focusable(true)
-                .on_press(move |s: &mut State| {
-                    s.number = None;
-                    s.desk.close_picker();
-                    s.source_edit.clear();
-                    if i != 4 {
-                        s.self_test.close();
-                    }
-                    s.profiles_ui.clear_confirmations();
-                    s.set_tab(i);
-                    if i == 1 {
-                        s.refresh_devices()
-                    } else if i == 2 {
-                        s.nvidia(Action::Refresh)
-                    }
-                })
-                .child(label(name, 14., 600., if active { WHITE } else { MUTED })),
-        )
+fn navigate(s: &mut State, tab: usize) {
+    s.number = None;
+    s.desk.close_picker();
+    s.source_edit.clear();
+    s.self_test.close();
+    s.profiles_ui.clear_confirmations();
+    if tab == 4
+        && s.tab != 4
+        && let Some(j) = s.desk.selected(&s.session)
+    {
+        s.guide
+            .set_signal_output(s.session.outputs[j].device.id.clone());
     }
-    let head = route_status::header(s);
+    s.set_tab(tab);
+    match tab {
+        1 => s.refresh_devices(),
+        2 => s.nvidia(Action::Refresh),
+        _ => {}
+    }
+}
+
+fn navigation_button(tab: usize, name: &str, active: bool) -> El {
     bar()
-        .h(74.)
+        .key(format!("nav{tab}"))
+        .h(36.)
+        .px(12.)
+        .radius(8.)
+        .fill(c(if active { 0x2b2c35 } else { BG }))
+        .hover(c(RAISED))
+        .role("button")
+        .label(name)
+        .focusable(true)
+        .on_press(move |s: &mut State| navigate(s, tab))
+        .child(label(name, 14., 600., if active { WHITE } else { MUTED }))
+}
+
+fn settings_open(s: &State) -> bool {
+    matches!(s.tab, 1 | 2 | 3 | 5)
+}
+
+fn top(s: &State) -> El {
+    let tabs = bar()
+        .gap(4.)
+        .child(navigation_button(
+            0,
+            "Mixer",
+            matches!(s.tab, 0 | PROFILES | guide::TAB),
+        ))
+        .child(navigation_button(
+            TUNE,
+            "Tune",
+            matches!(s.tab, TUNE | COMPARE),
+        ))
+        .child(navigation_button(4, "Signal check", s.tab == 4))
+        .child(navigation_button(1, "Settings", settings_open(s)));
+    let head = route_status::header(s);
+    let header = bar()
+        .h(if settings_open(s) { 58. } else { 74. })
         .px(20.)
         .gap(12.)
         .child(logo())
@@ -613,7 +624,24 @@ fn top(s: &State) -> El {
                     )
                     .max_lines(1),
                 ),
-        )
+        );
+    if !settings_open(s) {
+        return header;
+    }
+    let mut sections = bar()
+        .px(20.)
+        .gap(4.)
+        .child(navigation_button(1, "Routing", s.tab == 1).key("settingsRouting"));
+    for (tab, name) in [(2, "NVIDIA Broadcast"), (3, "MCP"), (5, "About")] {
+        if tab != 2 || s.nv_detected {
+            sections = sections.child(navigation_button(tab, name, s.tab == tab));
+        }
+    }
+    col()
+        .gap(2.)
+        .child(header)
+        .child(sections)
+        .child(el().h(8.))
 }
 fn missing_mic(s: &State, ch: &Channel) -> bool {
     s.engine.is_none()
@@ -759,38 +787,16 @@ fn input_list(s: &State) -> El {
         }
         list = list.child(card);
     }
-    let mut choices = col().gap(6.);
-    for d in &s.devices.inputs {
-        if d.cable() || s.session.inputs.iter().any(|ch| ch.source.id == d.id) {
-            continue;
-        }
-        let dev = d.clone();
-        choices = choices.child(button(
-            format!(
-                "+   {}",
-                d.name.replace("Microphone ", "").trim_matches(['(', ')'])
-            ),
-            false,
-            move |s| add_input(s, &dev),
-        ))
+    if let Some(picker) = desk::tune_mic_picker(s) {
+        return picker;
     }
-    list = list
-        .child(cap("AVAILABLE MICS").mt(12.))
-        .child(choices)
-        .child(
-            fine("Tune each source separately. Use Routing to add apps and playback devices.")
-                .wrap(),
-        );
     panel()
         .w(304.)
         .child(
             bar()
                 .child(title("Inputs"))
                 .child(space())
-                .child(button("+ Add", false, |s| {
-                    s.refresh_devices();
-                    s.set_tab(1)
-                })),
+                .child(desk::tune_add_mic()),
         )
         .child(list)
 }
@@ -1607,11 +1613,11 @@ fn signal_view(s: &State) -> El {
                     .center()
                     .child(title("Add an input to check its signal").wrap()).child(button("First call", false, guide::open).key("signalFirstCall"))
                     .child(
-                        fine("Add a microphone or app in Routing for live meters, or run the in-memory self-test without audio hardware.")
+                        fine("Add a microphone or app in Mixer, or run the self-test without audio hardware.")
                             .wrap(),
                     )
                     .child(
-                        button("Open routing", true, |s| s.tab = 1).key("emptyOpenRouting"),
+                        button("Open Mixer", true, |s| navigate(s,0)).key("emptyOpenMixer"),
                     ),
             )
             .child(self_test::panel(s, false));
@@ -1777,6 +1783,7 @@ fn signal_view(s: &State) -> El {
             .focusable(true)
             .label(&bus.device.name)
             .on_press(move |s: &mut State| {
+                s.desk.select_destination(bus_id.clone());
                 s.guide.set_signal_output(bus_id.clone());
             })
             .child(
@@ -2539,10 +2546,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .grow(1.)
                         .center()
                         .child(title("Select a microphone to begin"))
-                        .child(button("Choose an input", true, |s| {
-                            s.refresh_devices();
-                            s.set_tab(1)
-                        })),
+                        .child(button("Open Mixer", true, |s| navigate(s, 0))),
                 );
                 if let Some(confirm) = confirm {
                     mixer = mixer.child(col().w(362.).child(confirm));
@@ -2574,14 +2578,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         foot = foot
             .child(space())
             .child(mono("48 kHz   /   Stereo", DIM))
-            .child(button("Route", false, |s| {
-                s.number = None;
-                if s.tab != 1 {
-                    s.desk.close_picker();
-                }
-                s.refresh_devices();
-                s.set_tab(1)
-            }))
+            .child(button("Routing", false, |s| navigate(s, 1)).key("footerRouting"))
     }
     let mut footer = col().w_full();
     if let Some(problem) = s.session_store.load_error() {

@@ -149,7 +149,7 @@ mod tests {
                     },
                 );
                 rt.frame(0.);
-                assert!(rt.find("emptyOpenRouting").is_some());
+                assert!(rt.find("emptyOpenMixer").is_some());
                 let (x, y) = rt.find("runSelfTest").expect("run button in empty state");
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);

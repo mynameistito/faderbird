@@ -774,6 +774,7 @@ pub(super) fn why_silent(s: &State) -> El {
                     .label(format!("Diagnose {name}"))
                     .focusable(true)
                     .on_press(move |s: &mut State| {
+                        s.desk.select_destination(id.clone());
                         s.guide.set_signal_output(id.clone());
                     })
                     .child(

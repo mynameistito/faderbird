@@ -500,6 +500,10 @@ impl State {
         }
     }
     fn set_tab(&mut self, tab: usize) {
+        if self.tab != tab {
+            self.source_edit.clear();
+            self.desk.close_picker();
+        }
         if self.tab == ui::COMPARE && tab != ui::COMPARE {
             self.comparison.discard();
         }

@@ -120,6 +120,20 @@ fn picker_button(s: &State, kind: Picker, name: &str, key: &str) -> El {
     .key(key)
 }
 
+pub(super) fn tune_mic_picker(s: &State) -> Option<El> {
+    (s.desk.picker == Some(Picker::Mic)).then(|| picker_panel(s, Picker::Mic).w(304.))
+}
+
+pub(super) fn tune_add_mic() -> El {
+    button("+ Mic", false, |s| {
+        s.number = None;
+        s.source_edit.clear();
+        s.refresh_devices();
+        s.desk.picker = Some(Picker::Mic);
+    })
+    .key("tuneAddMic")
+}
+
 fn picker_panel(s: &State, kind: Picker) -> El {
     let loopbacks = s.devices.loopbacks();
     let (name, items, hint) = match kind {
@@ -738,6 +752,10 @@ mod tests {
         );
         rt.click("removeOutputphones");
         assert_eq!(rt.state.desk.selected(&rt.state.session), Some(1));
+        rt.click("footerRouting");
+        assert!(rt.find("confirmRemoveOutputphones").is_none());
+        rt.click("nav0");
+        rt.click("removeOutputphones");
         rt.click("cancelRemoveOutputphones");
         assert_eq!(rt.state.session.outputs.len(), 2);
         rt.click("deskRemoveoffline");
