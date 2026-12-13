@@ -471,19 +471,48 @@ pub(super) fn view(s: &State, width: f32) -> El {
         for i in 0..s.session.inputs.len() {
             channels = channels.child(channel(s, i, bus, &columns))
         }
-        let hint =
-            fine("Input gain affects every output. Send level affects only the selected output.");
-        let check = button("Signal check", false, |s| {
-            s.number = None;
-            s.desk.close_picker();
-            s.tab = 4
-        });
+        let footer = if let Some(i) = crate::signal::offline_app_solo(s) {
+            let app = &s.session.inputs[i].source;
+            let id = app.id.clone();
+            bar()
+                .child(
+                    label(
+                        format!(
+                            "{} is offline. Solo still blocks other inputs.",
+                            short_name(app)
+                        ),
+                        13.,
+                        600.,
+                        0xf0c574,
+                    )
+                    .grow(1.)
+                    .wrap(),
+                )
+                .child(
+                    button("Clear solo", false, move |s| {
+                        if let Some(index) = crate::signal::offline_app_solo(s)
+                            && s.session.inputs[index].source.id == id
+                        {
+                            s.session.inputs[index].solo = false;
+                            s.changed();
+                        }
+                    })
+                    .key(format!("deskClearSolo{}", app.id)),
+                )
+        } else {
+            bar().child(fine("Input gain affects every output. Send level affects only the selected output.").grow(1.).wrap())
+                .child(button("Signal check", false, |s| {
+                    s.number = None;
+                    s.desk.close_picker();
+                    s.tab = 4
+                }))
+        };
         desk = desk
             .child(line())
             .child(columns.header(bus.map_or("…", |j| s.session.outputs[j].device.name.as_str())))
             .child(channels)
             .child(line())
-            .child(bar().child(hint.grow(1.).wrap()).child(check));
+            .child(footer);
     }
     let side = match s.desk.picker {
         Some(kind) => picker_panel(s, kind),
@@ -593,7 +622,18 @@ mod tests {
                 rt.frame(0.02);
                 rt.state.save = None;
                 assert_eq!(rt.state.session.inputs[0].gain, 0.);
-                tap(&mut rt, &format!("deskTune{id}"));
+                rt.update(|s, _| {
+                    s.session.inputs[2].source.id = "pid:1234:5678".into();
+                    s.meters.inputs.resize_with(3, Default::default);
+                    s.meters.inputs[2].offline = true;
+                });
+                rt.frame(0.02);
+                assert!(rt.state.session.inputs[2].solo);
+                tap(&mut rt, "deskClearSolopid:1234:5678");
+                assert!(!rt.state.session.inputs[2].solo);
+                assert!(rt.state.session.inputs[2].mute);
+                assert!(rt.find("deskClearSolopid:1234:5678").is_none());
+                tap(&mut rt, "deskTunepid:1234:5678");
                 assert_eq!(rt.state.selected, 2);
                 assert_eq!(rt.state.tab, TUNE);
             })

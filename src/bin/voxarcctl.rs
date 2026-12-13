@@ -386,7 +386,15 @@ fn print_status(s: &Value) {
             } else {
                 "on"
             };
-            let availability = if ch["offline"] == true {
+            let availability = if ch["offline"] == true
+                && ch["id"].as_str().is_some_and(|id| id.starts_with("pid:"))
+            {
+                if ch["solo"] == true {
+                    "  offline (solo still on, clear in Mixer)"
+                } else {
+                    "  offline (re-add app)"
+                }
+            } else if ch["offline"] == true {
                 "  reconnecting"
             } else if ch["using_fallback"] == true {
                 "  backup mic"

@@ -648,6 +648,43 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
 }
 
 #[test]
+fn exiting_a_soloed_player_never_transmits_a_blocked_mic() {
+    let mut s = crate::State::test_state();
+    s.session.add_bus(Device::virtual_mic());
+    s.session.inputs.push(Channel::new(Device::default(), 1));
+    let mut app = Channel::new(
+        Device {
+            id: "pid:7:123".into(),
+            name: "Player".into(),
+        },
+        1,
+    );
+    app.sends[0] = true;
+    app.solo = true;
+    s.session.inputs.push(app);
+    s.engine = Some(Engine {
+        update: mpsc::channel().0,
+        report: mpsc::channel().1,
+        worker: thread::spawn(|| {}),
+    });
+    s.meters = Meters::for_session(&s.session);
+    s.meters.frames = N as u64;
+    s.meters.inputs[1].offline = true;
+    let solo = s.session.inputs.iter().any(|c| c.solo);
+    assert!(!s.session.inputs[0].audible(solo, false));
+    assert_eq!(crate::signal::route(&s, 1, 0).label, "Offline");
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Solo blocked");
+    assert!(
+        crate::signal::notes(&s, 0)
+            .iter()
+            .any(|note| note.contains("Clear its solo"))
+    );
+    assert_eq!(crate::signal::offline_app_solo(&s), Some(1));
+    s.session.inputs[1].solo = false;
+    assert_eq!(crate::signal::offline_app_solo(&s), None);
+}
+
+#[test]
 fn meter_reports_follow_devices_across_live_routing_edits() {
     let mut s = crate::State::test_state();
     for id in ["one", "two"] {
