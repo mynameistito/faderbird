@@ -45,8 +45,13 @@ if [[ $(uname -s) == Darwin ]]; then
     codesign --verify --strict --deep "$app"
     output="dist/VoxArc-$version-macos-$arch.pkg"
     pkgbuild --root "$stage" --install-location /Applications --identifier io.github.mynameistito.voxarc --version "$version" --ownership recommended "$output"
-    pkgutil --payload-files "$output" >"$work/payload"
-    grep -F 'VoxArc.app/Contents/MacOS/voxarc' "$work/payload"
+    pkgutil --payload-files "$output" | sed 's|^\./||' >"$work/payload"
+    for file in MacOS/voxarc MacOS/voxarcctl Resources/THIRD-PARTY-NOTICES.txt; do
+        grep -Fxq "VoxArc.app/Contents/$file" "$work/payload" || {
+            echo "Missing $file in macOS installer" >&2
+            exit 1
+        }
+    done
 else
     mkdir "$work/debian"
     printf 'Source: voxarc\nSection: sound\nPriority: optional\nMaintainer: VoxArc contributors <mynameistito@users.noreply.github.com>\n\nPackage: voxarc\nArchitecture: any\nDescription: VoxArc desktop mixer\n' > "$work/debian/control"
@@ -67,5 +72,8 @@ EOF
     dpkg-deb --root-owner-group --build "$stage" "$output"
     dpkg-deb --info "$output"
     dpkg-deb --extract "$output" "$work/check"
-    "$work/check/usr/bin/voxarcctl" --version
+    test -x "$work/check/usr/bin/voxarc"
+    test -x "$work/check/usr/bin/voxarcctl"
+    cmp THIRD-PARTY-NOTICES.txt "$work/check/usr/share/doc/voxarc/THIRD-PARTY-NOTICES.txt"
+    [[ $("$work/check/usr/bin/voxarcctl" --version) == "voxarcctl $version" ]]
 fi
