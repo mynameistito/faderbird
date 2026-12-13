@@ -184,17 +184,19 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         );
         notes.push(error);
     }
-    if let Some(held) = offline_app_solo(s)
-        && (i == held || !ch.solo)
-    {
-        notes.push("An offline app still has Solo on. Clear its solo in Mixer to let other inputs through.");
+    if ch.solo && m.offline && ch.source.app().is_some() {
+        notes.push(
+            "This offline app still has Solo on. Clear all solos in Mixer to hear blocked inputs.",
+        );
     }
     if ch.mute {
         notes.push("Input muted. Meters before mute still show processing.")
     } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
-        if offline_app_solo(s).is_none() {
-            notes.push("Another source is soloed.")
-        }
+        notes.push(if offline_app_solo(s).is_some() {
+            "An offline app still has Solo on. Clear all solos in Mixer to hear blocked inputs."
+        } else {
+            "Another source is soloed."
+        })
     } else if !m.offline
         && reference_error.is_none()
         && ch.key != 0

@@ -390,7 +390,7 @@ fn print_status(s: &Value) {
                 && ch["id"].as_str().is_some_and(|id| id.starts_with("pid:"))
             {
                 if ch["solo"] == true {
-                    "  offline (solo still on, clear in Mixer)"
+                    "  offline (solo on, clear all solos to hear blocked inputs)"
                 } else {
                     "  offline (re-add app)"
                 }

@@ -661,6 +661,8 @@ fn exiting_a_soloed_player_never_transmits_a_blocked_mic() {
     );
     app.sends[0] = true;
     app.solo = true;
+    s.session.inputs.push(app.clone());
+    app.source.id = "pid:8:456".into();
     s.session.inputs.push(app);
     s.engine = Some(Engine {
         update: mpsc::channel().0,
@@ -670,17 +672,23 @@ fn exiting_a_soloed_player_never_transmits_a_blocked_mic() {
     s.meters = Meters::for_session(&s.session);
     s.meters.frames = N as u64;
     s.meters.inputs[1].offline = true;
+    s.meters.inputs[2].offline = true;
     let solo = s.session.inputs.iter().any(|c| c.solo);
     assert!(!s.session.inputs[0].audible(solo, false));
     assert_eq!(crate::signal::route(&s, 1, 0).label, "Offline");
     assert_eq!(crate::signal::route(&s, 0, 0).label, "Solo blocked");
-    assert!(
-        crate::signal::notes(&s, 0)
-            .iter()
-            .any(|note| note.contains("Clear its solo"))
-    );
+    for index in 0..=2 {
+        assert!(
+            crate::signal::notes(&s, index)
+                .iter()
+                .any(|note| note.contains("Clear all solos"))
+        );
+    }
     assert_eq!(crate::signal::offline_app_solo(&s), Some(1));
     s.session.inputs[1].solo = false;
+    assert_eq!(crate::signal::offline_app_solo(&s), Some(2));
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Solo blocked");
+    s.session.inputs[2].solo = false;
     assert_eq!(crate::signal::offline_app_solo(&s), None);
 }
 

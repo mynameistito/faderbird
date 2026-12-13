@@ -478,7 +478,8 @@ pub(super) fn view(s: &State, width: f32) -> El {
                 .child(
                     label(
                         format!(
-                            "{} is offline. Solo still blocks other inputs.",
+                            "CH {:02} · {} is offline. Clear all solos to hear blocked inputs.",
+                            i + 1,
                             short_name(app)
                         ),
                         13.,
