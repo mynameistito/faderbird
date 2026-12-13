@@ -172,7 +172,12 @@ impl Device {
         self.app().is_some() || self.playback_id().is_some()
     }
     pub fn app(&self) -> Option<u32> {
-        self.id.strip_prefix("pid:")?.parse().ok()
+        self.id
+            .strip_prefix("pid:")?
+            .split(':')
+            .next()?
+            .parse()
+            .ok()
     }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]

@@ -31,9 +31,48 @@ pub struct Devices {
     pub inputs: Vec<Device>,
     pub outputs: Vec<Device>,
     pub apps: Vec<Device>,
+    pub paused_apps: Vec<Device>,
     pub volumes: std::collections::BTreeMap<String, Volume>,
 }
+#[cfg(test)]
+pub(crate) fn test_player_id() -> String {
+    let pid = std::process::id();
+    #[cfg(all(windows, not(feature = "portable")))]
+    return format!("pid:{pid}:{}", backend::app_start(pid).unwrap());
+    #[cfg(any(not(windows), feature = "portable"))]
+    format!("loopback:test-{pid}")
+}
+
+// The creation time travels with the ID, so refreshing the device list
+// cannot change the meaning of a selection held by another client.
+fn check_app(device: &Device) -> Result<()> {
+    if let Some(raw) = device.id.strip_prefix("pid:") {
+        let selected = raw
+            .split_once(':')
+            .and_then(|(pid, start)| Some((pid.parse::<u32>().ok()?, start.parse::<u64>().ok()?)));
+        ensure!(
+            selected.is_some_and(|(pid, start)| backend::app_start(pid) == Some(start)),
+            "App closed or restarted. Refresh and re-add it in Mixer."
+        );
+    }
+    Ok(())
+}
 impl Devices {
+    pub fn new_channel(&self, device: Device, outputs: usize) -> Result<Channel> {
+        if device.app().is_some() {
+            ensure!(
+                self.apps
+                    .iter()
+                    .chain(&self.paused_apps)
+                    .any(|d| d.id == device.id),
+                "App selection expired. Refresh and re-add it in Mixer."
+            );
+        }
+        check_app(&device)?;
+        let mut ch = Channel::new(device, outputs);
+        ch.sends.fill(false);
+        Ok(ch)
+    }
     pub fn loopbacks(&self) -> Vec<Device> {
         if !cfg!(all(windows, not(feature = "portable"))) {
             return vec![];
@@ -93,7 +132,7 @@ struct Input {
 impl Input {
     fn new(c: &Channel) -> Result<Self> {
         Ok(Self {
-            capture: Capture::new(c, Instant::now(), Source::new)?,
+            capture: Capture::new(c, Instant::now(), Source::new),
             fx: Chain::new(c)?,
             block: SILENCE,
             raw: 0.,
@@ -104,7 +143,7 @@ impl Input {
         let before = self.capture.path;
         self.block = self
             .capture
-            .read(c, Instant::now(), Source::new, Source::packet)?;
+            .read(c, Instant::now(), Source::new, Source::packet);
         if self.capture.path == Path::Offline {
             return Ok(false);
         }
@@ -606,6 +645,51 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     assert!(!crate::signal::route(&s, 0, 0).passing);
     s.session.inputs[0].sends[0] = false;
     assert_eq!(crate::signal::route(&s, 0, 0).label, "Send off");
+}
+
+#[test]
+fn exiting_a_soloed_player_never_transmits_a_blocked_mic() {
+    let mut s = crate::State::test_state();
+    s.session.add_bus(Device::virtual_mic());
+    s.session.inputs.push(Channel::new(Device::default(), 1));
+    let mut app = Channel::new(
+        Device {
+            id: "pid:7:123".into(),
+            name: "Player".into(),
+        },
+        1,
+    );
+    app.sends[0] = true;
+    app.solo = true;
+    s.session.inputs.push(app.clone());
+    app.source.id = "pid:8:456".into();
+    s.session.inputs.push(app);
+    s.engine = Some(Engine {
+        update: mpsc::channel().0,
+        report: mpsc::channel().1,
+        worker: thread::spawn(|| {}),
+    });
+    s.meters = Meters::for_session(&s.session);
+    s.meters.frames = N as u64;
+    s.meters.inputs[1].offline = true;
+    s.meters.inputs[2].offline = true;
+    let solo = s.session.inputs.iter().any(|c| c.solo);
+    assert!(!s.session.inputs[0].audible(solo, false));
+    assert_eq!(crate::signal::route(&s, 1, 0).label, "Offline");
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Solo blocked");
+    for index in 0..=2 {
+        assert!(
+            crate::signal::notes(&s, index)
+                .iter()
+                .any(|note| note.contains("Clear all solos"))
+        );
+    }
+    assert_eq!(crate::signal::offline_app_solo(&s), Some(1));
+    s.session.inputs[1].solo = false;
+    assert_eq!(crate::signal::offline_app_solo(&s), Some(2));
+    assert_eq!(crate::signal::route(&s, 0, 0).label, "Solo blocked");
+    s.session.inputs[2].solo = false;
+    assert_eq!(crate::signal::offline_app_solo(&s), None);
 }
 
 #[test]

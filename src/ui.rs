@@ -629,8 +629,13 @@ fn send_switch(s: &State, input: usize, bus: usize) -> El {
     })
 }
 fn add_input(s: &mut State, d: &Device) {
-    let mut ch = Channel::new(d.clone(), s.session.outputs.len());
-    ch.sends.fill(false);
+    let ch = match s.devices.new_channel(d.clone(), s.session.outputs.len()) {
+        Ok(ch) => ch,
+        Err(error) => {
+            s.error = error.to_string();
+            return;
+        }
+    };
     s.inspector = Inspector::Effect;
     s.select(s.session.inputs.len());
     s.session.inputs.push(ch);
@@ -812,7 +817,9 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         .outputs
         .iter()
         .position(|bus| bus.device.is_mixer());
-    let warning = if m.offline && ch.source.playback_id().is_some() {
+    let warning = if m.offline && ch.source.app().is_some() {
+        Some("App stopped. Re-add it in Mixer.")
+    } else if m.offline && ch.source.playback_id().is_some() {
         Some("Playback offline. Retrying automatically.")
     } else if m.offline {
         Some("Mic unavailable. Retrying automatically.")

@@ -66,6 +66,16 @@ pub struct Route {
     pub contribution: f32,
 }
 
+// Never release a solo automatically. Doing so could put an unrelated
+// microphone on a call just because a music player exited.
+pub fn offline_app_solo(s: &State) -> Option<usize> {
+    s.session
+        .inputs
+        .iter()
+        .zip(&s.meters.inputs)
+        .position(|(ch, m)| ch.solo && ch.source.app().is_some() && m.offline)
+}
+
 pub fn route(s: &State, i: usize, j: usize) -> Route {
     let ch = &s.session.inputs[i];
     let bus = &s.session.outputs[j];
@@ -89,6 +99,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         Some("Starting")
     } else if s.meters.output_error(j).is_some() {
         Some("Output offline")
+    } else if meter.offline && ch.source.app().is_some() {
+        Some("Offline")
     } else if meter.offline {
         Some("Reconnecting")
     } else if ch.active(Fx::Echo) && s.meters.reference_error.is_some() {
@@ -150,7 +162,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         notes.push(if m.backup {
             "Backup mic active. Re-add the app to restore its audio."
         } else {
-            "Source unavailable. Re-add it in Mixer. VoxArc will keep trying the backup mic."
+            "Source unavailable. Re-add it in Mixer."
         })
     } else if ch.source.playback_id().is_some() && (m.offline || m.backup) {
         notes.push(
@@ -172,10 +184,19 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         );
         notes.push(error);
     }
+    if ch.solo && m.offline && ch.source.app().is_some() {
+        notes.push(
+            "This offline app still has Solo on. Clear all solos in Mixer to hear blocked inputs.",
+        );
+    }
     if ch.mute {
         notes.push("Input muted. Meters before mute still show processing.")
     } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
-        notes.push("Another source is soloed.")
+        notes.push(if offline_app_solo(s).is_some() {
+            "An offline app still has Solo on. Clear all solos in Mixer to hear blocked inputs."
+        } else {
+            "Another source is soloed."
+        })
     } else if !m.offline
         && reference_error.is_none()
         && ch.key != 0

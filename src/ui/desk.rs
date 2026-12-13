@@ -17,11 +17,13 @@ enum Picker {
 pub(crate) struct Desk {
     destination: Option<String>,
     picker: Option<Picker>,
+    show_paused: bool,
 }
 
 impl Desk {
     pub(super) fn close_picker(&mut self) {
         self.picker = None;
+        self.show_paused = false;
     }
 
     fn selected(&self, session: &crate::model::Session) -> Option<usize> {
@@ -56,7 +58,9 @@ fn source(s: &State, i: usize, width: f32) -> El {
     let ch = &s.session.inputs[i];
     let d = &ch.source;
     let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
-    let (kind, color) = if m.offline {
+    let (kind, color) = if m.offline && d.app().is_some() {
+        ("OFFLINE".into(), 0xf0c574)
+    } else if m.offline {
         ("RETRYING".into(), 0xf0c574)
     } else if m.backup {
         ("BACKUP MIC".into(), 0xf0c574)
@@ -89,6 +93,7 @@ fn picker_button(s: &State, kind: Picker, name: &str, key: &str) -> El {
             s.desk.close_picker()
         } else {
             s.refresh();
+            s.desk.show_paused = false;
             s.desk.picker = Some(kind);
         }
     })
@@ -101,7 +106,7 @@ fn picker_panel(s: &State, kind: Picker) -> El {
         Picker::App => (
             "Add an app",
             &s.devices.apps,
-            "Play audio in the app, then refresh. App channels last until you close VoxArc.",
+            "Start playback or show paused apps. App channels last until VoxArc closes.",
         ),
         Picker::Mic => (
             "Add a mic",
@@ -115,12 +120,23 @@ fn picker_panel(s: &State, kind: Picker) -> El {
         ),
     };
     let mut list = scroll("deskSources").gap(7.);
-    for d in items.iter().filter(|d| !d.cable()) {
+    let show = kind == Picker::App && s.desk.show_paused;
+    let paused = if show {
+        s.devices.paused_apps.as_slice()
+    } else {
+        &[]
+    };
+    for d in items.iter().chain(paused).filter(|d| !d.cable()) {
         let device = d.clone();
         let added = s.session.inputs.iter().position(|ch| ch.source.id == d.id);
         let mut info = col().grow(1.).gap(3.).child(body(short_name(d)).wrap());
         if let Some(pid) = d.app() {
-            info = info.child(mono(format!("PID {pid}"), MUTED));
+            let status = if paused.contains(d) {
+                "PAUSED  ·  "
+            } else {
+                ""
+            };
+            info = info.child(mono(format!("{status}PID {pid}"), MUTED));
         }
         list = list.child(
             bar()
@@ -150,8 +166,21 @@ fn picker_panel(s: &State, kind: Picker) -> El {
                 }),
         )
     }
-    if items.iter().all(Device::cable) {
+    if items.iter().chain(paused).all(Device::cable) {
         list = list.child(fine("No matching sources.").wrap())
+    }
+    let mut actions = bar().child(button("Refresh", false, State::refresh).key("deskRescan"));
+    if kind == Picker::App && !s.devices.paused_apps.is_empty() {
+        actions = actions.child(
+            button(
+                if show { "Hide paused" } else { "Show paused" },
+                show,
+                |s| {
+                    s.desk.show_paused = !s.desk.show_paused;
+                },
+            )
+            .key("deskPaused"),
+        );
     }
     panel()
         .w(SIDE)
@@ -162,7 +191,7 @@ fn picker_panel(s: &State, kind: Picker) -> El {
                 .child(button("Done", false, |s| s.desk.close_picker())),
         )
         .child(fine(hint).wrap())
-        .child(button("Refresh", false, State::refresh).key("deskRescan"))
+        .child(actions)
         .child(list)
         .child(line())
         .child(fine("New channels start with all sends off.").wrap())
@@ -442,19 +471,49 @@ pub(super) fn view(s: &State, width: f32) -> El {
         for i in 0..s.session.inputs.len() {
             channels = channels.child(channel(s, i, bus, &columns))
         }
-        let hint =
-            fine("Input gain affects every output. Send level affects only the selected output.");
-        let check = button("Signal check", false, |s| {
-            s.number = None;
-            s.desk.close_picker();
-            s.tab = 4
-        });
+        let footer = if let Some(i) = crate::signal::offline_app_solo(s) {
+            let app = &s.session.inputs[i].source;
+            let id = app.id.clone();
+            bar()
+                .child(
+                    label(
+                        format!(
+                            "CH {:02} · {} is offline. Clear all solos to hear blocked inputs.",
+                            i + 1,
+                            short_name(app)
+                        ),
+                        13.,
+                        600.,
+                        0xf0c574,
+                    )
+                    .grow(1.)
+                    .wrap(),
+                )
+                .child(
+                    button("Clear solo", false, move |s| {
+                        if let Some(index) = crate::signal::offline_app_solo(s)
+                            && s.session.inputs[index].source.id == id
+                        {
+                            s.session.inputs[index].solo = false;
+                            s.changed();
+                        }
+                    })
+                    .key(format!("deskClearSolo{}", app.id)),
+                )
+        } else {
+            bar().child(fine("Input gain affects every output. Send level affects only the selected output.").grow(1.).wrap())
+                .child(button("Signal check", false, |s| {
+                    s.number = None;
+                    s.desk.close_picker();
+                    s.tab = 4
+                }))
+        };
         desk = desk
             .child(line())
             .child(columns.header(bus.map_or("…", |j| s.session.outputs[j].device.name.as_str())))
             .child(channels)
             .child(line())
-            .child(bar().child(hint.grow(1.).wrap()).child(check));
+            .child(footer);
     }
     let side = match s.desk.picker {
         Some(kind) => picker_panel(s, kind),
@@ -488,11 +547,15 @@ mod tests {
                         2,
                     ));
                 }
+                // Use the current process on WASAPI so the picker exercises
+                // a real, verified ID. Other backends use synthetic media.
+                let id = crate::audio::test_player_id();
                 let app = Device {
-                    id: "pid:1234".into(),
+                    id: id.clone(),
                     name: "Player.exe · 1234".into(),
                 };
-                s.devices.apps = vec![app];
+                s.devices.apps.clear();
+                s.devices.paused_apps = vec![app];
                 s.desk.picker = Some(Picker::App);
                 let mut rt = rune::Runtime::new(
                     s,
@@ -511,29 +574,34 @@ mod tests {
                     rt.frame(0.02);
                     rt.state.save = None;
                 };
-                tap(&mut rt, "pick-pid:1234");
+                assert!(rt.find(&format!("pick-{id}")).is_none());
+                tap(&mut rt, "deskPaused");
+                tap(&mut rt, &format!("pick-{id}"));
                 assert_eq!(rt.state.session.inputs[3].sends, [false, false]);
                 assert_eq!(
                     rt.find("deskGainoneTrack").unwrap().0,
-                    rt.find("deskGainpid:1234Track").unwrap().0
+                    rt.find(&format!("deskGain{id}Track")).unwrap().0
                 );
-                let pos = rt.find("deskLevelpid:1234|voxarc:micValue").unwrap();
-                tap(&mut rt, "deskLevelpid:1234|voxarc:mic");
+                let pos = rt.find(&format!("deskLevel{id}|voxarc:micValue")).unwrap();
+                tap(&mut rt, &format!("deskLevel{id}|voxarc:mic"));
                 rt.key(rune::Key::Text("-8.75".into()).into());
                 rt.frame(0.02);
-                assert_eq!(rt.find("deskLevelpid:1234|voxarc:micValue").unwrap(), pos);
+                assert_eq!(
+                    rt.find(&format!("deskLevel{id}|voxarc:micValue")).unwrap(),
+                    pos
+                );
                 tap(&mut rt, "applyNumber");
                 assert_eq!(rt.state.session.inputs[3].send_gain, [0., -8.75]);
                 assert_eq!(rt.state.session.inputs[3].sends, [false, false]);
-                tap(&mut rt, "deskSendpid:1234|voxarc:mic");
-                tap(&mut rt, "deskMutepid:1234");
-                tap(&mut rt, "deskSolopid:1234");
+                tap(&mut rt, &format!("deskSend{id}|voxarc:mic"));
+                tap(&mut rt, &format!("deskMute{id}"));
+                tap(&mut rt, &format!("deskSolo{id}"));
                 tap(&mut rt, "deskOutputspeaker");
                 tap(&mut rt, "deskMasterMutespeaker");
                 assert!(rt.state.session.outputs[0].mute);
                 assert!(!rt.state.session.outputs[1].mute);
-                assert!(rt.find("deskLevelpid:1234|speaker").is_some());
-                assert!(rt.find("deskLevelpid:1234|voxarc:mic").is_none());
+                assert!(rt.find(&format!("deskLevel{id}|speaker")).is_some());
+                assert!(rt.find(&format!("deskLevel{id}|voxarc:mic")).is_none());
                 let app = &rt.state.session.inputs[3];
                 assert!(app.mute && app.solo);
                 assert_eq!(app.sends, [false, true]);
@@ -555,7 +623,18 @@ mod tests {
                 rt.frame(0.02);
                 rt.state.save = None;
                 assert_eq!(rt.state.session.inputs[0].gain, 0.);
-                tap(&mut rt, "deskTunepid:1234");
+                rt.update(|s, _| {
+                    s.session.inputs[2].source.id = "pid:1234:5678".into();
+                    s.meters.inputs.resize_with(3, Default::default);
+                    s.meters.inputs[2].offline = true;
+                });
+                rt.frame(0.02);
+                assert!(rt.state.session.inputs[2].solo);
+                tap(&mut rt, "deskClearSolopid:1234:5678");
+                assert!(!rt.state.session.inputs[2].solo);
+                assert!(rt.state.session.inputs[2].mute);
+                assert!(rt.find("deskClearSolopid:1234:5678").is_none());
+                tap(&mut rt, "deskTunepid:1234:5678");
                 assert_eq!(rt.state.selected, 2);
                 assert_eq!(rt.state.tab, TUNE);
             })
