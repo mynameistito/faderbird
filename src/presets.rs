@@ -8,6 +8,20 @@ fn portable(kind: Fx) -> bool {
     !matches!(kind, Fx::Echo | Fx::Plugin)
 }
 
+fn write_portable(stages: &mut [Stage], next: &[Stage]) {
+    for (slot, stage) in stages.iter_mut().filter(|s| portable(s.kind)).zip(next) {
+        slot.clone_from(stage);
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Preview {
+    pub source_id: String,
+    pub preset: String,
+    stages: Vec<Stage>,
+    baseline: Vec<Stage>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Preset {
     pub name: String,
@@ -139,7 +153,7 @@ impl Default for Library {
 }
 
 impl Library {
-    fn open(path: PathBuf) -> Self {
+    pub(crate) fn open(path: PathBuf) -> Self {
         let mut library = Self {
             path,
             saved: vec![],
@@ -263,11 +277,52 @@ impl Library {
         if before == next {
             return Ok(());
         }
-        for (slot, stage) in ch.stages.iter_mut().filter(|s| portable(s.kind)).zip(next) {
-            slot.clone_from(stage);
-        }
+        write_portable(&mut ch.stages, next);
         ch.alternate = Some(before.into());
         Ok(())
+    }
+    pub fn preview(&self, ch: &Channel, name: &str) -> Result<Option<Preview>> {
+        let preset = self
+            .find(name)
+            .context("Unknown preset. Check list_presets.")?;
+        if preset.matches(ch) {
+            return Ok(None);
+        }
+        Ok(Some(Preview {
+            source_id: ch.source.id.clone(),
+            preset: preset.name.clone(),
+            stages: preset.stages.clone(),
+            baseline: ch.stages.clone(),
+        }))
+    }
+    pub fn preview_valid(&self, ch: &Channel, preview: &Preview) -> bool {
+        ch.source.id == preview.source_id
+            && ch.stages == preview.baseline
+            && self
+                .find(&preview.preset)
+                .is_some_and(|preset| preset.stages == preview.stages && !preset.matches(ch))
+    }
+    pub fn overlay_preview(
+        &self,
+        session: &mut Session,
+        selected: usize,
+        preview: &Preview,
+    ) -> bool {
+        let Some(ch) = session.inputs.get_mut(selected) else {
+            return false;
+        };
+        if !self.preview_valid(ch, preview) {
+            return false;
+        }
+        write_portable(&mut ch.stages, &preview.stages);
+        true
+    }
+    pub fn commit_preview(&self, ch: &mut Channel, preview: &Preview) -> Result<bool> {
+        if !self.preview_valid(ch, preview) {
+            return Ok(false);
+        }
+        self.apply(ch, Some(&preview.preset))?;
+        Ok(true)
     }
 }
 
@@ -328,6 +383,146 @@ mod tests {
         assert!(broken.problem.is_some() && broken.save(&mic, "Desk", false).is_err());
         assert_eq!(fs::read(&path)?, b"broken");
         fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn preview_overlay_keeps_original_device_state_and_ab_until_commit() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "voxarc-preview-{:016x}.json",
+            getrandom::u64().unwrap()
+        ));
+        let mut library = Library::open(path.clone());
+        let mut custom_source = Channel::new(
+            Device {
+                id: "donor".into(),
+                name: "Donor".into(),
+            },
+            1,
+        );
+        custom_source
+            .stages
+            .iter_mut()
+            .find(|s| s.kind == Fx::HighPass)
+            .unwrap()
+            .values[0] = 115.;
+        library.save(&custom_source, "Studio", false)?;
+
+        let mut session = Session::default();
+        session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        session.add_bus(Device::virtual_mic());
+        session.reference = Some(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        let mut ch = Channel::new(
+            Device {
+                id: "mic-1".into(),
+                name: "Microphone (Mic 1)".into(),
+            },
+            2,
+        );
+        // Establish an existing A/B alternate before previewing.
+        library.apply(&mut ch, Some("Busy room"))?;
+        ch.stages.swap(0, 4);
+        ch.stages
+            .iter_mut()
+            .find(|s| s.kind == Fx::Eq)
+            .unwrap()
+            .values[1] = 4.5;
+        let echo_index = ch.stages.iter().position(|s| s.kind == Fx::Echo).unwrap();
+        let plugin_index = ch.stages.iter().position(|s| s.kind == Fx::Plugin).unwrap();
+        ch.stages[echo_index].on = true;
+        ch.stages[plugin_index].on = true;
+        ch.plugin = Some("local.vst3".into());
+        ch.controls.insert(7, 0.72);
+        ch.gain = -6.5;
+        ch.pan = 0.25;
+        ch.delay = 35.;
+        ch.mute = true;
+        ch.solo = true;
+        ch.sends = vec![false, true];
+        ch.send_gain = vec![-3., -8.];
+        session.inputs.push(ch);
+
+        let original_session = session.clone();
+        let original_alternate = session.inputs[0].alternate.clone();
+
+        // Consecutive previews never mutate the committed session or A/B alternate.
+        for name in ["Clear speech", "Warm voice", "Studio"] {
+            let preview = library.preview(&session.inputs[0], name)?.unwrap();
+            let mut live = session.clone();
+            assert!(library.overlay_preview(&mut live, 0, &preview));
+            assert!(library.find(name).unwrap().matches(&live.inputs[0]));
+            assert!(
+                live.inputs[0].stages[echo_index] == original_session.inputs[0].stages[echo_index]
+            );
+            assert!(
+                live.inputs[0].stages[plugin_index]
+                    == original_session.inputs[0].stages[plugin_index]
+            );
+            assert_eq!(live.inputs[0].plugin, original_session.inputs[0].plugin);
+            assert_eq!(live.inputs[0].controls, original_session.inputs[0].controls);
+            assert_eq!(live.inputs[0].gain, -6.5);
+            assert_eq!(live.inputs[0].pan, 0.25);
+            assert_eq!(live.inputs[0].delay, 35.);
+            assert!(live.inputs[0].mute && live.inputs[0].solo);
+            assert_eq!(live.inputs[0].sends, [false, true]);
+            assert_eq!(live.inputs[0].send_gain, [-3., -8.]);
+            assert_eq!(live.reference, original_session.reference);
+            assert!(live.outputs == original_session.outputs);
+            assert!(live.inputs[0].alternate == original_alternate);
+            assert!(session == original_session);
+            assert!(session.inputs[0].alternate == original_alternate);
+        }
+
+        // Source identity, concurrent stage edits, and library mutations invalidate preview.
+        let studio_preview = library.preview(&session.inputs[0], "Studio")?.unwrap();
+        let mut wrong_source = session.clone();
+        wrong_source.inputs[0].source.id = "mic-2".into();
+        assert!(!library.preview_valid(&wrong_source.inputs[0], &studio_preview));
+        assert!(!library.overlay_preview(&mut wrong_source, 0, &studio_preview));
+        assert!(!library.commit_preview(&mut wrong_source.inputs[0], &studio_preview)?);
+
+        let mut edited = session.inputs[0].clone();
+        edited.stages.swap(2, 3);
+        assert!(!library.preview_valid(&edited, &studio_preview));
+
+        library.remove("Studio")?;
+        assert!(!library.preview_valid(&session.inputs[0], &studio_preview));
+
+        // Commit preview applies the previewed preset and sets A/B directly to original tuning.
+        let warm_preview = library.preview(&session.inputs[0], "Warm voice")?.unwrap();
+        assert!(library.commit_preview(&mut session.inputs[0], &warm_preview)?);
+        assert!(
+            library
+                .find("Warm voice")
+                .unwrap()
+                .matches(&session.inputs[0])
+        );
+        assert!(
+            session.inputs[0].stages[echo_index] == original_session.inputs[0].stages[echo_index]
+        );
+        assert!(
+            session.inputs[0].stages[plugin_index]
+                == original_session.inputs[0].stages[plugin_index]
+        );
+        assert_eq!(session.inputs[0].plugin, original_session.inputs[0].plugin);
+        assert_eq!(session.inputs[0].sends, [false, true]);
+        library.apply(&mut session.inputs[0], None)?;
+        assert!(session.inputs[0].stages == original_session.inputs[0].stages);
+        library.apply(&mut session.inputs[0], None)?;
+        assert!(
+            library
+                .find("Warm voice")
+                .unwrap()
+                .matches(&session.inputs[0])
+        );
+
+        let _ = fs::remove_file(path);
         Ok(())
     }
 }

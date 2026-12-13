@@ -400,7 +400,7 @@ fn top(s: &State) -> El {
                     s.number = None;
                     s.desk.close_picker();
                     s.profiles_ui.clear_confirmations();
-                    s.tab = i;
+                    s.set_tab(i);
                     if i == 1 {
                         s.refresh()
                     } else if i == 2 {
@@ -450,7 +450,11 @@ fn top(s: &State) -> El {
                     "Toggle mixer"
                 })
                 .focusable(true)
-                .on_press(move |s: &mut State| if needs_mic { s.tab = 1 } else { s.toggle() })
+                .on_press(
+                    move |s: &mut State| {
+                        if needs_mic { s.set_tab(1) } else { s.toggle() }
+                    },
+                )
                 .child(label(
                     if live {
                         "Stop mix"
@@ -483,7 +487,7 @@ fn input_list(s: &State) -> El {
             .trim_end_matches(')');
         let select = move |s: &mut State| {
             s.select(i);
-            s.inspector = Inspector::Effect
+            s.set_inspector(Inspector::Effect)
         };
         let mut head = bar()
             .child(mono(
@@ -541,19 +545,21 @@ fn input_list(s: &State) -> El {
                         s.changed()
                     }))
                     .child(space())
-                    .child(button(
-                        "Tune",
-                        selected && s.inspector == Inspector::Effect,
-                        select,
-                    ))
-                    .child(button(
-                        "Edit",
-                        selected && s.inspector == Inspector::Input,
-                        move |s| {
-                            s.select(i);
-                            s.inspector = Inspector::Input
-                        },
-                    )),
+                    .child(
+                        button("Tune", selected && s.inspector == Inspector::Effect, select)
+                            .key(format!("inputTune{i}")),
+                    )
+                    .child(
+                        button(
+                            "Edit",
+                            selected && s.inspector == Inspector::Input,
+                            move |s| {
+                                s.select(i);
+                                s.set_inspector(Inspector::Input)
+                            },
+                        )
+                        .key(format!("inputEdit{i}")),
+                    ),
             );
         if let Some(bus) = mixer {
             let enabled = ch.sends[bus];
@@ -605,7 +611,7 @@ fn input_list(s: &State) -> El {
                 .child(space())
                 .child(button("+ Add", false, |s| {
                     s.refresh();
-                    s.tab = 1
+                    s.set_tab(1)
                 })),
         )
         .child(list)
@@ -638,7 +644,7 @@ fn add_input(s: &mut State, d: &Device) {
             return;
         }
     };
-    s.inspector = Inspector::Effect;
+    s.set_inspector(Inspector::Effect);
     s.select(s.session.inputs.len());
     s.session.inputs.push(ch);
     s.changed()
@@ -654,7 +660,7 @@ fn chain(s: &State, ch: &Channel) -> El {
                 s.number = None;
             }
             s.fx = kind;
-            s.inspector = Inspector::Effect
+            s.set_inspector(Inspector::Effect)
         };
         let grip = el()
             .key(format!("grip{kind:?}"))
@@ -737,11 +743,12 @@ fn chain(s: &State, ch: &Channel) -> El {
                     button("Presets", s.inspector == Inspector::Presets, |s| {
                         s.number = None;
                         s.remove_preset = None;
-                        s.inspector = if s.inspector == Inspector::Presets {
+                        let next = if s.inspector == Inspector::Presets {
                             Inspector::Effect
                         } else {
                             Inspector::Presets
                         };
+                        s.set_inspector(next);
                     })
                     .key("openPresets"),
                 ),
@@ -1090,7 +1097,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
     form = form.child(line()).child(button("Remove input", false, |s| {
         s.session.inputs.remove(s.selected);
         s.select(0);
-        s.inspector = Inspector::Effect;
+        s.set_inspector(Inspector::Effect);
         s.changed()
     }));
     panel()
@@ -1099,7 +1106,9 @@ fn input_editor(s: &State, ch: &Channel) -> El {
             bar()
                 .child(title("Input settings"))
                 .child(space())
-                .child(button("Done", false, |s| s.inspector = Inspector::Effect)),
+                .child(button("Done", false, |s| {
+                    s.set_inspector(Inspector::Effect)
+                })),
         )
         .child(form)
 }
@@ -1946,7 +1955,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(title("Select a microphone to begin"))
                         .child(button("Choose an input", true, |s| {
                             s.refresh();
-                            s.tab = 1
+                            s.set_tab(1)
                         })),
                 )
             }
@@ -1975,7 +1984,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(mono("48 kHz   /   Stereo", DIM))
             .child(button("Route", false, |s| {
                 s.refresh();
-                s.tab = 1
+                s.set_tab(1)
             }))
     }
     let mut footer = col().w_full();

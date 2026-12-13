@@ -71,6 +71,9 @@ struct State {
     remove_preset: Option<String>,
     profiles: profiles::Library,
     profiles_ui: ui::Profiles,
+    preset_preview: Option<presets::Preview>,
+    #[cfg(test)]
+    live_sink: Option<mpsc::Sender<Session>>,
     nv: Broadcast,
     waiting: Option<Receiver<anyhow::Result<Broadcast>>>,
     nv_detected: bool,
@@ -292,6 +295,9 @@ impl State {
             remove_preset: None,
             profiles: profiles::Library::default(),
             profiles_ui: ui::Profiles::default(),
+            preset_preview: None,
+            #[cfg(test)]
+            live_sink: None,
             nv: Broadcast::default(),
             waiting: None,
             nv_detected: false,
@@ -427,6 +433,104 @@ impl State {
         self.history.fill(dsp::StageLevel::default());
         self.number = None;
         self.drag = None;
+        self.sync_preset_preview();
+    }
+    fn active_preset_preview(&self) -> Option<&presets::Preview> {
+        if self.tab != ui::TUNE || self.inspector != Inspector::Presets {
+            return None;
+        }
+        let preview = self.preset_preview.as_ref()?;
+        let ch = self.session.inputs.get(self.selected)?;
+        self.presets.preview_valid(ch, preview).then_some(preview)
+    }
+    fn revalidate_preset_preview(&mut self) -> bool {
+        if self.preset_preview.is_some() && self.active_preset_preview().is_none() {
+            self.preset_preview = None;
+            self.history.fill(dsp::StageLevel::default());
+            return true;
+        }
+        false
+    }
+    fn sync_preset_preview(&mut self) -> bool {
+        if self.revalidate_preset_preview() {
+            self.update_live();
+            return true;
+        }
+        false
+    }
+    fn cancel_preset_preview(&mut self) {
+        if self.preset_preview.take().is_some() {
+            self.history.fill(dsp::StageLevel::default());
+            self.update_live();
+        }
+    }
+    fn start_preset_preview(&mut self, name: &str) {
+        if self.tab != ui::TUNE || self.inspector != Inspector::Presets {
+            return;
+        }
+        let Some(ch) = self.session.inputs.get(self.selected) else {
+            return;
+        };
+        match self.presets.preview(ch, name) {
+            Ok(next) => {
+                self.remove_preset = None;
+                self.error.clear();
+                if self.preset_preview != next {
+                    self.preset_preview = next;
+                    self.history.fill(dsp::StageLevel::default());
+                    self.update_live();
+                }
+            }
+            Err(e) => self.error = format!("{e:#}"),
+        }
+    }
+    fn keep_preset_preview(&mut self) {
+        let Some(preview) = self.active_preset_preview().cloned() else {
+            self.sync_preset_preview();
+            return;
+        };
+        let Some(ch) = self.session.inputs.get_mut(self.selected) else {
+            self.cancel_preset_preview();
+            return;
+        };
+        match self.presets.commit_preview(ch, &preview) {
+            Ok(true) => {
+                self.preset_preview = None;
+                self.remove_preset = None;
+                self.history.fill(dsp::StageLevel::default());
+                self.error.clear();
+                self.changed();
+            }
+            Ok(false) => self.cancel_preset_preview(),
+            Err(e) => {
+                self.error = format!("{e:#}");
+                self.sync_preset_preview();
+            }
+        }
+    }
+    fn set_tab(&mut self, tab: usize) {
+        self.tab = tab;
+        self.sync_preset_preview();
+    }
+    fn set_inspector(&mut self, inspector: Inspector) {
+        self.inspector = inspector;
+        self.sync_preset_preview();
+    }
+    fn live_session(&self, paused_returns: bool) -> Session {
+        let mut next = if paused_returns {
+            Self::paused_returns(&self.session)
+        } else {
+            self.session.clone()
+        };
+        if let Some(preview) = self.active_preset_preview() {
+            self.presets
+                .overlay_preview(&mut next, self.selected, preview);
+        }
+        next
+    }
+    fn start_session(&mut self) -> Session {
+        self.revalidate_preset_preview();
+        self.live_session(false)
     }
     fn open_profiles(&mut self) {
         self.number = None;
@@ -601,22 +705,30 @@ impl State {
         self.update_live();
     }
     fn update_live(&mut self) {
-        if self.engine.is_none() {
+        self.revalidate_preset_preview();
+        let has_engine = self.engine.is_some();
+        #[cfg(test)]
+        let has_sink = self.live_sink.is_some();
+        #[cfg(not(test))]
+        let has_sink = false;
+        if !has_engine && !has_sink {
             return;
         }
-        if self.meters.frames > 0 && !self.meters.matches(&self.session) {
+        if has_engine && self.meters.frames > 0 && !self.meters.matches(&self.session) {
             self.meters = Meters::default();
             self.history.fill(Default::default());
         }
         // Until the read completes, apply edits to the same temporary mix.
         // Playback cycles still stop the worker. Starts always use stop_feedback.
-        let next = if self.refreshing() && !self.session.playback_cycle() {
-            Self::paused_returns(&self.session)
-        } else if self.stop_feedback() {
+        let paused = self.refreshing() && !self.session.playback_cycle();
+        if !paused && self.stop_feedback() {
             return;
-        } else {
-            self.session.clone()
-        };
+        }
+        let next = self.live_session(paused);
+        #[cfg(test)]
+        if let Some(sink) = &self.live_sink {
+            let _ = sink.send(next.clone());
+        }
         if let Some(engine) = &self.engine {
             let _ = engine
                 .update
@@ -661,7 +773,7 @@ impl State {
         }
         if !self.stop_feedback() {
             if self.session.outputs.iter().any(|b| b.device.is_mixer()) && self.mic.is_none() {
-                self.tab = 1;
+                self.set_tab(1);
                 self.error = if self.attaching.is_some() {
                     "VoxArc Mic is connecting. Try again in a moment."
                 } else {
@@ -670,8 +782,9 @@ impl State {
                 .into();
                 return;
             }
+            let initial = self.start_session();
             self.engine = Some(audio::start(
-                self.session.clone(),
+                initial,
                 self.mic.as_ref().map(|m| m.feed.clone()),
             ))
         }
@@ -828,6 +941,7 @@ impl State {
             ui::observe_guide(self);
         }
         mcp::finish(self);
+        draw |= self.sync_preset_preview();
         draw |= self.session_store.flush_due(&mut self.save, &self.session);
         // Broadcast and MCP callbacks above can still edit this session.
         // Flush the final state before handing off to Windows setup.
@@ -910,6 +1024,7 @@ fn main() {
         })
     })
     .on_quit(|s, _| {
+        s.preset_preview = None;
         s.retire_engine();
         s.mic = None;
         s.session_store.flush_on_exit(&mut s.save, &s.session);
