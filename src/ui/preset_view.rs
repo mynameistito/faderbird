@@ -560,7 +560,7 @@ mod tests {
                 let cancel_paths: [&str; 6] = [
                     "closePresets",
                     "openPresets",
-                    "stageEq",
+                    "stagemic-a|Eq",
                     "nav0",
                     "inputTune1",
                     "inputEdit0",

@@ -1638,9 +1638,9 @@ mod tests {
                 // preserves cached plugins on failure, and replaces them on retry.
                 let devices_before_vst3 = device_calls.load(Ordering::SeqCst);
                 tap(&mut rt, "nav6");
-                rt.update(|_, tx| tx.scroll_into_view("stagePlugin"));
+                rt.update(|_, tx| tx.scroll_into_view("stagecached|Plugin"));
                 rt.frame(0.02);
-                tap(&mut rt, "stagePlugin");
+                tap(&mut rt, "stagecached|Plugin");
 
                 let (entered, release) = arm(&plugin_gate);
                 plugin_fail.store(true, Ordering::SeqCst);

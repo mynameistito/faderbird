@@ -42,23 +42,35 @@ The portable backend targets Core Audio and ALSA devices supporting 48 kHz float
 
 ## First call on Windows
 
+Open **Mixer → First call** for a guided setup. Pick a microphone and destination, review the mutes and send, then start the mix yourself. Speak to check that your voice reaches the selected output. You can skip steps or close the guide at any time. Changes you make in the guide also apply in Mixer.
+
 1. Open **VoxArc** from Start. Under **Routing**, select **Install driver and connect** if needed. Approve Windows setup once and wait for **Connected**. The signed [usbip-win2](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) driver briefly restarts USB hubs during installation. Finish calls and USB transfers first. The vendor recommends a restore point. If Windows requests a restart, reopen VoxArc afterwards.
 2. On **Mixer**, select **VoxArc Mic** under **Outputs**. Unmute the microphone you want and turn on its **Send to VoxArc Mic** switch. Press **Start mix**. Speak and check both the channel meter and **Main out**. The channel meter shows the processed sound before routing. Discord receives the VoxArc Mic output. Avoid mixing the raw G321 and its Broadcast feed together.
 3. Choose **Microphone (VoxArc Mic)** in your call or recording app. Keep playback on your headphones. Leave VoxArc open. **Stop mix** leaves the virtual mic available and silent. Closing VoxArc disconnects it.
-4. If you hear silence, open **Routing**. Check that VoxArc Mic has the correct source switches on and is unmuted. Check solo, push keys and the gate threshold. A disconnected microphone reconnects automatically while the mix is running. If the system gives the device a new ID, use **+ Mic** to add it and check its sends. Keep the NVIDIA Broadcast return send off when Broadcast uses VoxArc Mic.
+4. If you hear silence, open **Routing**. Check that VoxArc Mic has the correct source switches on and is unmuted. Check solo, push keys and the gate threshold. A disconnected microphone reconnects automatically while the mix is running. If its device ID changes, use **Replace source** to keep the existing channel. Keep the NVIDIA Broadcast return send off when Broadcast uses VoxArc Mic.
 
 ## Mix a mic and music
 
 1. In **Mixer**, choose an output in the right column. All of the send switches and send levels now control that destination. The footer shows the main mix. Use **Routing** to add or remove outputs.
-2. On Windows, play music and choose **+ App**. Choose **Spotify** or another playing app. Click **Refresh** if playback began after you opened the picker. For a player you paused before a call, select **Show paused**. The picker lists each application tree once, with playing sessions first. The CLI and MCP list paused apps separately under `paused_applications`. Use the exact returned ID to add one. App IDs include the process start time. Refresh and re-add a restarted player. If a soloed player closes, VoxArc keeps Solo on to avoid unexpectedly transmitting a microphone. Select **Clear solo** in Mixer for that app. Other inputs stay blocked until you turn off all solos. New sources start with every send off.
+2. On Windows, play music and choose **+ App**. Choose **Spotify** or another playing app. Click **Refresh** if playback began after you opened the picker. For a player you paused before a call, select **Show paused**. The picker lists each application tree once, with playing sessions first. The CLI and MCP list paused apps separately under `paused_applications`. Use the exact returned ID to add one. App IDs include the process start time. Use **Replace source** to keep a restarted player’s tuning. If a soloed player closes, VoxArc keeps Solo on to avoid unexpectedly transmitting a microphone. Select **Clear solo** in Mixer for that app. Other inputs stay blocked until you turn off all solos. New sources start with every send off.
 3. Set a send level before turning the switch on. Start music low, for example at −18 dB, and adjust it while speaking. Click a number to type an exact value. The short mark on each fader is 0 dB. **Input gain**, **Mute** and **Solo** affect all destinations. The send switch and level apply only to the selected one.
 4. Turn on the music send to **VoxArc Mic** when you want people in the call to hear it. Leave the return from the call app off. If you already hear Spotify in your headphones, leave its headphone send off to avoid hearing a second copy.
 
 The left meter shows processed audio before mute. The reading next to a live send estimates this channel's contribution after send and output gain, before the output limiter. The full output meter includes every channel. **Off**, **Muted** and **Gate closed** explain why an input may be moving without contributing to the mix. Choose **Tune** on a row to adjust effects or **Edit** on that channel in Tune for device controls.
 
+### Save a mix or switch setups
+
+Choose **Mixer → Profiles**, name your mix and select **Save**. For example, keep separate mixes for calls and streaming. A profile includes input processing, hotkeys, fallback microphones, outputs, sends and levels. Applications are session-only. A/B comparisons and Broadcast settings stay outside the profile, and VST3 inserts load bypassed.
+
+Stop the mix and select a profile to review its sources and destinations. **Refresh devices** checks for missing hardware. **Recall in Standby** replaces the current mix, including any app channels. Save a profile first if you want to return to the current setup. Missing devices keep their IDs. Check your sends before starting again.
+
+If VoxArc cannot load your saved session, autosave pauses. Repair the file, stop the mix and select **Retry load**. To keep the current mix instead, choose **Back up & replace** and confirm. VoxArc preserves the unreadable file beside the session before replacing it.
+
 ### When a microphone disconnects
 
 VoxArc keeps the mix running and retries the saved microphone ID once per second. While it is unavailable, the channel shows **Retrying** and contributes silence. If you configured a **Fallback mic** in **Tune → Edit**, the backup takes over and VoxArc switches back when the original starts delivering audio frames again. The mute, solo, effects and sends belong to the channel and survive the switch. A muted device that is still delivering frames stays selected.
+
+To keep a channel when you change USB ports or restart a player, stop the mix and select **Tune → Edit → Replace source**. Refresh the list and choose a microphone or app of the same type. Review the destinations. Send levels are retained, and the switches start off unless you choose **Restore active sends** before confirming.
 
 Use **Signal check** to distinguish a missing mic from a closed gate. Both `get_status` and `check_signal` expose `offline`, `using_fallback` and the latest `capture_error`. Microphones and speaker captures return automatically. Re-add an app if its stream fails. If the mic gets a new ID after changing USB ports, VoxArc waits for the saved ID. Choose a replacement explicitly before sending it to a call.
 
@@ -66,7 +78,7 @@ Use **Signal check** to distinguish a missing mic from a closed gate. Both `get_
 
 ## Find a silent or distorted signal
 
-Open **Signal check** and select an input. Speak while following the input through its effects, channel controls and sends. A moving input meter with a silent output often means a muted channel, a closed gate or a disabled send. Check that the call app is listening to the same endpoint you are measuring.
+Open **Signal check** and select an input. Choose a destination under **Why silent?** to see what is blocking that route and jump to the relevant control. Speak while following the input through its effects, channel controls and sends. A moving input meter with a silent output often means a muted channel, a closed gate or a disabled send. Check that the call app is listening to the same endpoint you are measuring.
 
 Each destination shows **This input · estimated** separately from **Full mix**. The first meter estimates the selected input’s peak after send and output gain, before summing and limiting. A loud app can keep the full mix moving while your microphone is silent. **Input quiet**, **Gate closed**, **Chain quiet** and **Low send** show where to look. This measures signal level, so even background noise can register.
 
@@ -76,7 +88,7 @@ Full mix readings include every source sent to that mix. Momentary loudness cove
 
 ### Native audio self-test
 
-To verify VoxArc's audio engine natively without audio hardware, open **Signal check** and select **Run self-test** (available both with configured inputs and in the empty state). You can also run the same test directly from the command line before any audio devices, desktop window, or MCP server initialize:
+To verify VoxArc's audio engine natively without audio hardware, open **Signal check** and select **Run self-test** (available both with configured inputs and in the empty state). You can also run the same test directly from the command line without starting the desktop, opening audio devices or starting the MCP server.
 
 ```powershell
 cargo run --locked --bin voxarc -- --self-test
@@ -104,7 +116,7 @@ Start with high-pass at 80 Hz, gate at −44 dB, compression at 3 to 1 and a lim
 ### Save and compare voice presets
 
 1. Select **Tune** on your C-1U or G321, then open **Presets** above the signal chain. Name your current sound and choose **Save**.
-2. Try **Clear speech** for presence, **Warm voice** for more body or **Busy room** for noise suppression and gentle expansion. Changes take effect immediately on the selected input. If Broadcast already removes noise, start with one of the first two.
+2. Try **Clear speech** for presence, **Warm voice** for more body or **Busy room** for noise suppression and gentle expansion. Choose **Preview** to hear a sound while mixing. Try more presets, then choose **Keep** or **Revert**. Leaving the preset editor cancels the preview. **Apply** commits a sound immediately. If Broadcast already removes noise, start with one of the first two.
 3. Use **Swap A/B** to compare the current sound with the previous tuning. Each input has its own comparison. After a restart, only the active tuning and named presets remain.
 
 Presets copy the order, on/off states and values of the built-in voice effects. Each input keeps its gain, mute, solo, routing, balance, delay, push key and backup device. Echo cancellation and the VST3 insert keep their settings and chain positions. You can reuse the same saved preset across inputs and then adjust each independently.
