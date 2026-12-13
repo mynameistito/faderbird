@@ -2,6 +2,8 @@
 mod audio;
 mod broadcast;
 mod cli;
+#[cfg(windows)]
+mod desktop;
 mod discovery;
 mod dsp;
 mod mcp;
@@ -15,6 +17,10 @@ mod presets;
 mod profiles;
 mod session_store;
 mod signal;
+#[cfg(windows)]
+mod startup;
+#[cfg(windows)]
+mod tray;
 mod ui;
 mod updates;
 
@@ -43,10 +49,31 @@ struct StartupFlags {
     setup: bool,
     start_mix: bool,
 }
+
+impl StartupFlags {
+    fn parse(args: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        let mut flags = Self::default();
+        let mut login = false;
+        for arg in args {
+            match arg.as_ref() {
+                "--migrate-mic" => flags.migrate_mic = true,
+                "--setup" => flags.setup = true,
+                "--start-mix" => flags.start_mix = true,
+                "--login" => login = true,
+                _ => {}
+            }
+        }
+        flags.start_mix &= !login;
+        flags
+    }
+}
+
 #[cfg(test)]
 type VolumeCall = (String, Option<f32>, Option<bool>);
 
 struct State {
+    #[cfg(windows)]
+    desktop: desktop::Desktop,
     mcp: mcp::Control,
     session: Session,
     session_store: session_store::SessionStore,
@@ -198,11 +225,7 @@ impl State {
             error = e.to_string();
             Devices::default()
         });
-        let flags = StartupFlags {
-            migrate_mic: std::env::args().any(|a| a == "--migrate-mic"),
-            setup: std::env::args().any(|a| a == "--setup"),
-            start_mix: std::env::args().any(|a| a == "--start-mix"),
-        };
+        let flags = StartupFlags::parse(std::env::args().skip(1));
         let mut s = Self::init_from(Session::path(), devices, flags, error);
         s.plugins = s.discovery.scan_plugins_sync().unwrap_or_default();
         s.nv_detected = broadcast::detected()
@@ -237,6 +260,8 @@ impl State {
     ) -> Self {
         let selected = Self::initial_selected(&session);
         Self {
+            #[cfg(windows)]
+            desktop: desktop::Desktop::default(),
             mcp: mcp::Control::default(),
             session,
             session_store,
@@ -446,6 +471,14 @@ impl State {
             return true;
         }
         false
+    }
+    #[cfg(windows)]
+    fn on_tray_hide(&mut self) {
+        // Leave only the committed mix running while the window is hidden.
+        self.cancel_preset_preview();
+        if self.tab == ui::COMPARE {
+            self.set_tab(ui::TUNE);
+        }
     }
     fn cancel_preset_preview(&mut self) {
         if self.preset_preview.take().is_some() {
@@ -1006,6 +1039,10 @@ impl State {
             ui::observe_guide(self);
         }
         mcp::finish(self);
+        #[cfg(windows)]
+        if let Some(tray) = &self.desktop.tray {
+            tray.set_live(self.engine.is_some());
+        }
         draw |= ui::poll_comparison(self);
         draw |= self.sync_preset_preview();
         draw |= self.session_store.flush_due(&mut self.save, &self.session);
@@ -1058,6 +1095,22 @@ fn main() {
         std::process::exit(audio::self_test::run_cli());
     }
     #[cfg(windows)]
+    let _owner = if cfg!(debug_assertions)
+        && std::env::args()
+            .any(|arg| matches!(arg.as_str(), "--snap" | "--tree" | "--script" | "--scene"))
+    {
+        None
+    } else {
+        match tray::claim_desktop() {
+            Ok(Some(owner)) => Some(owner),
+            Ok(None) => return,
+            Err(error) => {
+                tray::show_launch_error(&error);
+                std::process::exit(1);
+            }
+        }
+    };
+    #[cfg(windows)]
     let _desktop = updates::desktop_lock();
     let _ = rune::set_app_icon(include_bytes!("../assets/voxarc.png").as_slice());
     let app = rune::App::new(AppSpec {
@@ -1085,9 +1138,26 @@ fn main() {
         ..AppSpec::new("VoxArc", (1220., 810.), State::init, ui::view)
     });
     let handle = app.handle();
-    app.on_ready(move |_| {
+    #[cfg(windows)]
+    let app = app.on_close_request(|s, _| {
+        if s.desktop
+            .tray
+            .as_ref()
+            .is_some_and(tray::Tray::hide_on_close)
+        {
+            s.on_tray_hide();
+            rune::CloseResponse::Defer
+        } else {
+            rune::CloseResponse::Close
+        }
+    });
+    app.on_ready(move |_window| {
+        #[cfg(windows)]
+        let window = _window.clone();
         let control = handle.clone();
         handle.update(move |s, _| {
+            #[cfg(windows)]
+            s.desktop.init(&window, &control);
             s.mcp.init(control);
             if cfg!(windows) {
                 s.attach()
@@ -1106,6 +1176,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sign_in_never_starts_transmitting() {
+        assert!(!StartupFlags::parse(["--login"]).start_mix);
+        assert!(!StartupFlags::parse(["--login", "--start-mix"]).start_mix);
+        assert!(!StartupFlags::parse(["--start-mix", "--login"]).start_mix);
+        let update = StartupFlags::parse(["--updated", "--start-mix"]);
+        assert!(update.start_mix);
+    }
+
     #[test]
     fn broadcast_return_requires_a_confirmed_microphone() {
         let mut session = Session::default();

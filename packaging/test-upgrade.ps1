@@ -43,18 +43,70 @@ $info.UseShellExecute = $false
 $info.RedirectStandardInput = $true
 $info.RedirectStandardOutput = $true
 $info.CreateNoWindow = $true
-$proxy = [Diagnostics.Process]::Start($info)
-try {
-    Test-VoxArcProxy $proxy 1
-    Set-Content -LiteralPath (Join-Path $folder 'README.md') -Value 'Previous installation'
-    Install-TestVoxArc
-    if ($proxy.HasExited) { throw 'Upgrading interrupted the stdio proxy.' }
-    Test-VoxArcProxy $proxy 2
-    $version = & (Join-Path $folder 'voxarcctl.exe') --version
-    if ($LASTEXITCODE -or $version -ne (& .\target\release\voxarcctl.exe --version)) {
-        throw 'The upgraded CLI cannot report its version.'
+# Only the disposable hosted runner above may exercise the real uninstall hook.
+function Uninstall-TestVoxArc {
+    $uninstaller = Join-Path $folder 'unins000.exe'
+    $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -WindowStyle Hidden -PassThru -Wait
+    if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath $info.FileName)) {
+        throw 'Silent uninstallation failed.'
     }
+}
+
+$run = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+try {
+    if ($run.GetValueNames() -contains 'VoxArc') { throw 'Unexpected sign-in registration after installation.' }
+    $command = '"' + $info.FileName + '" --login'
+    $run.SetValue('VoxArc', $command)
+    $proxy = [Diagnostics.Process]::Start($info)
+    try {
+        Test-VoxArcProxy $proxy 1
+        Set-Content -LiteralPath (Join-Path $folder 'README.md') -Value 'Previous installation'
+        Install-TestVoxArc
+        if ($run.GetValue('VoxArc') -cne $command) { throw 'Upgrade lost the sign-in opt-in.' }
+        if ($proxy.HasExited) { throw 'Upgrading interrupted the stdio proxy.' }
+        Test-VoxArcProxy $proxy 2
+        $version = & (Join-Path $folder 'voxarcctl.exe') --version
+        if ($LASTEXITCODE -or $version -ne (& .\target\release\voxarcctl.exe --version)) {
+            throw 'The upgraded CLI cannot report its version.'
+        }
+    } finally {
+        $proxy.StandardInput.Close()
+        if (!$proxy.WaitForExit(10000)) { throw 'The proxy did not exit on EOF.' }
+    }
+
+    Uninstall-TestVoxArc
+    if ($run.GetValueNames() -contains 'VoxArc') { throw 'Uninstall left an orphaned sign-in registration.' }
+
+    # The installer remembers the junction spelling. The desktop stores the resolved path.
+    $realFolder = $folder + ' physical'
+    $folder = $folder + ' junction'
+    New-Item -ItemType Directory -Path $realFolder | Out-Null
+    New-Item -ItemType Junction -Path $folder -Target $realFolder | Out-Null
+    $info.FileName = Join-Path $realFolder 'VoxArc.exe'
+    Install-TestVoxArc
+    $command = '"' + $info.FileName + '" --login'
+    $run.SetValue('VoxArc', $command)
+    Uninstall-TestVoxArc
+    if ($run.GetValueNames() -contains 'VoxArc') { throw 'Junction uninstall left a sign-in registration.' }
+
+    $folder = $realFolder + ' missing image'
+    New-Item -ItemType Directory -Path $realFolder -Force | Out-Null
+    New-Item -ItemType Junction -Path $folder -Target $realFolder | Out-Null
+    Install-TestVoxArc
+    $run.SetValue('VoxArc', $command)
+    Remove-Item -LiteralPath $info.FileName
+    Uninstall-TestVoxArc
+    if ($run.GetValueNames() -contains 'VoxArc') { throw 'Missing executable left a sign-in registration.' }
+
+    $folder = $realFolder + ' separate'
+    $info.FileName = Join-Path $folder 'VoxArc.exe'
+    $foreign = '"' + (Join-Path $folder 'Other\VoxArc.exe') + '" --login'
+    $run.SetValue('VoxArc', $foreign)
+    Install-TestVoxArc
+    Uninstall-TestVoxArc
+    if ($run.GetValue('VoxArc') -cne $foreign) { throw 'A different installation lost its sign-in registration.' }
 } finally {
-    $proxy.StandardInput.Close()
-    if (!$proxy.WaitForExit(10000)) { throw 'The proxy did not exit on EOF.' }
+    if ($foreign -and $run.GetValue('VoxArc') -ceq $foreign) { $run.DeleteValue('VoxArc') }
+    if ($command -and $run.GetValue('VoxArc') -ceq $command) { $run.DeleteValue('VoxArc') }
+    $run.Dispose()
 }

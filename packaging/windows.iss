@@ -2,6 +2,8 @@
   #error Version must come from Cargo.toml
 #endif
 #define DesktopMutex "VoxArcDesktop-21C53983-176E-47E0-BCF7-AD463E2CC011"
+#define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+#define RunValue "VoxArc"
 #define DesktopHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarc.exe")
 #define CliHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarcctl.exe")
 [Setup]
@@ -44,12 +46,20 @@ Filename: "{app}\VoxArc.exe"; Parameters: "--setup"; Description: "Launch VoxArc
 Filename: "{app}\VoxArc.exe"; Parameters: "--updated"; Flags: nowait; Check: FromDesktop and Verified
 
 [Code]
+const
+  NativeHkcu = $80000001;
+  ReadRegSz = $02 or $10000000; // RRF_RT_REG_SZ or RRF_NOEXPAND
+
 var
   OldDesktop, OldCli: String;
   Installed: Boolean;
 
 function ReplaceImage(const Source, Dest: String; Flags: Cardinal): Boolean;
   external 'MoveFileExW@kernel32.dll stdcall';
+
+function ReadRegistryValue(Root: Cardinal; const Key, Name: String; Flags: Cardinal;
+  ValueType: Cardinal; Buffer: String; var Size: Cardinal): Integer;
+  external 'RegGetValueW@advapi32.dll stdcall uninstallonly';
 
 function Verified: Boolean;
 begin
@@ -178,4 +188,63 @@ begin
     CleanBackups(ExpandConstant('{app}\VoxArc.exe'));
     CleanBackups(ExpandConstant('{app}\voxarcctl.exe'));
   end;
+end;
+
+function OpenInstalledFile(const Path: String; Access, Share, Security,
+  Disposition, Flags, Template: Cardinal): THandle;
+  external 'CreateFileW@kernel32.dll stdcall uninstallonly';
+function FinalFilePath(FileHandle: THandle; Buffer: String; Capacity, Flags: Cardinal): Cardinal;
+  external 'GetFinalPathNameByHandleW@kernel32.dll stdcall uninstallonly';
+function CloseInstalledFile(FileHandle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall uninstallonly';
+
+// Match Rust canonicalize, including installs under a junction or short path.
+// Only open installation paths, never a path taken from the Run key.
+function ResolvedPath(const Path: String): String;
+var
+  Image: THandle;
+  Count: Cardinal;
+begin
+  Result := '';
+  // FILE_FLAG_BACKUP_SEMANTICS also permits opening a directory.
+  Image := OpenInstalledFile(Path, 0, 7, 0, 3, $02000000, 0);
+  if Image = THandle(-1) then exit;
+  try
+    SetLength(Result, 32768);
+    Count := FinalFilePath(Image, Result, Length(Result), 0);
+    if (Count = 0) or (Count >= Length(Result)) then begin
+      Result := '';
+      exit;
+    end;
+    SetLength(Result, Count);
+    if Copy(Result, 1, 8) = '\\?\UNC\' then
+      Result := '\\' + Copy(Result, 9, Length(Result))
+    else if (Copy(Result, 1, 4) = '\\?\') and (Copy(Result, 6, 1) = ':') then
+      Delete(Result, 1, 4);
+  finally
+    CloseInstalledFile(Image);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Command, Expected: String;
+  Size: Cardinal;
+begin
+  if CurUninstallStep <> usUninstall then exit;
+  Expected := ResolvedPath(ExpandConstant('{app}\VoxArc.exe'));
+  if Expected = '' then begin
+    // The user may have removed the executable before running uninstall.
+    Expected := ResolvedPath(ExpandConstant('{app}'));
+    if Expected = '' then Expected := ExpandConstant('{app}');
+    Expected := AddBackslash(Expected) + 'VoxArc.exe';
+  end;
+  // Read only a plain string so an expandable command cannot match by accident.
+  Expected := '"' + Expected + '" --login' + #0;
+  SetLength(Command, Length(Expected));
+  Size := Length(Expected) * 2;
+  if (ReadRegistryValue(NativeHkcu, '{#RunKey}', '{#RunValue}', ReadRegSz, 0, Command, Size) = 0) and
+      (Size = Length(Expected) * 2) and (CompareText(Command, Expected) = 0) then
+    if not RegDeleteValue(HKCU, '{#RunKey}', '{#RunValue}') then
+      Log('Could not remove the VoxArc sign-in entry.');
 end;

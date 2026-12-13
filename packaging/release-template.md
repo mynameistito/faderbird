@@ -13,7 +13,7 @@ End your call before upgrading.
 
 - **0.4.1 and later** — Open **Settings → About → Check for updates**.
 - **0.2.0 through 0.4.0** — Open **About → Check for updates**.
-- **0.1.0 or any manual upgrade** — Download the installer for your system below, close VoxArc and any CLI bridges, then run the installer.
+- **0.1.0 or any manual upgrade** — Download the installer for your system below, quit VoxArc and any CLI bridges, then run the installer. On Windows, use **Quit VoxArc** in **Settings → General** if closing the window sends it to the tray.
 
 The app opens in standby. Check your routes, add app audio again and enable any VST3 inserts you want to use. Profiles exclude app channels, A/B comparisons and NVIDIA Broadcast settings.
 
