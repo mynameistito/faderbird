@@ -134,8 +134,56 @@ fn free_port() -> u16 {
         .port()
 }
 
-// Headers and JSON can arrive in separate TCP packets. Both requests on
-// this connection must receive a complete HTTP response, even on Windows.
+fn test_app() -> rune::App<State> {
+    rune::App::new(rune::AppSpec::new(
+        "MCP test",
+        (1220., 810.),
+        State::test_state,
+        ui::view,
+    ))
+}
+
+#[tokio::test]
+async fn guest_rejection_waits_for_the_request_body() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    let app = test_app();
+    let router = protocol::router(
+        DEFAULT_PORT,
+        tokio::sync::watch::channel("test".into()).1,
+        app.handle(),
+    );
+    let (polled, mut started) = oneshot::channel();
+    let (release, body) = oneshot::channel::<&'static str>();
+    let request = Request::post("/mcp")
+        .header(header::HOST, format!("127.0.0.1:{DEFAULT_PORT}"))
+        .header(header::CONTENT_LENGTH, 2)
+        .body(Body::from_stream(futures_util::stream::once(async move {
+            polled.send(()).unwrap();
+            body.await
+        })))
+        .unwrap();
+    let mut response = std::pin::pin!(router.oneshot(request));
+    // Poll once with headers available but JSON withheld. Neither step
+    // depends on the scheduler separating two writes to a TCP socket.
+    assert!(
+        response
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
+    started.try_recv().unwrap();
+    release.send("{}").unwrap();
+    let reply = response.await.unwrap();
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.headers()[header::WWW_AUTHENTICATE], "Bearer");
+}
+
+// Both requests must receive a complete response on the same connection.
 fn split_guest_post(port: u16) -> Result<()> {
     use std::io::{Read, Write};
     let mut socket = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
@@ -146,7 +194,6 @@ fn split_guest_post(port: u16) -> Result<()> {
         socket,
         "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\n\r\n"
     )?;
-    thread::sleep(Duration::from_millis(25));
     write!(
         socket,
         "{{}}GET /mcp HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
@@ -159,12 +206,7 @@ fn split_guest_post(port: u16) -> Result<()> {
 
 #[test]
 fn authenticated_http_and_rebind() -> Result<()> {
-    let app = rune::App::new(rune::AppSpec::new(
-        "MCP test",
-        (1220., 810.),
-        State::test_state,
-        ui::view,
-    ));
+    let app = test_app();
     let path = std::env::temp_dir().join(format!("voxarc-mcp-test-{}.json", std::process::id()));
     let mut server = Control {
         handle: Some(app.handle()),
