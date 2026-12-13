@@ -78,6 +78,7 @@ pub(crate) struct Guide {
     skipped: [bool; 6],
     verified: Option<(String, String)>,
     signal_output: Option<String>,
+    confirmed_endpoint: Option<String>,
 }
 
 impl Guide {
@@ -138,6 +139,7 @@ pub(super) fn open(s: &mut State) {
 fn open_at(s: &mut State, step: Step, input_id: Option<String>, output_id: Option<String>) {
     s.number = None;
     s.desk.close_picker();
+    s.guide.confirmed_endpoint = None;
     s.guide.step = step;
     if input_id.is_some() {
         s.guide.input_id = input_id;
@@ -866,7 +868,9 @@ fn step_ready(s: &State, step: Step, input: Option<usize>, output: Option<usize>
         Step::SelectInCallApp => match (input, output) {
             (Some(i), Some(j)) => {
                 let device = &s.session.outputs[j].device;
-                (device.is_mixer() || device.cable())
+                (device.is_mixer()
+                    || device.cable()
+                    || s.guide.confirmed_endpoint.as_deref() == Some(device.id.as_str()))
                     && signal_verified(s, i, j).2
                     && output_ready(s, j)
             }
@@ -1637,9 +1641,9 @@ fn step_select_call_app(s: &State, input: Option<usize>, output: Option<usize>) 
             "VoxArc sends to this playback endpoint. Choose the cable’s matching recording endpoint as the microphone in your call app.",
         ),
         Some(d) => (
-            "MONITOR OUTPUT",
+            "PLAYBACK OUTPUT",
             d.name.as_str(),
-            "Headphones and speakers let you listen locally. For a call, choose VoxArc Mic on Windows or a virtual cable in Output setup. For a virtual device, select its recording side in the call app.",
+            "Headphones and speakers are for listening only. For a virtual output, select its matching recording device as the microphone in your call app. Otherwise, return to Output setup and choose a virtual cable or VoxArc Mic on Windows.",
         ),
         None => (
             "NO OUTPUT",
@@ -1662,11 +1666,33 @@ fn step_select_call_app(s: &State, input: Option<usize>, output: Option<usize>) 
         )
         .child(fine("Run your call app’s microphone test to confirm it receives the mix.").wrap());
 
+    if let Some(d) = device.filter(|d| !d.is_mixer() && !d.cable()) {
+        let id = d.id.clone();
+        let confirmed = s.guide.confirmed_endpoint.as_ref() == Some(&id);
+        content = content.child(
+            bar().child(
+                button(
+                    if confirmed {
+                        "Recording device confirmed · Undo"
+                    } else {
+                        "I selected the matching recording device"
+                    },
+                    confirmed,
+                    move |s| s.guide.confirmed_endpoint = (!confirmed).then(|| id.clone()),
+                )
+                .key("guideConfirmEndpoint"),
+            ),
+        );
+    }
     if let (Some(i), Some(j)) = (input, output) {
         let out_id = s.session.outputs[j].device.id.clone();
+        let source = s.session.inputs[i].source.id.clone();
         content = content.child(
             bar().child(
                 button("Open Signal check", false, move |s| {
+                    let Some(i) = input_index(s, &source) else {
+                        return;
+                    };
                     s.select(i);
                     s.guide.set_signal_output(out_id.clone());
                     s.tab = 4;
@@ -1810,7 +1836,7 @@ pub(super) fn view(s: &State) -> El {
                 )),
         )
         .child(line())
-        .child(scroll("guideContent").child(body_content))
+        .child(scroll(&format!("guideContent{}", current.index())).child(body_content))
         .child(line())
         .child(footer);
 
@@ -2036,6 +2062,26 @@ mod tests {
                 tap(&mut rt, "guideNext");
                 assert_eq!(rt.state.guide.step, Step::SelectInCallApp);
                 assert!(rt.find("guideEndpoint").is_some());
+                assert!(!step_ready(
+                    &rt.state,
+                    Step::SelectInCallApp,
+                    Some(0),
+                    Some(0)
+                ));
+                tap(&mut rt, "guideConfirmEndpoint");
+                assert!(step_ready(
+                    &rt.state,
+                    Step::SelectInCallApp,
+                    Some(0),
+                    Some(0)
+                ));
+                tap(&mut rt, "guideConfirmEndpoint");
+                assert!(!step_ready(
+                    &rt.state,
+                    Step::SelectInCallApp,
+                    Some(0),
+                    Some(0)
+                ));
                 tap(&mut rt, "guideFinish");
                 assert_eq!(rt.state.tab, 0);
 
@@ -2370,7 +2416,7 @@ mod tests {
         s.tab = TAB;
         s.guide.step = Step::VerifySignal;
         let mut preview = s.session.clone();
-        preview.audition = true;
+        preview.audition = Some(0);
         s.meters = Meters::for_session(&preview);
         s.meters.frames = fresh.frames;
         s.meters.inputs.clone_from(&fresh.inputs);

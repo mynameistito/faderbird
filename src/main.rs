@@ -514,7 +514,8 @@ impl State {
         if let Some(preview) = self.active_preset_preview() {
             next.audition = self
                 .presets
-                .overlay_preview(&mut next, self.selected, preview);
+                .overlay_preview(&mut next, self.selected, preview)
+                .then_some(self.selected);
         }
         next
     }

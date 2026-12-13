@@ -294,7 +294,7 @@ pub struct Session {
     pub broadcast_mix: bool,
     // Only set on the transient session sent to the audio worker.
     #[serde(skip)]
-    pub audition: bool,
+    pub audition: Option<usize>,
 }
 impl Session {
     pub fn main_output(&self) -> Option<usize> {
@@ -481,7 +481,13 @@ impl Session {
             .join("VoxArc/session.json")
     }
     pub(crate) fn validate_and_normalize(&mut self) -> anyhow::Result<()> {
+        let mut inputs = std::collections::HashSet::new();
         for ch in &mut self.inputs {
+            anyhow::ensure!(
+                inputs.insert(&ch.source.id),
+                "Duplicate input device ID: {}",
+                ch.source.id
+            );
             anyhow::ensure!(
                 ch.source.app().is_none(),
                 "Session contains a session-only application input ({})",
@@ -533,6 +539,7 @@ impl Session {
                 }
             }
         }
+        let mut outputs = std::collections::HashSet::new();
         for bus in &mut self.outputs {
             anyhow::ensure!(
                 bus.gain.is_finite(),
@@ -542,6 +549,11 @@ impl Session {
             if bus.device.id == "blood:mic" {
                 bus.device = Device::virtual_mic();
             }
+            anyhow::ensure!(
+                outputs.insert(&bus.device.id),
+                "Duplicate output device ID: {}",
+                bus.device.id
+            );
         }
         Ok(())
     }

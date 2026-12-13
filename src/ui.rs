@@ -741,7 +741,7 @@ fn input_list(s: &State) -> El {
     }
     let mut choices = col().gap(6.);
     for d in &s.devices.inputs {
-        if d.cable() || s.session.inputs.iter().any(|ch| ch.source == *d) {
+        if d.cable() || s.session.inputs.iter().any(|ch| ch.source.id == d.id) {
             continue;
         }
         let dev = d.clone();
@@ -822,6 +822,9 @@ fn send_switch(s: &State, input: usize, bus: usize) -> El {
     })
 }
 fn add_input(s: &mut State, d: &Device) {
+    if s.session.inputs.iter().any(|ch| ch.source.id == d.id) {
+        return;
+    }
     let ch = match s.devices.new_channel(d.clone(), s.session.outputs.len()) {
         Ok(ch) => ch,
         Err(error) => {
@@ -1430,7 +1433,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
         .devices
         .inputs
         .iter()
-        .filter(|d| !d.cable() && **d != ch.source)
+        .filter(|d| !d.cable() && d.id != ch.source.id)
     {
         let dev = d.clone();
         let fallback_id = source_id.clone();
@@ -2524,6 +2527,17 @@ mod tests {
     use super::*;
     use crate::audio::Volume;
     use crate::model::ORDER;
+
+    #[test]
+    fn renamed_mic_cannot_be_added_twice() {
+        let mut state = State::test_state();
+        state.session.inputs.push(channel("mic"));
+        let mut renamed = state.session.inputs[0].source.clone();
+        renamed.name = "New name".into();
+        state.devices.inputs.push(renamed.clone());
+        add_input(&mut state, &renamed);
+        assert_eq!(state.session.inputs.len(), 1);
+    }
 
     #[test]
     fn pending_mute_actions_follow_devices_across_row_removal() {

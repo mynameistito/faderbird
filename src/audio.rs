@@ -264,7 +264,7 @@ impl Meters {
         self.output_errors.get(i).and_then(Option::as_deref)
     }
     pub fn audition(&self) -> bool {
-        self.setup.audition
+        self.setup.audition.is_some()
     }
     pub fn matches(&self, s: &Session) -> bool {
         topology(&self.setup, s)
@@ -369,8 +369,12 @@ fn run(
                         if !keep {
                             continue 'setup;
                         }
-                        if stats.audition() != s.audition {
-                            // A held preview peak cannot verify the committed chain.
+                        if stats.setup.audition != s.audition {
+                            // Stream reuse preserves input order. Drop delayed preview audio
+                            // and held peaks before publishing committed readings.
+                            if let Some(i) = stats.setup.audition {
+                                inputs[i].fx.reset_capture(&s.inputs[i]);
+                            }
                             stats.setup = Arc::new(s.clone());
                             stats.inputs.fill(InputMeter::default());
                         }

@@ -410,6 +410,30 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_devices_block_writes_after_legacy_migration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        for kind in ["input", "output"] {
+            let mut session = sample_session();
+            if kind == "input" {
+                session.inputs.push(session.inputs[0].clone());
+                session.inputs[1].source.name = "Renamed mic".into();
+            } else {
+                session.outputs[1].device.id = "blood:mic".into();
+            }
+            let bytes = serde_json::to_vec(&session)?;
+            fs::write(&path, &bytes)?;
+            let (store, outcome) = SessionStore::open(path.clone());
+            assert!(
+                matches!(outcome, LoadOutcome::Failed(msg) if msg.contains(&format!("Duplicate {kind} device ID")))
+            );
+            assert!(store.save(&Session::default()).is_err());
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_file_is_distinguished_from_malformed_and_invalid_schema() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("session.json");
