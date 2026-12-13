@@ -3,15 +3,25 @@ mod credits;
 mod desk;
 pub(super) use desk::Desk;
 pub(super) const TUNE: usize = 6;
+pub(super) const PROFILES: usize = 7;
 mod equalizer;
+mod guide;
 pub(super) use credits::Credits;
+pub(super) use guide::{Guide, observe as observe_guide};
 mod preset_view;
+mod profiles;
+mod route_status;
+mod self_test;
+mod source_edit;
 use crate::{
     dsp::db,
     model::{Channel, Device, Fx, Param, Stage},
 };
+pub(super) use profiles::Profiles;
 use rune::{Color, Cx, Drag, El, Phase, ScrollSpec, col, el, row, text, tok::TextStyle};
+pub(super) use self_test::SelfTest;
 use serde_json::{Value, json};
+pub(super) use source_edit::SourceEdit;
 
 const BG: u32 = 0x101115;
 const PANEL: u32 = 0x191a20;
@@ -112,29 +122,145 @@ pub struct NumberEdit {
     field: rune::TextEdit,
     invalid: bool,
 }
+#[derive(Clone, PartialEq, Eq)]
+pub struct StageDrag {
+    source: String,
+    kind: Fx,
+    from: usize,
+    target: usize,
+    order: Vec<Fx>,
+}
 
-// A live drag can survive a frame that removes a device over MCP.
-// Resolve its original endpoints again before writing to the session.
-fn input_gain(id: String) -> impl Fn(&mut State, f32) + Clone {
+// A live drag can survive a frame that removes a device over MCP, reorders
+// stages, or refreshes endpoints. Resolve the original target before writing.
+fn input_index(s: &State, id: &str) -> Option<usize> {
+    s.session.inputs.iter().position(|ch| ch.source.id == id)
+}
+fn output_index(s: &State, id: &str) -> Option<usize> {
+    s.session.outputs.iter().position(|b| b.device.id == id)
+}
+fn selected_input<'a>(s: &'a mut State, id: &str) -> Option<&'a mut Channel> {
+    s.session
+        .inputs
+        .get_mut(s.selected)
+        .filter(|ch| ch.source.id == id)
+}
+fn selected_stage<'a>(s: &'a mut State, id: &str, kind: Fx) -> Option<&'a mut Stage> {
+    if s.inspector != Inspector::Effect || s.fx != kind {
+        return None;
+    }
+    selected_input(s, id)?
+        .stages
+        .iter_mut()
+        .find(|stage| stage.kind == kind)
+}
+fn input_gain(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
     move |s, value| {
         if let Some(ch) = s.session.inputs.iter_mut().find(|ch| ch.source.id == id) {
-            ch.gain = value
+            ch.gain = value;
+            true
+        } else {
+            false
         }
     }
 }
-fn output_gain(id: String) -> impl Fn(&mut State, f32) + Clone {
+fn output_gain(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
     move |s, value| {
         if let Some(bus) = s.session.outputs.iter_mut().find(|b| b.device.id == id) {
-            bus.gain = value
+            bus.gain = value;
+            true
+        } else {
+            false
         }
     }
 }
-fn send_gain(id: String, output: String) -> impl Fn(&mut State, f32) + Clone {
+fn send_gain(id: String, output: String) -> impl Fn(&mut State, f32) -> bool + Clone {
     move |s, value| {
-        if let Some(ch) = s.session.inputs.iter_mut().find(|ch| ch.source.id == id)
-            && let Some(j) = s.session.outputs.iter().position(|b| b.device.id == output)
+        if let Some(j) = output_index(s, &output)
+            && let Some(ch) = s.session.inputs.iter_mut().find(|ch| ch.source.id == id)
+            && let Some(slot) = ch.send_gain.get_mut(j)
         {
-            ch.send_gain[j] = value
+            *slot = value;
+            true
+        } else {
+            false
+        }
+    }
+}
+fn stage_param(id: String, kind: Fx, param: usize) -> impl Fn(&mut State, f32) -> bool + Clone {
+    move |s, value| {
+        if let Some(stage) = selected_stage(s, &id, kind)
+            && let Some(slot) = stage.values.get_mut(param)
+        {
+            *slot = value;
+            true
+        } else {
+            false
+        }
+    }
+}
+fn plugin_control(
+    id: String,
+    plugin: Option<std::path::PathBuf>,
+    control: u32,
+) -> impl Fn(&mut State, f32) -> bool + Clone {
+    move |s, value| {
+        if s.inspector != Inspector::Effect || s.fx != Fx::Plugin {
+            return false;
+        }
+        let known = s
+            .meters
+            .controls
+            .get(s.selected)
+            .is_some_and(|controls| controls.iter().any(|(cid, _, _)| *cid == control));
+        if !known {
+            return false;
+        }
+        if let Some(ch) = selected_input(s, &id)
+            && ch.plugin == plugin
+        {
+            ch.controls.insert(control, value / 100.);
+            true
+        } else {
+            false
+        }
+    }
+}
+fn input_pan(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+    move |s, value| {
+        if s.inspector == Inspector::Input
+            && let Some(ch) = selected_input(s, &id)
+        {
+            ch.pan = value / 100.;
+            true
+        } else {
+            false
+        }
+    }
+}
+fn input_delay(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+    move |s, value| {
+        if s.inspector == Inspector::Input
+            && let Some(ch) = selected_input(s, &id)
+        {
+            ch.delay = value;
+            true
+        } else {
+            false
+        }
+    }
+}
+fn playback_volume(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+    move |s, value| {
+        if !s.devices.volumes.contains_key(&id) || !s.devices.outputs.iter().any(|dev| dev.id == id)
+        {
+            return false;
+        }
+        if let Err(e) = s.set_volume(id.clone(), Some(value), None) {
+            s.error = e.to_string();
+            false
+        } else {
+            true
         }
     }
 }
@@ -145,7 +271,7 @@ fn slider(
     p: Param,
     v: f32,
     width: f32,
-    apply: impl Fn(&mut State, f32) + Clone + 'static,
+    apply: impl Fn(&mut State, f32) -> bool + Clone + 'static,
 ) -> El {
     fader(s, key, p, v, width, None, apply)
 }
@@ -156,7 +282,7 @@ fn fader(
     v: f32,
     width: f32,
     caption: Option<(El, bool)>,
-    apply: impl Fn(&mut State, f32) + Clone + 'static,
+    apply: impl Fn(&mut State, f32) -> bool + Clone + 'static,
 ) -> El {
     let (name, lo, hi, _, unit) = p;
     let step = if hi - lo >= 30. || unit == "st" {
@@ -171,6 +297,7 @@ fn fader(
         v.to_string()
     };
     let editing = s.number.as_ref().filter(|draft| draft.key == key);
+    let dimmed = caption.as_ref().is_some_and(|(_, active)| !active);
     let track_key = format!("{key}Track");
     // Keep the value and suffix in the same column while the editor is open.
     let field_width = if width < 250. { 82. } else { 96. };
@@ -189,17 +316,25 @@ fn fader(
         }
         field
     };
+    let set_key = key.clone();
     let value = if let Some(draft) = editing {
         let apply = apply.clone();
+        let draft_key = key.clone();
         let submit = move |s: &mut State| {
             let Some(draft) = s.number.as_mut() else {
                 return;
             };
+            if draft.key != draft_key {
+                return;
+            }
             if let Ok(n) = draft.field.text.trim().replace('−', "-").parse::<f32>()
                 && (lo..=hi).contains(&n)
             {
-                apply(s, if n == 0. { 0. } else { n });
-                s.changed()
+                if apply(s, if n == 0. { 0. } else { n }) {
+                    s.changed()
+                } else {
+                    s.number = None;
+                }
             } else {
                 draft.invalid = true;
             }
@@ -242,7 +377,7 @@ fn fader(
         bar()
             .key(&key)
             .radius(6.)
-            .fill(c(0x303139))
+            .fill(c(if dimmed { 0x262830 } else { 0x303139 }))
             .hover(c(0x42434d))
             .role("button")
             .focusable(true)
@@ -250,7 +385,7 @@ fn fader(
             .child(field_shell(
                 text(&formatted)
                     .font(number_style)
-                    .color(c(WHITE))
+                    .color(c(if dimmed { MUTED } else { WHITE }))
                     .w(digits),
             ))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -265,12 +400,18 @@ fn fader(
             })
     };
     let set = move |s: &mut State, u: f32| {
-        apply(s, ((u / step).round() * step).clamp(lo, hi));
-        s.changed()
+        if apply(s, ((u / step).round() * step).clamp(lo, hi)) {
+            s.changed();
+            true
+        } else {
+            if s.number.as_ref().is_some_and(|draft| draft.key == set_key) {
+                s.number = None;
+            }
+            false
+        }
     };
     let step_value = set.clone();
     let set_value = set.clone();
-    let dimmed = caption.as_ref().is_some_and(|(_, active)| !active);
     let unity = if caption.is_some() && lo < 0. && hi > 0. {
         // 0 dB is the same reference level on every channel in this column.
         el().size(2., 10.)
@@ -297,15 +438,22 @@ fn fader(
                 .focusable(true)
                 .range_value(v as f64, lo as f64, hi as f64)
                 .range_step(step as f64)
-                .on_step(move |s: &mut State, n, _| step_value(s, v + n as f32 * step))
-                .on_set_value(move |s: &mut State, u, _| set_value(s, u as f32))
+                .on_step(move |s: &mut State, n, _| {
+                    let _ = step_value(s, v + n as f32 * step);
+                })
+                .on_set_value(move |s: &mut State, u, _| {
+                    let _ = set_value(s, u as f32);
+                })
                 .on_drag(move |s: &mut State, d: &mut Drag, tx| {
                     if !d.cancelled() {
-                        set(
+                        if set(
                             s,
                             lo + ((d.x - 6.) / (width - 12.)).clamp(0., 1.) * (hi - lo),
-                        );
-                        tx.instant()
+                        ) {
+                            tx.instant()
+                        } else {
+                            tx.cancel_pointer()
+                        }
                     }
                 })
                 .child(
@@ -379,13 +527,14 @@ fn top(s: &State) -> El {
         if i == 2 && !s.nv_detected {
             continue;
         }
+        let active = i == s.tab || (i == 0 && s.tab == PROFILES);
         tabs = tabs.child(
             bar()
                 .key(format!("nav{i}"))
                 .h(36.)
                 .px(10.)
                 .radius(8.)
-                .fill(c(if i == s.tab { 0x2b2c35 } else { BG }))
+                .fill(c(if active { 0x2b2c35 } else { BG }))
                 .hover(c(RAISED))
                 .role("button")
                 .label(name)
@@ -393,74 +542,69 @@ fn top(s: &State) -> El {
                 .on_press(move |s: &mut State| {
                     s.number = None;
                     s.desk.close_picker();
-                    s.tab = i;
+                    s.source_edit.clear();
+                    if i != 4 {
+                        s.self_test.close();
+                    }
+                    s.profiles_ui.clear_confirmations();
+                    s.set_tab(i);
                     if i == 1 {
-                        s.refresh()
+                        s.refresh_devices()
                     } else if i == 2 {
                         s.nvidia(Action::Refresh)
                     }
                 })
-                .child(label(
-                    name,
-                    14.,
-                    600.,
-                    if i == s.tab { WHITE } else { MUTED },
-                )),
+                .child(label(name, 14., 600., if active { WHITE } else { MUTED })),
         )
     }
-    let live = s.engine.is_some();
-    let needs_mic =
-        !live && s.mic.is_none() && s.session.outputs.iter().any(|b| b.device.is_mixer());
+    let head = route_status::header(s);
     bar()
         .h(74.)
-        .px(24.)
-        .gap(16.)
+        .px(20.)
+        .gap(12.)
         .child(logo())
         .child(tabs)
         .child(space())
         .child(
             bar()
                 .gap(7.)
+                .child(el().size(7., 7.).radius(4.).fill(c(head.dot)))
                 .child(
-                    el().size(7., 7.)
-                        .radius(4.)
-                        .fill(c(if live { GREEN } else { DIM })),
-                )
-                .child(fine(if live {
-                    "Live"
-                } else if s.retiring.is_some() {
-                    "Stopping"
-                } else {
-                    "Standby"
-                })),
+                    label(head.status, 12., 500., head.status_color)
+                        .max_lines(1)
+                        .key("headerStatus"),
+                ),
         )
         .child(
             bar()
-                .px(19.)
+                .key("headerAction")
+                .px(16.)
                 .h(38.)
                 .radius(9.)
-                .fill(c(if live { WINE } else { RED }))
-                .hover(c(if live { 0x562c39 } else { 0xff7182 }))
+                .fill(c(if head.stop_style { WINE } else { RED }))
+                .hover(c(if head.stop_style { 0x562c39 } else { 0xff7182 }))
                 .role("button")
-                .label(if needs_mic {
-                    "Set up VoxArc Mic"
-                } else {
-                    "Toggle mixer"
-                })
+                .label(head.cta_label)
                 .focusable(true)
-                .on_press(move |s: &mut State| if needs_mic { s.tab = 1 } else { s.toggle() })
-                .child(label(
-                    if live {
-                        "Stop mix"
-                    } else if needs_mic {
-                        "Set up mic"
-                    } else {
-                        "Start mix"
-                    },
-                    14.,
-                    700.,
-                    if live { RED } else { 0x201017 },
-                )),
+                .on_press(move |s: &mut State| match head.action {
+                    route_status::HeaderAction::OpenRouting => {
+                        s.number = None;
+                        if s.tab != 1 {
+                            s.desk.close_picker();
+                        }
+                        s.set_tab(1);
+                    }
+                    route_status::HeaderAction::ToggleMix => s.toggle(),
+                })
+                .child(
+                    label(
+                        head.cta,
+                        14.,
+                        700.,
+                        if head.stop_style { RED } else { 0x201017 },
+                    )
+                    .max_lines(1),
+                ),
         )
 }
 fn missing_mic(s: &State, ch: &Channel) -> bool {
@@ -473,15 +617,19 @@ fn input_list(s: &State) -> El {
     let mixer = s.session.outputs.iter().position(|b| b.device.is_mixer());
     for (i, ch) in s.session.inputs.iter().enumerate() {
         let selected = i == s.selected;
+        let id = ch.source.id.clone();
         let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
         let name = ch
             .source
             .name
             .trim_start_matches("Microphone (")
             .trim_end_matches(')');
+        let select_id = id.clone();
         let select = move |s: &mut State| {
-            s.select(i);
-            s.inspector = Inspector::Effect
+            if let Some(index) = input_index(s, &select_id) {
+                s.select(index);
+                s.set_inspector(Inspector::Effect)
+            }
         };
         let mut head = bar()
             .child(mono(
@@ -494,8 +642,11 @@ fn input_list(s: &State) -> El {
         } else if m.offline || missing_mic(s, ch) {
             head = head.child(mono("OFFLINE", 0xf0c574))
         }
+        let mute_id = id.clone();
+        let solo_id = id.clone();
+        let edit_id = id.clone();
         let mut card = col()
-            .key(format!("channel{i}"))
+            .key(format!("channel{id}"))
             .gap(12.)
             .padding(14.)
             .radius(10.)
@@ -507,7 +658,7 @@ fn input_list(s: &State) -> El {
                     .role("button")
                     .label(name)
                     .focusable(true)
-                    .on_press(select)
+                    .on_press(select.clone())
                     .child(head)
                     .child(
                         bar()
@@ -518,40 +669,55 @@ fn input_list(s: &State) -> El {
             )
             .child(slider(
                 s,
-                format!("inputGain{}", ch.source.id),
+                format!("inputGain{id}"),
                 ("Gain", -36., 24., 0., "dB"),
                 ch.gain,
                 232.,
-                input_gain(ch.source.id.clone()),
+                input_gain(id.clone()),
             ))
             .child(
                 bar()
                     .gap(6.)
                     .child(
                         button("Mute", ch.mute, move |s| {
-                            s.session.inputs[i].mute ^= true;
-                            s.changed()
+                            if let Some(ch) =
+                                s.session.inputs.iter_mut().find(|c| c.source.id == mute_id)
+                            {
+                                ch.mute ^= true;
+                                s.changed()
+                            }
                         })
-                        .key(format!("inputMute{i}")),
+                        .key(format!("inputMute{id}")),
                     )
-                    .child(button("Solo", ch.solo, move |s| {
-                        s.session.inputs[i].solo ^= true;
-                        s.changed()
-                    }))
+                    .child(
+                        button("Solo", ch.solo, move |s| {
+                            if let Some(ch) =
+                                s.session.inputs.iter_mut().find(|c| c.source.id == solo_id)
+                            {
+                                ch.solo ^= true;
+                                s.changed()
+                            }
+                        })
+                        .key(format!("inputSolo{id}")),
+                    )
                     .child(space())
-                    .child(button(
-                        "Tune",
-                        selected && s.inspector == Inspector::Effect,
-                        select,
-                    ))
-                    .child(button(
-                        "Edit",
-                        selected && s.inspector == Inspector::Input,
-                        move |s| {
-                            s.select(i);
-                            s.inspector = Inspector::Input
-                        },
-                    )),
+                    .child(
+                        button("Tune", selected && s.inspector == Inspector::Effect, select)
+                            .key(format!("inputTune{id}")),
+                    )
+                    .child(
+                        button(
+                            "Edit",
+                            selected && s.inspector == Inspector::Input,
+                            move |s| {
+                                if let Some(index) = input_index(s, &edit_id) {
+                                    s.select(index);
+                                    s.set_inspector(Inspector::Input)
+                                }
+                            },
+                        )
+                        .key(format!("inputEdit{id}")),
+                    ),
             );
         if let Some(bus) = mixer {
             let enabled = ch.sends[bus];
@@ -568,14 +734,14 @@ fn input_list(s: &State) -> El {
                         if enabled { "ON" } else { "OFF" },
                         if enabled { GREEN } else { MUTED },
                     ))
-                    .child(send_switch(s, i, bus).key(format!("micSend{i}"))),
+                    .child(send_switch(s, i, bus).key(format!("micSend{id}"))),
             );
         }
         list = list.child(card);
     }
     let mut choices = col().gap(6.);
     for d in &s.devices.inputs {
-        if d.cable() || s.session.inputs.iter().any(|ch| ch.source == *d) {
+        if d.cable() || s.session.inputs.iter().any(|ch| ch.source.id == d.id) {
             continue;
         }
         let dev = d.clone();
@@ -602,20 +768,47 @@ fn input_list(s: &State) -> El {
                 .child(title("Inputs"))
                 .child(space())
                 .child(button("+ Add", false, |s| {
-                    s.refresh();
-                    s.tab = 1
+                    s.refresh_devices();
+                    s.set_tab(1)
                 })),
         )
         .child(list)
 }
+fn toggle_input_mute(id: String) -> impl Fn(&mut State) {
+    move |s| {
+        if let Some(i) = input_index(s, &id) {
+            s.session.inputs[i].mute ^= true;
+            s.changed();
+        }
+    }
+}
+
+fn toggle_output_mute(id: String) -> impl Fn(&mut State) {
+    move |s| {
+        if let Some(j) = output_index(s, &id) {
+            s.session.outputs[j].mute ^= true;
+            s.changed();
+        }
+    }
+}
+
 fn send_switch(s: &State, input: usize, bus: usize) -> El {
     let ch = &s.session.inputs[input];
+    let source_id = ch.source.id.clone();
+    let bus_id = s.session.outputs[bus].device.id.clone();
     let name = format!(
         "Send {} to {}",
         ch.source.name, s.session.outputs[bus].device.name
     );
     toggle(&name, ch.sends[bus], move |s| {
-        s.session.inputs[input].sends[bus] ^= true;
+        let (Some(input), Some(bus)) = (input_index(s, &source_id), output_index(s, &bus_id))
+        else {
+            return;
+        };
+        let Some(send) = s.session.inputs[input].sends.get_mut(bus) else {
+            return;
+        };
+        *send ^= true;
         if s.session.inputs[input].sends[bus]
             && (s.session.playback_cycle() || s.feedback(&s.session))
         {
@@ -629,6 +822,9 @@ fn send_switch(s: &State, input: usize, bus: usize) -> El {
     })
 }
 fn add_input(s: &mut State, d: &Device) {
+    if s.session.inputs.iter().any(|ch| ch.source.id == d.id) {
+        return;
+    }
     let ch = match s.devices.new_channel(d.clone(), s.session.outputs.len()) {
         Ok(ch) => ch,
         Err(error) => {
@@ -636,59 +832,133 @@ fn add_input(s: &mut State, d: &Device) {
             return;
         }
     };
-    s.inspector = Inspector::Effect;
+    s.set_inspector(Inspector::Effect);
     s.select(s.session.inputs.len());
     s.session.inputs.push(ch);
     s.changed()
 }
 fn chain(s: &State, ch: &Channel) -> El {
-    let mut list = scroll("effects").gap(5.);
+    let source_id = ch.source.id.clone();
+    let mut list = scroll(&format!("effects{source_id}")).gap(5.);
     for (i, fx) in ch.stages.iter().enumerate() {
         let kind = fx.kind;
         let selected = s.inspector == Inspector::Effect && s.fx == kind;
+        let focus_id = source_id.clone();
         let focus = move |s: &mut State| {
-            if s.fx != kind {
-                s.history.fill(Default::default());
-                s.number = None;
+            if selected_input(s, &focus_id).is_some() {
+                if s.fx != kind {
+                    s.history.fill(Default::default());
+                    s.number = None;
+                }
+                s.fx = kind;
+                s.set_inspector(Inspector::Effect)
             }
-            s.fx = kind;
-            s.inspector = Inspector::Effect
         };
+        let drag_id = source_id.clone();
+        let drag_focus = focus.clone();
         let grip = el()
-            .key(format!("grip{kind:?}"))
+            .key(format!("grip{source_id}|{kind:?}"))
             .size(26., 32.)
             .center()
             .radius(5.)
             .hover(c(LINE))
             .label("Drag to reorder")
-            .on_drag(move |s: &mut State, d: &mut Drag, _| {
-                let target = (i as isize + (d.dy / 49.).round() as isize)
-                    .clamp(0, s.input().stages.len() as isize - 1)
-                    as usize;
+            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                if d.cancelled() {
+                    if s.drag
+                        .as_ref()
+                        .is_some_and(|drag| drag.source == drag_id && drag.kind == kind)
+                    {
+                        s.drag = None;
+                    }
+                    return;
+                }
+                if d.phase == Phase::Down {
+                    let Some(ch) = selected_input(s, &drag_id) else {
+                        s.drag = None;
+                        tx.cancel_pointer();
+                        return;
+                    };
+                    if ch.stages.get(i).is_none_or(|stage| stage.kind != kind) {
+                        s.drag = None;
+                        tx.cancel_pointer();
+                        return;
+                    }
+                    let order = ch.stages.iter().map(|stage| stage.kind).collect();
+                    s.drag = Some(StageDrag {
+                        source: drag_id.clone(),
+                        kind,
+                        from: i,
+                        target: i,
+                        order,
+                    });
+                    drag_focus(s);
+                    return;
+                }
+                let Some(mut drag) = s.drag.take() else {
+                    tx.cancel_pointer();
+                    return;
+                };
+                if drag.source != drag_id || drag.kind != kind {
+                    s.drag = Some(drag);
+                    tx.cancel_pointer();
+                    return;
+                }
+                let Some(ch) = selected_input(s, &drag_id) else {
+                    tx.cancel_pointer();
+                    return;
+                };
+                let unchanged = ch.stages.len() == drag.order.len()
+                    && ch
+                        .stages
+                        .iter()
+                        .map(|stage| stage.kind)
+                        .eq(drag.order.iter().copied())
+                    && ch
+                        .stages
+                        .get(drag.from)
+                        .is_some_and(|stage| stage.kind == kind);
+                if !unchanged {
+                    tx.cancel_pointer();
+                    return;
+                }
+                let target = (drag.from as isize + (d.dy / 49.).round() as isize)
+                    .clamp(0, ch.stages.len() as isize - 1) as usize;
                 if d.phase == Phase::Up {
-                    s.drag = None;
-                    if !d.cancelled() {
-                        let stages = &mut s.input().stages;
-                        let stage = stages.remove(i);
-                        stages.insert(target, stage);
-                        s.changed()
+                    if target != drag.from {
+                        let stage = ch.stages.remove(drag.from);
+                        ch.stages.insert(target, stage);
+                        s.changed();
                     }
                 } else {
-                    s.drag = Some(target);
-                    focus(s)
+                    drag.target = target;
+                    s.drag = Some(drag);
+                    drag_focus(s);
                 }
             })
             .child(label("⠿", 16., 500., DIM));
-        let color = if s.drag == Some(i) {
+        let dragging_here = s.drag.as_ref().is_some_and(|drag| {
+            drag.source == source_id
+                && drag.target == i
+                && ch.stages.len() == drag.order.len()
+                && ch
+                    .stages
+                    .iter()
+                    .map(|stage| stage.kind)
+                    .eq(drag.order.iter().copied())
+        });
+        let color = if dragging_here {
             0x583543
         } else if selected {
             WINE
         } else {
             RAISED
         };
+        let toggle_id = source_id.clone();
+        let toggle_focus = focus.clone();
         list = list.child(
             bar()
-                .key(format!("stage{kind:?}"))
+                .key(format!("stage{source_id}|{kind:?}"))
                 .h(44.)
                 .gap(6.)
                 .px(10.)
@@ -715,10 +985,13 @@ fn chain(s: &State, ch: &Channel) -> El {
                             if fx.on || selected { WHITE } else { MUTED },
                         )),
                 )
-                .child(toggle(kind.name(), fx.on, move |s| {
-                    focus(s);
-                    s.toggle_stage(i)
-                })),
+                .child(
+                    toggle(kind.name(), fx.on, move |s| {
+                        toggle_focus(s);
+                        s.toggle_stage(&toggle_id, kind)
+                    })
+                    .key(format!("stageToggle{source_id}|{kind:?}")),
+                ),
         );
     }
     panel()
@@ -735,11 +1008,12 @@ fn chain(s: &State, ch: &Channel) -> El {
                     button("Presets", s.inspector == Inspector::Presets, |s| {
                         s.number = None;
                         s.remove_preset = None;
-                        s.inspector = if s.inspector == Inspector::Presets {
+                        let next = if s.inspector == Inspector::Presets {
                             Inspector::Effect
                         } else {
                             Inspector::Presets
                         };
+                        s.set_inspector(next);
                     })
                     .key("openPresets"),
                 ),
@@ -747,7 +1021,7 @@ fn chain(s: &State, ch: &Channel) -> El {
         .child(list)
         .child(fine(format!("Tuning {} · Drag to reorder", ch.source.name)).wrap())
 }
-fn scope(s: &State, fx: &Stage) -> El {
+fn scope(s: &State, ch: &Channel, fx: &Stage) -> El {
     let mut chart = el().size(320., 82.).radius(8.).fill(c(0x111217));
     for i in 1..8 {
         chart = chart.child(
@@ -773,19 +1047,22 @@ fn scope(s: &State, fx: &Stage) -> El {
         }
     }
     if matches!(fx.kind, Fx::Gate | Fx::Expand | Fx::Compress | Fx::Limit) {
+        let source_id = ch.source.id.clone();
         let kind = fx.kind;
         let (name, lo, hi, _, _) = kind.params()[0];
         chart = chart
-            .key("dynamicsGraph")
+            .key(format!("dynamicsGraph{source_id}|{kind:?}"))
             .label(format!("Drag to adjust {name}"))
             .on_drag(move |s: &mut State, d: &mut Drag, tx| {
-                if !d.cancelled()
-                    && let Some(stage) =
-                        s.input().stages.iter_mut().find(|stage| stage.kind == kind)
-                {
-                    stage.values[0] = ((1. - d.y) * 10.).round().clamp(lo * 10., hi * 10.) / 10.;
-                    s.changed();
-                    tx.instant();
+                if !d.cancelled() {
+                    if let Some(stage) = selected_stage(s, &source_id, kind) {
+                        stage.values[0] =
+                            ((1. - d.y) * 10.).round().clamp(lo * 10., hi * 10.) / 10.;
+                        s.changed();
+                        tx.instant();
+                    } else {
+                        tx.cancel_pointer();
+                    }
                 }
             })
             .child(
@@ -809,7 +1086,8 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         .find(|(_, f)| f.kind == s.fx)
         .unwrap();
     let kind = fx.kind;
-    let mut form = scroll(&format!("params{kind:?}")).gap(16.);
+    let source_id = ch.source.id.clone();
+    let mut form = scroll(&format!("params{source_id}|{kind:?}")).gap(16.);
     let m = s.meters.inputs.get(s.selected).cloned().unwrap_or_default();
     let level = m.levels[kind as usize];
     let mixer = s
@@ -880,21 +1158,31 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         .child(space())
         .child(mono(format!("OUT  {}", readout(level.after)), GREEN));
     if kind == Fx::Eq {
+        let eq_view_id = source_id.clone();
         levels = levels.child(
-            button(if s.eq_levels { "Curve" } else { "Levels" }, false, |s| {
-                s.eq_levels = !s.eq_levels
-            })
-            .key("eqView"),
+            button(
+                if s.eq_levels { "Curve" } else { "Levels" },
+                false,
+                move |s| {
+                    if s.inspector == Inspector::Effect
+                        && s.fx == Fx::Eq
+                        && selected_input(s, &eq_view_id).is_some()
+                    {
+                        s.eq_levels = !s.eq_levels
+                    }
+                },
+            )
+            .key(format!("eqView{source_id}")),
         );
         form = form.gap(if compact { 6. } else { 10. });
     }
     form = form.child(levels).child(if kind == Fx::Eq && !s.eq_levels {
         equalizer::curve(fx, s.eq_band, compact)
     } else {
-        scope(s, fx)
+        scope(s, ch, fx)
     });
     if kind == Fx::Eq {
-        form = form.child(equalizer::bands(fx, s.eq_band));
+        form = form.child(equalizer::bands(&source_id, fx, s.eq_band));
     }
     if fx.on && matches!(kind, Fx::Expand | Fx::Compress | Fx::Limit) {
         form = form.child(
@@ -910,11 +1198,11 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         }
         form = form.child(slider(
             s,
-            format!("param{kind:?}{j}"),
+            format!("param{source_id}|{kind:?}|{j}"),
             *p,
             fx.values[j],
             320.,
-            move |s, v| s.input().stages[i].values[j] = v,
+            stage_param(source_id.clone(), kind, j),
         ))
     }
     let note = match kind {
@@ -946,47 +1234,80 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         form = form.child(fine(note).w(316.).wrap())
     }
     if kind == Fx::Plugin {
+        let plugin_tag = ch
+            .plugin
+            .as_deref()
+            .map(|p| p.to_string_lossy().replace('/', "_"))
+            .unwrap_or_default();
         if let Some(controls) = s.meters.controls.get(s.selected) {
             for (id, name, default) in controls.iter() {
                 let id = *id;
                 let value = ch.controls.get(&id).unwrap_or(default);
                 form = form.child(body(name).wrap()).child(slider(
                     s,
-                    format!("vst{id}"),
+                    format!("vst{source_id}|{plugin_tag}|{id}"),
                     ("Value", 0., 100., 0., "%"),
                     value * 100.,
                     320.,
-                    move |s, v| {
-                        s.input().controls.insert(id, v / 100.);
-                    },
+                    plugin_control(source_id.clone(), ch.plugin.clone(), id),
                 ));
             }
         }
-        form = form.child(button("Rescan VST3 folders", false, State::refresh));
-        if s.plugins.is_empty() {
+        form = form.child(
+            button("Rescan VST3 folders", false, State::refresh_plugins).key("rescanPlugins"),
+        );
+        if s.discovery.plugins_scanning() {
+            form = form.child(
+                fine("Scanning VST3 folders…")
+                    .key("pluginScanStatus")
+                    .wrap(),
+            );
+        } else if let Some(error) = s.discovery.plugins_error() {
+            form = form.child(
+                label(format!("VST3 scan failed. {error}"), 12., 500., RED)
+                    .key("pluginScanError")
+                    .wrap(),
+            );
+        }
+        if s.plugins.is_empty() && !s.discovery.plugins_scanning() {
             form = form.child(fine("No VST3 effects found in the standard folders."))
         }
         for path in &s.plugins {
             let p = path.clone();
+            let plugin_source_id = source_id.clone();
             form = form.child(button(
                 path.file_stem().unwrap_or_default().to_string_lossy(),
                 ch.plugin.as_ref() == Some(path),
                 move |s| {
-                    s.input().plugin = Some(p.clone());
-                    s.input().controls.clear();
-                    s.input().stages[i].on = false;
-                    s.changed()
+                    if s.inspector == Inspector::Effect
+                        && s.fx == Fx::Plugin
+                        && let Some(ch) = selected_input(s, &plugin_source_id)
+                    {
+                        ch.plugin = Some(p.clone());
+                        ch.controls.clear();
+                        if let Some(stage) = ch.stages.iter_mut().find(|fx| fx.kind == Fx::Plugin) {
+                            stage.on = false;
+                        }
+                        s.changed()
+                    }
                 },
             ))
         }
     }
+    let enable_id = source_id.clone();
+    let reset_id = source_id.clone();
     panel()
         .w(362.)
-        .child(bar().child(title(kind.name())).child(space()).child(toggle(
-            "Enable",
-            fx.on,
-            move |s| s.toggle_stage(i),
-        )))
+        .child(
+            bar().child(title(kind.name())).child(space()).child(
+                toggle("Enable", fx.on, move |s| {
+                    if s.inspector == Inspector::Effect && s.fx == kind {
+                        s.toggle_stage(&enable_id, kind)
+                    }
+                })
+                .key(format!("effectEnable{source_id}|{kind:?}")),
+            ),
+        )
         .child(
             bar()
                 .child(mono(format!("CH {:02}", s.selected + 1), RED))
@@ -1002,54 +1323,79 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
                     .wrap(),
                 )
                 .child(fine(state))
-                .child(button("Reset", false, move |s| {
-                    s.input().stages[i].values = Stage::new(kind).values;
-                    s.changed()
-                })),
+                .child(
+                    button("Reset", false, move |s| {
+                        if let Some(stage) = selected_stage(s, &reset_id, kind) {
+                            stage.values = Stage::new(kind).values;
+                            s.changed()
+                        }
+                    })
+                    .key(format!("effectReset{source_id}|{kind:?}")),
+                ),
         )
         .child(line())
         .child(form)
 }
 fn input_editor(s: &State, ch: &Channel) -> El {
-    let mut form = scroll("input-editor")
+    let source_id = ch.source.id.clone();
+    let mono_id = source_id.clone();
+    let mut form = scroll(&format!("input-editor{source_id}"))
         .gap(15.)
-        .child(body(&ch.source.name).wrap())
+        .child(body(&ch.source.name).wrap());
+    if let Some(replace) = source_edit::replace_section(s, ch) {
+        form = form.child(replace).child(line());
+    }
+    form = form
         .child(slider(
             s,
-            "pan".into(),
+            format!("pan{source_id}"),
             ("Balance", -100., 100., 0., "%"),
             ch.pan * 100.,
             320.,
-            |s, v| s.input().pan = v / 100.,
+            input_pan(source_id.clone()),
         ))
         .child(slider(
             s,
-            "delay".into(),
+            format!("delay{source_id}"),
             ("Sync delay", 0., 1000., 0., "ms"),
             ch.delay,
             320.,
-            |s, v| s.input().delay = v,
+            input_delay(source_id.clone()),
         ))
         .child(
-            bar()
-                .child(body("Convert to mono"))
-                .child(space())
-                .child(toggle("Mono", ch.mono, |s| {
-                    s.input().mono ^= true;
-                    s.changed()
-                })),
+            bar().child(body("Convert to mono")).child(space()).child(
+                toggle("Mono", ch.mono, move |s| {
+                    if s.inspector == Inspector::Input
+                        && let Some(ch) = selected_input(s, &mono_id)
+                    {
+                        ch.mono ^= true;
+                        s.changed()
+                    }
+                })
+                .key(format!("inputMono{source_id}")),
+            ),
         )
         .child(line());
     if cfg!(all(windows, not(feature = "portable"))) {
+        let talk_id = source_id.clone();
+        let mute_id = source_id.clone();
         form = form.child(cap("PUSH KEY")).child(
             bar()
-                .child(button("Hold to talk", ch.talk, |s| {
-                    s.input().talk = true;
-                    s.changed()
+                .child(button("Hold to talk", ch.talk, move |s| {
+                    if s.inspector == Inspector::Input
+                        && let Some(ch) = selected_input(s, &talk_id)
+                    {
+                        ch.talk = true;
+                        s.changed()
+                    }
                 }))
-                .child(button("Hold to mute", !ch.talk, |s| {
-                    s.input().talk = false;
-                    s.changed()
+                .child(button("Hold to mute", !ch.talk, move |s| {
+                    if s.inspector == Inspector::Input
+                        && let Some(ch) = selected_input(s, &mute_id)
+                    {
+                        ch.talk = false;
+                        s.changed()
+                    }
                 })),
         );
         let mut keys = bar().gap(5.);
@@ -1060,59 +1406,88 @@ fn input_editor(s: &State, ch: &Channel) -> El {
             (0x78, "F9"),
             (0x79, "F10"),
         ] {
+            let key_id = source_id.clone();
             keys = keys.child(button(name, ch.key == key, move |s| {
-                s.input().key = key;
-                s.changed()
+                if s.inspector == Inspector::Input
+                    && let Some(ch) = selected_input(s, &key_id)
+                {
+                    ch.key = key;
+                    s.changed()
+                }
             }))
         }
         form = form.child(keys).child(line());
     }
+    let none_id = source_id.clone();
     form = form
         .child(cap("FALLBACK MIC"))
-        .child(button("None", ch.fallback.is_none(), |s| {
-            s.input().fallback = None;
-            s.changed()
+        .child(button("None", ch.fallback.is_none(), move |s| {
+            if s.inspector == Inspector::Input
+                && let Some(ch) = selected_input(s, &none_id)
+            {
+                ch.fallback = None;
+                s.changed()
+            }
         }));
     for d in s
         .devices
         .inputs
         .iter()
-        .filter(|d| !d.cable() && **d != ch.source)
+        .filter(|d| !d.cable() && d.id != ch.source.id)
     {
         let dev = d.clone();
+        let fallback_id = source_id.clone();
         form = form.child(button(&d.name, ch.fallback.as_ref() == Some(d), move |s| {
-            s.input().fallback = Some(dev.clone());
-            s.changed()
+            if s.inspector == Inspector::Input
+                && let Some(ch) = selected_input(s, &fallback_id)
+            {
+                ch.fallback = Some(dev.clone());
+                s.changed()
+            }
         }))
     }
-    form = form.child(line()).child(button("Remove input", false, |s| {
-        s.session.inputs.remove(s.selected);
-        s.select(0);
-        s.inspector = Inspector::Effect;
-        s.changed()
-    }));
+    form = form.child(line()).child(source_edit::input_removal(s, ch));
     panel()
         .w(362.)
         .child(
             bar()
                 .child(title("Input settings"))
                 .child(space())
-                .child(button("Done", false, |s| s.inspector = Inspector::Effect)),
+                .child(button("Done", false, |s| {
+                    s.source_edit.clear_input();
+                    s.set_inspector(Inspector::Effect)
+                })),
         )
         .child(form)
 }
 fn signal_view(s: &State) -> El {
     let Some(ch) = s.session.inputs.get(s.selected) else {
-        return panel()
+        return row()
             .grow(1.)
-            .center()
-            .child(title("Add an input to check its signal"))
-            .child(button("Open routing", true, |s| s.tab = 1));
+            .gap(14.)
+            .child(
+                panel()
+                    .w(320.)
+                    .center()
+                    .child(title("Add an input to check its signal").wrap()).child(button("First call", false, guide::open).key("signalFirstCall"))
+                    .child(
+                        fine("Add a microphone or app in Routing for live meters, or run the in-memory self-test without audio hardware.")
+                            .wrap(),
+                    )
+                    .child(
+                        button("Open routing", true, |s| s.tab = 1).key("emptyOpenRouting"),
+                    ),
+            )
+            .child(self_test::panel(s, false));
     };
+    if s.self_test.open() {
+        return self_test::panel(s, true);
+    }
     let mut sources = scroll("check-inputs");
     for (i, input) in s.session.inputs.iter().enumerate() {
         let level = s.meters.inputs.get(i).cloned().unwrap_or_default();
         let active = i == s.selected;
+        let id = input.source.id.clone();
         let name = input
             .source
             .name
@@ -1120,6 +1495,7 @@ fn signal_view(s: &State) -> El {
             .trim_end_matches(')');
         sources = sources.child(
             col()
+                .key(format!("signalInput{}", input.source.id))
                 .padding(12.)
                 .gap(10.)
                 .radius(9.)
@@ -1127,7 +1503,11 @@ fn signal_view(s: &State) -> El {
                 .role("button")
                 .focusable(true)
                 .label(name)
-                .on_press(move |s: &mut State| s.select(i))
+                .on_press(move |s: &mut State| {
+                    if let Some(index) = input_index(s, &id) {
+                        s.select(index);
+                    }
+                })
                 .child(body(name).wrap())
                 .child(
                     bar()
@@ -1229,7 +1609,8 @@ fn signal_view(s: &State) -> El {
                 .child(mono("dBFS", MUTED)),
         )
         .child(path);
-    let mut out = scroll("signal-buses");
+    let mut out = scroll("signal-buses").child(guide::why_silent(s));
+    let selected_bus = s.guide.selected_signal_output(&s.session);
     for note in crate::signal::notes(s, s.selected) {
         out = out.child(label(note, 13., 500., 0xf0c574).wrap());
     }
@@ -1239,6 +1620,8 @@ fn signal_view(s: &State) -> El {
     for (i, bus) in s.session.outputs.iter().enumerate() {
         let l = s.meters.loudness.get(i).copied().unwrap_or_default();
         let path = crate::signal::route(s, s.selected, i);
+        let selected = selected_bus == Some(i);
+        let bus_id = bus.device.id.clone();
         let tint = if path.signal_present {
             GREEN
         } else if path.passing {
@@ -1247,10 +1630,19 @@ fn signal_view(s: &State) -> El {
             MUTED
         };
         let mut card = col()
+            .key(format!("signalBus{bus_id}"))
             .padding(14.)
             .gap(12.)
             .radius(9.)
-            .fill(c(RAISED))
+            .fill(c(if selected { 0x2b2129 } else { RAISED }))
+            .border(1., c(if selected { 0x994353 } else { LINE }))
+            .hover(c(0x353641))
+            .role("button")
+            .focusable(true)
+            .label(&bus.device.name)
+            .on_press(move |s: &mut State| {
+                s.guide.set_signal_output(bus_id.clone());
+            })
             .child(
                 bar()
                     .child(body(&bus.device.name).grow(1.).wrap())
@@ -1321,40 +1713,72 @@ fn signal_view(s: &State) -> El {
         )
         .child(out)
         .child(button("Edit routing", false, |s| {
-            s.refresh();
+            s.refresh_devices();
             s.tab = 1;
         }));
-    row()
-        .grow(1.)
-        .gap(14.)
-        .child(left)
-        .child(center)
-        .child(right)
+    col().grow(1.).gap(10.).child(self_test::strip(s)).child(
+        row()
+            .grow(1.)
+            .gap(14.)
+            .child(left)
+            .child(center)
+            .child(right),
+    )
 }
 fn routing(s: &State) -> El {
     let mut sources = scroll("source-picker");
     let loopbacks = s.devices.loopbacks();
-    for (group, items) in [
-        ("MICROPHONES", &s.devices.inputs),
-        ("APP AUDIO", &s.devices.apps),
-        ("SPEAKER AUDIO", &loopbacks),
+    let show_paused = s.desk.routing_paused;
+    let paused_apps = if show_paused {
+        s.devices.paused_apps.as_slice()
+    } else {
+        &[]
+    };
+    let show_apps = cfg!(all(windows, not(feature = "portable")))
+        || !s.devices.apps.is_empty()
+        || !s.devices.paused_apps.is_empty();
+    for (group, items, paused) in [
+        ("MICROPHONES", s.devices.inputs.as_slice(), &[][..]),
+        ("APP AUDIO", s.devices.apps.as_slice(), paused_apps),
+        ("SPEAKER AUDIO", loopbacks.as_slice(), &[][..]),
     ] {
-        if group != "MICROPHONES" {
-            if items.is_empty() && (group == "SPEAKER AUDIO" || !cfg!(windows)) {
+        if group == "APP AUDIO" {
+            if !show_apps {
+                continue;
+            }
+            let mut header = bar().child(cap(group)).child(space());
+            if !s.devices.paused_apps.is_empty() {
+                header = header.child(
+                    button(
+                        if show_paused {
+                            "Hide paused"
+                        } else {
+                            "Show paused"
+                        },
+                        show_paused,
+                        |s| s.desk.routing_paused = !s.desk.routing_paused,
+                    )
+                    .key("routingPaused"),
+                );
+            }
+            sources = sources.child(line()).child(header).child(
+                fine(
+                    "Start playback or show paused apps. App sources last until you close VoxArc.",
+                )
+                .wrap(),
+            );
+        } else if group == "SPEAKER AUDIO" {
+            if items.is_empty() {
                 continue;
             }
             sources = sources.child(line()).child(cap(group)).child(
-                fine(if group == "SPEAKER AUDIO" {
-                    "Capture everything playing on one device. Keep calls off their own return."
-                } else {
-                    "Play sound, then refresh. App sources last until you close VoxArc."
-                })
-                .wrap(),
+                fine("Capture everything playing on one device. Keep calls off their own return.")
+                    .wrap(),
             );
         } else {
             sources = sources.child(cap(group));
         }
-        for d in items {
+        for d in items.iter().chain(paused) {
             if d.cable() {
                 continue;
             }
@@ -1364,37 +1788,55 @@ fn routing(s: &State) -> El {
                 .inputs
                 .iter()
                 .position(|ch| ch.source.id == dev.id);
-            sources = sources.child(button(
+            let is_paused = paused.contains(d);
+            let name = d.name.trim_start_matches("Playback · ");
+            let label_text = if is_paused {
                 format!(
-                    "{}  {}",
+                    "{}  {} · Paused",
                     if added.is_some() { "✓" } else { "+" },
-                    d.name.trim_start_matches("Playback · ")
-                ),
-                added.is_some(),
-                move |s| {
-                    if let Some(i) = added {
+                    name
+                )
+            } else {
+                format!("{}  {}", if added.is_some() { "✓" } else { "+" }, name)
+            };
+            sources = sources.child(
+                button(label_text, added.is_some(), move |s| {
+                    if let Some(i) = input_index(s, &dev.id) {
                         s.select(i);
                         s.inspector = Inspector::Effect;
                         s.tab = TUNE
                     } else {
                         add_input(s, &dev)
                     }
-                },
-            ))
+                })
+                .key(format!("routingSource-{}", d.id)),
+            )
         }
     }
-    let left = panel()
-        .w(316.)
-        .child(bar().child(title("Sources")).child(space()).child(button(
-            "Refresh",
-            false,
-            State::refresh,
-        )))
-        .child(sources);
+    let mut left = panel().w(316.).child(
+        bar()
+            .child(title("Sources"))
+            .child(space())
+            .child(button("Refresh", false, State::refresh_devices).key("routingRescan")),
+    );
+    if s.discovery.devices_scanning() {
+        left = left.child(fine("Scanning devices…").key("routingScanStatus").wrap());
+    } else if let Some(error) = s.discovery.devices_error() {
+        left = left.child(
+            label(format!("Device refresh failed. {error}"), 12., 500., RED)
+                .key("routingScanError")
+                .wrap(),
+        );
+    }
+    let left = left.child(sources);
     let mut buses = scroll("buses");
     for (i, bus) in s.session.outputs.iter().enumerate() {
-        let p = s.meters.outputs.get(i).copied().unwrap_or_default();
+        let bus_id = bus.device.id.clone();
+        let mute_id = bus_id.clone();
+        let status = route_status::output(s, i);
+        let p = status.meter_peak();
         let mut card = col()
+            .key(format!("busCard{}", bus.device.id))
             .gap(12.)
             .padding(14.)
             .fill(c(0x1e2027))
@@ -1403,26 +1845,40 @@ fn routing(s: &State) -> El {
                 bar()
                     .child(mono(format!("{:02}", i + 1), RED))
                     .child(body(&bus.device.name).grow(1.).wrap())
-                    .child(button("Remove", false, move |s| {
-                        s.session.remove_bus(i);
-                        s.changed()
-                    })),
+                    .child(source_edit::output_remove_button(s, bus)),
+            );
+        if let Some(confirm) = source_edit::output_removal_confirm(s, i, bus) {
+            card = card.child(confirm);
+        }
+        card = card
+            .child(
+                bar().child(meter(p, 176.)).child(space()).child(
+                    status
+                        .badge()
+                        .key(format!("routingOutputStatus{}", bus.device.id)),
+                ),
             )
-            .child(bar().child(meter(p, 218.)).child(mono(readout(p), MUTED)))
             .child(
                 bar()
                     .child(slider(
                         s,
-                        format!("busGain{}", bus.device.id),
+                        format!("busGain{bus_id}"),
                         ("Output gain", -48., 12., 0., "dB"),
                         bus.gain,
                         225.,
-                        output_gain(bus.device.id.clone()),
+                        output_gain(bus_id.clone()),
                     ))
                     .child(space())
                     .child(button("Mute", bus.mute, move |s| {
-                        s.session.outputs[i].mute ^= true;
-                        s.changed()
+                        if let Some(bus) = s
+                            .session
+                            .outputs
+                            .iter_mut()
+                            .find(|b| b.device.id == mute_id)
+                        {
+                            bus.mute ^= true;
+                            s.changed()
+                        }
                     })),
             );
         if let Some(error) = s.meters.output_error(i) {
@@ -1431,21 +1887,36 @@ fn routing(s: &State) -> El {
         }
         card = card.child(line()).child(cap("SEND TO THIS OUTPUT"));
         for (j, ch) in s.session.inputs.iter().enumerate() {
-            card = card.child(
-                bar()
-                    .child(body(&ch.source.name).grow(1.).wrap())
-                    .child(send_switch(s, j, i)),
-            );
-            if ch.sends[i] {
-                card = card.child(slider(
+            let send = route_status::SendStatus::for_route(s, j, i);
+            let src = &ch.source.id;
+            let dst = &bus.device.id;
+            card = card
+                .child(
+                    bar()
+                        .child(
+                            label(
+                                &ch.source.name,
+                                14.,
+                                500.,
+                                if send.enabled { WHITE } else { MUTED },
+                            )
+                            .grow(1.)
+                            .wrap(),
+                        )
+                        .child(send_switch(s, j, i).key(format!("routingSend{src}|{dst}"))),
+                )
+                .child(fader(
                     s,
-                    format!("sendGain{}|{}", ch.source.id, bus.device.id),
+                    format!("sendGain{src}|{dst}"),
                     ("Send level", -60., 12., 0., "dB"),
                     ch.send_gain[i],
                     248.,
-                    send_gain(ch.source.id.clone(), bus.device.id.clone()),
+                    Some((
+                        send.caption(false, Some(format!("routingRoute{src}|{dst}"))),
+                        send.enabled,
+                    )),
+                    send_gain(src.clone(), dst.clone()),
                 ));
-            }
         }
         buses = buses.child(card)
     }
@@ -1502,7 +1973,7 @@ fn routing(s: &State) -> El {
     }
     choices = choices.child(cap("ADD DESTINATION"));
     for d in &s.devices.outputs {
-        if d.name.contains("16ch") || s.session.outputs.iter().any(|b| b.device == *d) {
+        if d.name.contains("16ch") || s.session.outputs.iter().any(|b| b.device.id == d.id) {
             continue;
         }
         let dev = d.clone();
@@ -1517,35 +1988,32 @@ fn routing(s: &State) -> El {
             fine("Changes playback for all apps. Refresh to read changes made outside VoxArc.")
                 .wrap(),
         );
-        for (i, dev) in s.devices.outputs.iter().enumerate() {
+        for dev in &s.devices.outputs {
             if let Some(level) = s.devices.volumes.get(&dev.id).copied() {
+                let id = dev.id.clone();
+                let mute_id = id.clone();
                 choices = choices
                     .child(
-                        bar()
-                            .child(body(dev.name.clone()).grow(1.).wrap())
-                            .child(button("Mute", level.mute, move |s| {
-                                if let Err(e) = s.set_volume(
-                                    s.devices.outputs[i].id.clone(),
-                                    None,
-                                    Some(!level.mute),
-                                ) {
+                        bar().child(body(dev.name.clone()).grow(1.).wrap()).child(
+                            button("Mute", level.mute, move |s| {
+                                if let Some(current) = s.devices.volumes.get(&mute_id).copied()
+                                    && s.devices.outputs.iter().any(|d| d.id == mute_id)
+                                    && let Err(e) =
+                                        s.set_volume(mute_id.clone(), None, Some(!current.mute))
+                                {
                                     s.error = e.to_string();
                                 }
-                            })),
+                            })
+                            .key(format!("volumeMute{id}")),
+                        ),
                     )
                     .child(slider(
                         s,
-                        format!("volume{i}"),
+                        format!("volume{id}"),
                         ("Volume", 0., 100., 0., "%"),
                         level.percent,
                         244.,
-                        move |s, v| {
-                            if let Err(e) =
-                                s.set_volume(s.devices.outputs[i].id.clone(), Some(v), None)
-                            {
-                                s.error = e.to_string();
-                            }
-                        },
+                        playback_volume(id),
                     ));
             }
         }
@@ -1911,6 +2379,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         3 => mcp_settings(s),
         4 => signal_view(s),
         5 => credits::view(s),
+        PROFILES => profiles::view(s),
+        guide::TAB => guide::view(s),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
             if let Some(ch) = s.session.inputs.get(s.selected) {
@@ -1924,39 +2394,120 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .center()
                         .child(title("Select a microphone to begin"))
                         .child(button("Choose an input", true, |s| {
-                            s.refresh();
-                            s.tab = 1
+                            s.refresh_devices();
+                            s.set_tab(1)
                         })),
                 )
             }
             mixer
         }
     };
-    let mut foot = bar().px(24.).h(56.);
+    let mut foot = bar().key("footerBar").px(24.).h(56.);
     if !s.error.is_empty() {
         foot = foot
             .child(label(&s.error, 13., 500., RED).grow(1.).wrap())
-            .child(button("Dismiss", false, |s| s.error.clear()))
+            .child(button("Dismiss", false, |s| s.error.clear()).key("dismissError"))
     } else {
         let main = s.session.main_output();
-        let p = main
-            .and_then(|i| s.meters.outputs.get(i))
-            .copied()
-            .unwrap_or_default();
+        foot = foot.child(cap("MAIN OUT"));
+        if let Some(i) = main {
+            let status = route_status::output(s, i);
+            let p = status.meter_peak();
+            foot = foot
+                .child(body(&s.session.outputs[i].device.name).max_lines(1))
+                .child(meter(p, 155.))
+                .child(status.badge().key("mainOutStatus"));
+        } else {
+            foot = foot
+                .child(body("No output").key("mainOutStatus"))
+                .child(meter(0., 155.));
+        }
         foot = foot
-            .child(cap("MAIN OUT"))
-            .child(body(main.map_or("No output", |i| {
-                s.session.outputs[i].device.name.as_str()
-            })))
-            .child(meter(p, 155.))
-            .child(mono(readout(p), MUTED))
             .child(space())
             .child(mono("48 kHz   /   Stereo", DIM))
             .child(button("Route", false, |s| {
-                s.refresh();
-                s.tab = 1
+                s.number = None;
+                if s.tab != 1 {
+                    s.desk.close_picker();
+                }
+                s.refresh_devices();
+                s.set_tab(1)
             }))
     }
+    let mut footer = col().w_full();
+    if let Some(problem) = s.session_store.load_error() {
+        let mut recovery = bar()
+            .key("sessionRecoveryBanner")
+            .w_full()
+            .px(24.)
+            .py(10.)
+            .fill(c(WINE));
+        if s.session_store.confirm_replace {
+            recovery = recovery
+                .child(
+                    label(
+                        format!(
+                            "Back up {} and replace it with the current session?",
+                            s.session_store.file_name()
+                        ),
+                        13.,
+                        500.,
+                        WHITE,
+                    )
+                    .grow(1.)
+                    .wrap(),
+                )
+                .child(
+                    button("Cancel", false, |s| s.session_store.confirm_replace = false)
+                        .key("cancelRecoverSession"),
+                )
+                .child(
+                    button("Confirm replace", true, |s| s.recover_session_with_backup())
+                        .key("confirmRecoverSession"),
+                );
+        } else {
+            recovery = recovery
+                .child(
+                    label(
+                        format!(
+                            "Session not loaded ({problem}). Autosave is paused to protect {}.",
+                            s.session_store.file_name()
+                        ),
+                        13.,
+                        500.,
+                        RED,
+                    )
+                    .grow(1.)
+                    .wrap(),
+                )
+                .child(
+                    button("Retry load", false, |s| s.retry_session_load()).key("retrySessionLoad"),
+                )
+                .child(
+                    button("Back up & replace", true, |s| {
+                        s.session_store.confirm_replace = true
+                    })
+                    .key("recoverSession"),
+                );
+        }
+        footer = footer
+            .child(line().key("sessionBannerRule"))
+            .child(recovery);
+    } else if let Some(warning) = s.session_save_warning() {
+        footer = footer.child(line().key("sessionBannerRule")).child(
+            bar()
+                .key("sessionSaveWarning")
+                .w_full()
+                .px(24.)
+                .py(10.)
+                .fill(c(WINE))
+                .child(label(warning, 13., 500., 0xf0c574).grow(1.).wrap())
+                .child(
+                    button("Retry now", false, |s| s.retry_session_save()).key("retrySessionSave"),
+                ),
+        );
+    }
+    footer = footer.child(foot);
     col()
         .w_full()
         .h_full()
@@ -1968,5 +2519,595 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.)
                 .child(main.key(format!("page{}", s.tab))),
         )
-        .child(foot)
+        .child(footer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::Volume;
+    use crate::model::ORDER;
+
+    #[test]
+    fn renamed_mic_cannot_be_added_twice() {
+        let mut state = State::test_state();
+        state.session.inputs.push(channel("mic"));
+        let mut renamed = state.session.inputs[0].source.clone();
+        renamed.name = "New name".into();
+        state.devices.inputs.push(renamed.clone());
+        add_input(&mut state, &renamed);
+        assert_eq!(state.session.inputs.len(), 1);
+    }
+
+    #[test]
+    fn pending_mute_actions_follow_devices_across_row_removal() {
+        let mut state = State::test_state();
+        for id in ["first", "target", "last"] {
+            state.session.inputs.push(channel(id));
+        }
+        for id in ["first", "target", "last"] {
+            state.session.add_bus(Device {
+                id: id.into(),
+                name: id.into(),
+            });
+        }
+        let mute_input = toggle_input_mute("target".into());
+        let mute_output = toggle_output_mute("target".into());
+        state.session.inputs.remove(0);
+        state.session.remove_bus(0);
+        mute_input(&mut state);
+        mute_output(&mut state);
+        assert!(state.session.inputs[0].mute && state.session.outputs[0].mute);
+        state.session.inputs.remove(0);
+        state.session.remove_bus(0);
+        mute_input(&mut state);
+        mute_output(&mut state);
+        assert!(!state.session.inputs[0].mute && !state.session.outputs[0].mute);
+    }
+
+    fn runtime(s: State) -> rune::Runtime<State> {
+        let mut rt = rune::Runtime::new(
+            s,
+            view,
+            (1220., 810.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        rt.frame(0.);
+        rt
+    }
+
+    fn channel(id: &str) -> Channel {
+        Channel::new(
+            Device {
+                id: id.into(),
+                name: format!("Mic {id}"),
+            },
+            0,
+        )
+    }
+
+    fn run_ui(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn tune_drags_and_drafts_cancel_on_source_deletion() {
+        run_ui(|| {
+            let mut s = State::test_state();
+            s.tab = TUNE;
+            s.fx = Fx::Gate;
+            s.session.inputs = vec![channel("one"), channel("two")];
+            s.selected = 0;
+            let mut rt = runtime(s);
+
+            // 1. Parameter slider drag cancelled across MCP deletion (after frame commit).
+            let default_gate = Stage::new(Fx::Gate).values[0];
+            let (x, y) = rt.find("paramone|Gate|0Track").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + 40., y);
+            rt.frame(0.02);
+            assert_ne!(
+                rt.state.session.inputs[0]
+                    .stages
+                    .iter()
+                    .find(|fx| fx.kind == Fx::Gate)
+                    .unwrap()
+                    .values[0],
+                default_gate
+            );
+            rt.update(|s, _| {
+                s.session.inputs.remove(0);
+                s.select(0);
+                s.changed();
+            });
+            rt.frame(0.02);
+            rt.state.save = None;
+            rt.pointer_move(x + 80., y);
+            rt.pointer_up(x + 80., y);
+            rt.frame(0.02);
+            assert!(rt.state.save.is_none());
+            assert_eq!(
+                rt.state.session.inputs[0]
+                    .stages
+                    .iter()
+                    .find(|fx| fx.kind == Fx::Gate)
+                    .unwrap()
+                    .values[0],
+                default_gate
+            );
+
+            // 2. Parameter slider stale closure BEFORE frame commit, including removing last input.
+            let (x, y) = rt.find("paramtwo|Gate|0Track").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            rt.state.save = None;
+            rt.update(|s, _| {
+                s.session.inputs.clear();
+                s.select(0);
+            });
+            rt.pointer_move(x + 60., y);
+            rt.pointer_up(x + 60., y);
+            rt.frame(0.02);
+            assert!(rt.state.save.is_none());
+            assert!(rt.state.session.inputs.is_empty());
+
+            // 3. Dynamics graph drag cancelled across source deletion.
+            rt.update(|s, _| {
+                s.session.inputs = vec![channel("one"), channel("two")];
+                s.select(0);
+                s.fx = Fx::Gate;
+                s.inspector = Inspector::Effect;
+            });
+            rt.frame(0.02);
+            let (x, y) = rt.find("dynamicsGraphone|Gate").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x, y - 10.);
+            rt.frame(0.02);
+            assert_ne!(
+                rt.state.session.inputs[0]
+                    .stages
+                    .iter()
+                    .find(|fx| fx.kind == Fx::Gate)
+                    .unwrap()
+                    .values[0],
+                default_gate
+            );
+            rt.update(|s, _| {
+                s.session.inputs.remove(0);
+                s.select(0);
+                s.changed();
+            });
+            rt.frame(0.02);
+            rt.state.save = None;
+            rt.pointer_move(x, y - 24.);
+            rt.pointer_up(x, y - 24.);
+            rt.frame(0.02);
+            assert!(rt.state.save.is_none());
+            assert_eq!(
+                rt.state.session.inputs[0]
+                    .stages
+                    .iter()
+                    .find(|fx| fx.kind == Fx::Gate)
+                    .unwrap()
+                    .values[0],
+                default_gate
+            );
+
+            // 4. Input editor balance (pan) and sync delay drags cancelled across source deletion.
+            rt.update(|s, _| {
+                s.session.inputs = vec![channel("one"), channel("two")];
+                s.select(0);
+                s.inspector = Inspector::Input;
+            });
+            rt.frame(0.02);
+            for key in ["panoneTrack", "delayoneTrack"] {
+                let (x, y) = rt.find(key).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_move(x + 35., y);
+                rt.frame(0.02);
+                rt.update(|s, _| {
+                    s.session.inputs.remove(0);
+                    s.select(0);
+                    s.changed();
+                });
+                rt.frame(0.02);
+                rt.state.save = None;
+                rt.pointer_move(x + 70., y);
+                rt.pointer_up(x + 70., y);
+                rt.frame(0.02);
+                assert!(rt.state.save.is_none());
+                assert_eq!(rt.state.session.inputs[0].pan, 0.);
+                assert_eq!(rt.state.session.inputs[0].delay, 0.);
+                rt.update(|s, _| {
+                    s.session.inputs.insert(0, channel("one"));
+                    s.select(0);
+                    s.inspector = Inspector::Input;
+                });
+                rt.frame(0.02);
+            }
+
+            // 5. VST3 plugin control drag cancelled across source deletion AND plugin swap.
+            rt.update(|s, _| {
+                let mut one = channel("one");
+                one.plugin = Some("a.vst3".into());
+                let mut two = channel("two");
+                two.plugin = Some("a.vst3".into());
+                s.session.inputs = vec![one, two];
+                s.meters.controls = vec![
+                    vec![(7, "Drive".into(), 0.5)].into(),
+                    vec![(7, "Drive".into(), 0.5)].into(),
+                ];
+                s.select(0);
+                s.fx = Fx::Plugin;
+                s.inspector = Inspector::Effect;
+            });
+            rt.frame(0.02);
+            let (x, y) = rt.find("vstone|a.vst3|7Track").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + 30., y);
+            rt.frame(0.02);
+            assert!(rt.state.session.inputs[0].controls.contains_key(&7));
+            rt.update(|s, _| {
+                s.session.inputs.remove(0);
+                s.meters.controls.remove(0);
+                s.select(0);
+                s.changed();
+            });
+            rt.frame(0.02);
+            rt.state.save = None;
+            rt.pointer_move(x + 70., y);
+            rt.pointer_up(x + 70., y);
+            rt.frame(0.02);
+            assert!(rt.state.save.is_none());
+            assert!(rt.state.session.inputs[0].controls.is_empty());
+
+            // Same input, plugin swapped mid-drag before frame commit.
+            let (x, y) = rt.find("vsttwo|a.vst3|7Track").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            assert!(rt.state.session.inputs[0].controls.contains_key(&7));
+            rt.state.save = None;
+            rt.update(|s, _| {
+                s.session.inputs[0].plugin = Some("b.vst3".into());
+                s.session.inputs[0].controls.clear();
+            });
+            rt.pointer_move(x + 60., y);
+            rt.pointer_up(x + 60., y);
+            rt.frame(0.02);
+            assert!(rt.state.save.is_none());
+            assert!(rt.state.session.inputs[0].controls.is_empty());
+
+            // 6. Number edit draft key is scoped to source ID and does not attach to next input.
+            rt.update(|s, _| {
+                s.session.inputs = vec![channel("one"), channel("two")];
+                s.select(0);
+                s.fx = Fx::Eq;
+                s.inspector = Inspector::Effect;
+            });
+            rt.frame(0.02);
+            let (x, y) = rt.find("paramone|Eq|1").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.02);
+            assert!(rt.find("numberField").is_some());
+            rt.key(rune::Key::Text("-5".into()).into());
+            rt.frame(0.02);
+            // Simulate source removal leaving stale draft key behind.
+            rt.update(|s, _| {
+                s.session.inputs.remove(0);
+                s.selected = 0;
+            });
+            rt.frame(0.02);
+            assert!(rt.find("numberField").is_none());
+            assert_eq!(
+                rt.state.session.inputs[0]
+                    .stages
+                    .iter()
+                    .find(|fx| fx.kind == Fx::Eq)
+                    .unwrap()
+                    .values[1],
+                0.
+            );
+            rt.state.save = None;
+        });
+    }
+
+    #[test]
+    fn tune_reorder_and_param_drag_handle_mid_drag_stage_reorder() {
+        run_ui(|| {
+            let mut s = State::test_state();
+            s.tab = TUNE;
+            s.fx = Fx::Gate;
+            s.session.inputs = vec![channel("one"), channel("two")];
+            s.selected = 0;
+            let mut rt = runtime(s);
+
+            // 1. Stage grip drag cancels safely when MCP reorders stages mid-drag (after frame).
+            let (x, y) = rt.find("gripone|Gate").unwrap();
+            let (_, next_y) = rt.find("gripone|Expand").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x, next_y);
+            rt.frame(0.02);
+            assert!(rt.state.drag.is_some());
+            rt.update(|s, _| {
+                let stages = &mut s.session.inputs[0].stages;
+                let pos = stages.iter().position(|fx| fx.kind == Fx::Gate).unwrap();
+                let gate = stages.remove(pos);
+                stages.insert(10, gate);
+            });
+            let expected_order: Vec<Fx> = rt.state.session.inputs[0]
+                .stages
+                .iter()
+                .map(|fx| fx.kind)
+                .collect();
+            rt.frame(0.02);
+            rt.pointer_move(x, next_y + 49.);
+            rt.pointer_up(x, next_y + 49.);
+            rt.frame(0.02);
+            assert!(rt.state.drag.is_none());
+            assert!(rt.state.save.is_none());
+            assert_eq!(
+                rt.state.session.inputs[0]
+                    .stages
+                    .iter()
+                    .map(|fx| fx.kind)
+                    .collect::<Vec<_>>(),
+                expected_order
+            );
+
+            // 2. Stage grip stale closure BEFORE frame commit when another stage shifts Expand's slot.
+            let (x, y) = rt.find("gripone|Expand").unwrap();
+            let (_, down_y) = rt.find("gripone|Eq").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x, down_y);
+            rt.frame(0.02);
+            assert!(rt.state.drag.is_some());
+            rt.update(|s, _| {
+                let stages = &mut s.session.inputs[0].stages;
+                let hp = stages.remove(0);
+                stages.insert(8, hp);
+            });
+            let expected_order: Vec<Fx> = rt.state.session.inputs[0]
+                .stages
+                .iter()
+                .map(|fx| fx.kind)
+                .collect();
+            // Deliver pointer_up immediately without rebuilding the frame first.
+            rt.pointer_up(x, down_y);
+            rt.frame(0.02);
+            assert!(rt.state.drag.is_none());
+            assert!(rt.state.save.is_none());
+            assert_eq!(
+                rt.state.session.inputs[0]
+                    .stages
+                    .iter()
+                    .map(|fx| fx.kind)
+                    .collect::<Vec<_>>(),
+                expected_order
+            );
+
+            // 3. Parameter slider drag survives stage reorder without indexing stale stage position.
+            // Reset stages to default order and select Gate (index 4, 5 params).
+            rt.update(|s, _| {
+                s.session.inputs[0] = channel("one");
+                s.fx = Fx::Gate;
+                s.inspector = Inspector::Effect;
+            });
+            rt.frame(0.02);
+            let default_release = Stage::new(Fx::Gate).values[4];
+            let (x, y) = rt.find("paramone|Gate|4Track").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            // Move 0-parameter Suppression into Gate's old index 4 and Gate to index 10.
+            // A stale stages[4].values[4] closure would panic here.
+            rt.update(|s, _| {
+                let stages = &mut s.session.inputs[0].stages;
+                let gate_pos = stages.iter().position(|fx| fx.kind == Fx::Gate).unwrap();
+                let gate = stages.remove(gate_pos);
+                stages.insert(10, gate);
+                let sup_pos = stages
+                    .iter()
+                    .position(|fx| fx.kind == Fx::Suppression)
+                    .unwrap();
+                let sup = stages.remove(sup_pos);
+                stages.insert(4, sup);
+            });
+            rt.pointer_move(x + 90., y);
+            rt.pointer_up(x + 90., y);
+            rt.frame(0.02);
+            rt.state.save = None;
+            assert_eq!(rt.state.session.inputs[0].stages[4].kind, Fx::Suppression);
+            assert!(rt.state.session.inputs[0].stages[4].values.is_empty());
+            let gate = rt.state.session.inputs[0]
+                .stages
+                .iter()
+                .find(|fx| fx.kind == Fx::Gate)
+                .unwrap();
+            assert_ne!(gate.values[4], default_release);
+
+            // 4. Stage grip drag cancelled safely on source deletion (other input untouched, and last input empty).
+            let (x, y) = rt.find("gripone|HighPass").unwrap();
+            let (_, next_y) = rt.find("gripone|Echo").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x, next_y);
+            rt.frame(0.02);
+            assert!(rt.state.drag.is_some());
+            rt.update(|s, _| {
+                s.session.inputs.remove(0);
+                s.select(0);
+                s.changed();
+            });
+            rt.frame(0.02);
+            rt.state.save = None;
+            rt.pointer_move(x, next_y + 49.);
+            rt.pointer_up(x, next_y + 49.);
+            rt.frame(0.02);
+            assert!(rt.state.drag.is_none());
+            assert!(rt.state.save.is_none());
+            assert_eq!(
+                rt.state.session.inputs[0]
+                    .stages
+                    .iter()
+                    .map(|fx| fx.kind)
+                    .collect::<Vec<_>>(),
+                ORDER
+            );
+
+            // Last input removed mid-drag before frame commit.
+            let (x, y) = rt.find("griptwo|HighPass").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            assert!(rt.state.drag.is_some());
+            rt.update(|s, _| {
+                s.session.inputs.clear();
+                s.select(0);
+            });
+            rt.pointer_move(x, y + 49.);
+            rt.pointer_up(x, y + 49.);
+            rt.frame(0.02);
+            assert!(rt.state.drag.is_none());
+            assert!(rt.state.save.is_none());
+        });
+    }
+
+    #[test]
+    fn windows_volume_drag_and_draft_cancel_on_device_disappearance() {
+        run_ui(|| {
+            let speakers = Device {
+                id: "speakers".into(),
+                name: "Speakers".into(),
+            };
+            let headphones = Device {
+                id: "headphones".into(),
+                name: "Headphones".into(),
+            };
+            let mut s = State::test_state();
+            s.tab = 1;
+            s.devices.outputs = vec![speakers.clone(), headphones.clone()];
+            s.devices.volumes.insert(
+                "speakers".into(),
+                Volume {
+                    percent: 40.,
+                    mute: false,
+                },
+            );
+            s.devices.volumes.insert(
+                "headphones".into(),
+                Volume {
+                    percent: 65.,
+                    mute: false,
+                },
+            );
+            let mut rt = runtime(s);
+
+            // 1. Device disappears mid-drag (after frame commit): headphones shifting to index 0 is untouched.
+            let (x, y) = rt.find("volumespeakersTrack").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + 25., y);
+            rt.frame(0.02);
+            let calls = rt.state.volume_calls.as_ref().unwrap();
+            assert!(!calls.is_empty());
+            assert!(calls.iter().all(|(id, _, _)| id == "speakers"));
+            rt.state.volume_calls.as_mut().unwrap().clear();
+            rt.state.save = None;
+            rt.update(|s, _| {
+                s.devices.outputs.remove(0);
+                s.devices.volumes.remove("speakers");
+            });
+            rt.frame(0.02);
+            rt.pointer_move(x + 70., y);
+            rt.pointer_up(x + 70., y);
+            rt.frame(0.02);
+            assert!(rt.state.volume_calls.as_ref().unwrap().is_empty());
+            assert!(rt.state.error.is_empty());
+            assert!(rt.state.save.is_none());
+            assert_eq!(rt.state.devices.volumes["headphones"].percent, 65.);
+            assert!(!rt.state.devices.volumes["headphones"].mute);
+
+            // 2. Device disappears mid-drag BEFORE frame commit: stale closure does not index outputs[0] (headphones).
+            rt.update(|s, _| {
+                s.devices.outputs.insert(0, speakers.clone());
+                s.devices.volumes.insert(
+                    "speakers".into(),
+                    Volume {
+                        percent: 40.,
+                        mute: false,
+                    },
+                );
+            });
+            rt.frame(0.02);
+            let (x, y) = rt.find("volumespeakersTrack").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            assert!(!rt.state.volume_calls.as_ref().unwrap().is_empty());
+            rt.state.volume_calls.as_mut().unwrap().clear();
+            rt.state.save = None;
+            rt.update(|s, _| {
+                s.devices.outputs.remove(0);
+                s.devices.volumes.remove("speakers");
+            });
+            rt.pointer_move(x + 60., y);
+            rt.pointer_up(x + 60., y);
+            rt.frame(0.02);
+            assert!(rt.state.volume_calls.as_ref().unwrap().is_empty());
+            assert!(rt.state.error.is_empty());
+            assert!(rt.state.save.is_none());
+            assert_eq!(rt.state.devices.volumes["headphones"].percent, 65.);
+
+            // 3. Number edit draft key is scoped to endpoint ID and does not attach to headphones.
+            rt.update(|s, _| {
+                s.devices.outputs.insert(0, speakers.clone());
+                s.devices.volumes.insert(
+                    "speakers".into(),
+                    Volume {
+                        percent: 40.,
+                        mute: false,
+                    },
+                );
+            });
+            rt.frame(0.02);
+            let (x, y) = rt.find("volumespeakers").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.02);
+            assert!(rt.find("numberField").is_some());
+            rt.key(rune::Key::Text("85".into()).into());
+            rt.frame(0.02);
+            rt.state.volume_calls.as_mut().unwrap().clear();
+            rt.update(|s, _| {
+                s.devices.outputs.remove(0);
+                s.devices.volumes.remove("speakers");
+            });
+            rt.frame(0.02);
+            assert!(rt.find("numberField").is_none());
+            assert!(rt.state.volume_calls.as_ref().unwrap().is_empty());
+            assert_eq!(rt.state.devices.volumes["headphones"].percent, 65.);
+
+            // 4. Last output device disappears mid-drag before frame commit without panicking.
+            let (x, y) = rt.find("volumeheadphonesTrack").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            assert!(!rt.state.volume_calls.as_ref().unwrap().is_empty());
+            rt.state.volume_calls.as_mut().unwrap().clear();
+            rt.state.save = None;
+            rt.update(|s, _| {
+                s.devices.outputs.clear();
+                s.devices.volumes.clear();
+            });
+            rt.pointer_move(x + 50., y);
+            rt.pointer_up(x + 50., y);
+            rt.frame(0.02);
+            assert!(rt.state.volume_calls.as_ref().unwrap().is_empty());
+            assert!(rt.state.error.is_empty());
+            assert!(rt.state.save.is_none());
+        });
+    }
 }

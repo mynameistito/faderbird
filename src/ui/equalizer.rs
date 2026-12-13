@@ -1,18 +1,27 @@
 use super::*;
 use rune::{Shape, canvas};
 
-pub(super) fn bands(fx: &Stage, selected: usize) -> El {
+pub(super) fn bands(source_id: &str, fx: &Stage, selected: usize) -> El {
     let mut tabs = bar().gap(7.);
     for (i, name) in ["Low", "Mid", "High"].into_iter().enumerate() {
+        let id = source_id.to_owned();
         let gain = (fx.values[i * 3 + 1] * 100.).round() / 100.;
         tabs = tabs.child(
             button(format!("{name}  {gain:+}"), i == selected, move |s| {
-                s.eq_band = i;
-                s.number = None;
+                if s.inspector == Inspector::Effect
+                    && s.fx == Fx::Eq
+                    && s.session
+                        .inputs
+                        .get(s.selected)
+                        .is_some_and(|ch| ch.source.id == id)
+                {
+                    s.eq_band = i;
+                    s.number = None;
+                }
             })
             .px(5.)
             .w(102.)
-            .key(format!("eq{name}"))
+            .key(format!("eq{source_id}|{name}"))
             .label(format!("{name} band, {gain} dB")),
         );
     }

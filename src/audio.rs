@@ -17,6 +17,7 @@ mod backend;
 #[path = "audio/portable.rs"]
 mod backend;
 mod capture;
+pub mod self_test;
 use backend::{Sink, Source};
 pub use backend::{scan, set_volume};
 use capture::{Capture, Path, Slot};
@@ -41,6 +42,14 @@ pub(crate) fn test_player_id() -> String {
     return format!("pid:{pid}:{}", backend::app_start(pid).unwrap());
     #[cfg(any(not(windows), feature = "portable"))]
     format!("loopback:test-{pid}")
+}
+#[cfg(test)]
+pub(crate) fn test_engine() -> Engine {
+    Engine {
+        update: mpsc::channel().0,
+        report: mpsc::channel().1,
+        worker: thread::spawn(|| {}),
+    }
 }
 
 // The creation time travels with the ID, so refreshing the device list
@@ -176,6 +185,20 @@ impl Default for Ceiling {
     }
 }
 impl Ceiling {
+    fn mix_routed<'a>(
+        &mut self,
+        session: &Session,
+        bus: usize,
+        blocks: impl Iterator<Item = &'a Block>,
+    ) -> Block {
+        self.mix(
+            &session.outputs[bus],
+            blocks
+                .zip(&session.inputs)
+                .filter(|(_, ch)| ch.sends[bus])
+                .map(|(block, ch)| (block, ch.send_gain[bus])),
+        )
+    }
     fn mix<'a>(&mut self, bus: &Bus, sources: impl Iterator<Item = (&'a Block, f32)>) -> Block {
         let mut out = SILENCE;
         if bus.mute {
@@ -227,7 +250,7 @@ pub struct Meters {
     pub frames: u64,
 }
 impl Meters {
-    fn for_session(s: &Session) -> Self {
+    pub(crate) fn for_session(s: &Session) -> Self {
         Self {
             setup: Arc::new(s.clone()),
             inputs: vec![InputMeter::default(); s.inputs.len()],
@@ -239,6 +262,9 @@ impl Meters {
     }
     pub fn output_error(&self, i: usize) -> Option<&str> {
         self.output_errors.get(i).and_then(Option::as_deref)
+    }
+    pub fn audition(&self) -> bool {
+        self.setup.audition.is_some()
     }
     pub fn matches(&self, s: &Session) -> bool {
         topology(&self.setup, s)
@@ -299,6 +325,14 @@ fn can_keep_streams(a: &Session, b: &Session) -> bool {
         })
         && a.reference == b.reference
 }
+// Called only when streams are reusable, so input indices are stable.
+fn preview_transitions(a: &Session, b: &Session) -> impl Iterator<Item = usize> {
+    (0..a.inputs.len()).filter(move |&i| {
+        (a.audition == Some(i) || b.audition == Some(i))
+            && (a.audition != b.audition || a.inputs[i].stages != b.inputs[i].stages)
+    })
+}
+
 fn run(
     mut s: Session,
     rx: Receiver<Update>,
@@ -338,11 +372,23 @@ fn run(
                 match rx.try_recv() {
                     Ok((next, next_feed)) => {
                         feed = next_feed;
-                        let keep = can_keep_streams(&s, &next);
-                        s = next;
-                        if !keep {
+                        if !can_keep_streams(&s, &next) {
+                            s = next;
                             continue 'setup;
                         }
+                        // Apply every queued transition before rendering. A → B → Keep
+                        // must discard A even if no block ran between B and Keep.
+                        for i in preview_transitions(&s, &next) {
+                            inputs[i]
+                                .fx
+                                .update_preview(&s.inputs[i], &next.inputs[i])
+                                .with_context(|| next.inputs[i].source.name.clone())?;
+                            stats.inputs[i] = InputMeter::default();
+                        }
+                        if s.audition != next.audition {
+                            stats.setup = Arc::new(next.clone());
+                        }
+                        s = next;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -432,14 +478,7 @@ fn run(
                 }
             }
             for (i, (sink, bus)) in sinks.iter_mut().zip(&s.outputs).enumerate() {
-                let block = ceilings[i].mix(
-                    bus,
-                    inputs
-                        .iter()
-                        .zip(&s.inputs)
-                        .filter(|(_, ch)| ch.sends[i])
-                        .map(|(x, ch)| (&x.block, ch.send_gain[i])),
-                );
+                let block = ceilings[i].mix_routed(&s, i, inputs.iter().map(|input| &input.block));
                 if i == master {
                     sink.stream
                         .as_mut()
@@ -478,6 +517,42 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keeping_a_quiet_second_preview_cannot_replay_the_first() -> Result<()> {
+        let mut a = Session::default();
+        let mut mic = Channel::new(Device::default(), 0);
+        mic.delay = 30.;
+        for stage in &mut mic.stages {
+            stage.on = false;
+        }
+        a.inputs.push(mic);
+        a.audition = Some(0);
+        let mut b = a.clone();
+        let gate = b.inputs[0]
+            .stages
+            .iter_mut()
+            .find(|s| s.kind == Fx::Gate)
+            .unwrap();
+        gate.on = true;
+        gate.values[0] = -10.;
+        let mut kept = b.clone();
+        kept.audition = None;
+        for blocks_before_keep in [0, 1] {
+            let mut fx = Chain::new(&a.inputs[0])?;
+            fx.run(&a.inputs[0], &mut [[0.4; 2]; N], &SILENCE)?;
+            for (from, to, blocks) in [(&a, &b, blocks_before_keep), (&b, &kept, 4)] {
+                for i in preview_transitions(from, to) {
+                    fx.update_preview(&from.inputs[i], &to.inputs[i])?;
+                }
+                for _ in 0..blocks {
+                    let mut block = [[0.01; 2]; N];
+                    fx.run(&to.inputs[0], &mut block, &SILENCE)?;
+                    assert_eq!(block, SILENCE);
+                }
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn sum_and_ceiling() {
         let a = [[0.8, -0.1]; N];

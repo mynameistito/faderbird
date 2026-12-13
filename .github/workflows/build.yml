@@ -62,6 +62,8 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
         run: python tools/preflight.py --test
       - run: cargo +stable build --release --locked
+      - name: Run release self-test
+        run: python -c "import pathlib, subprocess, sys; subprocess.run([pathlib.Path('target', 'release', 'voxarc' + ('.exe' if sys.platform == 'win32' else '')).resolve(strict=True), '--self-test'], check=True, timeout=30)"
       - name: Compile Windows setup
         if: runner.os == 'Windows'
         shell: pwsh

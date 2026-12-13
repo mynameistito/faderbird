@@ -393,7 +393,9 @@ fn updates(s: &State) -> El {
                     },
                     true,
                     |s| {
-                        if let Err(error) = crate::save_pending(&mut s.save, || s.session.save()) {
+                        if let Err(error) =
+                            s.session_store.flush_for_update(&mut s.save, &s.session)
+                        {
                             s.error = format!("Could not save your mix. {error}");
                             return;
                         }
