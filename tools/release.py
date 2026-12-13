@@ -137,6 +137,12 @@ def prepare():
             return
 
 
+def require_open(pr):
+    if pr["state"] != "open":
+        raise ValueError("Release PR closed during preparation. Check the published version "
+                         "before requesting a new bump.")
+
+
 def prepare_once(final_attempt):
     previous = version_info(ROOT)
     manual = os.environ.get("BUMP", "")
@@ -169,7 +175,9 @@ def prepare_once(final_attempt):
     if not result:
         if prs:
             # Closing the bot PR also clears its override. Never delete a branch.
-            api(f"pulls/{prs[0]['number']}", "-X", "PATCH", "-f", "state=closed")
+            closed = api(f"pulls/{prs[0]['number']}", "-X", "PATCH", "-f", "state=closed")
+            if closed["merged_at"]:
+                raise ValueError("Release already merged. Cannot reset its bump.")
         print("No release needed")
         return True
     version, changes = result
@@ -188,9 +196,12 @@ def prepare_once(final_attempt):
             "Review RELEASE.md before merging. This branch is generated.\n\n" + changes)
     fields = ("-f", f"title={title}", "-f", f"body={body}")
     if prs:
-        pr = api(f"pulls/{prs[0]['number']}", "-X", "PATCH", *fields)
+        path = f"pulls/{prs[0]['number']}"
+        require_open(api(path))
+        pr = api(path, "-X", "PATCH", *fields)
     else:
         pr = api("pulls", "-f", f"head={BRANCH}", "-f", "base=main", *fields)
+    require_open(pr)
     print(pr["html_url"])
     command("gh", "workflow", "run", "build.yml", "--ref", BRANCH)
     return True
