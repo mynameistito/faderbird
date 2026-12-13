@@ -9,10 +9,10 @@ pub(crate) struct Preference {
 }
 
 impl Preference {
-    fn new(value: Result<bool>, write: fn(bool) -> Result<()>) -> Self {
+    fn new(value: Result<bool>, fallback: bool, write: fn(bool) -> Result<()>) -> Self {
         let (enabled, error) = match value {
             Ok(value) => (value, String::new()),
-            Err(error) => (false, format!("Could not read this setting. {error:#}")),
+            Err(error) => (fallback, format!("Could not read this setting. {error:#}")),
         };
         Self {
             enabled,
@@ -44,8 +44,8 @@ impl Default for Desktop {
     fn default() -> Self {
         // A state without an attached desktop (including UI fixtures) never writes to Windows.
         Self {
-            login: Preference::new(Ok(false), |_| Ok(())),
-            close_to_tray: Preference::new(Ok(true), |_| Ok(())),
+            login: Preference::new(Ok(false), false, |_| Ok(())),
+            close_to_tray: Preference::new(Ok(true), true, |_| Ok(())),
             tray_error: String::new(),
             tray: None,
         }
@@ -54,8 +54,9 @@ impl Default for Desktop {
 
 impl Desktop {
     pub fn init(&mut self, window: &rune::WindowHandle, app: &rune::AppHandle<crate::State>) {
-        self.login = Preference::new(startup::enabled(), startup::set_enabled);
-        self.close_to_tray = Preference::new(startup::close_to_tray(), startup::set_close_to_tray);
+        self.login = Preference::new(startup::enabled(), false, startup::set_enabled);
+        self.close_to_tray =
+            Preference::new(startup::close_to_tray(), true, startup::set_close_to_tray);
         match crate::tray::install(window, app) {
             Ok(tray) => {
                 tray.set_close_to_tray(self.close_to_tray.enabled);
@@ -86,8 +87,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_read_preserves_each_default_and_shows_the_error() {
+        for fallback in [true, false] {
+            let pref = Preference::new(Err(anyhow::anyhow!("Access denied")), fallback, |_| {
+                panic!("unexpected write")
+            });
+            assert_eq!(pref.enabled, fallback);
+            assert!(pref.error.contains("Access denied"));
+        }
+    }
+
+    #[test]
     fn failed_preference_write_keeps_previous_value() {
-        let mut pref = Preference::new(Ok(true), |_| anyhow::bail!("Read only"));
+        let mut pref = Preference::new(Ok(true), true, |_| anyhow::bail!("Read only"));
         pref.toggle();
         assert!(pref.enabled);
         assert!(pref.error.contains("Read only"));

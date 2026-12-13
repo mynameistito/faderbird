@@ -28,7 +28,7 @@ Get the installer for your system and `SHA256SUMS` from the [latest release](htt
 
 ### Keep VoxArc running on Windows
 
-Closing the window keeps your mix running in the system tray. Click the VoxArc icon near the clock to reopen it. If the icon is hidden, check the overflow menu. To stop audio and exit completely, right-click the icon and choose **Quit** or use **Settings → General → Quit VoxArc**. Quit before running a manual installer.
+By default, closing the window keeps your mix running in the system tray. If VoxArc can’t register a tray icon, closing the window quits VoxArc and stops the mix. Click the VoxArc icon near the clock to reopen it. If the icon is hidden, check the overflow menu. To stop audio and exit completely, right-click the icon and choose **Quit** or use **Settings → General → Quit VoxArc**. Quit before running a manual installer.
 
 In **Settings → General**, turn off **Close to system tray** if you prefer the window’s close button to quit. **Start VoxArc when I sign in** is optional and off by default. It opens the app in standby for your Windows account. You still choose when to start the mix.
 

@@ -54,7 +54,6 @@ const ICON_ID: u32 = 1;
 const ICON_MESSAGE: u32 = WM_APP + 0x560;
 const OPEN: i32 = 1;
 const QUIT: i32 = 2;
-const RESTORE_REPLY: LRESULT = 0x5641;
 const RESTORE_MESSAGE: *const u16 = w!("VoxArc.RestoreWindow.0E0AC65C-3DB8-4C4B-83AE-6EF96CCD3E59");
 const WINDOW_MARKER: *const u16 = w!("VoxArc.MainWindow.0E0AC65C-3DB8-4C4B-83AE-6EF96CCD3E59");
 
@@ -251,13 +250,12 @@ impl Inner {
         }
     }
 
-    fn open(&self) -> bool {
+    fn open(&self) {
         if rune::quitting() {
-            return false;
+            return;
         }
         self.hidden_by_tray.set(false);
         self.window.open();
-        true
     }
 
     fn detach(&self) {
@@ -340,8 +338,8 @@ unsafe extern "system" fn window_proc(
             m if m == inner.restore_message => {
                 // SAFETY: GetCurrentProcessId requires no inputs. Confirm the
                 // target PID in case the HWND changed during enumeration.
-                if wparam == unsafe { GetCurrentProcessId() } as usize && inner.open() {
-                    return RESTORE_REPLY;
+                if wparam == unsafe { GetCurrentProcessId() } as usize {
+                    inner.open();
                 }
                 return 0;
             }
@@ -497,13 +495,13 @@ fn restore_existing(identity: &ProcessIdentity) -> bool {
             pid: GetCurrentProcessId(),
             identity: identity.clone(),
             message,
-            accepted: false,
+            queued: false,
         };
         EnumWindows(
             Some(restore_window),
             (&mut request as *mut Restore) as LPARAM,
         );
-        request.accepted
+        request.queued
     }
 }
 
@@ -511,7 +509,7 @@ struct Restore {
     pid: u32,
     identity: ProcessIdentity,
     message: u32,
-    accepted: bool,
+    queued: bool,
 }
 
 unsafe extern "system" fn restore_window(hwnd: HWND, data: LPARAM) -> i32 {
@@ -551,8 +549,8 @@ unsafe extern "system" fn restore_window(hwnd: HWND, data: LPARAM) -> i32 {
 
         AllowSetForegroundWindow(pid);
         // Queue restoration even if the UI is busy processing another command.
-        request.accepted = PostMessageW(hwnd, request.message, pid as usize, 0) != 0;
-        i32::from(!request.accepted)
+        request.queued = PostMessageW(hwnd, request.message, pid as usize, 0) != 0;
+        i32::from(!request.queued)
     }
 }
 

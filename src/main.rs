@@ -472,6 +472,14 @@ impl State {
         }
         false
     }
+    #[cfg(windows)]
+    fn on_tray_hide(&mut self) {
+        // Leave only the committed mix running while the window is hidden.
+        self.cancel_preset_preview();
+        if self.tab == ui::COMPARE {
+            self.set_tab(ui::TUNE);
+        }
+    }
     fn cancel_preset_preview(&mut self) {
         if self.preset_preview.take().is_some() {
             self.guide.clear_verified();
@@ -1137,10 +1145,7 @@ fn main() {
             .as_ref()
             .is_some_and(tray::Tray::hide_on_close)
         {
-            // Do not keep a private recording or audition running out of sight.
-            if s.tab == ui::COMPARE {
-                s.set_tab(ui::TUNE);
-            }
+            s.on_tray_hide();
             rune::CloseResponse::Defer
         } else {
             rune::CloseResponse::Close

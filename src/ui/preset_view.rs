@@ -681,6 +681,20 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn hiding_to_tray_restores_the_committed_mix() {
+        let file = TempFile::new("presets-tray");
+        let (mut s, updates) = fixture_state(file.0.clone());
+        let original = s.session.inputs[0].stages.clone();
+        s.start_preset_preview("Studio");
+        assert!(drain_latest(&updates).unwrap().inputs[0].stages != original);
+        s.on_tray_hide();
+        assert!(s.preset_preview.is_none());
+        assert!(drain_latest(&updates).unwrap().inputs[0].stages == original);
+        assert!(s.session.inputs[0].stages == original);
+    }
+
     #[test]
     fn preview_revalidates_source_identity_and_cancels_on_concurrent_changes() {
         let presets_file = TempFile::new("presets-concurrent");
