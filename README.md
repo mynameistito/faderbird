@@ -84,7 +84,7 @@ On Windows, open **Mixer → First call**. The guide lets you skip steps and kee
 
 **Input gain**, **Mute** and **Solo** affect every destination. Each send switch and level affects only the selected destination. If a soloed app closes, **Solo** stays on to prevent unexpected microphone audio. Choose **Clear solo** when you’re ready.
 
-To remove an input, go to **Tune**, choose **Remove** on its card and confirm the device name. This also works for offline microphones. Stop the mix first if it’s the last input. To keep the tuning and change microphones instead, choose **Edit → Replace source** in standby.
+In **Mixer**, choose **Remove** on a channel or output, check the name and affected sends, then confirm. Offline devices work the same way. You can also remove inputs from **Tune** and outputs from **Routing**. Stop the mix first if it’s the last input or output. To keep the tuning and change microphones instead, choose **Edit → Replace source** in standby.
 
 ### Hear what your effects change
 

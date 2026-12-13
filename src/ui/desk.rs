@@ -3,7 +3,7 @@ use super::*;
 
 const SIDE: f32 = 260.;
 const BUTTONS: f32 = 100.;
-const EDIT: f32 = 54.;
+const EDIT: f32 = 66.;
 const SWITCH: f32 = 34.;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -55,6 +55,7 @@ impl Desk {
 
 fn routing(s: &mut State) {
     s.number = None;
+    s.source_edit.clear();
     s.desk.close_picker();
     s.refresh_devices();
     s.tab = 1;
@@ -107,6 +108,7 @@ fn source(s: &State, i: usize, width: f32) -> El {
 fn picker_button(s: &State, kind: Picker, name: &str, key: &str) -> El {
     button(name, s.desk.picker == Some(kind), move |s| {
         s.number = None;
+        s.source_edit.clear();
         if s.desk.picker == Some(kind) {
             s.desk.close_picker()
         } else {
@@ -257,6 +259,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
                 .focusable(true)
                 .on_press(move |s: &mut State| {
                     s.number = None;
+                    s.source_edit.clear();
                     s.desk.destination = Some(id.clone());
                 })
                 .child(
@@ -267,7 +270,8 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
                         } else {
                             DIM
                         })))
-                        .child(label(name, 14., 650., WHITE).grow(1.).wrap()),
+                        .child(label(name, 14., 650., WHITE).grow(1.).wrap())
+                        .child(source_edit::output_remove_button(s, b).px(6.).h(26.)),
                 )
                 .child(meter(peak, SIDE - 66.))
                 .child(
@@ -423,16 +427,33 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
     } else {
         strip = strip.child(space());
     }
+    let source_id = id.clone();
     strip.child(
-        button("Tune", false, move |s| {
-            s.select(i);
-            s.tab = TUNE;
-            s.desk.close_picker();
-            s.inspector = Inspector::Effect
-        })
-        .key(format!("deskTune{id}"))
-        .px(8.)
-        .w(EDIT),
+        col()
+            .w(EDIT)
+            .gap(4.)
+            .child(
+                button("Tune", false, move |s| {
+                    let Some(i) = input_index(s, &source_id) else {
+                        return;
+                    };
+                    s.source_edit.clear();
+                    s.select(i);
+                    s.set_tab(TUNE);
+                    s.desk.close_picker();
+                    s.inspector = Inspector::Effect
+                })
+                .key(format!("deskTune{id}"))
+                .px(6.)
+                .h(26.)
+                .w(EDIT),
+            )
+            .child(
+                source_edit::input_remove_button(ch, "Remove", format!("deskRemove{id}"))
+                    .px(6.)
+                    .w(EDIT)
+                    .h(26.),
+            ),
     )
 }
 
@@ -443,9 +464,12 @@ pub(super) fn view(s: &State, width: f32) -> El {
         .child(mono(s.session.inputs.len().to_string(), MUTED))
         .child(space())
         .child(
-            button("Profiles", false, State::open_profiles)
-                .label("Mix profiles")
-                .key("deskProfiles"),
+            button("Profiles", false, |s| {
+                s.source_edit.clear();
+                s.open_profiles()
+            })
+            .label("Mix profiles")
+            .key("deskProfiles"),
         )
         .child(picker_button(s, Picker::Mic, "+ Mic", "deskAddMic"));
     if cfg!(all(windows, not(feature = "portable"))) {
@@ -460,6 +484,15 @@ pub(super) fn view(s: &State, width: f32) -> El {
     }
     let columns = Columns::new(width);
     let mut desk = panel().grow(1.).child(actions);
+    if let Some(confirm) = source_edit::input_removal_confirm(s).or_else(|| {
+        s.session
+            .outputs
+            .iter()
+            .enumerate()
+            .find_map(|(i, b)| source_edit::output_removal_confirm(s, i, b))
+    }) {
+        desk = desk.child(confirm);
+    }
     if s.session.inputs.is_empty() {
         desk = desk
             .child(
@@ -480,7 +513,13 @@ pub(super) fn view(s: &State, width: f32) -> El {
                             .grow(1.)
                             .wrap(),
                     )
-                    .child(button("First call", false, guide::open).key("deskFirstCall")),
+                    .child(
+                        button("First call", false, |s| {
+                            s.source_edit.clear();
+                            guide::open(s)
+                        })
+                        .key("deskFirstCall"),
+                    ),
             );
     } else {
         let mut channels = scroll("deskChannels").gap(8.);
@@ -523,9 +562,10 @@ pub(super) fn view(s: &State, width: f32) -> El {
                         .grow(1.)
                         .wrap(),
                 )
-                .child(button("First call", false, guide::open).key("deskFirstCall"))
+                .child(button("First call", false, |s| {s.source_edit.clear();guide::open(s)}).key("deskFirstCall"))
                 .child(button("Signal check", false, |s| {
                     s.number = None;
+                    s.source_edit.clear();
                     s.desk.close_picker();
                     if let Some(j) = s.desk.selected(&s.session) {
                         s.guide
@@ -667,6 +707,54 @@ mod tests {
             .unwrap()
             .join()
             .unwrap()
+    }
+
+    #[test]
+    fn removing_from_mixer_keeps_the_other_destination_and_sends() {
+        let mut s = State::test_state();
+        s.session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        s.session.add_bus(Device::virtual_mic());
+        for id in ["offline", "active"] {
+            let mut ch = Channel::new(
+                Device {
+                    id: id.into(),
+                    name: id.into(),
+                },
+                2,
+            );
+            ch.sends = vec![false, true];
+            ch.send_gain = vec![-10., -3.];
+            s.session.inputs.push(ch);
+        }
+        s.desk.select_destination("voxarc:mic".into());
+        let mut rt = rune::Runtime::new(
+            s,
+            super::super::view,
+            (1070., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.click("removeOutputphones");
+        assert_eq!(rt.state.desk.selected(&rt.state.session), Some(1));
+        rt.click("cancelRemoveOutputphones");
+        assert_eq!(rt.state.session.outputs.len(), 2);
+        rt.click("deskRemoveoffline");
+        assert!(rt.find("confirmRemoveInput").is_some());
+        rt.click("removeOutputphones");
+        assert!(rt.find("confirmRemoveInput").is_none());
+        rt.click("confirmRemoveOutputphones");
+        rt.click("deskRemoveoffline");
+        rt.click("confirmRemoveInput");
+        assert_eq!(rt.state.tab, 0);
+        assert_eq!(rt.state.session.outputs.len(), 1);
+        assert!(rt.state.session.outputs[0].device.is_mixer());
+        assert_eq!(rt.state.session.inputs.len(), 1);
+        let remaining = &rt.state.session.inputs[0];
+        assert_eq!(remaining.source.id, "active");
+        assert_eq!(remaining.sends, [true]);
+        assert_eq!(remaining.send_gain, [-3.]);
     }
 
     #[test]
