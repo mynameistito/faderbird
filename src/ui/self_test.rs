@@ -149,7 +149,7 @@ mod tests {
                     },
                 );
                 rt.frame(0.);
-                assert!(rt.find("emptyOpenRouting").is_some());
+                assert!(rt.find("emptyOpenMixer").is_some());
                 let (x, y) = rt.find("runSelfTest").expect("run button in empty state");
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
@@ -220,6 +220,10 @@ mod tests {
                 assert!(rt.find("selfTestCheck_dsp_chain").is_some());
                 assert!(rt.find("selfTestCheck_bus_mixing").is_some());
 
+                rt.click("nav4");
+                assert!(rt.state.self_test.open());
+                assert!(rt.find("selfTestCheck_bus_mixing").is_some());
+
                 let (x, y) = rt.find("closeSelfTest").expect("close report button");
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
@@ -233,6 +237,10 @@ mod tests {
                 rt.frame(0.02);
                 assert!(rt.state.self_test.open());
                 assert!(rt.find("selfTestCheck_silence").is_some());
+                rt.click("nav0");
+                rt.click("nav4");
+                assert!(!rt.state.self_test.open());
+                assert!(rt.find("viewSelfTest").is_some());
 
                 assert!(rt.state.session == before_session);
                 assert!(rt.state.save.is_none());

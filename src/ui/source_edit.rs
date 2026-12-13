@@ -137,8 +137,8 @@ fn confirm_remove_input(s: &mut State, id: &str) {
     s.number = number;
 }
 
-fn confirm_remove_output(s: &mut State) {
-    let Some(confirm) = s.source_edit.remove_output.take() else {
+fn confirm_remove_output(s: &mut State, id: &str) {
+    let Some(confirm) = s.source_edit.remove_output.take_if(|c| c.target_id == id) else {
         return;
     };
     let Some(index) = s
@@ -169,6 +169,9 @@ fn request_remove_input(s: &mut State, id: &str) -> bool {
         return false;
     }
     s.error.clear();
+    if s.tab == 0 {
+        s.source_edit.remove_output = None;
+    }
     s.source_edit.remove_input = Some(RemoveConfirm {
         target_id: id.into(),
         target_name: s.session.inputs[index].source.name.clone(),
@@ -300,7 +303,7 @@ pub(super) fn output_remove_button(s: &State, bus: &Bus) -> El {
         .as_ref()
         .is_some_and(|confirm| confirm.target_id == bus.device.id);
     if confirming {
-        return mono("REMOVING", RED).key(format!("removingOutput{}", bus.device.id));
+        return mono("CONFIRM?", RED).key(format!("removingOutput{}", bus.device.id));
     }
     let id = bus.device.id.clone();
     let name = bus.device.name.clone();
@@ -313,10 +316,14 @@ pub(super) fn output_remove_button(s: &State, bus: &Bus) -> El {
                 return;
             }
             s.error.clear();
+            if s.tab == 0 {
+                s.source_edit.remove_input = None;
+            }
             s.source_edit.remove_output = Some(RemoveConfirm {
                 target_id: id.clone(),
                 target_name: name.clone(),
             });
+            tx.focus(format!("cancelRemoveOutput{id}"), true);
             tx.scroll_into_view(confirm_key.clone());
         })
         .label(format!("Remove {}", bus.device.name))
@@ -332,23 +339,30 @@ pub(super) fn output_removal_confirm(s: &State, i: usize, bus: &Bus) -> Option<E
     if !confirming {
         return None;
     }
-    let senders: Vec<&str> = s
-        .session
-        .inputs
-        .iter()
-        .filter(|ch| ch.sends.get(i).copied().unwrap_or(false))
-        .map(|ch| ch.source.name.as_str())
-        .collect();
-    let impact = if senders.is_empty() {
-        "Removes this output mix and its send levels. No inputs are currently routed here.".into()
-    } else {
-        format!(
-            "Removes this output mix and drops {} active {} ({}) along with their send levels.",
-            senders.len(),
-            if senders.len() == 1 { "send" } else { "sends" },
-            senders.join(", ")
-        )
+    let confirm_id = bus.device.id.clone();
+    let mut senders = col()
+        .key(format!("outputRemovalSenders{}", bus.device.id))
+        .gap(4.)
+        .scroll(ScrollSpec::default());
+    let mut count = 0;
+    for ch in &s.session.inputs {
+        if ch.sends.get(i).copied().unwrap_or(false) {
+            count += 1;
+            senders = senders.child(
+                fine(format!("{count}. {}", ch.source.name))
+                    .key(format!("outputRemovalSender{}", ch.source.id))
+                    .wrap(),
+            );
+        }
+    }
+    let mut impact = match count {
+        0 => "No inputs are routed here. Saved send levels will be removed.".into(),
+        1 => "This active send and its saved level will be removed.".into(),
+        _ => format!("{count} active sends and their saved levels will be removed."),
     };
+    if count > 3 {
+        impact.push_str(" Scroll to review all senders.");
+    }
     let mut card = col()
         .key(format!("outputRemovalConfirm{}", bus.device.id))
         .padding(12.)
@@ -356,9 +370,15 @@ pub(super) fn output_removal_confirm(s: &State, i: usize, bus: &Bus) -> Option<E
         .radius(9.)
         .fill(c(BG))
         .border(1., c(0x75404b))
-        .child(cap("CONFIRM REMOVAL"))
-        .child(body(format!("Remove {}?", bus.device.name)).wrap())
+        .child(
+            body(format!("Remove {}?", bus.device.name))
+                .wrap()
+                .max_lines(3),
+        )
         .child(fine(impact).wrap());
+    if count > 0 {
+        card = card.child(senders.h(19. * count.min(3) as f32));
+    }
     if bus.device.is_mixer() && s.session.broadcast_mix {
         card = card.child(
             label(
@@ -391,9 +411,11 @@ pub(super) fn output_removal_confirm(s: &State, i: usize, bus: &Bus) -> Option<E
                     .key(format!("cancelRemoveOutput{}", bus.device.id)),
                 )
                 .child(
-                    button("Remove", true, confirm_remove_output)
-                        .label(format!("Confirm remove {}", bus.device.name))
-                        .key(format!("confirmRemoveOutput{}", bus.device.id)),
+                    button("Remove", true, move |s| {
+                        confirm_remove_output(s, &confirm_id)
+                    })
+                    .label(format!("Confirm remove {}", bus.device.name))
+                    .key(format!("confirmRemoveOutput{}", bus.device.id)),
                 ),
         ),
     )
@@ -1271,7 +1293,7 @@ mod tests {
             rt.frame(0.02);
             tap(&mut rt, "removeOutputphones");
             rt.update(|s, _| s.session.remove_bus(0));
-            rt.update(|s, _| confirm_remove_output(s));
+            rt.update(|s, _| confirm_remove_output(s, "phones"));
             assert_eq!(rt.state.session.outputs.len(), 1);
             assert!(rt.state.session.outputs[0].device.is_mixer());
             assert!(rt.state.error.contains("no longer in the mix"));

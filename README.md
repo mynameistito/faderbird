@@ -20,7 +20,7 @@ Get the installer for your system and `SHA256SUMS` from the [latest release](htt
 
 **Before installing** — The installers lack publisher certificates. SmartScreen or Gatekeeper may block them. The Mac app is ad hoc signed and its installer is unnotarized. Use `Get-FileHash` on Windows, `shasum -a 256` on macOS or `sha256sum` on Linux to check the download.
 
-**Already installed?** Open **About → Check for updates**. End your call before installing. For a manual upgrade, close VoxArc first.
+**Already installed?** Open **Settings → About → Check for updates** (in 0.4.0 and earlier, open **About** directly). End your call before installing. For a manual upgrade, close VoxArc first.
 
 <details>
 <summary>Upgrade, verification and recovery</summary>
@@ -75,16 +75,22 @@ On Windows, open **Mixer → First call**. The guide lets you skip steps and kee
 2. Select that output in **Mixer**, unmute the mic, enable its send to the output and choose **Start mix**.
 3. Speak and check the destination in **Signal check**. Select the virtual device’s matching recording endpoint as the microphone in your call app and run its mic test.
 
+## Find your controls
+
+Start in **Mixer**. Choose an output on the right to see which channels feed it. On a channel, choose **Tune** to change its sound or **Check** to trace its signal to that output. Choosing another destination in **Signal check** also selects it when you return to Mixer.
+
+**Settings** groups Routing, NVIDIA Broadcast (when detected), MCP and About. The **Routing** shortcut at the bottom opens device setup, echo reference and advanced routing directly.
+
 ## Mix a mic and music
 
-1. In **Mixer**, select the destination you want to change. Use **Routing** to add outputs.
+1. In **Mixer**, select the destination you want to change. Choose **+ Add** in **Outputs** to add a destination. Its sends start off.
 2. On Windows, start playback and choose **+ App**. Select the player, or use **Show paused**. Choose **Refresh** if it started after you opened the list.
 3. Set the send level before turning it on. Try −18 dB for music, then adjust it while speaking. Click a number to type an exact value. The short fader mark is 0 dB.
 4. Enable the music send to **VoxArc Mic** when you want people to hear it. If you can already hear the player, leave its headphone send off.
 
 **Input gain**, **Mute** and **Solo** affect every destination. Each send switch and level affects only the selected destination. If a soloed app closes, **Solo** stays on to prevent unexpected microphone audio. Choose **Clear solo** when you’re ready.
 
-To remove an input, go to **Tune**, choose **Remove** on its card and confirm the device name. This also works for offline microphones. Stop the mix first if it’s the last input. To keep the tuning and change microphones instead, choose **Edit → Replace source** in standby.
+In **Mixer**, choose **Remove** on a channel or output, check the name and affected sends, then confirm. Offline devices work the same way. You can also remove inputs from **Tune** and outputs from **Routing**. Stop the mix first if it’s the last input or output. To keep the tuning and change microphones instead, choose **Edit → Replace source** in standby.
 
 ### Hear what your effects change
 
@@ -232,7 +238,7 @@ VoxArc serves one capture-only stereo USB Audio Class 2 microphone using [usbip-
 VoxArc detects the Windows installation, audio endpoints or local gateway. The Broadcast tab appears when detected. Use **Routing → Refresh** after installing it. Open NVIDIA Broadcast and enable its local HTTP gateway at `http://127.0.0.1:18100/gateway`. The mixer can run independently when the gateway is unavailable.
 
 1. Mix the physical microphones into VoxArc Mic.
-2. In **NVIDIA Broadcast → Microphone**, choose **Use VoxArc Mic**. Leave the NVIDIA Broadcast return out of the virtual mic mix. VoxArc remembers an explicit mix choice and restores it after the virtual mic reconnects. Choose a physical mic under **Direct input** to clear that preference.
+2. In **Settings → NVIDIA Broadcast → Microphone**, choose **Use VoxArc Mic**. Leave the NVIDIA Broadcast return out of the virtual mic mix. VoxArc remembers an explicit mix choice and restores it after the virtual mic reconnects. Choose a physical mic under **Direct input** to clear that preference.
 3. Adjust Noise removal, Room echo removal or Studio voice in the effects panel. Start around 65% noise removal for speech and avoid stacking denoisers. These effects process the whole mix, including music.
 4. Select **Microphone (NVIDIA Broadcast)** in Discord for the processed output. Select **Microphone (VoxArc Mic)** to hear the VoxArc chain alone.
 
@@ -251,7 +257,7 @@ Only connect trusted clients. They can start the mix, unmute inputs and send aud
 
 ## Control VoxArc over MCP
 
-Open **MCP** in VoxArc. The server starts on `http://127.0.0.1:47381/mcp`. Enter a port from 1024 through 65535 and choose **Apply port**. If the port is busy, the existing listener stays active. **Stop server** turns off mixer control until you start the server again. Changing ports or stopping MCP leaves audio running.
+Open **Settings → MCP** in VoxArc. The server starts on `http://127.0.0.1:47381/mcp`. Enter a port from 1024 through 65535 and choose **Apply port**. If the port is busy, the existing listener stays active. **Stop server** turns off mixer control until you start the server again. Changing ports or stopping MCP leaves audio running.
 
 - **Local stdio clients** can launch `%LOCALAPPDATA%\Programs\VoxArc\VoxArc.exe` with the single argument `--mcp-stdio`. Expand the path for clients that require an absolute filename. This mode serves tool discovery without opening a second window. Each call reads the current port and key. Leave the desktop app running.
 - **Streamable HTTP clients** can use **Copy URL** and **Copy key**. Use the key as a bearer token in the Authorization header. Update these clients after changing the port or choosing **Replace key**. The server accepts native clients only, rejects requests with an Origin header and uses stateless JSON responses. It does not open an event stream.
@@ -264,7 +270,7 @@ Open **MCP** in VoxArc. The server starts on `http://127.0.0.1:47381/mcp`. Enter
 
 ## Use the command line
 
-Go to **MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow VoxArc to control Terminal when prompted. This prompt understands VoxArc commands only. Omit the leading `voxarcctl` when using it.
+Go to **Settings → MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow VoxArc to control Terminal when prompted. This prompt understands VoxArc commands only. Omit the leading `voxarcctl` when using it.
 
 Choose **Install CLI** to add `voxarcctl.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The desktop app and its server must be running to control live audio. The command uses VoxArc's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
 
@@ -376,4 +382,4 @@ For the VoxArc Mic hardware checks, leave the app open with its mix stopped. Run
 
 ## License and credits
 
-Open **About** to search by package, version or license. Select a license to read the bundled notices offline. Links marked ↗ open a project page or download its source. See [third-party credits](THIRD_PARTY.md) and the [complete notices](THIRD-PARTY-NOTICES.txt). VoxArc's own code is [MIT licensed](LICENSE).
+Open **Settings → About** to search by package, version or license. Select a license to read the bundled notices offline. Links marked ↗ open a project page or download its source. See [third-party credits](THIRD_PARTY.md) and the [complete notices](THIRD-PARTY-NOTICES.txt). VoxArc's own code is [MIT licensed](LICENSE).
