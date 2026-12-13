@@ -1,3 +1,5 @@
+#[path = "apps.rs"]
+mod apps;
 use super::*;
 use crate::microphone::NAME;
 use std::collections::VecDeque;
@@ -12,6 +14,7 @@ pub fn scan() -> Result<Devices> {
         wasapi::initialize_mta().ok()?;
         let e = DeviceEnumerator::new()?;
         let mut result = Devices::default();
+        let tree = apps::ProcessTree::snapshot();
         for dir in [Direction::Capture, Direction::Render] {
             for dev in (&e.get_device_collection(dir)?).into_iter().flatten() {
                 let d = Device {
@@ -47,8 +50,11 @@ pub fn scan() -> Result<Devices> {
                         let Ok(pid) = ctrl.get_process_id() else {
                             continue;
                         };
-                        if pid == 0
-                            || pid == std::process::id()
+                        if pid == 0 || pid == std::process::id() {
+                            continue;
+                        }
+                        let pid = tree.root(pid);
+                        if pid == std::process::id()
                             || result.apps.iter().any(|a| a.app() == Some(pid))
                         {
                             continue;
