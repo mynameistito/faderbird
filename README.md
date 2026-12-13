@@ -63,13 +63,17 @@ On Windows, open **Mixer → First call**. The guide lets you skip steps and kee
 
 1. **Choose a mic.** Pick the microphone you want to use. If you use NVIDIA Broadcast, choose either the raw mic or its processed feed to avoid doubling your voice.
 2. **Connect the output.** Choose **VoxArc Mic**. If prompted, open **Routing → Install driver and connect** and wait for **Connected**.
-3. **Send your voice.** In Mixer, select **VoxArc Mic** under **Outputs**, unmute the mic and enable **Send to VoxArc Mic**. Keep the call app’s return send off.
+3. **Send your voice.** In Mixer, select **VoxArc Mic** under **Outputs**, unmute the mic and enable **Send to VoxArc Mic**. Leave sends to VoxArc Mic off for the call app and any speaker capture that includes the call.
 4. **Start and verify.** Choose **Start mix** and speak. Check both the mic meter and the destination in **Signal check**.
 5. **Choose the call input.** In your call app, select **Microphone (VoxArc Mic)** and run its microphone test. Keep playback on your headphones and leave VoxArc open.
 
 **Stop mix** keeps the virtual mic connected and silent. Closing VoxArc disconnects it.
 
-**On macOS or Linux**, choose a 48 kHz mic and a playback destination in **Routing**. For calls, send to a virtual audio device and select its matching recording endpoint in the call app. Headphones and speakers only provide local monitoring.
+**On macOS or Linux**
+
+1. In **Routing**, choose a 48 kHz microphone and add the playback side of a virtual audio device as your output. Headphones and speakers only provide local monitoring.
+2. Select that output in **Mixer**, unmute the mic, enable its send to the output and choose **Start mix**.
+3. Speak and check the destination in **Signal check**. Select the virtual device’s matching recording endpoint as the microphone in your call app and run its mic test.
 
 ## Mix a mic and music
 
@@ -98,23 +102,41 @@ Open **Signal check**, choose your input and select a destination in the **Why s
 | Input moves but the send is quiet | Check mute, solo, push keys, gate threshold and the selected send’s switch and level. |
 | Music reaches the call but your voice does not | Compare **This input · estimated** with **Full mix**. Other sources can move the full mix meter. |
 | VoxArc shows signal but the call is silent | Select the matching recording device in the call app and run its mic test. |
-| Echo or doubling | Turn off the call app’s outgoing send. Avoid capturing the same sound through both app and speaker capture. |
+| Echo or doubling | Turn off sends to the call mix from every source carrying the call’s playback, including **Speaker audio**. Avoid capturing the same sound twice. |
 | Distortion | Reduce output gain if true peaks approach 0 dBTP. |
 
 ### Native audio self-test
 
-Choose **Signal check → Run self-test** or run `voxarc --self-test`. Seven offline checks cover silence, voice processing, send levels, mutes, solo, summing and limiting. They use synthetic audio and never open a microphone or transmit a signal. Check real devices, drivers, plug-ins and the receiving app separately.
+Choose **Signal check → Run self-test**. Seven offline checks cover silence, voice processing, send levels, mutes, solo, summing and limiting. They use synthetic audio and never open a microphone or transmit a signal. Check real devices, drivers, plug-ins and the receiving app separately.
 
 <details>
-<summary>Run the self-test from source or Windows PowerShell</summary>
+<summary>Run the self-test from a terminal or source checkout</summary>
 
-Run from a source checkout with the following command.
+Use the command for your installation. Each check prints `PASS` or `FAIL`. Exit code `0` means all checks passed. Exit code `1` means at least one failed.
+
+**Windows PowerShell** (default installation)
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\VoxArc\VoxArc.exe" --self-test | Out-Host
+```
+
+**macOS**
+
+```sh
+/Applications/VoxArc.app/Contents/MacOS/voxarc --self-test
+```
+
+**Ubuntu**
+
+```sh
+/usr/bin/voxarc --self-test
+```
+
+**From a source checkout**
 
 ```powershell
 cargo run --locked --bin voxarc -- --self-test
 ```
-
-On an installed binary, run `voxarc --self-test` (on Windows release builds, pipe output such as `& "$env:LOCALAPPDATA\Programs\VoxArc\VoxArc.exe" --self-test | Out-Host` to display console text). The command prints a per-check `PASS`/`FAIL` report and exits with code `0` when every check passes or `1` if any check fails.
 
 </details>
 
