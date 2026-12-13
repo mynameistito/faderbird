@@ -14,12 +14,24 @@ function Install-TestVoxArc {
     if (!$process.WaitForExit(90000) -or $process.ExitCode -ne 0) {
         throw 'Silent installation failed or timed out.'
     }
-    foreach ($name in @('VoxArc.exe', 'voxarcctl.exe', 'THIRD-PARTY-NOTICES.txt')) {
+    foreach ($name in @('VoxArc.exe', 'voxarcctl.exe', 'THIRD-PARTY-NOTICES.txt', 'README.md')) {
         $path = Join-Path $folder $name
         $from = if ($name.EndsWith('.exe')) { Join-Path 'target\release' $name } else { $name }
         if ((Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $from).Hash) {
             throw "Installed content differs for $name"
         }
+    }
+}
+
+function Test-VoxArcProxy($client, [int]$id) {
+    $request = @{jsonrpc='2.0'; id=$id; method='tools/list'} | ConvertTo-Json -Compress
+    $client.StandardInput.WriteLine($request)
+    $client.StandardInput.Flush()
+    $response = $client.StandardOutput.ReadLineAsync()
+    if (!$response.Wait(15000)) { throw 'The stdio proxy timed out.' }
+    $message = $response.Result | ConvertFrom-Json -Depth 50
+    if ($message.id -ne $id -or 'get_status' -notin $message.result.tools.name) {
+        throw 'The stdio proxy lost its tool list.'
     }
 }
 
@@ -29,11 +41,15 @@ $info.FileName = Join-Path $folder 'VoxArc.exe'
 $info.Arguments = '--mcp-stdio'
 $info.UseShellExecute = $false
 $info.RedirectStandardInput = $true
+$info.RedirectStandardOutput = $true
 $info.CreateNoWindow = $true
 $proxy = [Diagnostics.Process]::Start($info)
 try {
+    Test-VoxArcProxy $proxy 1
+    Set-Content -LiteralPath (Join-Path $folder 'README.md') -Value 'Previous installation'
     Install-TestVoxArc
     if ($proxy.HasExited) { throw 'Upgrading interrupted the stdio proxy.' }
+    Test-VoxArcProxy $proxy 2
     $version = & (Join-Path $folder 'voxarcctl.exe') --version
     if ($LASTEXITCODE -or $version -ne (& .\target\release\voxarcctl.exe --version)) {
         throw 'The upgraded CLI cannot report its version.'
