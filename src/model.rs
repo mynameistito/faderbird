@@ -1,5 +1,6 @@
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub enum Fx {
@@ -243,6 +244,40 @@ impl Channel {
     pub fn audible(&self, solo: bool, pressed: bool) -> bool {
         !self.mute && (!solo || self.solo) && (self.key == 0 || self.talk == pressed)
     }
+    pub fn disable_plugin(&mut self) -> bool {
+        let mut disabled = false;
+        for stage in &mut self.stages {
+            if stage.kind == Plugin && stage.on {
+                stage.on = false;
+                disabled = true;
+            }
+        }
+        disabled
+    }
+    pub fn validate_stages(&self) -> Result<()> {
+        ensure!(
+            self.stages.len() == ORDER.len(),
+            "Channel effect chain has missing or duplicate effects."
+        );
+        for fx in ORDER {
+            let stage =
+                self.stages.iter().find(|s| s.kind == fx).ok_or_else(|| {
+                    anyhow::anyhow!("Channel effect chain is missing {}.", fx.name())
+                })?;
+            let params = fx.params();
+            ensure!(
+                stage.values.len() == params.len()
+                    && stage
+                        .values
+                        .iter()
+                        .zip(params)
+                        .all(|(v, p)| v.is_finite() && (p.1..=p.2).contains(v)),
+                "Invalid {} settings.",
+                fx.name()
+            );
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Bus {
@@ -327,6 +362,107 @@ impl Session {
         }
         let mut marks = vec![0; self.outputs.len()];
         (0..marks.len()).any(|i| visit(self, i, &mut marks))
+    }
+    pub fn validate_snapshot(&self) -> Result<()> {
+        let mut seen_outputs = HashSet::with_capacity(self.outputs.len());
+        for bus in &self.outputs {
+            let id = bus.device.id.as_str();
+            ensure!(!id.trim().is_empty(), "Output device is missing an ID.");
+            ensure!(
+                bus.device.app().is_none() && bus.device.playback_id().is_none(),
+                "Output device {} is not a valid destination.",
+                bus.device.name
+            );
+            let key = if id == "blood:mic" { "voxarc:mic" } else { id };
+            ensure!(seen_outputs.insert(key), "Duplicate output device ID: {id}");
+            ensure!(
+                bus.gain.is_finite() && (-48.0..=12.0).contains(&bus.gain),
+                "Output gain out of range."
+            );
+        }
+        if let Some(ref_dev) = &self.reference {
+            ensure!(
+                !ref_dev.id.trim().is_empty()
+                    && ref_dev.app().is_none()
+                    && ref_dev.playback_id().is_none()
+                    && !ref_dev.is_mixer()
+                    && ref_dev.id != "blood:mic",
+                "Invalid echo reference device."
+            );
+        }
+        let mut seen_inputs = HashSet::with_capacity(self.inputs.len());
+        for ch in &self.inputs {
+            let id = ch.source.id.as_str();
+            ensure!(!id.trim().is_empty(), "Input source is missing an ID.");
+            ensure!(
+                ch.source.app().is_none(),
+                "Session-only app channels cannot be stored in a profile."
+            );
+            ensure!(
+                !ch.source.is_mixer() && id != "blood:mic",
+                "Invalid input source ID: {id}"
+            );
+            if let Some(playback) = ch.source.playback_id() {
+                ensure!(
+                    !playback.trim().is_empty(),
+                    "Loopback source is missing a playback ID."
+                );
+            }
+            ensure!(seen_inputs.insert(id), "Duplicate input device ID: {id}");
+            if let Some(fb) = &ch.fallback {
+                ensure!(
+                    !fb.id.trim().is_empty()
+                        && fb.app().is_none()
+                        && fb.playback_id().is_none()
+                        && !fb.is_mixer()
+                        && fb.id != "blood:mic"
+                        && fb.id != ch.source.id,
+                    "Invalid fallback microphone."
+                );
+            }
+            ensure!(
+                ch.gain.is_finite() && (-36.0..=24.0).contains(&ch.gain),
+                "Input gain out of range."
+            );
+            ensure!(
+                ch.pan.is_finite() && (-1.0..=1.0).contains(&ch.pan),
+                "Balance out of range."
+            );
+            ensure!(
+                ch.delay.is_finite() && (0.0..=1000.0).contains(&ch.delay),
+                "Sync delay out of range."
+            );
+            ensure!(
+                matches!(ch.key, 0 | 0x76..=0x79),
+                "Invalid push key binding."
+            );
+            ensure!(
+                ch.sends.len() == self.outputs.len() && ch.send_gain.len() == self.outputs.len(),
+                "Channel sends do not match output count."
+            );
+            ensure!(
+                ch.send_gain
+                    .iter()
+                    .all(|g| g.is_finite() && (-60.0..=12.0).contains(g)),
+                "Send gain out of range."
+            );
+            ensure!(
+                ch.controls
+                    .values()
+                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+                "Plugin control value out of range."
+            );
+            ch.validate_stages()?;
+        }
+        ensure!(
+            self.reference.is_some() || !self.inputs.iter().any(|ch| ch.active(Echo)),
+            "Echo cancellation requires an echo reference."
+        );
+        ensure!(
+            !self.playback_cycle(),
+            "Playback loop detected. Remove the return send first."
+        );
+        Ok(())
     }
     pub fn path() -> PathBuf {
         #[cfg(not(windows))]

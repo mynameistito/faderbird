@@ -1,0 +1,789 @@
+//! Named full-mix profiles stored atomically alongside `session.json`.
+use crate::{
+    audio::Devices,
+    model::{Channel, Device, Session},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write, path::PathBuf};
+
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub session: Session,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Store {
+    version: u32,
+    profiles: Vec<Profile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveSummary {
+    pub name: String,
+    pub replaced: bool,
+    pub excluded_apps: usize,
+    pub bypassed_plugins: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceReview {
+    pub name: String,
+    pub kind: &'static str,
+    pub available: bool,
+    pub gain: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub active_effects: usize,
+    pub hotkey: Option<String>,
+    pub fallback: Option<(String, bool)>,
+    pub sends: Vec<String>,
+    pub has_plugin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DestinationReview {
+    pub name: String,
+    pub is_mixer: bool,
+    pub available: bool,
+    pub gain: f32,
+    pub mute: bool,
+    pub send_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReferenceReview {
+    pub name: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Review {
+    pub sources: Vec<SourceReview>,
+    pub destinations: Vec<DestinationReview>,
+    pub reference: Option<ReferenceReview>,
+    pub missing_sources: usize,
+    pub missing_fallbacks: usize,
+    pub missing_destinations: usize,
+    pub missing_reference: bool,
+    pub bypassed_plugins: usize,
+}
+
+impl Review {
+    pub fn missing_count(&self) -> usize {
+        self.missing_sources
+            + self.missing_fallbacks
+            + self.missing_destinations
+            + usize::from(self.missing_reference)
+    }
+}
+
+pub fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.trim() == name
+            && name.chars().count() <= 32
+            && !name.chars().any(char::is_control),
+        "Enter a profile name of 1–32 characters."
+    );
+    Ok(())
+}
+
+fn sanitize(session: &Session) -> (Session, usize, usize) {
+    let mut snap = session.clone();
+    let before = snap.inputs.len();
+    snap.inputs.retain(|ch| ch.source.app().is_none());
+    let excluded_apps = before - snap.inputs.len();
+    snap.broadcast_mix = false;
+    if let Some(bus) = snap.outputs.iter_mut().find(|b| b.device.id == "blood:mic") {
+        bus.device = Device::virtual_mic();
+    }
+    let mut bypassed_plugins = 0;
+    for ch in &mut snap.inputs {
+        ch.alternate = None;
+        if ch.fallback.as_ref().is_some_and(|d| d.app().is_some()) {
+            ch.fallback = None;
+        }
+        if ch.disable_plugin() {
+            bypassed_plugins += 1;
+        }
+    }
+    (snap, excluded_apps, bypassed_plugins)
+}
+
+pub fn snapshot(session: &Session) -> Result<(Session, usize, usize)> {
+    let (snap, excluded_apps, bypassed_plugins) = sanitize(session);
+    ensure!(
+        !snap.inputs.is_empty() || !snap.outputs.is_empty(),
+        "Add at least one persistent source or destination before saving a profile. App audio is session-only."
+    );
+    snap.validate_snapshot()?;
+    Ok((snap, excluded_apps, bypassed_plugins))
+}
+
+fn key_label(ch: &Channel) -> Option<String> {
+    let key = match ch.key {
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        _ => return None,
+    };
+    Some(if ch.talk {
+        format!("Hold {key} to talk")
+    } else {
+        format!("Hold {key} to mute")
+    })
+}
+
+pub fn review(profile: &Profile, devices: &Devices, mic_connected: bool) -> Review {
+    let loopbacks = devices.loopbacks();
+    let mut sources = Vec::with_capacity(profile.session.inputs.len());
+    let mut missing_sources = 0;
+    let mut missing_fallbacks = 0;
+    let mut bypassed_plugins = 0;
+
+    for ch in &profile.session.inputs {
+        let is_playback = ch.source.playback_id().is_some();
+        let available = if is_playback {
+            loopbacks.iter().any(|d| d.id == ch.source.id)
+        } else {
+            devices.inputs.iter().any(|d| d.id == ch.source.id)
+        };
+        if !available {
+            missing_sources += 1;
+        }
+        let fallback = ch.fallback.as_ref().map(|fb| {
+            let fb_available = devices.inputs.iter().any(|d| d.id == fb.id);
+            if !fb_available {
+                missing_fallbacks += 1;
+            }
+            (fb.name.clone(), fb_available)
+        });
+        let sends = profile
+            .session
+            .outputs
+            .iter()
+            .zip(&ch.sends)
+            .filter(|(_, on)| **on)
+            .map(|(bus, _)| bus.device.name.clone())
+            .collect();
+        let has_plugin = ch.plugin.is_some();
+        if has_plugin {
+            bypassed_plugins += 1;
+        }
+        sources.push(SourceReview {
+            name: ch.source.name.clone(),
+            kind: if is_playback { "PLAYBACK" } else { "MIC" },
+            available,
+            gain: ch.gain,
+            mute: ch.mute,
+            solo: ch.solo,
+            active_effects: ch.stages.iter().filter(|s| s.on).count(),
+            hotkey: key_label(ch),
+            fallback,
+            sends,
+            has_plugin,
+        });
+    }
+
+    let mut destinations = Vec::with_capacity(profile.session.outputs.len());
+    let mut missing_destinations = 0;
+    for (i, bus) in profile.session.outputs.iter().enumerate() {
+        let is_mixer = bus.device.is_mixer();
+        let available = if is_mixer {
+            cfg!(windows) && mic_connected
+        } else {
+            devices.outputs.iter().any(|d| d.id == bus.device.id)
+        };
+        if !available {
+            missing_destinations += 1;
+        }
+        let send_count = profile
+            .session
+            .inputs
+            .iter()
+            .filter(|ch| ch.sends.get(i).copied().unwrap_or(false))
+            .count();
+        destinations.push(DestinationReview {
+            name: bus.device.name.clone(),
+            is_mixer,
+            available,
+            gain: bus.gain,
+            mute: bus.mute,
+            send_count,
+        });
+    }
+
+    let mut missing_reference = false;
+    let reference = profile.session.reference.as_ref().map(|ref_dev| {
+        let available = cfg!(all(windows, not(feature = "portable")))
+            && devices.outputs.iter().any(|d| d.id == ref_dev.id);
+        if !available {
+            missing_reference = true;
+        }
+        ReferenceReview {
+            name: ref_dev.name.clone(),
+            available,
+        }
+    });
+
+    Review {
+        sources,
+        destinations,
+        reference,
+        missing_sources,
+        missing_fallbacks,
+        missing_destinations,
+        missing_reference,
+        bypassed_plugins,
+    }
+}
+
+impl Profile {
+    pub fn matches(&self, session: &Session) -> bool {
+        let (snap, _, _) = sanitize(session);
+        self.session == snap
+    }
+}
+
+pub struct Library {
+    path: PathBuf,
+    saved: Vec<Profile>,
+    pub problem: Option<String>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self::open(Session::path().with_file_name("profiles.json"))
+    }
+}
+
+impl Library {
+    pub fn open(path: PathBuf) -> Self {
+        let mut library = Self {
+            path,
+            saved: vec![],
+            problem: None,
+        };
+        let load = |lib: &mut Self| -> Result<()> {
+            if !lib.path.try_exists()? {
+                return Ok(());
+            }
+            let store: Store = serde_json::from_slice(&fs::read(&lib.path)?)?;
+            ensure!(
+                store.version == FORMAT_VERSION,
+                "Unsupported profiles.json version {} (expected {}).",
+                store.version,
+                FORMAT_VERSION
+            );
+            for mut profile in store.profiles {
+                validate_name(&profile.name)?;
+                ensure!(
+                    lib.find(&profile.name).is_none(),
+                    "Duplicate profile name: {}",
+                    profile.name
+                );
+                profile.session.validate_snapshot()?;
+                profile.session.broadcast_mix = false;
+                if let Some(bus) = profile
+                    .session
+                    .outputs
+                    .iter_mut()
+                    .find(|b| b.device.id == "blood:mic")
+                {
+                    bus.device = Device::virtual_mic();
+                }
+                for ch in &mut profile.session.inputs {
+                    ch.alternate = None;
+                    ch.disable_plugin();
+                }
+                lib.saved.push(profile);
+            }
+            Ok(())
+        };
+        if let Err(e) = load(&mut library) {
+            library.saved.clear();
+            library.problem = Some(format!("Cannot read profiles.json. {e}"));
+        }
+        library
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Profile> {
+        self.saved.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.saved.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.saved.is_empty()
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Profile> {
+        let key = name.trim().to_lowercase();
+        self.saved.iter().find(|p| p.name.to_lowercase() == key)
+    }
+
+    pub fn save(&mut self, session: &Session, name: &str, replace: bool) -> Result<SaveSummary> {
+        let name = name.trim();
+        validate_name(name)?;
+        let existing = self.find(name).map(|p| p.name.clone());
+        ensure!(
+            existing.is_none() || replace,
+            "A profile named \"{}\" already exists. Confirm overwrite or choose another name.",
+            existing.as_deref().unwrap_or(name)
+        );
+        let (snap, excluded_apps, bypassed_plugins) = snapshot(session)?;
+        let mut saved = self.saved.clone();
+        if let Some(old) = &existing {
+            saved.retain(|p| p.name != *old);
+        }
+        saved.insert(
+            0,
+            Profile {
+                name: name.into(),
+                session: snap,
+            },
+        );
+        self.commit(saved)?;
+        Ok(SaveSummary {
+            name: name.into(),
+            replaced: existing.is_some(),
+            excluded_apps,
+            bypassed_plugins,
+        })
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<()> {
+        let old = self.find(name).context("Unknown profile.")?.name.clone();
+        let mut saved = self.saved.clone();
+        saved.retain(|p| p.name != old);
+        self.commit(saved)
+    }
+
+    pub fn prepare_recall(&self, name: &str) -> Result<Session> {
+        let profile = self.find(name).context("Unknown profile.")?;
+        let mut next = profile.session.clone();
+        next.broadcast_mix = false;
+        for ch in &mut next.inputs {
+            ch.alternate = None;
+            ch.disable_plugin();
+        }
+        next.validate_snapshot()?;
+        Ok(next)
+    }
+
+    fn commit(&mut self, saved: Vec<Profile>) -> Result<()> {
+        ensure!(
+            self.problem.is_none(),
+            "Repair or remove profiles.json and reopen VoxArc before saving profiles."
+        );
+        let nonce = getrandom::u64().unwrap_or(0);
+        let tmp = self
+            .path
+            .with_extension(format!("{}.{nonce:016x}.tmp", std::process::id()));
+        fs::create_dir_all(self.path.parent().context("Invalid profiles path")?)?;
+        let mut file = fs::File::create_new(&tmp)?;
+        let store = Store {
+            version: FORMAT_VERSION,
+            profiles: saved,
+        };
+        let result = (|| -> Result<()> {
+            file.write_all(&serde_json::to_vec_pretty(&store)?)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &self.path)?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(tmp);
+            return Err(e);
+        }
+        self.saved = store.profiles;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Fx, Stage};
+
+    fn sample_session() -> Session {
+        let mut s = Session::default();
+        s.add_bus(Device::virtual_mic());
+        s.outputs[0].gain = -3.5;
+        s.add_bus(Device {
+            id: "headphones".into(),
+            name: "Headphones (USB)".into(),
+        });
+        s.outputs[1].gain = -6.0;
+        s.outputs[1].mute = true;
+        s.reference = Some(Device {
+            id: "headphones".into(),
+            name: "Headphones (USB)".into(),
+        });
+        s.broadcast_mix = true;
+
+        let mut mic = Channel::new(
+            Device {
+                id: "mic-1".into(),
+                name: "Microphone (C-1U)".into(),
+            },
+            2,
+        );
+        mic.gain = 4.5;
+        mic.pan = -0.25;
+        mic.delay = 15.0;
+        mic.mute = false;
+        mic.solo = true;
+        mic.mono = true;
+        mic.key = 0x77;
+        mic.talk = false;
+        mic.fallback = Some(Device {
+            id: "mic-backup".into(),
+            name: "Microphone (Webcam)".into(),
+        });
+        mic.sends = vec![true, true];
+        mic.send_gain = vec![-2.0, -9.5];
+        mic.stages.swap(0, 4);
+        mic.stages
+            .iter_mut()
+            .find(|st| st.kind == Fx::Echo)
+            .unwrap()
+            .on = true;
+        mic.stages
+            .iter_mut()
+            .find(|st| st.kind == Fx::Plugin)
+            .unwrap()
+            .on = true;
+        mic.plugin = Some(PathBuf::from("C:/VST3/TDR Nova.vst3"));
+        mic.controls.insert(7, 0.42);
+        mic.alternate = Some(vec![Stage::new(Fx::HighPass)].into());
+        s.inputs.push(mic);
+
+        let mut app = Channel::new(
+            Device {
+                id: "pid:4242:987654321".into(),
+                name: "Discord.exe · 4242".into(),
+            },
+            2,
+        );
+        app.sends = vec![false, true];
+        s.inputs.push(app);
+
+        let mut loopback = Channel::new(
+            Device {
+                id: "speakers".into(),
+                name: "Speakers (Desk)".into(),
+            }
+            .loopback(),
+            2,
+        );
+        loopback.sends = vec![true, false];
+        loopback.send_gain = vec![-12.0, 0.0];
+        s.inputs.push(loopback);
+        s
+    }
+
+    #[test]
+    fn roundtrip_preserves_mix_and_excludes_ephemeral_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profiles.json");
+        let mut library = Library::open(path.clone());
+        assert!(library.is_empty());
+
+        let session = sample_session();
+        let summary = library.save(&session, "  Streaming  ", false)?;
+        assert_eq!(summary.name, "Streaming");
+        assert!(!summary.replaced);
+        assert_eq!(summary.excluded_apps, 1);
+        assert_eq!(summary.bypassed_plugins, 1);
+
+        // Duplicate name without replace is rejected.
+        assert!(library.save(&session, "streaming", false).is_err());
+
+        let raw = fs::read_to_string(&path)?;
+        assert!(raw.contains("\"version\": 1"));
+        assert!(!raw.contains("pid:4242"));
+        assert!(!raw.contains("alternate"));
+
+        // Reopen from disk and prepare recall.
+        let mut reopened = Library::open(path.clone());
+        assert_eq!(reopened.len(), 1);
+        let profile = reopened.find("streaming").unwrap();
+        assert!(profile.matches(&session));
+
+        let recalled = reopened.prepare_recall("STREAMING")?;
+        assert!(!recalled.broadcast_mix);
+        assert_eq!(recalled.outputs.len(), 2);
+        assert_eq!(recalled.outputs[0].gain, -3.5);
+        assert_eq!(recalled.outputs[1].gain, -6.0);
+        assert!(recalled.outputs[1].mute);
+        assert_eq!(recalled.reference, session.reference);
+        assert_eq!(recalled.inputs.len(), 2);
+
+        let mic = &recalled.inputs[0];
+        assert_eq!(mic.source.id, "mic-1");
+        assert_eq!(mic.gain, 4.5);
+        assert_eq!(mic.pan, -0.25);
+        assert_eq!(mic.delay, 15.0);
+        assert!(mic.solo && mic.mono);
+        assert_eq!(mic.key, 0x77);
+        assert!(!mic.talk);
+        assert_eq!(mic.fallback.as_ref().unwrap().id, "mic-backup");
+        assert_eq!(mic.sends, [true, true]);
+        assert_eq!(mic.send_gain, [-2.0, -9.5]);
+        assert_eq!(mic.stages[0].kind, Fx::Gate);
+        assert!(mic.active(Fx::Echo));
+        assert!(!mic.active(Fx::Plugin));
+        assert_eq!(mic.plugin, Some(PathBuf::from("C:/VST3/TDR Nova.vst3")));
+        assert_eq!(mic.controls.get(&7), Some(&0.42));
+        assert!(mic.alternate.is_none());
+
+        assert_eq!(recalled.inputs[1].source.id, "loopback:speakers");
+        assert_eq!(recalled.inputs[1].send_gain, [-12.0, 0.0]);
+
+        // Overwrite and remove work atomically.
+        let replaced = reopened.save(&session, "Streaming", true)?;
+        assert!(replaced.replaced);
+        reopened.remove("streaming")?;
+        assert!(Library::open(path).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_unreadable_or_incompatible_store_without_overwriting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profiles.json");
+        let valid = sample_session();
+
+        // Corrupt JSON is preserved untouched.
+        fs::write(&path, b"{not valid json")?;
+        let mut broken = Library::open(path.clone());
+        assert!(broken.problem.is_some());
+        assert!(broken.is_empty());
+        assert!(broken.save(&valid, "Clean", false).is_err());
+        assert_eq!(fs::read(&path)?, b"{not valid json");
+
+        // Unsupported version is rejected and preserved untouched.
+        let future = br#"{"version": 99, "profiles": []}"#;
+        fs::write(&path, future)?;
+        let mut incompatible = Library::open(path.clone());
+        assert!(
+            incompatible
+                .problem
+                .as_deref()
+                .is_some_and(|m| m.contains("version 99"))
+        );
+        assert!(incompatible.save(&valid, "Clean", false).is_err());
+        assert_eq!(fs::read(&path)?, future);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_feedback_cycles_invalid_shape_and_duplicate_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profiles.json");
+        let mut library = Library::open(path.clone());
+
+        // App-only mix cannot be saved as an empty profile.
+        let mut app_only = Session::default();
+        app_only.inputs.push(Channel::new(
+            Device {
+                id: "pid:99:123".into(),
+                name: "Player.exe · 99".into(),
+            },
+            0,
+        ));
+        assert!(library.save(&app_only, "Apps", false).is_err());
+
+        // Direct and indirect loopback feedback cycles are rejected.
+        let mut cycle = Session::default();
+        let spk = Device {
+            id: "spk".into(),
+            name: "Speakers".into(),
+        };
+        cycle.add_bus(spk.clone());
+        let mut lb = Channel::new(spk.loopback(), 1);
+        lb.sends[0] = true;
+        cycle.inputs.push(lb);
+        assert!(library.save(&cycle, "Loop", false).is_err());
+
+        let mut indirect = Session::default();
+        let a = Device {
+            id: "out-a".into(),
+            name: "Out A".into(),
+        };
+        let b = Device {
+            id: "out-b".into(),
+            name: "Out B".into(),
+        };
+        indirect.add_bus(a.clone());
+        indirect.add_bus(b.clone());
+        let mut lb_a = Channel::new(a.loopback(), 2);
+        lb_a.sends = vec![false, true];
+        let mut lb_b = Channel::new(b.loopback(), 2);
+        lb_b.sends = vec![true, false];
+        indirect.inputs.push(lb_a);
+        indirect.inputs.push(lb_b);
+        assert!(library.save(&indirect, "IndirectLoop", false).is_err());
+
+        // Echo active without reference, out-of-range gain, invalid key and duplicate stages are rejected.
+        let mut no_ref = sample_session();
+        no_ref.reference = None;
+        assert!(library.save(&no_ref, "NoRef", false).is_err());
+
+        let mut bad_gain = sample_session();
+        bad_gain.inputs[0].gain = 99.0;
+        assert!(library.save(&bad_gain, "BadGain", false).is_err());
+
+        let mut bad_key = sample_session();
+        bad_key.inputs[0].key = 0x41;
+        assert!(library.save(&bad_key, "BadKey", false).is_err());
+
+        let mut bad_stages = sample_session();
+        bad_stages.inputs[0].stages.pop();
+        assert!(library.save(&bad_stages, "BadStages", false).is_err());
+
+        // Session-only app ID injected directly into profiles.json is rejected and file preserved.
+        let app_store = Store {
+            version: FORMAT_VERSION,
+            profiles: vec![Profile {
+                name: "InjectedApp".into(),
+                session: sample_session(),
+            }],
+        };
+        let app_bytes = serde_json::to_vec_pretty(&app_store)?;
+        fs::write(&path, &app_bytes)?;
+        let rejected_app = Library::open(path.clone());
+        assert!(rejected_app.problem.is_some());
+        assert_eq!(fs::read(&path)?, app_bytes);
+        fs::remove_file(&path)?;
+
+        // Duplicate input IDs are rejected.
+        let mut dup_inputs = Session::default();
+        dup_inputs.add_bus(Device::virtual_mic());
+        dup_inputs.inputs.push(Channel::new(
+            Device {
+                id: "same".into(),
+                name: "Mic A".into(),
+            },
+            1,
+        ));
+        dup_inputs.inputs.push(Channel::new(
+            Device {
+                id: "same".into(),
+                name: "Mic B".into(),
+            },
+            1,
+        ));
+        assert!(library.save(&dup_inputs, "DupIn", false).is_err());
+
+        // Duplicate output IDs are rejected.
+        let mut dup_outputs = Session::default();
+        dup_outputs.add_bus(Device {
+            id: "out".into(),
+            name: "Out A".into(),
+        });
+        dup_outputs.add_bus(Device {
+            id: "out".into(),
+            name: "Out B".into(),
+        });
+        assert!(library.save(&dup_outputs, "DupOut", false).is_err());
+
+        // Mismatched sends length / Echo without reference / tampered Plugin on disk.
+        let mut bad_shape = sample_session();
+        bad_shape.inputs.retain(|ch| ch.source.app().is_none());
+        bad_shape.inputs[0].sends.pop();
+        let store = Store {
+            version: FORMAT_VERSION,
+            profiles: vec![Profile {
+                name: "Broken".into(),
+                session: bad_shape,
+            }],
+        };
+        fs::write(&path, serde_json::to_vec_pretty(&store)?)?;
+        let broken = Library::open(path.clone());
+        assert!(broken.problem.is_some());
+
+        // Hand-edited profiles.json with Plugin.on = true must keep Plugin bypassed on load & recall.
+        let mut with_plugin = sample_session();
+        with_plugin.inputs.retain(|ch| ch.source.app().is_none());
+        with_plugin.inputs[0]
+            .stages
+            .iter_mut()
+            .find(|st| st.kind == Fx::Plugin)
+            .unwrap()
+            .on = true;
+        let store = Store {
+            version: FORMAT_VERSION,
+            profiles: vec![Profile {
+                name: "PluginCheck".into(),
+                session: with_plugin,
+            }],
+        };
+        fs::write(&path, serde_json::to_vec_pretty(&store)?)?;
+        let loaded = Library::open(path);
+        assert!(loaded.problem.is_none());
+        let recalled = loaded.prepare_recall("PluginCheck")?;
+        assert!(!recalled.inputs[0].active(Fx::Plugin));
+        Ok(())
+    }
+
+    #[test]
+    fn review_reports_missing_devices_without_substitution() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut library = Library::open(dir.path().join("profiles.json"));
+        let session = sample_session();
+        library.save(&session, "Desk", false)?;
+        let profile = library.find("Desk").unwrap();
+
+        let devices = Devices {
+            inputs: vec![Device {
+                id: "other-mic".into(),
+                name: "Microphone (Other)".into(),
+            }],
+            outputs: vec![Device {
+                id: "headphones".into(),
+                name: "Headphones (USB)".into(),
+            }],
+            ..Default::default()
+        };
+
+        let report = review(profile, &devices, false);
+        assert_eq!(report.sources.len(), 2);
+        assert!(!report.sources[0].available);
+        assert_eq!(
+            report.sources[0].fallback,
+            Some(("Microphone (Webcam)".into(), false))
+        );
+        assert_eq!(report.sources[0].hotkey.as_deref(), Some("Hold F8 to mute"));
+        assert_eq!(
+            report.sources[0].sends,
+            [crate::microphone::NAME, "Headphones (USB)"]
+        );
+        assert!(!report.sources[1].available);
+        assert_eq!(report.missing_sources, 2);
+        assert_eq!(report.missing_fallbacks, 1);
+        assert_eq!(report.destinations.len(), 2);
+        assert!(!report.destinations[0].available);
+        assert!(report.destinations[1].available);
+        assert_eq!(report.missing_destinations, 1);
+        assert_eq!(report.bypassed_plugins, 1);
+
+        // Recalling preserves exact saved device IDs without substituting `other-mic`.
+        let recalled = library.prepare_recall("Desk")?;
+        assert_eq!(recalled.inputs[0].source.id, "mic-1");
+        assert_eq!(
+            recalled.inputs[0].fallback.as_ref().unwrap().id,
+            "mic-backup"
+        );
+        Ok(())
+    }
+}

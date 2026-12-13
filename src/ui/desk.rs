@@ -21,9 +21,14 @@ pub(crate) struct Desk {
 }
 
 impl Desk {
-    pub(super) fn close_picker(&mut self) {
+    pub(crate) fn close_picker(&mut self) {
         self.picker = None;
         self.show_paused = false;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.destination = None;
+        self.close_picker();
     }
 
     fn selected(&self, session: &crate::model::Session) -> Option<usize> {
@@ -442,6 +447,11 @@ pub(super) fn view(s: &State, width: f32) -> El {
         .child(title("Channels"))
         .child(mono(s.session.inputs.len().to_string(), MUTED))
         .child(space())
+        .child(
+            button("Profiles", false, State::open_profiles)
+                .label("Mix profiles")
+                .key("deskProfiles"),
+        )
         .child(picker_button(s, Picker::Mic, "+ Mic", "deskAddMic"));
     if cfg!(all(windows, not(feature = "portable"))) {
         actions = actions

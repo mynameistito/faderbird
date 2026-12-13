@@ -11,6 +11,7 @@ mod microphone;
 mod microphone;
 mod model;
 mod presets;
+mod profiles;
 mod signal;
 mod ui;
 mod updates;
@@ -58,6 +59,8 @@ struct State {
     presets: presets::Library,
     preset_name: rune::TextEdit,
     remove_preset: Option<String>,
+    profiles: profiles::Library,
+    profiles_ui: ui::Profiles,
     nv: Broadcast,
     waiting: Option<Receiver<anyhow::Result<Broadcast>>>,
     nv_detected: bool,
@@ -195,12 +198,17 @@ impl State {
     fn test_state() -> Self {
         // Unit tests provide their own inputs. Don't open real audio, load
         // a user's saved session or make a Broadcast request on test threads.
-        Self::with_session(Session::default(), Devices::default())
+        let mut s = Self::with_session(Session::default(), Devices::default());
+        s.profiles = profiles::Library::open(std::env::temp_dir().join(format!(
+            "voxarc-test-profiles-{:016x}.json",
+            getrandom::u64().unwrap()
+        )));
+        s
     }
 
-    fn with_session(session: Session, devices: Devices) -> Self {
+    fn default_selected(session: &Session) -> usize {
         let solo = session.inputs.iter().any(|ch| ch.solo);
-        let selected = session
+        session
             .inputs
             .iter()
             .position(|ch| {
@@ -218,7 +226,11 @@ impl State {
                     .iter()
                     .position(|ch| !ch.mute && (!solo || ch.solo))
             })
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    fn with_session(session: Session, devices: Devices) -> Self {
+        let selected = Self::default_selected(&session);
         Self {
             mcp: mcp::Control::default(),
             session,
@@ -242,6 +254,8 @@ impl State {
             presets: presets::Library::default(),
             preset_name: rune::TextEdit::new(String::new()),
             remove_preset: None,
+            profiles: profiles::Library::default(),
+            profiles_ui: ui::Profiles::default(),
             nv: Broadcast::default(),
             waiting: None,
             nv_detected: false,
@@ -377,6 +391,54 @@ impl State {
         self.history.fill(dsp::StageLevel::default());
         self.number = None;
         self.drag = None;
+    }
+    fn open_profiles(&mut self) {
+        self.number = None;
+        self.desk.close_picker();
+        self.profiles_ui.clear_confirmations();
+        self.tab = ui::PROFILES;
+    }
+    fn save_profile(&mut self, name: &str, replace: bool) -> anyhow::Result<profiles::SaveSummary> {
+        profiles::validate_name(name.trim())?;
+        if let Ok((candidate, _, _)) = profiles::snapshot(&self.session) {
+            anyhow::ensure!(
+                !self.feedback(&candidate),
+                "Feedback risk. Choose a physical mic in Broadcast and refresh devices before saving this profile."
+            );
+        }
+        self.profiles.save(&self.session, name, replace)
+    }
+    fn check_standby(live: bool, stopping: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(!live, "Stop the mix before recalling a profile.");
+        anyhow::ensure!(
+            !stopping,
+            "Audio devices are still closing. Try recalling again in a moment."
+        );
+        Ok(())
+    }
+    fn recall_profile(&mut self, name: &str) -> anyhow::Result<()> {
+        let stopping = self.stopping();
+        Self::check_standby(self.engine.is_some(), stopping)?;
+        let mut next = self.profiles.prepare_recall(name)?;
+        anyhow::ensure!(
+            !self.feedback(&next),
+            "Feedback risk. Choose a physical mic in Broadcast and refresh devices before recalling this profile."
+        );
+        next.broadcast_mix =
+            self.session.broadcast_mix && next.outputs.iter().any(|b| b.device.is_mixer());
+        self.session = next;
+        self.preset_name = rune::TextEdit::new(String::new());
+        self.select(Self::default_selected(&self.session));
+        self.inspector = Inspector::Effect;
+        self.eq_band = 0;
+        self.meters = Meters::default();
+        self.start_when_ready = false;
+        self.desk.reset();
+        self.profiles_ui.reset_after_recall();
+        self.tab = 0;
+        self.error.clear();
+        self.changed();
+        Ok(())
     }
     fn toggle_stage(&mut self, index: usize) {
         let stage = &self.session.inputs[self.selected].stages[index];
@@ -748,6 +810,7 @@ fn main() {
                 s.tab = ui::TUNE;
                 s.inspector = Inspector::Presets
             }),
+            ("profiles", |s| s.tab = ui::PROFILES),
             ("about", |s| s.tab = 5),
             ("mcp", |s| s.tab = 3),
             ("broadcast", |s| {

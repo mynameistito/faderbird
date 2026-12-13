@@ -3,13 +3,16 @@ mod credits;
 mod desk;
 pub(super) use desk::Desk;
 pub(super) const TUNE: usize = 6;
+pub(super) const PROFILES: usize = 7;
 mod equalizer;
 pub(super) use credits::Credits;
 mod preset_view;
+mod profiles;
 use crate::{
     dsp::db,
     model::{Channel, Device, Fx, Param, Stage},
 };
+pub(super) use profiles::Profiles;
 use rune::{Color, Cx, Drag, El, Phase, ScrollSpec, col, el, row, text, tok::TextStyle};
 use serde_json::{Value, json};
 
@@ -379,13 +382,14 @@ fn top(s: &State) -> El {
         if i == 2 && !s.nv_detected {
             continue;
         }
+        let active = i == s.tab || (i == 0 && s.tab == PROFILES);
         tabs = tabs.child(
             bar()
                 .key(format!("nav{i}"))
                 .h(36.)
                 .px(10.)
                 .radius(8.)
-                .fill(c(if i == s.tab { 0x2b2c35 } else { BG }))
+                .fill(c(if active { 0x2b2c35 } else { BG }))
                 .hover(c(RAISED))
                 .role("button")
                 .label(name)
@@ -393,6 +397,7 @@ fn top(s: &State) -> El {
                 .on_press(move |s: &mut State| {
                     s.number = None;
                     s.desk.close_picker();
+                    s.profiles_ui.clear_confirmations();
                     s.tab = i;
                     if i == 1 {
                         s.refresh()
@@ -400,12 +405,7 @@ fn top(s: &State) -> El {
                         s.nvidia(Action::Refresh)
                     }
                 })
-                .child(label(
-                    name,
-                    14.,
-                    600.,
-                    if i == s.tab { WHITE } else { MUTED },
-                )),
+                .child(label(name, 14., 600., if active { WHITE } else { MUTED })),
         )
     }
     let live = s.engine.is_some();
@@ -1911,6 +1911,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         3 => mcp_settings(s),
         4 => signal_view(s),
         5 => credits::view(s),
+        PROFILES => profiles::view(s),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
             if let Some(ch) = s.session.inputs.get(s.selected) {
