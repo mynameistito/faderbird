@@ -32,13 +32,26 @@ pub struct Devices {
     pub outputs: Vec<Device>,
     pub apps: Vec<Device>,
     pub paused_apps: Vec<Device>,
-    pub app_starts: std::collections::BTreeMap<u32, u64>,
     pub volumes: std::collections::BTreeMap<String, Volume>,
 }
-pub(super) fn check_app(ch: &Channel) -> Result<()> {
-    if let (Some(pid), Some(start)) = (ch.source.app(), ch.app_started) {
+#[cfg(test)]
+pub(crate) fn test_player_id() -> String {
+    let pid = std::process::id();
+    #[cfg(all(windows, not(feature = "portable")))]
+    return format!("pid:{pid}:{}", backend::app_start(pid).unwrap());
+    #[cfg(any(not(windows), feature = "portable"))]
+    format!("loopback:test-{pid}")
+}
+
+// The creation time travels with the ID, so refreshing the device list
+// cannot change the meaning of a selection held by another client.
+fn check_app(device: &Device) -> Result<()> {
+    if let Some(raw) = device.id.strip_prefix("pid:") {
+        let selected = raw
+            .split_once(':')
+            .and_then(|(pid, start)| Some((pid.parse::<u32>().ok()?, start.parse::<u64>().ok()?)));
         ensure!(
-            backend::same_app(pid, start),
+            selected.is_some_and(|(pid, start)| backend::app_start(pid) == Some(start)),
             "App closed or restarted. Refresh and re-add it in Mixer."
         );
     }
@@ -46,13 +59,18 @@ pub(super) fn check_app(ch: &Channel) -> Result<()> {
 }
 impl Devices {
     pub fn new_channel(&self, device: Device, outputs: usize) -> Result<Channel> {
+        if device.app().is_some() {
+            ensure!(
+                self.apps
+                    .iter()
+                    .chain(&self.paused_apps)
+                    .any(|d| d.id == device.id),
+                "App selection expired. Refresh and re-add it in Mixer."
+            );
+        }
+        check_app(&device)?;
         let mut ch = Channel::new(device, outputs);
         ch.sends.fill(false);
-        ch.app_started = ch
-            .source
-            .app()
-            .and_then(|id| self.app_starts.get(&id).copied());
-        check_app(&ch)?;
         Ok(ch)
     }
     pub fn loopbacks(&self) -> Vec<Device> {
@@ -114,7 +132,7 @@ struct Input {
 impl Input {
     fn new(c: &Channel) -> Result<Self> {
         Ok(Self {
-            capture: Capture::new(c, Instant::now(), Source::new)?,
+            capture: Capture::new(c, Instant::now(), Source::new),
             fx: Chain::new(c)?,
             block: SILENCE,
             raw: 0.,
@@ -125,7 +143,7 @@ impl Input {
         let before = self.capture.path;
         self.block = self
             .capture
-            .read(c, Instant::now(), Source::new, Source::packet)?;
+            .read(c, Instant::now(), Source::new, Source::packet);
         if self.capture.path == Path::Offline {
             return Ok(false);
         }
@@ -274,7 +292,6 @@ fn can_keep_streams(a: &Session, b: &Session) -> bool {
             .all(|(l, r)| l.device == r.device)
         && a.inputs.iter().zip(&b.inputs).all(|(l, r)| {
             l.source == r.source
-                && l.app_started == r.app_started
                 && l.fallback == r.fallback
                 && l.plugin == r.plugin
                 && l.active(Fx::Plugin) == r.active(Fx::Plugin)

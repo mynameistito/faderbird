@@ -58,7 +58,9 @@ fn source(s: &State, i: usize, width: f32) -> El {
     let ch = &s.session.inputs[i];
     let d = &ch.source;
     let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
-    let (kind, color) = if m.offline {
+    let (kind, color) = if m.offline && d.app().is_some() {
+        ("OFFLINE".into(), 0xf0c574)
+    } else if m.offline {
         ("RETRYING".into(), 0xf0c574)
     } else if m.backup {
         ("BACKUP MIC".into(), 0xf0c574)
@@ -515,8 +517,11 @@ mod tests {
                         2,
                     ));
                 }
+                // Use the current process on WASAPI so the picker exercises
+                // a real, verified ID. Other backends use synthetic media.
+                let id = crate::audio::test_player_id();
                 let app = Device {
-                    id: "pid:1234".into(),
+                    id: id.clone(),
                     name: "Player.exe · 1234".into(),
                 };
                 s.devices.apps.clear();
@@ -539,31 +544,34 @@ mod tests {
                     rt.frame(0.02);
                     rt.state.save = None;
                 };
-                assert!(rt.find("pick-pid:1234").is_none());
+                assert!(rt.find(&format!("pick-{id}")).is_none());
                 tap(&mut rt, "deskPaused");
-                tap(&mut rt, "pick-pid:1234");
+                tap(&mut rt, &format!("pick-{id}"));
                 assert_eq!(rt.state.session.inputs[3].sends, [false, false]);
                 assert_eq!(
                     rt.find("deskGainoneTrack").unwrap().0,
-                    rt.find("deskGainpid:1234Track").unwrap().0
+                    rt.find(&format!("deskGain{id}Track")).unwrap().0
                 );
-                let pos = rt.find("deskLevelpid:1234|voxarc:micValue").unwrap();
-                tap(&mut rt, "deskLevelpid:1234|voxarc:mic");
+                let pos = rt.find(&format!("deskLevel{id}|voxarc:micValue")).unwrap();
+                tap(&mut rt, &format!("deskLevel{id}|voxarc:mic"));
                 rt.key(rune::Key::Text("-8.75".into()).into());
                 rt.frame(0.02);
-                assert_eq!(rt.find("deskLevelpid:1234|voxarc:micValue").unwrap(), pos);
+                assert_eq!(
+                    rt.find(&format!("deskLevel{id}|voxarc:micValue")).unwrap(),
+                    pos
+                );
                 tap(&mut rt, "applyNumber");
                 assert_eq!(rt.state.session.inputs[3].send_gain, [0., -8.75]);
                 assert_eq!(rt.state.session.inputs[3].sends, [false, false]);
-                tap(&mut rt, "deskSendpid:1234|voxarc:mic");
-                tap(&mut rt, "deskMutepid:1234");
-                tap(&mut rt, "deskSolopid:1234");
+                tap(&mut rt, &format!("deskSend{id}|voxarc:mic"));
+                tap(&mut rt, &format!("deskMute{id}"));
+                tap(&mut rt, &format!("deskSolo{id}"));
                 tap(&mut rt, "deskOutputspeaker");
                 tap(&mut rt, "deskMasterMutespeaker");
                 assert!(rt.state.session.outputs[0].mute);
                 assert!(!rt.state.session.outputs[1].mute);
-                assert!(rt.find("deskLevelpid:1234|speaker").is_some());
-                assert!(rt.find("deskLevelpid:1234|voxarc:mic").is_none());
+                assert!(rt.find(&format!("deskLevel{id}|speaker")).is_some());
+                assert!(rt.find(&format!("deskLevel{id}|voxarc:mic")).is_none());
                 let app = &rt.state.session.inputs[3];
                 assert!(app.mute && app.solo);
                 assert_eq!(app.sends, [false, true]);
@@ -585,7 +593,7 @@ mod tests {
                 rt.frame(0.02);
                 rt.state.save = None;
                 assert_eq!(rt.state.session.inputs[0].gain, 0.);
-                tap(&mut rt, "deskTunepid:1234");
+                tap(&mut rt, &format!("deskTune{id}"));
                 assert_eq!(rt.state.selected, 2);
                 assert_eq!(rt.state.tab, TUNE);
             })

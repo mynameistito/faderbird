@@ -373,6 +373,10 @@ impl Tool {
                 {
                     d.clone()
                 } else {
+                    ensure!(
+                        !a.input.starts_with("pid:"),
+                        "App selection expired. Run list_devices and choose the full app ID."
+                    );
                     mic(&a.input)?
                 };
                 session

@@ -172,16 +172,17 @@ impl Device {
         self.app().is_some() || self.playback_id().is_some()
     }
     pub fn app(&self) -> Option<u32> {
-        self.id.strip_prefix("pid:")?.parse().ok()
+        self.id
+            .strip_prefix("pid:")?
+            .split(':')
+            .next()?
+            .parse()
+            .ok()
     }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Channel {
     pub source: Device,
-    // Windows can reuse process IDs. An app channel is valid for one
-    // process instance and is never part of the persistent session.
-    #[serde(skip)]
-    pub app_started: Option<u64>,
     pub fallback: Option<Device>,
     pub gain: f32,
     pub pan: f32,
@@ -222,7 +223,6 @@ impl Channel {
                 })
                 .collect(),
             source,
-            app_started: None,
             fallback: None,
             gain: 0.,
             pan: 0.,

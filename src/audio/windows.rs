@@ -54,24 +54,14 @@ pub fn scan() -> Result<Devices> {
                             continue;
                         }
                         let label = ctrl.get_session_identifier().unwrap_or_default();
-                        let file = label
-                            .rsplit('\\')
-                            .next()
-                            .unwrap_or("")
-                            .split('%')
-                            .next()
-                            .unwrap_or("");
-                        let pid = tree.root(pid);
-                        if let Some(start) = apps::player_start(pid, (!playing).then_some(file)) {
-                            result.app_starts.insert(pid, start);
-                        } else if !playing {
+                        let Some((pid, start, file)) = tree.player(pid, &label) else {
                             continue;
-                        }
+                        };
                         if pid != std::process::id() {
                             record_app(
                                 &mut result,
                                 Device {
-                                    id: format!("pid:{pid}"),
+                                    id: format!("pid:{pid}:{start}"),
                                     name: format!("{file}  ·  {pid}"),
                                 },
                                 playing,
@@ -90,8 +80,8 @@ pub fn scan() -> Result<Devices> {
     .join()
     .map_err(|_| anyhow::anyhow!("Device scan failed"))?
 }
-pub(super) fn same_app(pid: u32, start: u64) -> bool {
-    apps::player_start(pid, None) == Some(start)
+pub(super) fn app_start(pid: u32) -> Option<u64> {
+    apps::player_start(pid)
 }
 
 // One process tree may own active and inactive sessions on several devices.
@@ -111,7 +101,7 @@ fn record_app(devices: &mut Devices, app: Device, playing: bool) {
 #[test]
 fn active_session_wins_over_all_its_idle_helpers() {
     let app = Device {
-        id: "pid:1234".into(),
+        id: "pid:1234:5678".into(),
         name: "Music.exe".into(),
     };
     let mut devices = Devices::default();
@@ -120,12 +110,17 @@ fn active_session_wins_over_all_its_idle_helpers() {
         assert_eq!(devices.apps.len() + devices.paused_apps.len(), 1);
     }
     assert!(devices.paused_apps.is_empty());
-    assert_eq!(devices.apps[0].id, "pid:1234");
+    assert_eq!(devices.apps[0].id, "pid:1234:5678");
 }
 
 fn stream(dev: &Device, dir: Direction) -> Result<AudioClient> {
     let mut client = if let Some(pid) = dev.app() {
-        AudioClient::new_application_loopback_client(pid, true)?
+        check_app(dev)?;
+        let client = AudioClient::new_application_loopback_client(pid, true)?;
+        // Activation is asynchronous in WASAPI. Drop the unused client if
+        // the player was replaced during that call.
+        check_app(dev)?;
+        client
     } else {
         let device = DeviceEnumerator::new()?.get_device(dev.playback_id().unwrap_or(&dev.id))?;
         ensure!(
@@ -151,6 +146,7 @@ fn stream(dev: &Device, dir: Direction) -> Result<AudioClient> {
 }
 pub(super) struct Source {
     _client: AudioClient,
+    player: Option<apps::Player>,
     capture: AudioCaptureClient,
     queue: VecDeque<Frame>,
     buf: Vec<u8>,
@@ -159,11 +155,16 @@ pub(super) struct Source {
 }
 impl Source {
     pub(super) fn new(dev: &Device) -> Result<Self> {
+        let player = dev
+            .app()
+            .map(|pid| apps::Player::open(pid).context("Player closed"))
+            .transpose()?;
         let client = stream(dev, Direction::Capture)?;
         let capture = client.get_audiocaptureclient()?;
         client.start_stream()?;
         Ok(Self {
             _client: client,
+            player,
             capture,
             queue: VecDeque::with_capacity(9600),
             buf: vec![0; 9600 * 8],
@@ -172,6 +173,12 @@ impl Source {
         })
     }
     pub(super) fn packet(&mut self) -> Result<Option<Block>> {
+        if let Some(player) = &self.player {
+            ensure!(
+                player.running(),
+                "Player closed. Re-add the app to resume capture."
+            );
+        }
         while self.capture.get_next_packet_size()?.unwrap_or(0) > 0 {
             let (n, _) = self.capture.read_from_device(&mut self.buf)?;
             if n == 0 {
@@ -414,7 +421,7 @@ mod cable_test {
         .unwrap();
         let mut best = 0f32;
         let mut app = Source::new(&Device {
-            id: format!("pid:{}", std::process::id()),
+            id: test_player_id(),
             name: "Test".into(),
         })
         .unwrap();
