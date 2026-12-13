@@ -64,6 +64,7 @@ struct State {
     desk: ui::Desk,
     guide: ui::Guide,
     self_test: ui::SelfTest,
+    comparison: ui::Comparison,
     source_edit: ui::SourceEdit,
     credits: ui::Credits,
     updates: updates::Updates,
@@ -253,6 +254,7 @@ impl State {
             desk: ui::Desk::default(),
             guide: ui::Guide::default(),
             self_test: ui::SelfTest::default(),
+            comparison: ui::Comparison::default(),
             source_edit: ui::SourceEdit::default(),
             credits: ui::Credits::default(),
             updates: updates::Updates::default(),
@@ -498,6 +500,9 @@ impl State {
         }
     }
     fn set_tab(&mut self, tab: usize) {
+        if self.tab == ui::COMPARE && tab != ui::COMPARE {
+            self.comparison.discard();
+        }
         self.tab = tab;
         self.sync_preset_preview();
     }
@@ -782,6 +787,10 @@ impl State {
         }
     }
     fn toggle(&mut self) {
+        if self.engine.is_none() && self.comparison.busy() {
+            self.error = "Stop recording or playback before starting the mix.".into();
+            return;
+        }
         self.start_when_ready = false;
         self.error.clear();
         self.guide.clear_verified();
@@ -992,6 +1001,7 @@ impl State {
             ui::observe_guide(self);
         }
         mcp::finish(self);
+        draw |= ui::poll_comparison(self);
         draw |= self.sync_preset_preview();
         draw |= self.session_store.flush_due(&mut self.save, &self.session);
         // Broadcast and MCP callbacks above can still edit this session.
@@ -1008,6 +1018,7 @@ impl State {
             || self.waiting.is_some()
             || self.save.is_some()
             || self.attaching.is_some()
+            || self.comparison.busy()
             || self.discovery.active()
         {
             tx.wake_after(Duration::from_millis(35))

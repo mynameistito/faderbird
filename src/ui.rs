@@ -1,4 +1,6 @@
 use super::{Action, Inspector, State};
+mod compare;
+pub(super) use compare::{Comparison, TAB as COMPARE, poll as poll_comparison};
 mod credits;
 mod desk;
 pub(super) use desk::Desk;
@@ -14,11 +16,14 @@ mod route_status;
 mod self_test;
 mod source_edit;
 use crate::{
-    dsp::db,
+    dsp::{StageLevel, db},
     model::{Channel, Device, Fx, Param, Stage},
 };
 pub(super) use profiles::Profiles;
-use rune::{Color, Cx, Drag, El, Phase, ScrollSpec, col, el, row, text, tok::TextStyle};
+use rune::{
+    Color, Cx, Drag, El, LineCap, Phase, ScrollSpec, Shape, canvas, col, el, row, text,
+    tok::TextStyle,
+};
 pub(super) use self_test::SelfTest;
 use serde_json::{Value, json};
 pub(super) use source_edit::SourceEdit;
@@ -32,6 +37,7 @@ const MUTED: u32 = 0xa2a5b3;
 const DIM: u32 = 0x828697;
 const RED: u32 = 0xff5369;
 const WINE: u32 = 0x39222c;
+const BEFORE: u32 = 0x95afff;
 const GREEN: u32 = 0x63dfb1;
 fn c(hex: u32) -> Color {
     Color::srgb(hex)
@@ -492,8 +498,10 @@ fn meter_range(p: f32, w: f32, range: f32) -> El {
             .fill(c(if p > 0.93 { RED } else { GREEN })),
     )
 }
+const LEVEL_READOUT_MIN: f32 = 0.00001;
+
 fn readout(p: f32) -> String {
-    if p < 0.00001 {
+    if p < LEVEL_READOUT_MIN {
         "−∞ dB".into()
     } else {
         format!("{:.1} dB", db(p))
@@ -527,7 +535,7 @@ fn top(s: &State) -> El {
         if i == 2 && !s.nv_detected {
             continue;
         }
-        let active = i == s.tab || (i == 0 && s.tab == PROFILES);
+        let active = i == s.tab || (i == 0 && s.tab == PROFILES) || (i == TUNE && s.tab == COMPARE);
         tabs = tabs.child(
             bar()
                 .key(format!("nav{i}"))
@@ -631,16 +639,14 @@ fn input_list(s: &State) -> El {
                 s.set_inspector(Inspector::Effect)
             }
         };
-        let mut head = bar()
-            .child(mono(
-                format!("{:02}", i + 1),
-                if selected { RED } else { DIM },
-            ))
-            .child(label(name, 15., 650., WHITE).grow(1.).wrap());
+        let mut heading = col()
+            .grow(1.)
+            .gap(3.)
+            .child(label(name, 15., 650., WHITE).wrap());
         if m.backup {
-            head = head.child(mono("BACKUP", RED))
+            heading = heading.child(mono("BACKUP", RED))
         } else if m.offline || missing_mic(s, ch) {
-            head = head.child(mono("OFFLINE", 0xf0c574))
+            heading = heading.child(mono("OFFLINE", 0xf0c574))
         }
         let mute_id = id.clone();
         let solo_id = id.clone();
@@ -653,19 +659,33 @@ fn input_list(s: &State) -> El {
             .fill(c(if selected { 0x272027 } else { RAISED }))
             .border(1., c(if selected { 0x994353 } else { LINE }))
             .child(
-                col()
-                    .gap(10.)
-                    .role("button")
-                    .label(name)
-                    .focusable(true)
-                    .on_press(select.clone())
-                    .child(head)
+                bar()
+                    .gap(8.)
                     .child(
                         bar()
-                            .child(meter(m.peak, 160.))
-                            .child(space())
-                            .child(mono(readout(m.peak), MUTED)),
-                    ),
+                            .grow(1.)
+                            .child(mono(
+                                format!("{:02}", i + 1),
+                                if selected { RED } else { DIM },
+                            ))
+                            .child(heading)
+                            .role("button")
+                            .label(name)
+                            .focusable(true)
+                            .on_press(select.clone()),
+                    )
+                    .child(source_edit::input_remove_button(
+                        ch,
+                        "Remove",
+                        format!("inputRemove{id}"),
+                    )),
+            )
+            .child(
+                bar()
+                    .on_press(select.clone())
+                    .child(meter(m.peak, 160.))
+                    .child(space())
+                    .child(mono(readout(m.peak), MUTED)),
             )
             .child(slider(
                 s,
@@ -1000,10 +1020,8 @@ fn chain(s: &State, ch: &Channel) -> El {
             bar()
                 .child(title("Signal chain"))
                 .child(space())
-                .child(fine(format!(
-                    "{} active",
-                    ch.stages.iter().filter(|x| x.on).count()
-                )))
+                .gap(6.)
+                .child(compare::open_button(ch))
                 .child(
                     button("Presets", s.inspector == Inspector::Presets, |s| {
                         s.number = None;
@@ -1021,57 +1039,165 @@ fn chain(s: &State, ch: &Channel) -> El {
         .child(list)
         .child(fine(format!("Tuning {} · Drag to reorder", ch.source.name)).wrap())
 }
-fn scope(s: &State, ch: &Channel, fx: &Stage) -> El {
-    let mut chart = el().size(320., 82.).radius(8.).fill(c(0x111217));
-    for i in 1..8 {
-        chart = chart.child(
-            el().size(1., 82.)
-                .absolute(i as f32 * 40., 0.)
-                .fill(c(0x212229)),
-        )
+const SCOPE_WIDTH: f32 = 320.;
+const SCOPE_AXIS_WIDTH: f32 = 36.;
+const SCOPE_GAP: f32 = 12.;
+const SCOPE_PLOT_WIDTH: f32 = (SCOPE_WIDTH - SCOPE_AXIS_WIDTH - SCOPE_GAP) / 2.;
+const SCOPE_TOP: f32 = 1.;
+const SCOPE_FLOOR: f32 = -80.;
+const SCOPE_BOTTOM: f32 = SCOPE_TOP - SCOPE_FLOOR;
+const SCOPE_HEIGHT: f32 = SCOPE_BOTTOM + 1.;
+const SCOPE_TICKS: [(&str, f32); 5] = [
+    ("0", 0.),
+    ("−20", -20.),
+    ("−40", -40.),
+    ("−60", -60.),
+    ("−80", SCOPE_FLOOR),
+];
+
+fn scope_y(level_db: f32) -> f32 {
+    SCOPE_TOP - level_db.clamp(SCOPE_FLOOR, 0.)
+}
+
+fn level_change(level: StageLevel) -> String {
+    if level.before < LEVEL_READOUT_MIN || level.after < LEVEL_READOUT_MIN {
+        return "—".into();
     }
-    for y in [21., 41., 61.] {
-        chart = chart.child(el().size(320., 1.).absolute(0., y).fill(c(LINE)))
+    let change = ((db(level.after) - db(level.before)) * 10.).round() / 10.;
+    if change == 0. {
+        "0.0 dB".into()
+    } else {
+        format!("{change:+.1} dB")
     }
-    let height = |d: f32| (d + 80.).clamp(0., 80.);
-    for (i, p) in s.history.iter().enumerate() {
-        for (x, sample, color) in [(0., p.before, RED), (2., p.after, GREEN)] {
-            let h = height(db(sample));
-            if h > 0. {
-                chart = chart.child(
-                    el().size(2., h)
-                        .absolute(x + i as f32 * 4., 81. - h)
-                        .fill(c(color)),
-                )
+}
+
+fn scope_plot(history: &[StageLevel], before: bool, threshold: Option<f32>) -> El {
+    let mut shape = Shape::new();
+    for i in 1..4 {
+        let x = SCOPE_PLOT_WIDTH * i as f32 / 4.;
+        shape = shape.segment(
+            [x, SCOPE_TOP],
+            [x, SCOPE_BOTTOM],
+            1.,
+            LineCap::Butt,
+            c(LINE),
+        );
+    }
+    for (_, level_db) in SCOPE_TICKS {
+        let y = scope_y(level_db);
+        shape = shape.segment([0., y], [SCOPE_PLOT_WIDTH, y], 1., LineCap::Butt, c(LINE));
+    }
+
+    let step = SCOPE_PLOT_WIDTH / history.len() as f32;
+    if before {
+        let samples = history
+            .iter()
+            .enumerate()
+            .map(|(i, p)| [(i as f32 + 0.5) * step, scope_y(db(p.before))]);
+        let area: Vec<_> = std::iter::once([0., SCOPE_BOTTOM])
+            .chain(samples)
+            .chain(std::iter::once([SCOPE_PLOT_WIDTH, SCOPE_BOTTOM]))
+            .collect();
+        shape = shape.fill(area, c(BEFORE).alpha(0.72));
+    } else {
+        for (i, p) in history.iter().enumerate() {
+            let y = scope_y(db(p.after));
+            if y < SCOPE_BOTTOM {
+                let x = (i as f32 + 0.5) * step;
+                shape = shape.segment([x, y], [x, SCOPE_BOTTOM], 1., LineCap::Butt, c(GREEN));
             }
         }
     }
-    if matches!(fx.kind, Fx::Gate | Fx::Expand | Fx::Compress | Fx::Limit) {
+    if let Some(threshold) = threshold {
+        let y = scope_y(threshold);
+        shape = shape.segment(
+            [0., y],
+            [SCOPE_PLOT_WIDTH, y],
+            1.,
+            LineCap::Butt,
+            c(0xf0c574),
+        );
+    }
+
+    canvas(shape)
+        .size(SCOPE_PLOT_WIDTH, SCOPE_HEIGHT)
+        .radius(5.)
+        .fill(c(0x111217))
+        .label(if before {
+            "Before level history"
+        } else {
+            "After level history"
+        })
+}
+
+fn scope(s: &State, ch: &Channel, fx: &Stage, level: StageLevel) -> El {
+    let adjustment = matches!(fx.kind, Fx::Gate | Fx::Expand | Fx::Compress | Fx::Limit)
+        .then(|| fx.kind.params()[0]);
+    let threshold = adjustment.map(|_| fx.values[0]);
+    let mut axis = el().size(SCOPE_AXIS_WIDTH, SCOPE_HEIGHT);
+    for (tick, level_db) in SCOPE_TICKS {
+        axis = axis.child(mono(tick, MUTED).absolute(0., scope_y(level_db) - 7.));
+    }
+    let mut chart = row()
+        .size(SCOPE_WIDTH, SCOPE_HEIGHT)
+        .child(axis)
+        .child(scope_plot(&s.history, true, threshold))
+        .child(el().w(SCOPE_GAP))
+        .child(scope_plot(&s.history, false, threshold));
+    if let Some((name, lo, hi, _, _)) = adjustment {
         let source_id = ch.source.id.clone();
         let kind = fx.kind;
-        let (name, lo, hi, _, _) = kind.params()[0];
         chart = chart
             .key(format!("dynamicsGraph{source_id}|{kind:?}"))
             .label(format!("Drag to adjust {name}"))
             .on_drag(move |s: &mut State, d: &mut Drag, tx| {
                 if !d.cancelled() {
                     if let Some(stage) = selected_stage(s, &source_id, kind) {
-                        stage.values[0] =
-                            ((1. - d.y) * 10.).round().clamp(lo * 10., hi * 10.) / 10.;
+                        let level_db = SCOPE_TOP - d.y;
+                        stage.values[0] = ((level_db * 10.).round() / 10.).clamp(lo, hi);
                         s.changed();
                         tx.instant();
                     } else {
                         tx.cancel_pointer();
                     }
                 }
-            })
-            .child(
-                el().size(320., 1.)
-                    .absolute(0., 81. - height(fx.values[0]))
-                    .fill(c(0xf0c574)),
-            );
+            });
     }
-    chart
+
+    let legend = |name, peak, color| {
+        bar()
+            .w(SCOPE_PLOT_WIDTH)
+            .gap(4.)
+            .child(label(name, 13., 650., color))
+            .child(space())
+            .child(mono(readout(peak), WHITE))
+    };
+    let time_axis = || {
+        bar()
+            .w(SCOPE_PLOT_WIDTH)
+            .child(fine("−3.2 s"))
+            .child(space())
+            .child(fine("Now"))
+    };
+    col()
+        .gap(7.)
+        .child(
+            bar()
+                .gap(0.)
+                .child(fine("dBFS").w(SCOPE_AXIS_WIDTH))
+                .child(legend("Before", level.before, BEFORE))
+                .child(el().w(SCOPE_GAP))
+                .child(legend("After", level.after, GREEN)),
+        )
+        .child(chart)
+        .child(
+            bar()
+                .gap(0.)
+                .child(el().w(SCOPE_AXIS_WIDTH))
+                .child(time_axis())
+                .child(el().w(SCOPE_GAP))
+                .child(time_axis()),
+        )
 }
 fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
     match s.inspector {
@@ -1153,10 +1279,19 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         )
         .h(18.),
     );
-    let mut levels = bar()
-        .child(mono(format!("IN  {}", readout(level.before)), RED))
-        .child(space())
-        .child(mono(format!("OUT  {}", readout(level.after)), GREEN));
+    let show_curve = kind == Fx::Eq && !s.eq_levels;
+    let mut levels = if show_curve {
+        bar()
+            .child(mono(format!("IN  {}", readout(level.before)), RED))
+            .child(space())
+            .child(mono(format!("OUT  {}", readout(level.after)), GREEN))
+    } else {
+        bar()
+            .gap(8.)
+            .child(fine("Change (After − Before)"))
+            .child(mono(level_change(level), WHITE))
+            .child(space())
+    };
     if kind == Fx::Eq {
         let eq_view_id = source_id.clone();
         levels = levels.child(
@@ -1176,11 +1311,12 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         );
         form = form.gap(if compact { 6. } else { 10. });
     }
-    form = form.child(levels).child(if kind == Fx::Eq && !s.eq_levels {
-        equalizer::curve(fx, s.eq_band, compact)
+    form = if show_curve {
+        form.child(levels)
+            .child(equalizer::curve(fx, s.eq_band, compact))
     } else {
-        scope(s, ch, fx)
-    });
+        form.child(col().gap(6.).child(levels).child(scope(s, ch, fx, level)))
+    };
     if kind == Fx::Eq {
         form = form.child(equalizer::bands(&source_id, fx, s.eq_band));
     }
@@ -2381,12 +2517,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         5 => credits::view(s),
         PROFILES => profiles::view(s),
         guide::TAB => guide::view(s),
+        COMPARE => compare::view(s, cx.window_size().0),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
+            let confirm = source_edit::input_removal_confirm(s);
             if let Some(ch) = s.session.inputs.get(s.selected) {
-                mixer = mixer
-                    .child(chain(s, ch))
-                    .child(inspector(s, ch, cx.window_size().1 < 710.))
+                let details = inspector(s, ch, cx.window_size().1 < 710.);
+                let details = if let Some(confirm) = confirm {
+                    col()
+                        .w(362.)
+                        .gap(10.)
+                        .child(confirm)
+                        .child(details.grow(1.))
+                } else {
+                    details
+                };
+                mixer = mixer.child(chain(s, ch)).child(details);
             } else {
                 mixer = mixer.child(
                     panel()
@@ -2397,7 +2543,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.refresh_devices();
                             s.set_tab(1)
                         })),
-                )
+                );
+                if let Some(confirm) = confirm {
+                    mixer = mixer.child(col().w(362.).child(confirm));
+                }
             }
             mixer
         }
@@ -2596,6 +2745,74 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn live_scope_fits_minimum_window_and_uses_one_threshold_scale() {
+        run_ui(|| {
+            let mut s = State::test_state();
+            s.tab = TUNE;
+            s.fx = Fx::Gate;
+            s.session.inputs.push(channel("one"));
+            let level = StageLevel {
+                before: crate::dsp::amp(-24.),
+                after: crate::dsp::amp(-34.),
+                ..Default::default()
+            };
+            s.meters.inputs.push(Default::default());
+            s.meters.inputs[0].levels[Fx::Gate as usize] = level;
+            s.history.fill(level);
+
+            let mut rt = rune::Runtime::new(s, view, (1070., 650.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let elements = rt.elements();
+            let plot = |name| {
+                let plot = elements
+                    .iter()
+                    .find(|e| e.label.as_deref() == Some(name))
+                    .unwrap();
+                assert_eq!(plot.rect, plot.visible);
+                plot.rect
+            };
+            let before = plot("Before level history");
+            let after = plot("After level history");
+            assert_eq!(before[1..], after[1..]);
+            assert!(before[0] + before[2] < after[0]);
+            assert!(after[0] + after[2] <= 1070.);
+            for expected in [
+                "Before", "After", "-24.0 dB", "-34.0 dB", "-10.0 dB", "dBFS", "−80", "0",
+                "−3.2 s", "Now",
+            ] {
+                let readout = elements
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(expected));
+                assert!(
+                    readout.is_some_and(|e| e.rect == e.visible && !e.text_cut),
+                    "{expected} is missing or clipped",
+                );
+            }
+
+            let y = before[1] + 35.5;
+            let (_, lo, hi, _, _) = Fx::Gate.params()[0];
+            for (pane, to_y, expected) in [
+                (before, y, -34.5),
+                (after, y, -34.5),
+                (after, after[1], hi),
+                (before, before[1] + before[3] - 1., lo),
+            ] {
+                let x = pane[0] + pane[2] * 0.5;
+                rt.pointer_down(x, y + 3.);
+                rt.pointer_move(x, to_y);
+                rt.pointer_up(x, to_y);
+                rt.frame(0.02);
+                let gate = rt.state.session.inputs[0]
+                    .stages
+                    .iter()
+                    .find(|stage| stage.kind == Fx::Gate)
+                    .unwrap();
+                assert_eq!(gate.values[0], expected);
+            }
+        });
     }
 
     #[test]

@@ -192,6 +192,10 @@ pub struct Chain {
     echo: Option<AudioProcessing>,
     insert: Option<Insert>,
 }
+pub(crate) fn delay_frames(c: &Channel) -> usize {
+    (c.delay.clamp(0., 1000.) * 48.) as usize
+}
+
 impl Chain {
     pub fn controls(&self) -> Vec<(u32, String, f32)> {
         self.insert
@@ -431,7 +435,7 @@ impl Chain {
             before = peak(b);
             meter.after = before;
         }
-        let n = (c.delay.clamp(0., 1000.) * 48.) as usize;
+        let n = delay_frames(c);
         for f in b {
             self.delay[self.cursor] = [f[0] * (1. - c.pan.max(0.)), f[1] * (1. + c.pan.min(0.))];
             *f = self.delay[(self.cursor + 48001 - n) % 48001];

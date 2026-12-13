@@ -84,6 +84,17 @@ On Windows, open **Mixer → First call**. The guide lets you skip steps and kee
 
 **Input gain**, **Mute** and **Solo** affect every destination. Each send switch and level affects only the selected destination. If a soloed app closes, **Solo** stays on to prevent unexpected microphone audio. Choose **Clear solo** when you’re ready.
 
+To remove an input, go to **Tune**, choose **Remove** on its card and confirm the device name. This also works for offline microphones. Stop the mix first if it’s the last input. To keep the tuning and change microphones instead, choose **Edit → Replace source** in standby.
+
+### Hear what your effects change
+
+1. Stop the mix and choose **Tune** on your microphone. Open **Compare** above the signal chain.
+2. Select **Record take** and speak for up to ten seconds. Recording uses the selected microphone even if you muted its channel. Stop early with **Stop recording**.
+3. Choose headphones under **Listen on**. The picker only lists recognized headphones and headsets. Check the destination before playing. If your device is unidentified, you can still compare the graphs. Use **Play Before** and **Play After** to compare the same performance.
+4. Choose **Whole chain** for raw versus processed audio, or select an enabled effect to hear its input and output. Both graphs share the same time and level scales. The comparison skips echo cancellation and VST3 inserts. Changing the tuning refreshes the same take. Whole-chain playback includes any sync delay after the recording ends.
+
+The take stays in memory. Leaving Compare or choosing **Discard take** clears it. The comparison never enables a send or starts the live mix.
+
 ### Save a mix or switch setups
 
 Choose **Mixer → Profiles**, name your mix and select **Save**. For example, keep separate mixes for calls and streaming. A profile includes input processing, hotkeys, fallback microphones, outputs, sends and levels. Applications are session-only. A/B comparisons and Broadcast settings stay outside the profile, and VST3 inserts load bypassed.
@@ -173,7 +184,7 @@ Use **Signal check** to distinguish a missing mic from a closed gate. Both `get_
 
 ## Voice setup
 
-Choose **Tune** on a microphone or other input, then select a stage. Each input has its own effects. **Tune** never unmutes a source. Click a numeric value such as **120 ms**, type a number such as **137.5**, then press Enter or click the check mark. The unit stays fixed. Use the × to cancel. The level graph shows the last 3.2 seconds of stage input in pink and stage output in green, before channel mute and routing. Its vertical scale runs from −80 to 0 dB. Drag the gold line to adjust the threshold or limiter ceiling. A gate earlier in the chain can silence the input to later stages.
+Choose **Tune** on a microphone or other input, then select a stage. Each input has its own effects. **Tune** never unmutes a source. Click a numeric value such as **120 ms**, type a number such as **137.5**, then press Enter or click the check mark. The unit stays fixed. Use the × to cancel. The **Before** trace and **After** bars show the last 3.2 seconds at the selected stage, before channel mute and routing. Both plots run from −80 to 0 dBFS. A positive change means the stage made the signal louder. Drag the gold line in either plot to adjust the threshold or limiter ceiling. A gate earlier in the chain can silence the input to later stages.
 
 The same change over MCP uses `set_effect` with `{"input":"<device ID>","effect":"Expand","parameters":{"Release":137.5}}`. Add `"enabled":true` to enable the stage as part of the change. The tool returns the updated chain. Use `get_chain` to read current parameter limits, units and stage peaks. Each microphone has its own chain.
 

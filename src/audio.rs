@@ -17,6 +17,7 @@ mod backend;
 #[path = "audio/portable.rs"]
 mod backend;
 mod capture;
+pub mod compare;
 pub mod self_test;
 use backend::{Sink, Source};
 pub use backend::{scan, set_volume};
@@ -31,6 +32,7 @@ pub struct Volume {
 pub struct Devices {
     pub inputs: Vec<Device>,
     pub outputs: Vec<Device>,
+    pub headphones: std::collections::BTreeSet<String>,
     pub apps: Vec<Device>,
     pub paused_apps: Vec<Device>,
     pub volumes: std::collections::BTreeMap<String, Volume>,
