@@ -703,7 +703,7 @@ fn input_list(s: &State) -> El {
                     .child(space())
                     .child(
                         button("Tune", selected && s.inspector == Inspector::Effect, select)
-                            .key(format!("inputTune{i}")),
+                            .key(format!("inputTune{id}")),
                     )
                     .child(
                         button(
@@ -716,7 +716,7 @@ fn input_list(s: &State) -> El {
                                 }
                             },
                         )
-                        .key(format!("inputEdit{i}")),
+                        .key(format!("inputEdit{id}")),
                     ),
             );
         if let Some(bus) = mixer {

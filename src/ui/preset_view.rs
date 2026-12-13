@@ -562,8 +562,8 @@ mod tests {
                     "openPresets",
                     "stagemic-a|Eq",
                     "nav0",
-                    "inputTune1",
-                    "inputEdit0",
+                    "inputTunemic-b",
+                    "inputEditmic-a",
                 ];
                 for action in cancel_paths {
                     rt.update(|s, _| {
@@ -606,7 +606,7 @@ mod tests {
                 rt.frame(0.02);
                 tap(&mut rt, "previewPreset1");
                 let _ = drain_latest(&updates);
-                tap(&mut rt, "inputMute0");
+                tap(&mut rt, "inputMutemic-a");
                 assert!(rt.state.session.inputs[0].mute);
                 assert!(rt.state.session.inputs[0].stages == original_stages);
                 assert!(rt.state.save.is_some());
