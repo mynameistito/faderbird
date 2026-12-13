@@ -819,7 +819,7 @@ mod tests {
                     },
                 );
                 rt.frame(0.);
-                let (x, y) = rt.find("deskTune0").unwrap();
+                let (x, y) = rt.find("deskTunemock").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.02);

@@ -55,7 +55,7 @@ fn short_name(d: &Device) -> &str {
 fn source(s: &State, i: usize, width: f32) -> El {
     let ch = &s.session.inputs[i];
     let d = &ch.source;
-    let m = s.meters.inputs.get(i).copied().unwrap_or_default();
+    let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
     let (kind, color) = if m.offline {
         ("RETRYING".into(), 0xf0c574)
     } else if m.backup {
@@ -146,7 +146,7 @@ fn picker_panel(s: &State, kind: Picker) -> El {
                         add_input(s, &device)
                     }
                     s.desk.close_picker();
-                    tx.scroll_into_view(format!("deskChannel{}", s.selected));
+                    tx.scroll_into_view(format!("deskChannel{}", device.id));
                 }),
         )
     }
@@ -187,7 +187,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         let count = s.session.inputs.iter().filter(|ch| ch.sends[index]).count();
         choices = choices.child(
             col()
-                .key(format!("deskOutput{index}"))
+                .key(format!("deskOutput{id}"))
                 .gap(8.)
                 .padding(12.)
                 .radius(9.)
@@ -235,11 +235,11 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         .child(body(&bus.device.name).wrap())
         .child(slider(
             s,
-            format!("deskMaster{j}"),
+            format!("deskMaster{}", bus.device.id),
             ("Gain", -48., 12., 0., "dB"),
             bus.gain,
             SIDE - 40.,
-            move |s, v| s.session.outputs[j].gain = v,
+            output_gain(bus.device.id.clone()),
         ))
         .child(
             button(
@@ -254,7 +254,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
                     s.changed()
                 },
             )
-            .key("deskMasterMute"),
+            .key(format!("deskMasterMute{}", bus.device.id)),
         );
     side
 }
@@ -295,10 +295,13 @@ impl Columns {
 
 fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El {
     let ch = &s.session.inputs[i];
-    let m = s.meters.inputs.get(i).copied().unwrap_or_default();
+    let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
+    // Rune follows a held control across rebuilds. A removed row must not
+    // hand its drag to the device that moves into the same list index.
+    let id = &ch.source.id;
     let w = columns.level;
     let mut strip = bar()
-        .key(format!("deskChannel{i}"))
+        .key(format!("deskChannel{id}"))
         .px(12.)
         .py(11.)
         .radius(10.)
@@ -306,7 +309,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
         .child(source(s, i, columns.source))
         .child(fader(
             s,
-            format!("deskGain{i}"),
+            format!("deskGain{id}"),
             ("Input gain", -36., 24., 0., "dB"),
             ch.gain,
             w,
@@ -323,7 +326,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
                 ),
                 true,
             )),
-            move |s, v| s.session.inputs[i].gain = v,
+            input_gain(id.clone()),
         ))
         .child(
             bar()
@@ -336,7 +339,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
                     })
                     .px(7.)
                     .w(49.)
-                    .key(format!("deskMute{i}")),
+                    .key(format!("deskMute{id}")),
                 )
                 .child(
                     button("Solo", ch.solo, move |s| {
@@ -345,10 +348,11 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
                     })
                     .px(7.)
                     .w(45.)
-                    .key(format!("deskSolo{i}")),
+                    .key(format!("deskSolo{id}")),
                 ),
         );
     if let Some(j) = target {
+        let dest = &s.session.outputs[j].device.id;
         let route = crate::signal::route(s, i, j);
         let status = match route.label {
             "Output muted" => "Out muted",
@@ -367,10 +371,10 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
             MUTED
         };
         strip = strip
-            .child(send_switch(s, i, j).key(format!("deskSend{i}-{j}")))
+            .child(send_switch(s, i, j).key(format!("deskSend{id}|{dest}")))
             .child(fader(
                 s,
-                format!("deskLevel{i}-{j}"),
+                format!("deskLevel{id}|{dest}"),
                 ("Send level", -60., 12., 0., "dB"),
                 ch.send_gain[j],
                 w,
@@ -382,7 +386,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
                     },
                     ch.sends[j],
                 )),
-                move |s, v| s.session.inputs[i].send_gain[j] = v,
+                send_gain(id.clone(), dest.clone()),
             ));
     } else {
         strip = strip.child(space());
@@ -394,7 +398,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
             s.desk.close_picker();
             s.inspector = Inspector::Effect
         })
-        .key(format!("deskTune{i}"))
+        .key(format!("deskTune{id}"))
         .px(8.)
         .w(EDIT),
     )
@@ -509,33 +513,49 @@ mod tests {
                 tap(&mut rt, "pick-pid:1234");
                 assert_eq!(rt.state.session.inputs[3].sends, [false, false]);
                 assert_eq!(
-                    rt.find("deskGain0Track").unwrap().0,
-                    rt.find("deskGain3Track").unwrap().0
+                    rt.find("deskGainoneTrack").unwrap().0,
+                    rt.find("deskGainpid:1234Track").unwrap().0
                 );
-                let pos = rt.find("deskLevel3-1Value").unwrap();
-                tap(&mut rt, "deskLevel3-1");
+                let pos = rt.find("deskLevelpid:1234|voxarc:micValue").unwrap();
+                tap(&mut rt, "deskLevelpid:1234|voxarc:mic");
                 rt.key(rune::Key::Text("-8.75".into()).into());
                 rt.frame(0.02);
-                assert_eq!(rt.find("deskLevel3-1Value").unwrap(), pos);
+                assert_eq!(rt.find("deskLevelpid:1234|voxarc:micValue").unwrap(), pos);
                 tap(&mut rt, "applyNumber");
                 assert_eq!(rt.state.session.inputs[3].send_gain, [0., -8.75]);
                 assert_eq!(rt.state.session.inputs[3].sends, [false, false]);
-                tap(&mut rt, "deskSend3-1");
-                tap(&mut rt, "deskMute3");
-                tap(&mut rt, "deskSolo3");
-                tap(&mut rt, "deskOutput0");
-                tap(&mut rt, "deskMasterMute");
+                tap(&mut rt, "deskSendpid:1234|voxarc:mic");
+                tap(&mut rt, "deskMutepid:1234");
+                tap(&mut rt, "deskSolopid:1234");
+                tap(&mut rt, "deskOutputspeaker");
+                tap(&mut rt, "deskMasterMutespeaker");
                 assert!(rt.state.session.outputs[0].mute);
                 assert!(!rt.state.session.outputs[1].mute);
-                assert!(rt.find("deskLevel3-0").is_some());
-                assert!(rt.find("deskLevel3-1").is_none());
+                assert!(rt.find("deskLevelpid:1234|speaker").is_some());
+                assert!(rt.find("deskLevelpid:1234|voxarc:mic").is_none());
                 let app = &rt.state.session.inputs[3];
                 assert!(app.mute && app.solo);
                 assert_eq!(app.sends, [false, true]);
                 assert_eq!(app.gain, 0.);
                 assert_eq!(rt.state.session.inputs[0].sends, [true, false]);
-                tap(&mut rt, "deskTune3");
-                assert_eq!(rt.state.selected, 3);
+                // MCP can remove a source between pointer events. The old
+                // drag must be cancelled, not applied to the newly first row.
+                let (x, y) = rt.find("deskGainoneTrack").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_move(x + 22., y);
+                rt.update(|s, _| {
+                    s.session.inputs.remove(0);
+                    s.select(0);
+                    s.changed();
+                });
+                rt.frame(0.02);
+                rt.pointer_move(x + 48., y);
+                rt.pointer_up(x + 48., y);
+                rt.frame(0.02);
+                rt.state.save = None;
+                assert_eq!(rt.state.session.inputs[0].gain, 0.);
+                tap(&mut rt, "deskTunepid:1234");
+                assert_eq!(rt.state.selected, 2);
                 assert_eq!(rt.state.tab, TUNE);
             })
             .unwrap()

@@ -16,15 +16,38 @@ pub(super) enum Path {
 struct Slot<S> {
     stream: Option<S>,
     last_packet: Instant,
+    retry: Instant,
     ready: bool,
+    error: Option<Arc<str>>,
 }
 
 impl<S> Slot<S> {
-    fn new(stream: Option<S>, now: Instant) -> Self {
+    fn idle(now: Instant) -> Self {
         Self {
-            stream,
+            stream: None,
             last_packet: now,
+            retry: now,
             ready: false,
+            error: None,
+        }
+    }
+
+    fn failed(&mut self, now: Instant, error: anyhow::Error) {
+        self.stream = None;
+        self.ready = false;
+        self.error = Some(format!("{error:#}").into());
+        self.retry = now + RETRY;
+    }
+
+    fn open(&mut self, now: Instant, open: impl FnOnce() -> Result<S>) {
+        if self.stream.is_none() && now >= self.retry {
+            match open() {
+                Ok(stream) => {
+                    self.stream = Some(stream);
+                    self.last_packet = now;
+                }
+                Err(error) => self.failed(now, error),
+            }
         }
     }
 
@@ -37,13 +60,19 @@ impl<S> Slot<S> {
             Ok(Some(block)) => {
                 self.last_packet = now;
                 self.ready = true;
+                self.error = None;
                 Some(block)
             }
             Ok(None) if now.duration_since(self.last_packet) < STALLED => {
                 self.ready.then_some(SILENCE)
             }
-            _ => {
-                *self = Self::new(None, now);
+            result => {
+                self.failed(
+                    now,
+                    result
+                        .err()
+                        .unwrap_or_else(|| anyhow::anyhow!("No microphone frames for two seconds")),
+                );
                 None
             }
         }
@@ -53,7 +82,6 @@ impl<S> Slot<S> {
 pub(super) struct Capture<S> {
     primary: Slot<S>,
     backup: Slot<S>,
-    retry: Instant,
     pub path: Path,
 }
 
@@ -63,26 +91,31 @@ impl<S> Capture<S> {
         now: Instant,
         mut open: impl FnMut(&Device) -> Result<S>,
     ) -> Result<Self> {
-        let primary = match open(&c.source) {
-            Ok(stream) => Some(stream),
+        let mut primary = Slot::idle(now);
+        let mut backup = Slot::idle(now);
+        let path = match open(&c.source) {
+            Ok(stream) => {
+                primary.stream = Some(stream);
+                Path::Primary
+            }
             Err(e) if c.source.media() && c.fallback.is_none() => return Err(e),
-            Err(_) => None,
-        };
-        let backup = if primary.is_none() {
-            c.fallback.as_ref().and_then(|d| open(d).ok())
-        } else {
-            None
+            Err(e) => {
+                primary.failed(now, e);
+                if let Some(d) = &c.fallback {
+                    backup.open(now, || open(d));
+                }
+                Path::Offline
+            }
         };
         Ok(Self {
-            path: if primary.is_some() {
-                Path::Primary
-            } else {
-                Path::Offline
-            },
-            primary: Slot::new(primary, now),
-            backup: Slot::new(backup, now),
-            retry: now + RETRY,
+            path,
+            primary,
+            backup,
         })
+    }
+
+    pub fn error(&self) -> Option<&Arc<str>> {
+        self.primary.error.as_ref().or(self.backup.error.as_ref())
     }
 
     pub fn read(
@@ -92,40 +125,37 @@ impl<S> Capture<S> {
         mut open: impl FnMut(&Device) -> Result<S>,
         mut read: impl FnMut(&mut S) -> Result<Option<Block>>,
     ) -> Result<Block> {
-        // Never reconnect a process ID. Windows may already have reused it.
-        if c.source.media()
-            && let Some(stream) = &mut self.primary.stream
-        {
-            match read(stream) {
-                Ok(block) => return Ok(block.unwrap_or(SILENCE)),
-                Err(e) if c.fallback.is_none() => return Err(e),
-                Err(_) => self.primary.stream = None,
+        if c.source.media() {
+            // No audio is normal during pauses. Never reconnect a process ID,
+            // which may already have been reused by an unrelated application.
+            if let Some(stream) = &mut self.primary.stream {
+                match read(stream) {
+                    Ok(block) => return Ok(block.unwrap_or(SILENCE)),
+                    Err(e) if c.fallback.is_none() => return Err(e),
+                    Err(e) => self.primary.failed(now, e),
+                }
+            }
+        } else {
+            self.primary.open(now, || open(&c.source));
+            if let Some(block) = self.primary.poll(now, &mut read) {
+                // A newly opened primary must deliver frames before it can
+                // replace an active backup.
+                if self.path != Path::Primary {
+                    self.backup = Slot::idle(now);
+                }
+                self.path = Path::Primary;
+                return Ok(block);
+            }
+            if self.path == Path::Primary && self.primary.stream.is_some() {
+                return Ok(SILENCE);
             }
         }
-        let retry = self.primary.stream.is_none() && now >= self.retry;
-        if retry && !c.source.media() {
-            self.primary = Slot::new(open(&c.source).ok(), now);
-        }
-        if let Some(block) = self.primary.poll(now, &mut read) {
-            // Keep an active backup until the primary delivers real frames.
-            self.backup.stream = None;
-            self.path = Path::Primary;
-            return Ok(block);
-        }
-        if self.path == Path::Primary && self.primary.stream.is_some() {
-            return Ok(SILENCE);
-        }
-        if retry || self.path == Path::Primary {
-            self.retry = now + RETRY;
-            if self.backup.stream.is_none()
-                && let Some(d) = &c.fallback
-            {
-                self.backup = Slot::new(open(d).ok(), now);
+        if let Some(d) = &c.fallback {
+            self.backup.open(now, || open(d));
+            if let Some(block) = self.backup.poll(now, &mut read) {
+                self.path = Path::Backup;
+                return Ok(block);
             }
-        }
-        if let Some(block) = self.backup.poll(now, &mut read) {
-            self.path = Path::Backup;
-            return Ok(block);
         }
         self.path = Path::Offline;
         Ok(SILENCE)
@@ -237,8 +267,47 @@ mod tests {
         };
         assert_eq!(tick(10, "right"), Path::Backup);
         assert_eq!(tick(20, "other"), Path::Offline);
-        assert_eq!(tick(1010, "right"), Path::Backup);
-        assert_eq!(tick(2010, "left"), Path::Primary);
+        assert_eq!(tick(1020, "right"), Path::Backup);
+        assert_eq!(tick(2020, "left"), Path::Primary);
+    }
+
+    #[test]
+    fn backup_can_reopen_during_primary_startup() {
+        let mut ch = Channel::new(mic("primary"), 1);
+        ch.fallback = Some(mic("backup"));
+        let start = Instant::now();
+        let mut input = Capture::new(&ch, start, |d| {
+            ensure!(d.id == "backup", "48 kHz not supported");
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(
+            input.error().map(|e| e.as_ref()),
+            Some("48 kHz not supported")
+        );
+        let tick = |input: &mut Capture<bool>, ms: u64| {
+            input
+                .read(
+                    &ch,
+                    start + Duration::from_millis(ms),
+                    |d| Ok(d.id == "primary"),
+                    |is_primary| {
+                        if *is_primary {
+                            return Ok((ms >= 2600).then_some(SILENCE));
+                        }
+                        ensure!(ms != 1100, "backup detached");
+                        Ok(Some(SILENCE))
+                    },
+                )
+                .unwrap();
+            input.path
+        };
+        assert_eq!(tick(&mut input, 10), Path::Backup);
+        assert_eq!(tick(&mut input, 1000), Path::Backup);
+        assert_eq!(tick(&mut input, 1100), Path::Offline);
+        assert_eq!(tick(&mut input, 2100), Path::Backup);
+        assert_eq!(tick(&mut input, 2600), Path::Primary);
+        assert!(input.error().is_none());
     }
 
     #[test]

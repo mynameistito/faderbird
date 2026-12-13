@@ -113,13 +113,39 @@ pub struct NumberEdit {
     invalid: bool,
 }
 
+// A live drag can survive a frame that removes a device over MCP.
+// Resolve its original endpoints again before writing to the session.
+fn input_gain(id: String) -> impl Fn(&mut State, f32) + Clone {
+    move |s, value| {
+        if let Some(ch) = s.session.inputs.iter_mut().find(|ch| ch.source.id == id) {
+            ch.gain = value
+        }
+    }
+}
+fn output_gain(id: String) -> impl Fn(&mut State, f32) + Clone {
+    move |s, value| {
+        if let Some(bus) = s.session.outputs.iter_mut().find(|b| b.device.id == id) {
+            bus.gain = value
+        }
+    }
+}
+fn send_gain(id: String, output: String) -> impl Fn(&mut State, f32) + Clone {
+    move |s, value| {
+        if let Some(ch) = s.session.inputs.iter_mut().find(|ch| ch.source.id == id)
+            && let Some(j) = s.session.outputs.iter().position(|b| b.device.id == output)
+        {
+            ch.send_gain[j] = value
+        }
+    }
+}
+
 fn slider(
     s: &State,
     key: String,
     p: Param,
     v: f32,
     width: f32,
-    apply: impl Fn(&mut State, f32) + Copy + 'static,
+    apply: impl Fn(&mut State, f32) + Clone + 'static,
 ) -> El {
     fader(s, key, p, v, width, None, apply)
 }
@@ -130,7 +156,7 @@ fn fader(
     v: f32,
     width: f32,
     caption: Option<(El, bool)>,
-    apply: impl Fn(&mut State, f32) + Copy + 'static,
+    apply: impl Fn(&mut State, f32) + Clone + 'static,
 ) -> El {
     let (name, lo, hi, _, unit) = p;
     let step = if hi - lo >= 30. || unit == "st" {
@@ -164,6 +190,7 @@ fn fader(
         field
     };
     let value = if let Some(draft) = editing {
+        let apply = apply.clone();
         let submit = move |s: &mut State| {
             let Some(draft) = s.number.as_mut() else {
                 return;
@@ -177,6 +204,7 @@ fn fader(
                 draft.invalid = true;
             }
         };
+        let enter = submit.clone();
         let input = rune::text_input(&draft.field, number_style)
             .single_line()
             .key("numberField")
@@ -184,7 +212,7 @@ fn fader(
             .size(digits, 18.)
             .color(c(WHITE))
             .on_edit_opt(|s: &mut State| s.number.as_mut().map(|d| &mut d.field))
-            .on_submit(move |s: &mut State, _| submit(s))
+            .on_submit(move |s: &mut State, _| enter(s))
             .on_escape(|s: &mut State, _| s.number = None);
         let action = |key: &str, name: &str, glyph: &str, color: u32| {
             el().key(key)
@@ -240,6 +268,8 @@ fn fader(
         apply(s, ((u / step).round() * step).clamp(lo, hi));
         s.changed()
     };
+    let step_value = set.clone();
+    let set_value = set.clone();
     let dimmed = caption.as_ref().is_some_and(|(_, active)| !active);
     let unity = if caption.is_some() && lo < 0. && hi > 0. {
         // 0 dB is the same reference level on every channel in this column.
@@ -267,8 +297,8 @@ fn fader(
                 .focusable(true)
                 .range_value(v as f64, lo as f64, hi as f64)
                 .range_step(step as f64)
-                .on_step(move |s: &mut State, n, _| set(s, v + n as f32 * step))
-                .on_set_value(move |s: &mut State, u, _| set(s, u as f32))
+                .on_step(move |s: &mut State, n, _| step_value(s, v + n as f32 * step))
+                .on_set_value(move |s: &mut State, u, _| set_value(s, u as f32))
                 .on_drag(move |s: &mut State, d: &mut Drag, tx| {
                     if !d.cancelled() {
                         set(
@@ -443,7 +473,7 @@ fn input_list(s: &State) -> El {
     let mixer = s.session.outputs.iter().position(|b| b.device.is_mixer());
     for (i, ch) in s.session.inputs.iter().enumerate() {
         let selected = i == s.selected;
-        let m = s.meters.inputs.get(i).copied().unwrap_or_default();
+        let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
         let name = ch
             .source
             .name
@@ -488,11 +518,11 @@ fn input_list(s: &State) -> El {
             )
             .child(slider(
                 s,
-                format!("inputGain{i}"),
+                format!("inputGain{}", ch.source.id),
                 ("Gain", -36., 24., 0., "dB"),
                 ch.gain,
                 232.,
-                move |s, v| s.session.inputs[i].gain = v,
+                input_gain(ch.source.id.clone()),
             ))
             .child(
                 bar()
@@ -775,7 +805,7 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         .unwrap();
     let kind = fx.kind;
     let mut form = scroll(&format!("params{kind:?}")).gap(16.);
-    let m = s.meters.inputs.get(s.selected).copied().unwrap_or_default();
+    let m = s.meters.inputs.get(s.selected).cloned().unwrap_or_default();
     let level = m.levels[kind as usize];
     let mixer = s
         .session
@@ -1070,7 +1100,7 @@ fn signal_view(s: &State) -> El {
     };
     let mut sources = scroll("check-inputs");
     for (i, input) in s.session.inputs.iter().enumerate() {
-        let level = s.meters.inputs.get(i).copied().unwrap_or_default();
+        let level = s.meters.inputs.get(i).cloned().unwrap_or_default();
         let active = i == s.selected;
         let name = input
             .source
@@ -1103,7 +1133,7 @@ fn signal_view(s: &State) -> El {
                 ),
         );
     }
-    let m = s.meters.inputs.get(s.selected).copied().unwrap_or_default();
+    let m = s.meters.inputs.get(s.selected).cloned().unwrap_or_default();
     let left = panel()
         .w(270.)
         .child(title("Choose input"))
@@ -1368,11 +1398,11 @@ fn routing(s: &State) -> El {
                 bar()
                     .child(slider(
                         s,
-                        format!("busGain{i}"),
+                        format!("busGain{}", bus.device.id),
                         ("Output gain", -48., 12., 0., "dB"),
                         bus.gain,
                         225.,
-                        move |s, v| s.session.outputs[i].gain = v,
+                        output_gain(bus.device.id.clone()),
                     ))
                     .child(space())
                     .child(button("Mute", bus.mute, move |s| {
@@ -1391,11 +1421,11 @@ fn routing(s: &State) -> El {
             if ch.sends[i] {
                 card = card.child(slider(
                     s,
-                    format!("sendGain{j}-{i}"),
+                    format!("sendGain{}|{}", ch.source.id, bus.device.id),
                     ("Send level", -60., 12., 0., "dB"),
                     ch.send_gain[i],
                     248.,
-                    move |s, v| s.session.inputs[j].send_gain[i] = v,
+                    send_gain(ch.source.id.clone(), bus.device.id.clone()),
                 ));
             }
         }

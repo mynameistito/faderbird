@@ -155,8 +155,9 @@ impl Ceiling {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct InputMeter {
+    pub capture_error: Option<Arc<str>>,
     pub raw: f32,
     pub processed: f32,
     pub peak: f32,
@@ -323,6 +324,7 @@ fn run(
                 if input.capture.path == Path::Offline {
                     *m = InputMeter {
                         offline: true,
+                        capture_error: input.capture.error().cloned(),
                         ..Default::default()
                     };
                     continue;
@@ -334,6 +336,7 @@ fn run(
                         ..Default::default()
                     };
                 }
+                m.capture_error = input.capture.error().cloned();
                 m.audible = audible;
                 m.raw = input.raw.max(m.raw * 0.94);
                 m.processed = input.processed.max(m.processed * 0.94);
@@ -497,13 +500,17 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     assert_eq!(route["status"], "Input quiet");
     assert!(route["mix_peak_db"].as_f64().unwrap() > -1.);
     s.meters.inputs[0].offline = true;
+    s.meters.inputs[0].capture_error = Some("Unsupported input format".into());
     s.meters.inputs[0].audible = false;
     s.session.inputs[0].key = 112;
     let offline = crate::signal::report(&s, 0);
     assert_eq!(offline["offline"], true);
     assert_eq!(offline["routes"][0]["status"], "Reconnecting");
     assert_eq!(offline["routes"][0]["passing"], false);
-    assert_eq!(offline["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(offline["capture_error"], "Unsupported input format");
+    assert_eq!(offline["notes"][0], "Unsupported input format");
+    assert!(!offline["notes"].to_string().contains("Push key"));
+    s.meters.inputs[0].capture_error = None;
     s.session.inputs[0].key = 0;
     s.meters.inputs[0].offline = false;
     s.meters.inputs[0].audible = true;

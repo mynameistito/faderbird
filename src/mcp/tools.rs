@@ -96,11 +96,11 @@ fn db(p: f32) -> Option<f32> {
 }
 fn status(s: &State) -> Value {
     let inputs:Vec<_>=s.session.inputs.iter().enumerate().map(|(i,ch)|{
-        let m=s.meters.inputs.get(i).copied().unwrap_or_default();
+        let m=s.meters.inputs.get(i).cloned().unwrap_or_default();
         let sends:Vec<_>=s.session.outputs.iter().zip(&ch.sends).filter(|(_,on)|**on).map(|(o,_)|&o.device.id).collect();
         let gains: BTreeMap<_,_>=s.session.outputs.iter().zip(&ch.send_gain).map(|(o,g)|(&o.device.id,g)).collect();
         json!({"send_gain_db":gains,"id":ch.source.id,"name":ch.source.name,"gain_db":ch.gain,"mute":ch.mute,"solo":ch.solo,
-            "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,
+            "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,"capture_error":m.capture_error.as_deref(),
             "key":if ch.key==0 {"Off".into()}else{format!("F{}",ch.key-111)},"hold_to_talk":ch.talk,
             "gate_open":m.gate_open,"peak_db":db(m.peak),"sends":sends})
     }).collect();
