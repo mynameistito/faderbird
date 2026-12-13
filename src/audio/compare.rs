@@ -1,4 +1,4 @@
-//! Local microphone comparison. The caller keeps the mixer in standby.
+//! In-memory comparison from a live input or a dedicated standby stream.
 
 use super::backend::{self, Sink, Source};
 use crate::{
@@ -8,8 +8,11 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        Arc,
+        atomic::{
+            AtomicBool, AtomicU32, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         mpsc::{self, Receiver, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -33,6 +36,8 @@ pub struct Lab {
     take: Option<Take>,
     rendered: Option<Comparison>,
     job: Option<Job>,
+    #[cfg(test)]
+    synthetic_endpoint: bool,
 }
 
 struct Comparison {
@@ -58,8 +63,8 @@ enum Completed {
 struct Control {
     deadline: Instant,
     stopped: AtomicBool,
-    capture_started: OnceLock<Instant>,
-    submitted: AtomicUsize,
+    progress_frames: AtomicUsize,
+    capture_peaks: [AtomicU32; MAX_PEAKS],
 }
 
 impl Control {
@@ -67,8 +72,8 @@ impl Control {
         Self {
             deadline: Instant::now() + timeout,
             stopped: AtomicBool::new(false),
-            capture_started: OnceLock::new(),
-            submitted: AtomicUsize::new(0),
+            progress_frames: AtomicUsize::new(0),
+            capture_peaks: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
 
@@ -95,13 +100,87 @@ impl Job {
     }
 }
 
+// Only the comparison worker waits for samples. A stalled reader or lost
+// primary mic ends the take instead of blocking audio or capturing a fallback.
+pub(super) struct LiveTap {
+    pub(super) id: String,
+    blocks: mpsc::SyncSender<Block>,
+    started: bool,
+}
+
+impl LiveTap {
+    pub(super) fn offer(
+        slot: &mut Option<Self>,
+        id: &str,
+        path: super::Path,
+        packet: Option<&Block>,
+    ) {
+        let Some(tap) = slot.as_mut().filter(|t| t.id == id) else {
+            return;
+        };
+        if path != super::Path::Primary {
+            *slot = None;
+            return;
+        }
+        // Keep gaps on the timeline only after the first real packet.
+        tap.started |= packet.is_some();
+        if tap.started
+            && tap
+                .blocks
+                .try_send(packet.copied().unwrap_or(SILENCE))
+                .is_err()
+        {
+            *slot = None;
+        }
+    }
+}
+
+fn collect_live(
+    control: &Control,
+    id: String,
+    requests: mpsc::Sender<LiveTap>,
+) -> Result<Option<Take>> {
+    if !control.running()? {
+        return Ok(None);
+    }
+    let (blocks, audio) = mpsc::sync_channel(32);
+    requests
+        .send(LiveTap {
+            id,
+            blocks,
+            started: false,
+        })
+        .map_err(|_| anyhow::anyhow!("The live mix stopped. Record again in standby."))?;
+    collect_take(control, || match audio.try_recv() {
+        Ok(block) => Ok(Some(block)),
+        Err(TryRecvError::Empty) => Ok(None),
+        Err(TryRecvError::Disconnected) => {
+            bail!("Live capture interrupted. Check the original microphone and record again.")
+        }
+    })
+}
+
 impl Lab {
-    pub fn record(&mut self, mic: &Device) -> Result<()> {
+    pub fn record(&mut self, mic: &Device, engine: Option<&super::Engine>) -> Result<()> {
         self.require_idle()?;
         check_selection(mic)?;
         let mic = mic.clone();
+        let live = engine.map(|engine| engine.taps.clone());
+        #[cfg(test)]
+        let validate = !self.synthetic_endpoint;
+        #[cfg(not(test))]
+        let validate = true;
         self.start(Operation::Record, RECORD_LIMIT + IO_GRACE, move |control| {
-            Ok(Completed::Recorded(record_take(&mic, control)?))
+            let take = if let Some(requests) = live {
+                if validate {
+                    let _audio = AudioThread::init()?;
+                    check_endpoint(&mic, true).context("Check live comparison microphone")?;
+                }
+                collect_live(control, mic.id, requests)?
+            } else {
+                record_take(&mic, control)?
+            };
+            Ok(Completed::Recorded(take))
         })?;
         self.take = None;
         self.rendered = None;
@@ -246,9 +325,7 @@ impl Lab {
         if let Some(job) = self.active_job()
             && matches!(job.operation, Operation::Record)
         {
-            return job.control.capture_started.get().map_or(0., |started| {
-                started.elapsed().min(RECORD_LIMIT).as_secs_f32()
-            });
+            return seconds(job.control.progress_frames.load(Acquire));
         }
         if let Some(pair) = &self.rendered {
             return seconds(pair.after.len());
@@ -261,9 +338,21 @@ impl Lab {
         if let Some(job) = self.active_job()
             && matches!(job.operation, Operation::Play(_))
         {
-            return seconds(job.control.submitted.load(Relaxed));
+            return seconds(job.control.progress_frames.load(Relaxed));
         }
         0.
+    }
+
+    pub fn recording_peaks(&self) -> Option<impl ExactSizeIterator<Item = f32> + '_> {
+        let job = self.active_job()?;
+        matches!(job.operation, Operation::Record).then(|| {
+            // Publish only bins already reached, including genuine silence.
+            let frames = job.control.progress_frames.load(Acquire);
+            let count = (frames * MAX_PEAKS).div_ceil(MAX_FRAMES);
+            job.control.capture_peaks[..count]
+                .iter()
+                .map(|p| f32::from_bits(p.load(Relaxed)))
+        })
     }
 
     pub fn ready(&self) -> bool {
@@ -275,6 +364,28 @@ impl Lab {
         self.rendered
             .as_ref()
             .map_or(&[], |rendered| rendered.peaks.as_slice())
+    }
+
+    #[cfg(test)]
+    pub fn simulate_live_input(&mut self, engine: &mut super::Engine) {
+        let (tx, rx) = mpsc::channel::<LiveTap>();
+        engine.taps = tx;
+        self.synthetic_endpoint = true;
+        engine.worker = thread::spawn(move || {
+            if let Ok(tap) = rx.recv_timeout(IO_GRACE) {
+                let id = tap.id.clone();
+                let mut active = Some(tap);
+                while active.is_some() {
+                    LiveTap::offer(
+                        &mut active,
+                        &id,
+                        super::Path::Primary,
+                        Some(&[[0.1, -0.1]; N]),
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
     }
 
     #[cfg(test)]
@@ -402,11 +513,16 @@ fn collect_take(
     control: &Control,
     mut packet: impl FnMut() -> Result<Option<Block>>,
 ) -> Result<Option<Take>> {
-    let opened = control.capture_started.get_or_init(Instant::now);
+    let opened = Instant::now();
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     while frames.len() < MAX_FRAMES && opened.elapsed() < RECORD_LIMIT && control.running()? {
         if let Some(block) = packet()? {
+            // Assign a block to the bin containing its last sample, so the
+            // rightmost displayed bin always contains recorded data.
+            let bin = (frames.len() + block.len() - 1) * MAX_PEAKS / MAX_FRAMES;
+            control.capture_peaks[bin].fetch_max(linear_peak(&block).to_bits(), Relaxed);
             frames.extend_from_slice(&block);
+            control.progress_frames.store(frames.len(), Release);
         } else {
             thread::sleep(Duration::from_millis(2));
         }
@@ -535,18 +651,22 @@ fn play_take(device: &Device, take: &[Frame], gain: f32, control: &Control) -> R
     if !control.running()? {
         return Ok(());
     }
+    // Retain ownership through the final write, drain and Sink destruction.
+    let _monitor = super::MonitorLease::playback(&device.id)?;
     let mut sink = Sink::new(device).context("Open comparison playback endpoint")?;
     for frames in take.chunks(N) {
         if !write_when_ready(&mut sink, &playback_block(frames, gain), control)? {
-            return Ok(());
+            break;
         }
-        control.submitted.fetch_add(frames.len(), Relaxed);
+        control.progress_frames.fetch_add(frames.len(), Relaxed);
     }
     // The sink has no drain API. Refill with silence long enough for both
     // its software queue and the endpoint's buffered audio to run out.
+    // Cancellation stops speech writes, but must not cancel the silence drain.
+    let drain = Control::new(IO_GRACE);
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs_f32(seconds(2 * sink.period().max(N) + 4 * N))
-        && write_when_ready(&mut sink, &SILENCE, control)?
+        && write_when_ready(&mut sink, &SILENCE, &drain)?
     {}
     Ok(())
 }
@@ -633,6 +753,131 @@ mod tests {
         assert_eq!(lab.duration(), 0.);
         assert!(lab.peaks().is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn live_take_reaches_render_without_opening_another_device() -> Result<()> {
+        let mut lab = Lab::default();
+        let (tx, rx) = mpsc::channel();
+        lab.start(Operation::Record, RECORD_LIMIT, move |ctrl| {
+            Ok(Completed::Recorded(collect_live(ctrl, "desk".into(), tx)?))
+        })?;
+        let mut tap = Some(rx.recv_timeout(Duration::from_secs(2))?);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let block = [[0.2, -0.12]; N];
+        LiveTap::offer(&mut tap, "desk", super::super::Path::Primary, Some(&block));
+        while lab.recording_peaks().unwrap().next() != Some(0.2) {
+            ensure!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(lab.recording_peaks().unwrap().len(), 1);
+        assert_eq!(lab.duration(), 0.01);
+        for _ in 0..6 {
+            LiveTap::offer(
+                &mut tap,
+                "desk",
+                super::super::Path::Primary,
+                Some(&SILENCE),
+            );
+        }
+        while lab.recording_peaks().unwrap().len() < 2 {
+            ensure!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(
+            lab.recording_peaks().unwrap().collect::<Vec<_>>(),
+            [0.2, 0.]
+        );
+        lab.stop();
+        finish(&mut lab)?;
+        assert_eq!(&lab.take.as_ref().unwrap()[..N], &block);
+        let channel = Channel::new(
+            Device {
+                id: "desk".into(),
+                name: "Desk".into(),
+            },
+            0,
+        );
+        lab.render(&channel, None)?;
+        finish(&mut lab)?;
+        assert!(lab.ready());
+        assert!(lab.peaks().iter().any(|p| p[0] > 0. && p[1] > 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_playback_reserves_headphones_until_worker_teardown() -> Result<()> {
+        use super::super::MonitorLease;
+        let id = "test-reserved-headphones";
+        let (ready, opened) = mpsc::channel();
+        let (release, drain) = mpsc::channel();
+        let mut lab = Lab::default();
+        lab.start(Operation::Play(true), RECORD_LIMIT, move |_| {
+            let _lease = MonitorLease::playback(id)?;
+            ready.send(())?;
+            drain.recv_timeout(IO_GRACE)?;
+            Ok(Completed::Played)
+        })?;
+        opened.recv_timeout(IO_GRACE)?;
+        lab.clear();
+        assert!(MonitorLease::capture(id).is_err());
+        let _other = MonitorLease::playback("other-test-output")?;
+        release.send(())?;
+        finish(&mut lab)?;
+        let loopback = MonitorLease::capture(id)?;
+        let echo = MonitorLease::capture(id)?;
+        assert!(MonitorLease::playback(id).is_err());
+        drop(loopback);
+        assert!(MonitorLease::playback(id).is_err());
+        drop(echo);
+        assert!(MonitorLease::playback(id).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn live_tap_ignores_padding_until_a_real_even_silent_packet() {
+        use super::super::Path;
+        let (blocks, audio) = mpsc::sync_channel(2);
+        let mut tap = Some(LiveTap {
+            id: "mic".into(),
+            blocks,
+            started: false,
+        });
+        LiveTap::offer(&mut tap, "mic", Path::Primary, None);
+        assert!(audio.try_recv().is_err());
+        LiveTap::offer(&mut tap, "mic", Path::Primary, Some(&SILENCE));
+        assert_eq!(audio.try_recv().unwrap(), SILENCE);
+        LiveTap::offer(&mut tap, "mic", Path::Primary, None);
+        assert_eq!(audio.try_recv().unwrap(), SILENCE);
+    }
+
+    #[test]
+    fn live_tap_selects_raw_primary_and_never_waits_for_the_reader() {
+        use super::super::Path;
+        let (blocks, audio) = mpsc::sync_channel(1);
+        let mut tap = Some(LiveTap {
+            id: "mic".into(),
+            blocks,
+            started: false,
+        });
+        LiveTap::offer(&mut tap, "other", Path::Primary, Some(&SILENCE));
+        assert!(audio.try_recv().is_err());
+        let block = [[0.12, -0.25]; N];
+        LiveTap::offer(&mut tap, "mic", Path::Primary, Some(&block));
+        LiveTap::offer(&mut tap, "mic", Path::Primary, Some(&SILENCE));
+        assert!(tap.is_none());
+        assert_eq!(audio.try_recv().unwrap(), block);
+        for path in [Path::Offline, Path::Backup] {
+            let (blocks, audio) = mpsc::sync_channel(1);
+            let mut tap = Some(LiveTap {
+                id: "mic".into(),
+                blocks,
+                started: false,
+            });
+            LiveTap::offer(&mut tap, "mic", path, Some(&block));
+            assert!(tap.is_none());
+            assert!(audio.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -729,7 +974,7 @@ mod tests {
                 name: name.into(),
             };
             assert!(lab.play(&device, true).is_err());
-            assert!(lab.record(&device).is_err());
+            assert!(lab.record(&device, None).is_err());
             assert!(!lab.busy());
         }
         let headphones = Device {
@@ -770,7 +1015,7 @@ mod tests {
         let mut lab = Lab::default();
         let (tx, rx) = mpsc::channel();
         lab.start(Operation::Play(true), RECORD_LIMIT, move |control| {
-            control.submitted.store(N, Relaxed);
+            control.progress_frames.store(N, Relaxed);
             tx.send(())?;
             while control.running()? {
                 thread::sleep(Duration::from_millis(1));

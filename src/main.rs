@@ -743,6 +743,7 @@ impl State {
             return;
         }
         let next = self.live_session(paused);
+        self.comparison.guard_playback(&next);
         #[cfg(test)]
         if let Some(sink) = &self.live_sink {
             let _ = sink.send(next.clone());

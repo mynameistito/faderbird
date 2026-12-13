@@ -48,6 +48,7 @@ pub(crate) fn test_player_id() -> String {
 #[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
     Engine {
+        taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report: mpsc::channel().1,
         worker: thread::spawn(|| {}),
@@ -133,8 +134,79 @@ impl Source {
         Ok(self.packet()?.unwrap_or(SILENCE))
     }
 }
+// A mixer loopback and comparison playback must never own the same
+// endpoint, even while routing edits or cancellation are in flight.
+// Only open/close operations use the registry. No lock crosses device I/O.
+static MONITORS: std::sync::Mutex<std::collections::BTreeMap<String, MonitorUse>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+enum MonitorUse {
+    Playback,
+    Capture(usize),
+}
+
+struct MonitorLease(String);
+
+impl MonitorLease {
+    fn playback(id: &str) -> Result<Self> {
+        let mut active = MONITORS.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            !active.contains_key(id),
+            "Headphones in use by speaker capture, Echo or comparison playback. Try again shortly."
+        );
+        active.insert(id.to_owned(), MonitorUse::Playback);
+        Ok(Self(id.to_owned()))
+    }
+
+    // Speaker capture and the Echo reference may share the same endpoint.
+    fn capture(id: &str) -> Result<Self> {
+        let mut active = MONITORS.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = active
+            .entry(id.to_owned())
+            .or_insert(MonitorUse::Capture(0));
+        let MonitorUse::Capture(count) = entry else {
+            anyhow::bail!("Waiting for comparison playback to finish")
+        };
+        *count += 1;
+        Ok(Self(id.to_owned()))
+    }
+}
+
+impl Drop for MonitorLease {
+    fn drop(&mut self) {
+        let mut active = MONITORS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(MonitorUse::Capture(count)) = active.get_mut(&self.0)
+            && *count > 1
+        {
+            *count -= 1;
+        } else {
+            active.remove(&self.0);
+        }
+    }
+}
+
+struct InputStream {
+    // Fields drop in declaration order. Close capture before releasing the ID.
+    source: Source,
+    _monitor: Option<MonitorLease>,
+}
+
+impl InputStream {
+    fn open(device: &Device) -> Result<Self> {
+        Self::open_with_monitor(device, device.playback_id())
+    }
+
+    fn open_with_monitor(device: &Device, endpoint: Option<&str>) -> Result<Self> {
+        let monitor = endpoint.map(MonitorLease::capture).transpose()?;
+        Ok(Self {
+            source: Source::new(device)?,
+            _monitor: monitor,
+        })
+    }
+}
+
 struct Input {
-    capture: Capture<Source>,
+    capture: Capture<InputStream>,
     fx: Chain,
     block: Block,
     raw: f32,
@@ -143,18 +215,36 @@ struct Input {
 impl Input {
     fn new(c: &Channel) -> Result<Self> {
         Ok(Self {
-            capture: Capture::new(c, Instant::now(), Source::new),
+            capture: Capture::new(c, Instant::now(), InputStream::open),
             fx: Chain::new(c)?,
             block: SILENCE,
             raw: 0.,
             processed: 0.,
         })
     }
-    fn tick(&mut self, c: &Channel, solo: bool, reference: Option<&Block>) -> Result<bool> {
+    fn tick(
+        &mut self,
+        c: &Channel,
+        solo: bool,
+        reference: Option<&Block>,
+        tap: &mut Option<compare::LiveTap>,
+    ) -> Result<bool> {
         let before = self.capture.path;
+        let mut received = false;
         self.block = self
             .capture
-            .read(c, Instant::now(), Source::new, Source::packet);
+            .read(c, Instant::now(), InputStream::open, |stream| {
+                let packet = stream.source.packet()?;
+                received = packet.is_some();
+                Ok(packet)
+            });
+        // Do not mistake the mixer's clock padding for a microphone packet.
+        compare::LiveTap::offer(
+            tap,
+            &c.source.id,
+            self.capture.path,
+            received.then_some(&self.block),
+        );
         if self.capture.path == Path::Offline {
             return Ok(false);
         }
@@ -276,6 +366,7 @@ impl Meters {
 // with the exact routing edit that adds the virtual output.
 type Update = (Session, Option<Arc<Feed>>);
 pub struct Engine {
+    taps: Sender<compare::LiveTap>,
     pub update: Sender<Update>,
     pub report: Receiver<Result<Meters>>,
     worker: thread::JoinHandle<()>,
@@ -288,18 +379,20 @@ impl Engine {
     }
 }
 pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
+    let (taps, requests) = mpsc::channel();
     let (update, rx) = mpsc::channel();
     let (tx, report) = mpsc::sync_channel(4);
     let worker = thread::Builder::new()
         .name("VoxArc mixer".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            if let Err(e) = run(session, rx, &tx, feed) {
+            if let Err(e) = run(session, rx, &tx, feed, requests) {
                 let _ = tx.send(Err(e));
             }
         })
         .expect("audio worker");
     Engine {
+        taps,
         update,
         report,
         worker,
@@ -340,8 +433,10 @@ fn run(
     rx: Receiver<Update>,
     tx: &SyncSender<Result<Meters>>,
     mut feed: Option<Arc<Feed>>,
+    requests: Receiver<compare::LiveTap>,
 ) -> Result<()> {
     backend::init()?;
+    let mut tap = None;
     'setup: loop {
         ensure!(
             !s.inputs.is_empty() && !s.outputs.is_empty(),
@@ -437,16 +532,29 @@ fn run(
             };
             let now = Instant::now();
             let far = if let Some((device, slot)) = &mut reference {
-                let block = slot.use_stream(now, || Source::new(device), Source::read);
+                let block = slot.use_stream(
+                    now,
+                    || InputStream::open_with_monitor(device, Some(&device.id)),
+                    |stream| stream.source.read(),
+                );
                 stats.reference_error = slot.error.clone();
                 block
             } else {
                 Some(SILENCE)
             };
+            if let Ok(request) = requests.try_recv() {
+                tap = Some(request);
+            }
+            if tap
+                .as_ref()
+                .is_some_and(|t| !s.inputs.iter().any(|c| c.source.id == t.id))
+            {
+                tap = None;
+            }
             let solo = s.inputs.iter().any(|c| c.solo);
             for ((input, c), m) in inputs.iter_mut().zip(&s.inputs).zip(&mut stats.inputs) {
                 let audible = input
-                    .tick(c, solo, far.as_ref())
+                    .tick(c, solo, far.as_ref(), &mut tap)
                     .with_context(|| c.source.name.clone())?;
                 if input.capture.path == Path::Offline {
                     *m = InputMeter {
@@ -598,6 +706,7 @@ fn stop_retires_writer_before_restart() {
         done.send(()).unwrap();
     });
     let retiring = Engine {
+        taps: mpsc::channel().0,
         update,
         report,
         worker,
@@ -629,6 +738,7 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     s.nv.devices = physical.clone();
     let (update, changes) = mpsc::channel();
     s.engine = Some(Engine {
+        taps: mpsc::channel().0,
         update,
         report: mpsc::channel().1,
         worker: thread::spawn(|| {}),
@@ -659,6 +769,7 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     s.session.add_bus(Device::virtual_mic());
     s.session.inputs.push(Channel::new(Device::default(), 1));
     s.engine = Some(Engine {
+        taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report: mpsc::channel().1,
         worker: thread::spawn(|| {}),
@@ -742,6 +853,7 @@ fn exiting_a_soloed_player_never_transmits_a_blocked_mic() {
     app.source.id = "pid:8:456".into();
     s.session.inputs.push(app);
     s.engine = Some(Engine {
+        taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report: mpsc::channel().1,
         worker: thread::spawn(|| {}),
@@ -784,6 +896,7 @@ fn meter_reports_follow_devices_across_live_routing_edits() {
     }
     let (tx, report) = mpsc::channel();
     s.engine = Some(Engine {
+        taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report,
         worker: thread::spawn(|| {}),

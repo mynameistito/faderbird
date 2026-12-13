@@ -1,6 +1,7 @@
 //! Private, in-memory microphone comparison. Only this page can start capture.
 use super::*;
 use crate::audio::compare::Lab;
+use crate::model::Session;
 
 pub(crate) const TAB: usize = 9;
 
@@ -17,6 +18,24 @@ pub(crate) struct Comparison {
 impl Comparison {
     pub(crate) fn busy(&self) -> bool {
         self.lab.busy()
+    }
+
+    fn output_captured(&self, session: &Session) -> bool {
+        self.output.as_deref().is_some_and(|id| {
+            session
+                .inputs
+                .iter()
+                .any(|ch| ch.source.playback_id() == Some(id))
+                || (session.reference.as_ref().is_some_and(|d| d.id == id)
+                    && session.inputs.iter().any(|ch| ch.active(Fx::Echo)))
+        })
+    }
+
+    pub(crate) fn guard_playback(&mut self, session: &Session) {
+        if self.lab.playing().is_some() && self.output_captured(session) {
+            self.lab.stop();
+            self.error = "Playback stopped because the mix now captures these headphones.".into();
+        }
     }
 
     pub(crate) fn discard(&mut self) {
@@ -135,27 +154,34 @@ pub(crate) fn poll(s: &mut State) -> bool {
 }
 
 fn record(s: &mut State) {
-    if s.tab != TAB || !standby(s) || s.comparison.busy() {
+    if s.tab != TAB || s.comparison.busy() {
+        return;
+    }
+    if s.engine.is_none() && !standby(s) {
         return;
     }
     let cmp = &mut s.comparison;
     let Some(ch) = &cmp.input else { return };
     if !eligible(&ch.source)
         || !s.session.inputs.iter().any(|c| c.source.id == ch.source.id)
-        || !s.devices.inputs.iter().any(|d| d.id == ch.source.id)
+        || !s
+            .devices
+            .inputs
+            .iter()
+            .any(|d| d.id == ch.source.id && eligible(d))
     {
         cmp.error = "Microphone unavailable. Reconnect it and refresh devices.".into();
         return;
     }
     cmp.error.clear();
-    match cmp.lab.record(&ch.source) {
+    match cmp.lab.record(&ch.source, s.engine.as_ref()) {
         Ok(()) => cmp.pending = true,
         Err(e) => cmp.error = format!("{e:#}"),
     }
 }
 
 fn play(s: &mut State, after: bool) {
-    if s.tab != TAB || !standby(s) || s.comparison.busy() {
+    if s.tab != TAB || (s.engine.is_none() && !standby(s)) || s.comparison.busy() {
         return;
     }
     poll(s);
@@ -175,6 +201,12 @@ fn play(s: &mut State, after: bool) {
         s.comparison.error = "Choose a connected headphone output before playing the take.".into();
         return;
     };
+    if s.engine.is_some() && s.comparison.output_captured(&s.session) {
+        s.comparison.error =
+            "These headphones are captured by speaker audio or Echo. Choose another output or stop the mix."
+                .into();
+        return;
+    }
     let cmp = &mut s.comparison;
     cmp.error.clear();
     if let Err(e) = cmp.lab.play(output, after) {
@@ -243,29 +275,35 @@ fn controls(s: &State, ch: &Channel) -> El {
         )
 }
 
-fn trace(cmp: &Comparison, width: f32, after: bool) -> El {
+fn trace(cmp: &Comparison, width: f32, height: f32, after: bool) -> El {
     let index = usize::from(after);
     let color = if after { GREEN } else { BEFORE };
     let name = if after { "After" } else { "Before" };
     let peaks = cmp.lab.peaks();
     let peak = peaks.iter().map(|pair| pair[index]).fold(0., f32::max);
-    let mut chart = el().size(width, 68.).radius(6.).fill(c(BG));
+    let mut chart = el().size(width, height).radius(6.).fill(c(BG));
     for tick in 1..10 {
         chart = chart.child(
-            el().size(1., 68.)
+            el().size(1., height)
                 .absolute(width * tick as f32 / 10., 0.)
                 .fill(c(0x23242d)),
         );
     }
-    chart = chart.child(el().size(width, 1.).absolute(0., 34.).fill(c(LINE)));
-    if cmp.lab.ready() {
-        let dx = width / peaks.len().max(1) as f32;
-        for (i, pair) in peaks.iter().enumerate() {
-            let h = ((db(pair[index]) + 72.) / 72.).clamp(0., 1.) * 32.;
+    chart = chart.child(el().size(width, 1.).absolute(0., height / 2.).fill(c(LINE)));
+    let recording = (!after).then(|| cmp.lab.recording_peaks()).flatten();
+    if cmp.lab.ready() || recording.is_some() {
+        let count = recording.as_ref().map_or(peaks.len(), |p| p.len());
+        let dx = width / count.max(1) as f32;
+        let values = recording
+            .into_iter()
+            .flatten()
+            .chain(peaks.iter().map(|p| p[index]));
+        for (i, value) in values.enumerate() {
+            let h = ((db(value) + 72.) / 72.).clamp(0., 1.) * (height / 2. - 2.);
             if h > 0. {
                 chart = chart.child(
                     el().size((dx - 1.).max(1.), 2. * h)
-                        .absolute(i as f32 * dx, 34. - h)
+                        .absolute(i as f32 * dx, height / 2. - h)
                         .fill(c(color)),
                 );
             }
@@ -273,30 +311,33 @@ fn trace(cmp: &Comparison, width: f32, after: bool) -> El {
         if cmp.lab.playing().is_some() {
             let x =
                 (cmp.lab.position() / cmp.lab.duration().max(0.01)).clamp(0., 1.) * (width - 2.);
-            chart = chart.child(el().size(2., 68.).absolute(x, 0.).fill(c(WHITE)));
+            chart = chart.child(el().size(2., height).absolute(x, 0.).fill(c(WHITE)));
         }
     }
     let mut heading = bar().child(label(name, 15., 650., color)).child(space());
+    if cmp.lab.recording() {
+        heading = heading.child(if after {
+            fine("Processed when recording stops")
+        } else {
+            mono("RECORDING", RED)
+        });
+    }
     if cmp.lab.ready() {
         heading = heading.child(mono(format!("Peak {}FS", readout(peak)), color));
-        if !cmp.busy() {
-            heading = heading.child(
-                button(format!("Play {name}"), false, move |s| play(s, after))
-                    .key(format!("play{name}")),
-            );
-        } else if cmp.lab.playing() == Some(after) {
+        if cmp.lab.playing() == Some(after) {
             heading = heading.child(mono("PLAYING", GREEN));
         }
     }
     col().gap(4.).child(heading.h(32.)).child(chart)
 }
 
-pub(super) fn view(s: &State, width: f32) -> El {
+pub(super) fn view(s: &State, (width, height): (f32, f32)) -> El {
     let cmp = &s.comparison;
     let Some(ch) = &cmp.input else {
         return panel().child(button("Back to Tune", false, |s| s.set_tab(TUNE)));
     };
     let graph_width = (width - 40. - 296. - 14. - 40.).max(200.);
+    let graph_height = ((height - 520.) * 0.5).clamp(68., 310.);
     let mut actions = bar();
     if cmp.busy() {
         if cmp.lab.recording() || cmp.lab.playing().is_some() {
@@ -315,22 +356,36 @@ pub(super) fn view(s: &State, width: f32) -> El {
         } else {
             actions = actions.child(mono("Processing…", MUTED))
         }
-    } else if !standby(s) {
-        actions =
-            actions.child(fine("Stop the mix and wait for standby to record or play.").wrap());
     } else if cmp.lab.duration() > 0. {
-        actions = actions.child(
-            button("Discard take", false, |s| {
-                s.comparison.lab.clear();
-                s.comparison.pending = false;
-                s.comparison.error.clear();
-            })
-            .key("discardTake"),
-        );
-    } else if !s.devices.inputs.iter().any(|d| d.id == ch.source.id) {
+        if cmp.lab.ready() {
+            actions = actions
+                .child(button("Play Before", false, |s| play(s, false)).key("playBefore"))
+                .child(button("Play After", true, |s| play(s, true)).key("playAfter"));
+        }
+        actions = actions
+            .child(button("Record again", false, record).key("recordAgain"))
+            .child(
+                button("Discard take", false, |s| {
+                    let cmp = &mut s.comparison;
+                    if !cmp.busy() {
+                        cmp.lab.clear();
+                        cmp.pending = false;
+                        cmp.error.clear();
+                    }
+                })
+                .key("discardTake"),
+            );
+    } else if !s
+        .devices
+        .inputs
+        .iter()
+        .any(|d| d.id == ch.source.id && eligible(d))
+    {
         actions = actions
             .child(fine("Mic offline. Reconnect it, then refresh.").wrap())
             .child(button("Refresh", false, State::refresh_devices).key("compareReconnect"));
+    } else if !standby(s) && s.engine.is_none() {
+        actions = actions.child(mono("Waiting for audio devices…", MUTED));
     } else {
         actions = actions.child(button("Record take", true, record).key("recordTake"));
     }
@@ -366,23 +421,12 @@ pub(super) fn view(s: &State, width: f32) -> El {
             if cmp.lab.recording() { RED } else { MUTED },
         ))
         .child(space())
-        .child(
-            button(
-                if cmp.lab.duration() > 0. {
-                    "Discard & exit"
-                } else {
-                    "Back to Tune"
-                },
-                false,
-                |s| s.set_tab(TUNE),
-            )
-            .key("compareExit"),
-        );
-    let mut body = scroll("compareBody")
+        .child(button("Back to Tune", false, |s| s.set_tab(TUNE)).key("compareExit"));
+    let body = scroll("compareBody")
         .gap(10.)
         .child(label(detail, 13., 550., WHITE).wrap())
-        .child(trace(cmp, graph_width, false))
-        .child(trace(cmp, graph_width, true))
+        .child(trace(cmp, graph_width, graph_height, false))
+        .child(trace(cmp, graph_width, graph_height, true))
         .child(
             bar()
                 .child(mono("0 s", DIM))
@@ -391,21 +435,26 @@ pub(super) fn view(s: &State, width: f32) -> El {
                 .child(space())
                 .child(mono(format!("{:.1} s", cmp.lab.duration()), DIM)),
         );
-    if !cmp.error.is_empty() {
-        body = body.child(label(&cmp.error, 13., 600., RED).wrap().key("compareError"));
-    }
-    let privacy = "Recording uses this mic even when muted. Your take stays in memory and clears when you leave.";
+    let privacy = if cmp.lab.ready() {
+        "Recording again or leaving clears this take. Apps capturing system audio may hear playback."
+    } else if s.engine.is_some() {
+        "Live mix stays on. Records this mic even when muted. Leaving clears the take."
+    } else {
+        "Records this mic even when muted. Your take stays in memory and clears when you leave."
+    };
     let content = panel()
         .grow(1.)
         .gap(10.)
-        .child(
-            bar()
-                .child(title("Voice comparison"))
-                .child(space())
-                .child(label(&ch.source.name, 14., 600., MUTED).max_lines(1)),
-        )
+        .child(bar().child(title("Voice comparison")).child(space()).child(
+            label(format!("Record from: {}", ch.source.name), 14., 600., WHITE).max_lines(1),
+        ))
         .child(actions)
         .child(fine(privacy).wrap())
+        .child(if cmp.error.is_empty() {
+            el().h(0.)
+        } else {
+            label(&cmp.error, 13., 600., RED).wrap().key("compareError")
+        })
         .child(line())
         .child(body);
     row()
@@ -445,6 +494,87 @@ mod tests {
             "{}",
             rt.state.comparison.error
         );
+    }
+
+    #[test]
+    fn only_active_echo_reserves_the_selected_headphones() {
+        let mut s = State::test_state();
+        let device = Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        };
+        s.session.reference = Some(device);
+        s.session.inputs.push(Channel::new(
+            Device {
+                id: "mic".into(),
+                name: "Desk".into(),
+            },
+            0,
+        ));
+        s.comparison.output = Some("phones".into());
+        assert!(!s.comparison.output_captured(&s.session));
+        s.session.inputs[0]
+            .stages
+            .iter_mut()
+            .find(|stage| stage.kind == Fx::Echo)
+            .unwrap()
+            .on = true;
+        assert!(s.comparison.output_captured(&s.session));
+        s.comparison.output = Some("other".into());
+        assert!(!s.comparison.output_captured(&s.session));
+    }
+
+    #[test]
+    fn live_compare_keeps_mixer_running_and_blocks_captured_headphones() {
+        let mut s = State::test_state();
+        let mic = Device {
+            id: "headset".into(),
+            name: "Microphone (G321 LIGHTSPEED)".into(),
+        };
+        let phones = Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        };
+        s.devices.inputs.push(mic.clone());
+        s.devices.outputs.push(phones.clone());
+        s.devices.headphones.insert(phones.id.clone());
+        s.session.inputs.push(Channel::new(mic, 0));
+        s.session.inputs.push(Channel::new(phones.loopback(), 0));
+        s.comparison.input = Some(s.session.inputs[0].clone());
+        let mut engine = crate::audio::test_engine();
+        s.comparison.lab.simulate_live_input(&mut engine);
+        s.engine = Some(engine);
+        s.tab = TAB;
+        let original = s.session.clone();
+        let mut rt = rune::Runtime::new(
+            s,
+            super::super::view,
+            (1070., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        tap(&mut rt, "recordTake");
+        assert!(rt.state.engine.is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while rt.state.comparison.lab.recording_peaks().unwrap().len() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        tap(&mut rt, "compareStop");
+        finish(&mut rt);
+        assert!(rt.find("playBefore").is_some());
+        tap(&mut rt, "compareOutphones");
+        tap(&mut rt, "playAfter");
+        assert!(rt.state.comparison.error.contains("captured"));
+        assert!(rt.find("recordAgain").is_some());
+        assert!(rt.find("compareExit").unwrap().0 < 1070.);
+        tap(&mut rt, "discardTake");
+        assert_eq!(rt.state.tab, TAB);
+        assert_eq!(rt.state.comparison.lab.duration(), 0.);
+        assert!(rt.find("recordTake").is_some());
+        assert!(rt.state.engine.is_some());
+        assert!(!rt.state.comparison.busy());
+        assert!(rt.state.session == original);
     }
 
     #[test]
