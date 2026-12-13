@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 from release import BRANCH, FILES, ROOT, bump, plan, publication_tag, render
 
@@ -53,15 +54,26 @@ class DesktopRelease(unittest.TestCase):
                 self.assertIn(f"VoxArc-{new}-{suffix}", notes)
             self.assertIn("A fix (#7)", notes)
             self.assertIn(f"compare/v{old}...v{new}", notes)
+            render(root, new, "0.12.0", "Match the vst3-host dependency")
+            render(root, "0.12.0", "0.12.1", "Patch")
+            manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))
+            self.assertEqual(manifest["dependencies"]["vst3-host"]["version"], "0.12.0")
 
-    def test_only_bot_release_merge_can_publish(self):
+    @patch("release.api")
+    def test_only_bot_release_merge_can_publish(self, api):
         item = pr(1, BRANCH)
         item.update(merged_at="today", merge_commit_sha="abc", base={"ref": "main"},
                     user={"login": "github-actions[bot]"})
         item["head"]["repo"] = {"full_name": "owner/repo"}
+        item["head"]["sha"] = "generated"
+        api.return_value = {"parents": [{"sha": "base"}]}
+
         def tag():
             return publication_tag("owner/repo", "abc", [item], "0.4.0")
         self.assertEqual(tag(), "v0.4.0")
+        api.side_effect = [{"parents": [{"sha": "base"}]}, {"parents": [{"sha": "stale"}]}]
+        with self.assertRaisesRegex(ValueError, "stale"):
+            tag()
         for obj, field, value in [(item, "merge_commit_sha", "other"), (item, "merged_at", None),
                                   (item["head"], "ref", "feat/foo"), (item["user"], "login", "other"),
                                   (item["head"]["repo"], "full_name", "fork/repo")]:

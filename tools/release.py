@@ -88,8 +88,16 @@ def plan(previous, prs, override="auto"):
 
 
 def render(root, previous, version, changes):
+    manifest = root / "Cargo.toml"
+    text = manifest.read_text(encoding="utf8")
+    before, header, rest = text.partition("[package]")
+    package, next_section, tail = rest.partition("\n[")
+    field = f'version = "{previous}"'
+    if not header or package.splitlines().count(field) != 1:
+        raise ValueError("Expected a single package version in Cargo.toml")
+    package = package.replace(field, f'version = "{version}"', 1)
+    manifest.write_text(before + header + package + next_section + tail, encoding="utf8", newline="\n")
     for name, prefix, suffix, count in [
-        ("Cargo.toml", 'version = "', '"', 1),
         ("Cargo.lock", 'name = "voxarc"\nversion = "', '"', 1),
         ("packaging/Info.plist", "<string>", "</string>", 2),
     ]:
@@ -116,6 +124,16 @@ def merged_prs(previous):
                 yield pr
 
 
+def check_base():
+    if api("git/ref/heads/main")["object"]["sha"] != os.environ["GITHUB_SHA"]:
+        raise ValueError("main advanced. Run Prepare release again on main.")
+
+
+def require_fresh(head, base):
+    if api(f"commits/{head}")["parents"][0]["sha"] != base:
+        raise ValueError("Release notes are stale. Regenerate the PR against current main.")
+
+
 def prepare():
     previous = version_info(ROOT)
     manual = os.environ.get("BUMP", "")
@@ -128,6 +146,9 @@ def prepare():
         return
     remote = command("git", "ls-remote", "--heads", "origin", f"refs/heads/{BRANCH}")
     old = remote.split()[0] if remote else ""
+    prs = api(f"pulls?state=open&base=main&head={owner}:{BRANCH}")
+    if prs and (prs[0]["user"]["login"] != "github-actions[bot]" or prs[0]["head"]["sha"] != old):
+        raise ValueError("Expected the current bot-managed release PR")
     override = manual or "auto"
     if old:
         command("git", "fetch", "origin", BRANCH)
@@ -135,10 +156,14 @@ def prepare():
         match = re.fullmatch(r"Prepare VoxArc [0-9.]+\n\nBase: ([0-9.]+)\nBump: ([a-z0-9.]+)", message)
         if not match:
             raise ValueError(f"Refusing to overwrite manual edits on {BRANCH}")
-        if match[1] == previous and not manual:
+        if prs and match[1] == previous and not manual:
             override = match[2]
     result = plan(previous, merged_prs(previous), override)
     if not result:
+        if prs:
+            check_base()
+            # Closing the bot PR also clears its override. Never delete a branch.
+            api(f"pulls/{prs[0]['number']}", "-X", "PATCH", "-f", "state=closed")
         print("No release needed")
         return
     version, changes = result
@@ -151,11 +176,9 @@ def prepare():
     command("git", "add", "--", *FILES)
     command("git", "-c", "user.name=github-actions[bot]", "-c",
             "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit", "-m", message)
-    if api("git/ref/heads/main")["object"]["sha"] != os.environ["GITHUB_SHA"]:
-        raise ValueError("main advanced. Run Prepare release again on main.")
+    check_base()
     command("git", "push", f"--force-with-lease=refs/heads/{BRANCH}:{old}",
             "origin", f"HEAD:refs/heads/{BRANCH}")
-    prs = api(f"pulls?state=open&base=main&head={owner}:{BRANCH}")
     body = (f"Merging publishes v{version} after all desktop builds pass. "
             "Review RELEASE.md before merging. This branch is generated.\n\n" + changes)
     fields = ("-f", f"title={title}", "-f", f"body={body}")
@@ -173,11 +196,16 @@ def publication_tag(repo, sha, prs, version):
                 and pr["base"]["ref"] == "main" and pr["head"]["ref"] == BRANCH
                 and pr["head"]["repo"] and pr["head"]["repo"]["full_name"] == repo
                 and pr["user"]["login"] == "github-actions[bot]"):
+            # Squash and merge commits both have the previous main tip as first parent.
+            require_fresh(pr["head"]["sha"], api(f"commits/{sha}")["parents"][0]["sha"])
             return f"v{version}"
     return None
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["fresh"]:
+        require_fresh(os.environ["RELEASE_HEAD"], api("git/ref/heads/main")["object"]["sha"])
+        sys.exit(0)
     if os.environ.get("GITHUB_REF") != "refs/heads/main":
         sys.exit("Run Prepare release on main")
     if sys.argv[1:] == ["publish"]:
