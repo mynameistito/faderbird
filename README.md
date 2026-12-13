@@ -12,7 +12,7 @@ Download an installer and `SHA256SUMS` from the [latest release](https://github.
 | --- | --- | --- |
 | Windows x64 | Setup EXE | Open VoxArc from Start. The optional USB driver has its own setup. |
 | macOS on Apple silicon | PKG | Open VoxArc from Applications and allow microphone access. |
-| Ubuntu 24.04 amd64 | DEB | Run `sudo apt install ./VoxArc-0.1.0-linux-amd64.deb`, then launch VoxArc. |
+| Ubuntu 24.04 amd64 | DEB | Run `sudo apt install ./VoxArc-0.2.0-linux-amd64.deb`, then launch VoxArc. |
 
 The private builds lack publisher certificates. The Mac app is ad hoc signed and the installer is not notarized. Windows SmartScreen or macOS Gatekeeper may block installation. Verify the download with `Get-FileHash` on Windows, `shasum -a 256` on macOS or `sha256sum` on Linux.
 
@@ -33,9 +33,24 @@ The portable backend targets Core Audio and ALSA devices supporting 48 kHz float
 ## First call on Windows
 
 1. Open **VoxArc** from Start. Under **Routing**, select **Install driver and connect** if needed. Approve Windows setup once and wait for **Connected**. The signed [usbip-win2](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) driver briefly restarts USB hubs during installation. Finish calls and USB transfers first. The vendor recommends a restore point. If Windows requests a restart, reopen VoxArc afterwards.
-2. On **Mixer**, unmute the microphone you want and turn on **Send to VoxArc Mic** on its card. Press **Start mix**. Speak and check both the channel meter and **Main out**. The channel meter shows the processed sound before routing. Discord receives the VoxArc Mic output. Avoid mixing the raw G321 and its Broadcast feed together.
+2. On **Mixer**, select **VoxArc Mic** under **Outputs**. Unmute the microphone you want and turn on its **Send to VoxArc Mic** switch. Press **Start mix**. Speak and check both the channel meter and **Main out**. The channel meter shows the processed sound before routing. Discord receives the VoxArc Mic output. Avoid mixing the raw G321 and its Broadcast feed together.
 3. Choose **Microphone (VoxArc Mic)** in your call or recording app. Keep playback on your headphones. Leave VoxArc open. **Stop mix** leaves the virtual mic available and silent. Closing VoxArc disconnects it.
-4. If you hear silence, open **Routing**. Check that VoxArc Mic has the correct source switches on and is unmuted. Check solo, push keys and the gate threshold. Refresh devices after connecting a microphone. Remove stale devices with **Edit** and re-add them. Keep the NVIDIA Broadcast return send off when Broadcast uses VoxArc Mic.
+4. If you hear silence, open **Routing**. Check that VoxArc Mic has the correct source switches on and is unmuted. Check solo, push keys and the gate threshold. A disconnected microphone reconnects automatically while the mix is running. If the system gives the device a new ID, use **+ Mic** to add it and check its sends. Keep the NVIDIA Broadcast return send off when Broadcast uses VoxArc Mic.
+
+## Mix a mic and music
+
+1. In **Mixer**, choose an output in the right column. All of the send switches and send levels now control that destination. The footer shows the main mix. Use **Routing** to add or remove outputs.
+2. On Windows, play music and choose **+ App**. Choose **Spotify** or another playing app. Click **Refresh** if playback began after you opened the picker. New sources start with every send off.
+3. Set a send level before turning the switch on. Start music low, for example at −18 dB, and adjust it while speaking. Click a number to type an exact value. The short mark on each fader is 0 dB. **Input gain**, **Mute** and **Solo** affect all destinations. The send switch and level apply only to the selected one.
+4. Turn on the music send to **VoxArc Mic** when you want people in the call to hear it. Leave the return from the call app off. If you already hear Spotify in your headphones, leave its headphone send off to avoid hearing a second copy.
+
+The left meter shows processed audio before mute. The reading next to a live send estimates this channel's contribution after send and output gain, before the output limiter. The full output meter includes every channel. **Off**, **Muted** and **Gate closed** explain why an input may be moving without contributing to the mix. Choose **Tune** on a row to adjust effects or **Edit** on that channel in Tune for device controls.
+
+### When a microphone disconnects
+
+VoxArc keeps the mix running and retries the saved microphone ID once per second. While it is unavailable, the channel shows **Retrying** and contributes silence. If you configured a **Fallback mic** in **Tune → Edit**, the backup takes over and VoxArc switches back when the original starts delivering audio frames again. The mute, solo, effects and sends belong to the channel and survive the switch. A muted device that is still delivering frames stays selected.
+
+Use **Signal check** to distinguish a missing mic from a closed gate. Both `get_status` and `check_signal` expose `offline` and `using_fallback`. If the mic gets a new ID after changing USB ports, VoxArc waits for the saved ID. Choose a replacement explicitly before sending it to a call.
 
 ## Find a silent or distorted signal
 
@@ -59,7 +74,7 @@ Start with high-pass at 80 Hz, gate at −44 dB, compression at 3 to 1 and a lim
 - For a noisy room, try noise suppression or NVIDIA Noise Removal first. Studio Voice replaces NVIDIA noise and room echo removal. Avoid two simultaneous denoisers.
 - For loudspeakers, choose the actual playback device under **Routing → Echo reference**, then enable echo cancellation on the mic. De-reverb attenuates decaying sound tails. NVIDIA Room Echo Removal is another option. Use **Auto gain** for average speech level or **Normalisation** for a rolling peak target.
 - In **Parametric EQ**, choose **Low**, **Mid** or **High** and edit frequency, gain and Q. The curve previews the combined gain from 20 Hz to 20 kHz. The dot shows the combined response at the selected band’s center, which can differ from that band’s gain when bands overlap. Bypassing EQ leaves the preview visible in gray. Select **Levels** for the live graph. The EQ stage in `get_chain` includes each band center and nine reference frequencies as `response_preview` points with `hz` and `gain_db`. The expander, de-esser, low-pass, pitch shift, overdrive and reverb can be adjusted separately.
-- **Edit** offers mono conversion, balance, up to one second of delay, a backup microphone and hold-to-talk or hold-to-mute on F7–F10. The selected key is checked globally while mixing. A fallback is used if the primary cannot open or its capture stream fails. Restart the mix to return to the primary.
+- **Edit** offers mono conversion, balance, up to one second of delay, a backup microphone and hold-to-talk or hold-to-mute on F7–F10. The selected key is checked globally while mixing. The backup is used if the primary cannot open or its capture stream fails. VoxArc retries the primary while using the backup.
 - **VST3 insert** accepts a trusted stereo effect installed under the system Common Files VST3 folder or the current user's Programs/Common/VST3 folder. Select it and enable the insert. While running, automatable controls appear as percentages. Each input has one insert. Plug-ins run inside VoxArc and can crash it. Inserts start bypassed after relaunch. Native plug-in editor windows are not hosted.
 
 ### Save and compare voice presets
@@ -76,7 +91,7 @@ Custom presets live in `presets.json` alongside `session.json`. Choose **Replace
 
 In **Routing**, select a source at left and add an output on the right. Enable the source in the center column and adjust its **Send level**. Each route has independent gain from −60 to +12 dB. **Output gain** and **Mute** apply to the whole destination. New routes start off.
 
-On Windows, **App audio** copies one process tree. **Speaker audio** captures all playback on an endpoint, including notifications and calls. Both start in stereo with only the limiter active. Avoid capturing an app twice through both its process and its speaker. Direct and indirect speaker return loops are blocked. **Windows volume** changes the device master for every app. Click **Refresh** to read external volume changes.
+On Windows, **App audio** lists active playback sessions. Helpers with the same executable path as their parent share one capture tree, so Spotify can switch between them without changing its send. Separate app instances can still have different process IDs. **Speaker audio** captures all playback on an endpoint, including notifications and calls. Both start in stereo with only the limiter active. Avoid capturing an app twice through both its process and its speaker. Direct and indirect speaker return loops are blocked. **Windows volume** changes the device master for every app. Click **Refresh** to read external volume changes.
 
 Add headphones and enable selected sends for monitoring. Keep speaker monitoring off to prevent acoustic feedback. For a call, leave the call app off the outgoing mic mix. This is mix-minus. App capture copies a running process tree's playback without changing its Windows playback destination. App sources are session-only and start with sends off.
 
@@ -157,7 +172,7 @@ For a silent Discord mic, call `get_status` and find the C-1U input ID. Check it
 
 ## Development and delivery
 
-Pull requests and pushes to `main` run formatting, strict Clippy, tests, release builds and native packaging on Windows, macOS and Ubuntu. The [workflow](.github/workflows/build.yml) uploads each installer as a build artifact. After merging a reviewed change, update the package version and [release notes](RELEASE.md) as needed in a reviewed commit. Push a tag matching the package version, such as `v0.1.0`, on the tested commit. The release job verifies all three filenames and checksums, then publishes the installers, SHA-256 manifest and dependency notices in the repository. It uses GitHub's built-in workflow token.
+Pull requests and pushes to `main` run formatting, strict Clippy, tests, release builds and native packaging on Windows, macOS and Ubuntu. The [workflow](.github/workflows/build.yml) uploads each installer as a build artifact. After merging a reviewed change, update the package version and [release notes](RELEASE.md) as needed in a reviewed commit. Push a tag matching the package version, such as `v0.2.0`, on the tested commit. The release job verifies all three filenames and checksums, then publishes the installers, SHA-256 manifest and dependency notices in the repository. It uses GitHub's built-in workflow token.
 
 Run `python tools/notices.py` after changing dependencies and review the resulting notices and About inventory. Before public distribution, test on native hardware, arrange signing, review licenses and replace the prototype USB identity. CI does not install drivers.
 

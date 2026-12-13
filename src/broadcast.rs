@@ -49,7 +49,7 @@ impl Client {
                 .build()
                 .into(),
         );
-        client.rpc("initialize",json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"VoxArc","version":"0.1.0"},"capabilities":{}}),1)?;
+        client.rpc("initialize",json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"VoxArc","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}),1)?;
         client.rpc("notifications/initialized", json!({}), 0)?;
         Ok(client)
     }
