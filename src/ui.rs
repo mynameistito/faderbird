@@ -1953,11 +1953,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             mixer
         }
     };
-    let mut foot = bar().px(24.).h(56.);
+    let mut foot = bar().key("footerBar").px(24.).h(56.);
     if !s.error.is_empty() {
         foot = foot
             .child(label(&s.error, 13., 500., RED).grow(1.).wrap())
-            .child(button("Dismiss", false, |s| s.error.clear()))
+            .child(button("Dismiss", false, |s| s.error.clear()).key("dismissError"))
     } else {
         let main = s.session.main_output();
         let p = main
@@ -1978,6 +1978,80 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.tab = 1
             }))
     }
+    let mut footer = col().w_full();
+    if let Some(problem) = s.session_store.load_error() {
+        let mut recovery = bar()
+            .key("sessionRecoveryBanner")
+            .w_full()
+            .px(24.)
+            .py(10.)
+            .fill(c(WINE));
+        if s.session_store.confirm_replace {
+            recovery = recovery
+                .child(
+                    label(
+                        format!(
+                            "Back up {} and replace it with the current session?",
+                            s.session_store.file_name()
+                        ),
+                        13.,
+                        500.,
+                        WHITE,
+                    )
+                    .grow(1.)
+                    .wrap(),
+                )
+                .child(
+                    button("Cancel", false, |s| s.session_store.confirm_replace = false)
+                        .key("cancelRecoverSession"),
+                )
+                .child(
+                    button("Confirm replace", true, |s| s.recover_session_with_backup())
+                        .key("confirmRecoverSession"),
+                );
+        } else {
+            recovery = recovery
+                .child(
+                    label(
+                        format!(
+                            "Session not loaded ({problem}). Autosave is paused to protect {}.",
+                            s.session_store.file_name()
+                        ),
+                        13.,
+                        500.,
+                        RED,
+                    )
+                    .grow(1.)
+                    .wrap(),
+                )
+                .child(
+                    button("Retry load", false, |s| s.retry_session_load()).key("retrySessionLoad"),
+                )
+                .child(
+                    button("Back up & replace", true, |s| {
+                        s.session_store.confirm_replace = true
+                    })
+                    .key("recoverSession"),
+                );
+        }
+        footer = footer
+            .child(line().key("sessionBannerRule"))
+            .child(recovery);
+    } else if let Some(warning) = s.session_save_warning() {
+        footer = footer.child(line().key("sessionBannerRule")).child(
+            bar()
+                .key("sessionSaveWarning")
+                .w_full()
+                .px(24.)
+                .py(10.)
+                .fill(c(WINE))
+                .child(label(warning, 13., 500., 0xf0c574).grow(1.).wrap())
+                .child(
+                    button("Retry now", false, |s| s.retry_session_save()).key("retrySessionSave"),
+                ),
+        );
+    }
+    footer = footer.child(foot);
     col()
         .w_full()
         .h_full()
@@ -1989,5 +2063,5 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.)
                 .child(main.key(format!("page{}", s.tab))),
         )
-        .child(foot)
+        .child(footer)
 }

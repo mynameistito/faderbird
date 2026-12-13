@@ -475,43 +475,72 @@ impl Session {
             .join("VoxArc/session.json")
     }
     pub fn save(&self) -> anyhow::Result<()> {
-        let mut saved = self.clone();
-        saved.inputs.retain(|ch| ch.source.app().is_none());
-        let file = Self::path();
-        std::fs::create_dir_all(file.parent().unwrap())?;
-        let tmp = file.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
-        std::fs::rename(tmp, file)?;
-        Ok(())
+        crate::session_store::save_to(&Self::path(), self)
     }
-    pub fn load() -> Option<Self> {
-        let mut s: Self = serde_json::from_slice(&std::fs::read(Self::path()).ok()?).ok()?;
-        for ch in &mut s.inputs {
-            if ch.source.app().is_some() || ch.stages.len() != ORDER.len() {
-                return None;
-            }
-            ch.sends.resize(s.outputs.len(), false);
-            ch.send_gain.resize(s.outputs.len(), 0.);
+    pub(crate) fn validate_and_normalize(&mut self) -> anyhow::Result<()> {
+        for ch in &mut self.inputs {
+            anyhow::ensure!(
+                ch.source.app().is_none(),
+                "Session contains a session-only application input ({})",
+                ch.source.name
+            );
+            anyhow::ensure!(
+                ch.stages.len() == ORDER.len(),
+                "Input '{}' has {} effects (expected {})",
+                ch.source.name,
+                ch.stages.len(),
+                ORDER.len()
+            );
+            anyhow::ensure!(
+                ch.gain.is_finite() && ch.pan.is_finite() && ch.delay.is_finite(),
+                "Input '{}' has non-finite mixer settings",
+                ch.source.name
+            );
+            ch.sends.resize(self.outputs.len(), false);
+            ch.send_gain.resize(self.outputs.len(), 0.);
             for gain in &mut ch.send_gain {
-                *gain = gain.clamp(-60., 12.)
+                anyhow::ensure!(
+                    gain.is_finite(),
+                    "Input '{}' has non-finite send gain",
+                    ch.source.name
+                );
+                *gain = gain.clamp(-60., 12.);
             }
             for fx in ORDER {
-                let stage = ch.stages.iter_mut().find(|x| x.kind == fx)?;
-                if stage.values.len() != fx.params().len() {
-                    return None;
-                }
+                let stage = ch.stages.iter_mut().find(|x| x.kind == fx).ok_or_else(|| {
+                    anyhow::anyhow!("Input '{}' is missing effect {}", ch.source.name, fx.name())
+                })?;
+                anyhow::ensure!(
+                    stage.values.len() == fx.params().len(),
+                    "Input '{}' has invalid parameter count for {}",
+                    ch.source.name,
+                    fx.name()
+                );
                 for (v, p) in stage.values.iter_mut().zip(fx.params()) {
-                    *v = v.clamp(p.1, p.2)
+                    anyhow::ensure!(
+                        v.is_finite(),
+                        "Input '{}' has non-finite {} parameter",
+                        ch.source.name,
+                        fx.name()
+                    );
+                    *v = v.clamp(p.1, p.2);
                 }
                 if fx == Plugin {
-                    stage.on = false
+                    stage.on = false;
                 }
             }
         }
-        if let Some(bus) = s.outputs.iter_mut().find(|b| b.device.id == "blood:mic") {
-            bus.device = Device::virtual_mic();
+        for bus in &mut self.outputs {
+            anyhow::ensure!(
+                bus.gain.is_finite(),
+                "Output '{}' has non-finite gain",
+                bus.device.name
+            );
+            if bus.device.id == "blood:mic" {
+                bus.device = Device::virtual_mic();
+            }
         }
-        Some(s)
+        Ok(())
     }
 }
 

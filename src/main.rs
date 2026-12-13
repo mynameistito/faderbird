@@ -12,6 +12,7 @@ mod microphone;
 mod model;
 mod presets;
 mod profiles;
+mod session_store;
 mod signal;
 mod ui;
 mod updates;
@@ -35,9 +36,17 @@ enum Inspector {
     Presets,
 }
 
+#[derive(Default, Clone, Copy)]
+struct StartupFlags {
+    migrate_mic: bool,
+    setup: bool,
+    start_mix: bool,
+}
+
 struct State {
     mcp: mcp::Control,
     session: Session,
+    session_store: session_store::SessionStore,
     devices: Devices,
     engine: Option<Engine>,
     retiring: Option<thread::JoinHandle<()>>,
@@ -139,75 +148,24 @@ fn plugins() -> Vec<PathBuf> {
     result
 }
 impl State {
-    fn init() -> Self {
-        let mut error = String::new();
-        if cfg!(windows)
-            && std::env::args().any(|a| a == "--updated")
-            && cli::available()
-            && let Err(e) = cli::install()
-        {
-            error = format!("VoxArc updated. Use Reinstall CLI to refresh your command. {e}");
+    fn default_session(devices: &Devices) -> Session {
+        let mut s = Session::default();
+        if cfg!(windows) {
+            s.add_bus(Device::virtual_mic());
         }
-        let devices = audio::scan().unwrap_or_else(|e| {
-            error = e.to_string();
-            Devices::default()
-        });
-        let mut session = Session::load().unwrap_or_else(|| {
-            let mut s = Session::default();
-            if cfg!(windows) {
-                s.add_bus(Device::virtual_mic());
-            }
-            for mic in devices
-                .inputs
-                .iter()
-                .filter(|d| !d.cable() && !d.name.contains("NVIDIA Broadcast"))
-            {
-                let mut ch = Channel::new(mic.clone(), s.outputs.len());
-                ch.mute = !s.inputs.is_empty();
-                s.inputs.push(ch);
-            }
-            s
-        });
-        if std::env::args().any(|a| a == "--migrate-mic")
-            && session.migrate_main()
-            && let Err(e) = session.save()
+        for mic in devices
+            .inputs
+            .iter()
+            .filter(|d| !d.cable() && !d.name.contains("NVIDIA Broadcast"))
         {
-            error = e.to_string()
-        }
-        if std::env::args().any(|a| a == "--setup")
-            && !Session::path().exists()
-            && let Err(e) = session.save()
-        {
-            error = e.to_string();
-        }
-        let mut s = Self::with_session(session, devices);
-        s.error = error;
-        s.start_when_ready = std::env::args().any(|a| a == "--start-mix");
-        s.plugins = plugins();
-        s.nv_detected = broadcast::detected()
-            || s.devices
-                .inputs
-                .iter()
-                .any(|d| d.name.contains("NVIDIA Broadcast"));
-        if s.nv_detected {
-            s.nvidia(Action::Refresh);
+            let mut ch = Channel::new(mic.clone(), s.outputs.len());
+            ch.mute = !s.inputs.is_empty();
+            s.inputs.push(ch);
         }
         s
     }
 
-    #[cfg(test)]
-    fn test_state() -> Self {
-        // Unit tests provide their own inputs. Don't open real audio, load
-        // a user's saved session or make a Broadcast request on test threads.
-        let mut s = Self::with_session(Session::default(), Devices::default());
-        s.profiles = profiles::Library::open(std::env::temp_dir().join(format!(
-            "voxarc-test-profiles-{:016x}.json",
-            getrandom::u64().unwrap()
-        )));
-        s
-    }
-
-    fn default_selected(session: &Session) -> usize {
+    fn initial_selected(session: &Session) -> usize {
         let solo = session.inputs.iter().any(|ch| ch.solo);
         session
             .inputs
@@ -230,11 +188,87 @@ impl State {
             .unwrap_or(0)
     }
 
-    fn with_session(session: Session, devices: Devices) -> Self {
-        let selected = Self::default_selected(&session);
+    fn init_from(path: PathBuf, devices: Devices, flags: StartupFlags, mut error: String) -> Self {
+        let (store, outcome) = session_store::SessionStore::open(path);
+        let missing = matches!(outcome, session_store::LoadOutcome::Missing);
+        let mut session = match outcome {
+            session_store::LoadOutcome::Loaded(session) => session,
+            session_store::LoadOutcome::Missing | session_store::LoadOutcome::Failed(_) => {
+                Self::default_session(&devices)
+            }
+        };
+        if !store.is_blocked() {
+            if flags.migrate_mic
+                && session.migrate_main()
+                && let Err(e) = store.save(&session)
+            {
+                error = e.to_string();
+            }
+            if flags.setup
+                && missing
+                && let Err(e) = store.save(&session)
+            {
+                error = e.to_string();
+            }
+        }
+        let mut s = Self::with_store(session, devices, store);
+        s.error = error;
+        s.start_when_ready = flags.start_mix && !s.session_store.is_blocked();
+        s
+    }
+
+    fn init() -> Self {
+        let mut error = String::new();
+        if cfg!(windows)
+            && std::env::args().any(|a| a == "--updated")
+            && cli::available()
+            && let Err(e) = cli::install()
+        {
+            error = format!("VoxArc updated. Use Reinstall CLI to refresh your command. {e}");
+        }
+        let devices = audio::scan().unwrap_or_else(|e| {
+            error = e.to_string();
+            Devices::default()
+        });
+        let flags = StartupFlags {
+            migrate_mic: std::env::args().any(|a| a == "--migrate-mic"),
+            setup: std::env::args().any(|a| a == "--setup"),
+            start_mix: std::env::args().any(|a| a == "--start-mix"),
+        };
+        let mut s = Self::init_from(Session::path(), devices, flags, error);
+        s.plugins = plugins();
+        s.nv_detected = broadcast::detected()
+            || s.devices
+                .inputs
+                .iter()
+                .any(|d| d.name.contains("NVIDIA Broadcast"));
+        if s.nv_detected {
+            s.nvidia(Action::Refresh);
+        }
+        s
+    }
+
+    #[cfg(test)]
+    fn test_state() -> Self {
+        // Unit tests provide their own inputs. Don't open real audio, load
+        // a user's saved session or make a Broadcast request on test threads.
+        Self::with_store(
+            Session::default(),
+            Devices::default(),
+            session_store::SessionStore::ephemeral(),
+        )
+    }
+
+    fn with_store(
+        session: Session,
+        devices: Devices,
+        session_store: session_store::SessionStore,
+    ) -> Self {
+        let selected = Self::initial_selected(&session);
         Self {
             mcp: mcp::Control::default(),
             session,
+            session_store,
             engine: None,
             retiring: None,
             mic: None,
@@ -430,7 +464,7 @@ impl State {
             self.session.broadcast_mix && next.outputs.iter().any(|b| b.device.is_mixer());
         self.session = next;
         self.preset_name = rune::TextEdit::new(String::new());
-        self.select(Self::default_selected(&self.session));
+        self.select(Self::initial_selected(&self.session));
         self.inspector = Inspector::Effect;
         self.eq_band = 0;
         self.meters = Meters::default();
@@ -526,10 +560,44 @@ impl State {
             "Feedback risk. Choose a physical mic in Broadcast and refresh devices.".into();
         true
     }
+    fn schedule_save(&mut self) {
+        self.session_store.schedule(&mut self.save);
+    }
+    fn session_save_warning(&self) -> Option<&str> {
+        self.save
+            .is_some()
+            .then(|| self.session_store.save_error())
+            .flatten()
+    }
+    fn retry_session_load(&mut self) {
+        match self.session_store.retry_load() {
+            session_store::LoadOutcome::Loaded(session) => {
+                self.session = session;
+                self.save = None;
+                self.select(Self::initial_selected(&self.session));
+                self.inspector = Inspector::Effect;
+                self.update_live();
+            }
+            session_store::LoadOutcome::Missing => {
+                self.save = None;
+            }
+            session_store::LoadOutcome::Failed(_) => {}
+        }
+    }
+    fn recover_session_with_backup(&mut self) {
+        if self.session_store.backup_and_replace(&self.session).is_ok() {
+            self.save = None;
+        }
+    }
+    fn retry_session_save(&mut self) {
+        if self.save.is_some() {
+            let _ = self.session_store.flush_now(&mut self.save, &self.session);
+        }
+    }
     fn changed(&mut self) {
         self.number = None;
         self.guide.clear_verified();
-        self.save = Some(Instant::now() + Duration::from_millis(350));
+        self.schedule_save();
         self.update_live();
     }
     fn update_live(&mut self) {
@@ -668,7 +736,7 @@ impl State {
                         && self.pending_mic.take().is_some()
                     {
                         self.session.broadcast_mix = self.nv.through_mix();
-                        self.save = Some(Instant::now() + Duration::from_millis(350));
+                        self.schedule_save();
                     }
                 }
                 Err(e) => {
@@ -699,7 +767,7 @@ impl State {
         }
         if self.start_when_ready && self.attaching.is_none() && self.waiting.is_none() {
             self.start_when_ready = false;
-            if self.error.is_empty() {
+            if self.error.is_empty() && !self.session_store.is_blocked() {
                 self.toggle();
             }
             draw = true;
@@ -760,17 +828,15 @@ impl State {
             ui::observe_guide(self);
         }
         mcp::finish(self);
-        if self.save.is_some_and(|when| Instant::now() >= when)
-            && let Err(e) = save_pending(&mut self.save, || self.session.save())
-        {
-            self.error = format!("Changes not saved. Retrying in 5 seconds. {e}");
-            draw = true;
-        }
+        draw |= self.session_store.flush_due(&mut self.save, &self.session);
         // Broadcast and MCP callbacks above can still edit this session.
         // Flush the final state before handing off to Windows setup.
+        let session = &self.session;
+        let save = &mut self.save;
+        let store = &mut self.session_store;
         draw |= self
             .updates
-            .poll(tx, || save_pending(&mut self.save, || self.session.save()));
+            .poll(tx, || store.flush_for_update(save, session));
         if self.engine.is_some()
             || self.updates.busy()
             || self.retiring.is_some()
@@ -785,9 +851,8 @@ impl State {
 }
 impl Drop for State {
     fn drop(&mut self) {
-        if self.save.is_some() {
-            let _ = self.session.save();
-        }
+        self.session_store
+            .flush_on_exit(&mut self.save, &self.session);
     }
 }
 fn main() {
@@ -847,7 +912,7 @@ fn main() {
     .on_quit(|s, _| {
         s.retire_engine();
         s.mic = None;
-        let _ = save_pending(&mut s.save, || s.session.save());
+        s.session_store.flush_on_exit(&mut s.save, &s.session);
     })
     .run()
 }
@@ -1036,6 +1101,199 @@ mod tests {
                         .unwrap();
                     assert_eq!(eq.values[1], expected);
                 }
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn unreadable_session_blocks_setup_migration_autostart_update_and_drop() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let corrupt = b"{\"inputs\": [broken";
+        std::fs::write(&path, corrupt)?;
+
+        let make_devices = || {
+            let mut devices = Devices::default();
+            devices.inputs.push(Device {
+                id: "mic-1".into(),
+                name: "USB Mic".into(),
+            });
+            devices
+        };
+        let flags = StartupFlags {
+            migrate_mic: true,
+            setup: true,
+            start_mix: true,
+        };
+        let mut state = State::init_from(path.clone(), make_devices(), flags, String::new());
+        assert!(state.session_store.is_blocked());
+        assert!(!state.start_when_ready);
+        assert_eq!(std::fs::read(&path)?, corrupt);
+
+        // Edits, autosave flushes, update flush, and Drop must never overwrite the file.
+        state.session.inputs[0].mute = true;
+        state.changed();
+        assert!(state.save.is_none());
+        state.save = Some(Instant::now() - Duration::from_secs(1));
+        assert!(
+            !state
+                .session_store
+                .flush_due(&mut state.save, &state.session)
+        );
+        assert!(state.save.is_none());
+        state.save = Some(Instant::now());
+        assert!(
+            state
+                .session_store
+                .flush_for_update(&mut state.save, &state.session)
+                .is_err()
+        );
+        state.save = Some(Instant::now());
+        drop(state);
+        assert_eq!(std::fs::read(&path)?, corrupt);
+
+        // Missing file still initializes cleanly with --setup and --start-mix.
+        let fresh_path = dir.path().join("fresh.json");
+        let fresh = State::init_from(fresh_path.clone(), make_devices(), flags, String::new());
+        assert!(!fresh.session_store.is_blocked());
+        assert!(fresh.start_when_ready);
+        assert!(matches!(
+            session_store::load_from(&fresh_path),
+            session_store::LoadOutcome::Loaded(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn footer_recovery_and_independent_autosave_warning_preserve_unrelated_errors() {
+        thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("session.json");
+
+                // Write an invalid-schema session containing a session-only app input.
+                let mut invalid = Session::default();
+                invalid.add_bus(Device::virtual_mic());
+                invalid.inputs.push(Channel::new(
+                    Device {
+                        id: "pid:777:app".into(),
+                        name: "Session App".into(),
+                    },
+                    invalid.outputs.len(),
+                ));
+                let invalid_bytes = serde_json::to_vec(&invalid).unwrap();
+                std::fs::write(&path, &invalid_bytes).unwrap();
+
+                let state = State::init_from(
+                    path.clone(),
+                    Devices::default(),
+                    StartupFlags::default(),
+                    "Audio worker stopped".into(),
+                );
+                assert!(state.session_store.is_blocked());
+
+                let mut rt = rune::Runtime::new(
+                    state,
+                    ui::view,
+                    (1220., 810.),
+                    rune::Env {
+                        system_dark: true,
+                        scale: 1.,
+                    },
+                );
+                let click = |rt: &mut rune::Runtime<State>, key: &str| {
+                    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing key {key}"));
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                    rt.frame(0.02);
+                };
+
+                rt.frame(0.);
+                assert!(rt.find("sessionRecoveryBanner").is_some());
+                assert!(rt.find("retrySessionLoad").is_some());
+                assert!(rt.find("recoverSession").is_some());
+                assert!(rt.find("dismissError").is_some());
+
+                // Dismissing an unrelated error leaves the recovery banner persistent.
+                click(&mut rt, "dismissError");
+                assert!(rt.state.error.is_empty());
+                assert!(rt.find("sessionRecoveryBanner").is_some());
+                assert_eq!(std::fs::read(&path).unwrap(), invalid_bytes);
+
+                // Repairing the file and clicking Retry load restores it cleanly.
+                let mut repaired = Session::default();
+                repaired.add_bus(Device::virtual_mic());
+                repaired.inputs.push(Channel::new(
+                    Device {
+                        id: "mic-repaired".into(),
+                        name: "Repaired Mic".into(),
+                    },
+                    repaired.outputs.len(),
+                ));
+                session_store::save_to(&path, &repaired).unwrap();
+                click(&mut rt, "retrySessionLoad");
+                assert!(!rt.state.session_store.is_blocked());
+                assert!(rt.find("sessionRecoveryBanner").is_none());
+                assert_eq!(rt.state.session.inputs[0].source.id, "mic-repaired");
+
+                // Test explicit Back up & replace with inline confirmation.
+                let corrupt = b"{still-corrupt";
+                std::fs::write(&path, corrupt).unwrap();
+                rt.update(|s, _| s.retry_session_load());
+                assert!(rt.state.session_store.is_blocked());
+                rt.frame(0.02);
+                click(&mut rt, "recoverSession");
+                assert!(rt.find("cancelRecoverSession").is_some());
+                assert!(rt.find("confirmRecoverSession").is_some());
+                assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+                click(&mut rt, "cancelRecoverSession");
+                assert!(rt.find("recoverSession").is_some());
+                assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+                click(&mut rt, "recoverSession");
+                click(&mut rt, "confirmRecoverSession");
+                assert!(!rt.state.session_store.is_blocked());
+                assert!(rt.find("sessionRecoveryBanner").is_none());
+                assert_eq!(
+                    std::fs::read(dir.path().join("session.backup-1.json")).unwrap(),
+                    corrupt
+                );
+                assert!(matches!(
+                    session_store::load_from(&path),
+                    session_store::LoadOutcome::Loaded(_)
+                ));
+
+                // Independent autosave retry warning: retry success clears ONLY the
+                // autosave warning and preserves unrelated errors.
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                rt.update(|s, _| {
+                    s.session.inputs[0].mute = true;
+                    s.changed();
+                    s.save = Some(Instant::now() - Duration::from_secs(1));
+                    assert!(s.session_store.flush_due(&mut s.save, &s.session));
+                    assert!(s.session_save_warning().is_some());
+                    assert!(s.error.is_empty());
+                    s.error = "Loop detected.".into();
+                });
+                rt.frame(0.02);
+                assert!(rt.find("sessionSaveWarning").is_some());
+                assert!(rt.find("retrySessionSave").is_some());
+                assert!(rt.find("dismissError").is_some());
+
+                std::fs::remove_dir(&path).unwrap();
+                click(&mut rt, "retrySessionSave");
+                assert!(rt.state.session_save_warning().is_none());
+                assert!(rt.find("sessionSaveWarning").is_none());
+                assert_eq!(rt.state.error, "Loop detected.");
+                assert!(rt.find("dismissError").is_some());
+                let saved = match session_store::load_from(&path) {
+                    session_store::LoadOutcome::Loaded(s) => s,
+                    other => panic!("expected saved session, got {other:?}"),
+                };
+                assert!(saved.inputs[0].mute);
             })
             .unwrap()
             .join()
