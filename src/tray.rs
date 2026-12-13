@@ -23,7 +23,7 @@ use windows_sys::{
         System::{
             LibraryLoader::GetModuleHandleW,
             Threading::{
-                CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+                CreateMutexExW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
                 OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
                 WaitForSingleObject,
@@ -40,10 +40,10 @@ use windows_sys::{
                 AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx,
                 CreatePopupMenu, DestroyIcon, DestroyMenu, EndMenu, EnumWindows, GetCursorPos,
                 GetPropW, GetSystemMetrics, GetWindowThreadProcessId, IMAGE_ICON, LoadImageW,
-                MF_STRING, MSGFLT_ALLOW, MSGFLT_RESET, PostMessageW, RegisterWindowMessageW,
-                RemovePropW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem,
-                SetPropW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
-                WM_CONTEXTMENU, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
+                MB_ICONERROR, MF_STRING, MSGFLT_ALLOW, MSGFLT_RESET, MessageBoxW, PostMessageW,
+                RegisterWindowMessageW, RemovePropW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
+                SetMenuDefaultItem, SetPropW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
             },
         },
     },
@@ -133,9 +133,11 @@ pub(crate) fn install<S: 'static>(window: &WindowHandle, app: &AppHandle<S>) -> 
                 if SetPropW(hwnd, WINDOW_MARKER, dangling_mut()) == 0 {
                     return Err(Error::last_os_error()).context("Mark the VoxArc main window");
                 }
-                // Explorer can run at a lower integrity level. Scope these two
-                // messages to this HWND. Relaunch uses Windows' default filter.
-                if ChangeWindowMessageFilterEx(hwnd, ICON_MESSAGE, MSGFLT_ALLOW, null_mut()) == 0
+                // Explorer and Start menu launches may run at lower integrity.
+                // The restore message only shows this window and carries no pointers.
+                if ChangeWindowMessageFilterEx(hwnd, restore_message, MSGFLT_ALLOW, null_mut()) == 0
+                    || ChangeWindowMessageFilterEx(hwnd, ICON_MESSAGE, MSGFLT_ALLOW, null_mut())
+                        == 0
                     || ChangeWindowMessageFilterEx(hwnd, taskbar_message, MSGFLT_ALLOW, null_mut())
                         == 0
                 {
@@ -275,6 +277,7 @@ impl Inner {
             }
             ChangeWindowMessageFilterEx(hwnd, ICON_MESSAGE, MSGFLT_RESET, null_mut());
             ChangeWindowMessageFilterEx(hwnd, self.taskbar_message, MSGFLT_RESET, null_mut());
+            ChangeWindowMessageFilterEx(hwnd, self.restore_message, MSGFLT_RESET, null_mut());
             Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd, self.live.get()));
         }
     }
@@ -457,7 +460,15 @@ pub(crate) fn claim_desktop() -> Result<Option<OwnedHandle>> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     // An unresponsive owner must never lead to a second live mixer.
-    Ok(None)
+    anyhow::bail!("The running VoxArc window did not respond.")
+}
+
+pub(crate) fn show_launch_error(error: &anyhow::Error) {
+    let text: Vec<u16> = format!("VoxArc could not open its window. If VoxArc is already running, choose Open VoxArc from its system tray icon or retry at the same administrator level.\n\n{error:#}\0").encode_utf16().collect();
+    // SAFETY: Both strings are NUL terminated and live until the dialog returns.
+    unsafe {
+        MessageBoxW(null_mut(), text.as_ptr(), w!("VoxArc"), MB_ICONERROR);
+    }
 }
 
 fn claim_name(name: &[u16]) -> Result<Option<OwnedHandle>> {
@@ -465,7 +476,7 @@ fn claim_name(name: &[u16]) -> Result<Option<OwnedHandle>> {
     // SAFETY: The name is NUL terminated. Each successful call acquires
     // one handle, immediately released if another process already owns it.
     unsafe {
-        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        let handle = CreateMutexExW(null(), name.as_ptr(), 0, 0x0010_0000); // SYNCHRONIZE only
         if handle.is_null() {
             return Err(Error::last_os_error()).context("Claim VoxArc desktop");
         }

@@ -1097,7 +1097,7 @@ fn main() {
             Ok(Some(owner)) => Some(owner),
             Ok(None) => return,
             Err(error) => {
-                eprintln!("{error:#}");
+                tray::show_launch_error(&error);
                 std::process::exit(1);
             }
         }

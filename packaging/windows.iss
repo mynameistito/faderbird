@@ -190,14 +190,51 @@ begin
   end;
 end;
 
+function OpenInstalledFile(const Path: String; Access, Share, Security,
+  Disposition, Flags, Template: Cardinal): THandle;
+  external 'CreateFileW@kernel32.dll stdcall uninstallonly';
+function FinalFilePath(FileHandle: THandle; Buffer: String; Capacity, Flags: Cardinal): Cardinal;
+  external 'GetFinalPathNameByHandleW@kernel32.dll stdcall uninstallonly';
+function CloseInstalledFile(FileHandle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall uninstallonly';
+
+// Match Rust canonicalize, including installs under a junction or short path.
+// Only open the installed image, never a path taken from the Run key.
+function InstalledImage: String;
+var
+  Image: THandle;
+  Count: Cardinal;
+begin
+  Result := '';
+  Image := OpenInstalledFile(ExpandConstant('{app}\VoxArc.exe'), 0, 7, 0, 3, 0, 0);
+  if Image = THandle(-1) then exit;
+  try
+    SetLength(Result, 32768);
+    Count := FinalFilePath(Image, Result, Length(Result), 0);
+    if (Count = 0) or (Count >= Length(Result)) then begin
+      Result := '';
+      exit;
+    end;
+    SetLength(Result, Count);
+    if Copy(Result, 1, 8) = '\\?\UNC\' then
+      Result := '\\' + Copy(Result, 9, Length(Result))
+    else if (Copy(Result, 1, 4) = '\\?\') and (Copy(Result, 6, 1) = ':') then
+      Delete(Result, 1, 4);
+  finally
+    CloseInstalledFile(Image);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Command, Expected: String;
   Size: Cardinal;
 begin
-  if CurUninstallStep <> usPostUninstall then exit;
+  if CurUninstallStep <> usUninstall then exit;
+  Expected := InstalledImage;
+  if Expected = '' then exit;
   // Read only a plain string so an expandable command cannot match by accident.
-  Expected := '"' + ExpandConstant('{app}\VoxArc.exe') + '" --login' + #0;
+  Expected := '"' + Expected + '" --login' + #0;
   SetLength(Command, Length(Expected));
   Size := Length(Expected) * 2;
   if (ReadRegistryValue(NativeHkcu, '{#RunKey}', '{#RunValue}', ReadRegSz, 0, Command, Size) = 0) and

@@ -77,6 +77,20 @@ try {
     Uninstall-TestVoxArc
     if ($run.GetValueNames() -contains 'VoxArc') { throw 'Uninstall left an orphaned sign-in registration.' }
 
+    # The installer remembers the junction spelling. The desktop stores the resolved path.
+    $realFolder = $folder + ' physical'
+    $folder = $folder + ' junction'
+    New-Item -ItemType Directory -Path $realFolder | Out-Null
+    New-Item -ItemType Junction -Path $folder -Target $realFolder | Out-Null
+    $info.FileName = Join-Path $realFolder 'VoxArc.exe'
+    Install-TestVoxArc
+    $command = '"' + $info.FileName + '" --login'
+    $run.SetValue('VoxArc', $command)
+    Uninstall-TestVoxArc
+    if ($run.GetValueNames() -contains 'VoxArc') { throw 'Junction uninstall left a sign-in registration.' }
+
+    $folder = $realFolder + ' separate'
+    $info.FileName = Join-Path $folder 'VoxArc.exe'
     $foreign = '"' + (Join-Path $folder 'Other\VoxArc.exe') + '" --login'
     $run.SetValue('VoxArc', $foreign)
     Install-TestVoxArc
