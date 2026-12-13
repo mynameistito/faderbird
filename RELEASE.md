@@ -1,22 +1,33 @@
-# VoxArc 0.2.0
+# VoxArc 0.3.0
 
-- Choose an output in **Mixer** to line up faders and balance its sends. Open **Tune** for individual effects.
-- Add Spotify from **+ App**. Use **Show paused** to set up a player before the music starts.
-- Unplugging a mic keeps other inputs live. VoxArc switches back when the mic reconnects.
-- Check for updates from **About**. Verify the download while mixing and choose when to install.
-- Save and compare voice presets, inspect individual paths in Signal check and read EQ response and microphone status from the CLI or MCP.
-- Keep mixing when a secondary monitor goes offline. VoxArc reconnects the same endpoint and pauses inputs that depend on a missing echo reference.
+Save separate mixes for calls and streaming, try voice presets without losing your tuning, and find out why a microphone is silent.
+
+> [!IMPORTANT]
+> These installers have no publisher certificate. The Mac app is ad hoc signed and the PKG is unnotarized. SmartScreen or Gatekeeper may block installation. The Windows virtual microphone still uses a prototype USB identity. This release has automated audio and packaging tests, but live hardware and call apps have not been verified for 0.3.0. A full distribution license review is still pending.
+
+## What changed since 0.2.0
+
+- **Mixer → First call** walks you through choosing a mic, routing it, and checking the signal. You decide when to unmute and start the mix.
+- **Signal check → Why silent?** shows what is blocking the selected route and takes you to the relevant control. **Run self-test** checks seven parts of the audio engine offline. You can also run `voxarc --self-test`.
+- **Mixer → Profiles** saves a named mix, including its effects, hotkeys, destinations and send levels. Stop the mix to review missing devices and recall a profile. Save the current setup first if you want to return to it.
+- **Tune → Presets** lets you preview several sounds, then **Keep** one or **Revert** to your original tuning. While mixing, listeners on active sends can hear the preview.
+- **Tune → Edit → Replace source** lets you swap a disconnected mic or restarted app in standby. Tuning and levels stay in place. Sends stay off unless you explicitly restore them.
+- **Routing** now lets you set levels before enabling a send and find paused apps on Windows. Device refresh runs separately from plug-in scans. Controls stay bound to the original device when the list changes.
+
+## Upgrading and recovery
+
+Use **About → Check for updates** or close VoxArc before running a downloaded installer. The app opens in standby. Check your routes, add app audio again and enable any VST3 inserts you want to use. Profiles exclude app channels, A/B comparisons and NVIDIA Broadcast settings.
+
+If a saved session is unreadable or contains duplicate device IDs, VoxArc pauses autosave. Repair the file and choose **Retry load**, or use **Back up & replace** to preserve the original before saving the current mix.
 
 ## Choose a download
 
-- **Windows x64** — run the setup executable, then open VoxArc from Start. The optional USBip driver is installed separately from Routing. Windows can change your default microphone when the virtual mic connects.
-- **macOS on Apple silicon** — use the PKG to install VoxArc in Applications. The app is ad hoc signed and the installer is not notarized. Gatekeeper may block it.
-- **Linux amd64** — the DEB targets Ubuntu 24.04. Install with `sudo apt install ./VoxArc-0.2.0-linux-amd64.deb`.
+Compare the installer’s SHA-256 hash with the matching entry in `SHA256SUMS`.
 
-Check the downloaded file against SHA256SUMS. These private builds do not carry a publisher certificate. Close older VoxArc windows before a manual upgrade. The app starts in standby. Re-add app audio after restart. In-app updates from the private repository use your [GitHub CLI login](https://cli.github.com/manual/gh_auth_login).
+- **Windows x64** — run `VoxArc-0.3.0-windows-x64-setup.exe`. The optional USBip driver installs separately in Routing. Finish calls and USB transfers first. Windows may change its default microphone.
+- **macOS on Apple silicon** — open `VoxArc-0.3.0-macos-arm64.pkg` and allow microphone access.
+- **Ubuntu 24.04 amd64** — run `sudo apt install ./VoxArc-0.3.0-linux-amd64.deb`.
 
-## Limitations
+Audio on macOS and Linux is experimental. Choose a 48 kHz device and a playback destination. VoxArc Mic, app and speaker capture, global push keys, system volume and NVIDIA Broadcast integration require Windows.
 
-macOS and Linux audio support is experimental. Choose a 48 kHz device and a playback destination. VoxArc Mic, Windows application and speaker loopback, global push keys, system volume and NVIDIA Broadcast integration are Windows features. The virtual USB identity is a prototype. The Windows installer does not bundle the driver, NVIDIA software or VST3 effects.
-
-See the [setup guide](https://github.com/mynameistito/voxarc#readme) and [third-party credits](https://github.com/mynameistito/voxarc/blob/main/THIRD_PARTY.md).
+[Setup guide](https://github.com/mynameistito/voxarc#readme) · [Changes since 0.2.0](https://github.com/mynameistito/voxarc/compare/v0.2.0...v0.3.0) · [Third-party credits](https://github.com/mynameistito/voxarc/blob/v0.3.0/THIRD_PARTY.md)
