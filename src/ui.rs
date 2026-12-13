@@ -2525,7 +2525,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         5 => credits::view(s),
         PROFILES => profiles::view(s),
         guide::TAB => guide::view(s),
-        COMPARE => compare::view(s, cx.window_size().0),
+        COMPARE => compare::view(s, cx.window_size()),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
             let confirm = source_edit::input_removal_confirm(s);

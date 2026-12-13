@@ -1,4 +1,4 @@
-//! Local microphone comparison. The caller keeps the mixer in standby.
+//! In-memory comparison from a live input or a dedicated standby stream.
 
 use super::backend::{self, Sink, Source};
 use crate::{
@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
         mpsc::{self, Receiver, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -33,6 +33,8 @@ pub struct Lab {
     take: Option<Take>,
     rendered: Option<Comparison>,
     job: Option<Job>,
+    #[cfg(test)]
+    synthetic_endpoint: bool,
 }
 
 struct Comparison {
@@ -60,6 +62,7 @@ struct Control {
     stopped: AtomicBool,
     capture_started: OnceLock<Instant>,
     submitted: AtomicUsize,
+    capture_peaks: [AtomicU32; MAX_PEAKS],
 }
 
 impl Control {
@@ -69,6 +72,7 @@ impl Control {
             stopped: AtomicBool::new(false),
             capture_started: OnceLock::new(),
             submitted: AtomicUsize::new(0),
+            capture_peaks: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
 
@@ -95,13 +99,66 @@ impl Job {
     }
 }
 
+// Only the comparison worker waits for samples. A stalled reader or lost
+// primary mic ends the take instead of blocking audio or capturing a fallback.
+pub(super) struct LiveTap {
+    pub(super) id: String,
+    blocks: mpsc::SyncSender<Block>,
+}
+
+impl LiveTap {
+    pub(super) fn offer(slot: &mut Option<Self>, id: &str, path: super::Path, block: &Block) {
+        if let Some(tap) = slot
+            && tap.id == id
+            && (path != super::Path::Primary || tap.blocks.try_send(*block).is_err())
+        {
+            *slot = None;
+        }
+    }
+}
+
+fn collect_live(
+    control: &Control,
+    id: String,
+    requests: mpsc::Sender<LiveTap>,
+) -> Result<Option<Take>> {
+    if !control.running()? {
+        return Ok(None);
+    }
+    let (blocks, audio) = mpsc::sync_channel(32);
+    requests
+        .send(LiveTap { id, blocks })
+        .map_err(|_| anyhow::anyhow!("The live mix stopped. Record again in standby."))?;
+    collect_take(control, || match audio.try_recv() {
+        Ok(block) => Ok(Some(block)),
+        Err(TryRecvError::Empty) => Ok(None),
+        Err(TryRecvError::Disconnected) => {
+            bail!("Live capture interrupted. Check the original microphone and record again.")
+        }
+    })
+}
+
 impl Lab {
-    pub fn record(&mut self, mic: &Device) -> Result<()> {
+    pub fn record(&mut self, mic: &Device, engine: Option<&super::Engine>) -> Result<()> {
         self.require_idle()?;
         check_selection(mic)?;
         let mic = mic.clone();
+        let live = engine.map(|engine| engine.taps.clone());
+        #[cfg(test)]
+        let validate = !self.synthetic_endpoint;
+        #[cfg(not(test))]
+        let validate = true;
         self.start(Operation::Record, RECORD_LIMIT + IO_GRACE, move |control| {
-            Ok(Completed::Recorded(record_take(&mic, control)?))
+            let take = if let Some(requests) = live {
+                if validate {
+                    let _audio = AudioThread::init()?;
+                    check_endpoint(&mic, true).context("Check live comparison microphone")?;
+                }
+                collect_live(control, mic.id, requests)?
+            } else {
+                record_take(&mic, control)?
+            };
+            Ok(Completed::Recorded(take))
         })?;
         self.take = None;
         self.rendered = None;
@@ -266,6 +323,13 @@ impl Lab {
         0.
     }
 
+    pub fn recording_peaks(&self) -> Option<[f32; MAX_PEAKS]> {
+        let job = self.active_job()?;
+        matches!(job.operation, Operation::Record).then(|| {
+            std::array::from_fn(|i| f32::from_bits(job.control.capture_peaks[i].load(Relaxed)))
+        })
+    }
+
     pub fn ready(&self) -> bool {
         self.rendered.is_some()
     }
@@ -275,6 +339,23 @@ impl Lab {
         self.rendered
             .as_ref()
             .map_or(&[], |rendered| rendered.peaks.as_slice())
+    }
+
+    #[cfg(test)]
+    pub fn simulate_live_input(&mut self, engine: &mut super::Engine) {
+        let (tx, rx) = mpsc::channel::<LiveTap>();
+        engine.taps = tx;
+        self.synthetic_endpoint = true;
+        engine.worker = thread::spawn(move || {
+            if let Ok(tap) = rx.recv_timeout(IO_GRACE) {
+                let id = tap.id.clone();
+                let mut active = Some(tap);
+                while active.is_some() {
+                    LiveTap::offer(&mut active, &id, super::Path::Primary, &[[0.1, -0.1]; N]);
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
     }
 
     #[cfg(test)]
@@ -406,6 +487,8 @@ fn collect_take(
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     while frames.len() < MAX_FRAMES && opened.elapsed() < RECORD_LIMIT && control.running()? {
         if let Some(block) = packet()? {
+            let bin = frames.len() * MAX_PEAKS / MAX_FRAMES;
+            control.capture_peaks[bin].fetch_max(linear_peak(&block).to_bits(), Relaxed);
             frames.extend_from_slice(&block);
         } else {
             thread::sleep(Duration::from_millis(2));
@@ -636,6 +719,65 @@ mod tests {
     }
 
     #[test]
+    fn live_take_reaches_render_without_opening_another_device() -> Result<()> {
+        let mut lab = Lab::default();
+        let (tx, rx) = mpsc::channel();
+        lab.start(Operation::Record, RECORD_LIMIT, move |ctrl| {
+            Ok(Completed::Recorded(collect_live(ctrl, "desk".into(), tx)?))
+        })?;
+        let mut tap = Some(rx.recv_timeout(Duration::from_secs(2))?);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let block = [[0.2, -0.12]; N];
+        LiveTap::offer(&mut tap, "desk", super::super::Path::Primary, &block);
+        while lab.recording_peaks().unwrap()[0] != 0.2 {
+            ensure!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        lab.stop();
+        finish(&mut lab)?;
+        assert_eq!(lab.take.as_ref().unwrap().as_ref(), &block);
+        let channel = Channel::new(
+            Device {
+                id: "desk".into(),
+                name: "Desk".into(),
+            },
+            0,
+        );
+        lab.render(&channel, None)?;
+        finish(&mut lab)?;
+        assert!(lab.ready());
+        assert!(lab.peaks().iter().any(|p| p[0] > 0. && p[1] > 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn live_tap_selects_raw_primary_and_never_waits_for_the_reader() {
+        use super::super::Path;
+        let (blocks, audio) = mpsc::sync_channel(1);
+        let mut tap = Some(LiveTap {
+            id: "mic".into(),
+            blocks,
+        });
+        LiveTap::offer(&mut tap, "other", Path::Primary, &SILENCE);
+        assert!(audio.try_recv().is_err());
+        let block = [[0.12, -0.25]; N];
+        LiveTap::offer(&mut tap, "mic", Path::Primary, &block);
+        LiveTap::offer(&mut tap, "mic", Path::Primary, &SILENCE);
+        assert!(tap.is_none());
+        assert_eq!(audio.try_recv().unwrap(), block);
+        for path in [Path::Offline, Path::Backup] {
+            let (blocks, audio) = mpsc::sync_channel(1);
+            let mut tap = Some(LiveTap {
+                id: "mic".into(),
+                blocks,
+            });
+            LiveTap::offer(&mut tap, "mic", path, &block);
+            assert!(tap.is_none());
+            assert!(audio.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn stop_keeps_raw_packets_and_capture_is_bounded() -> Result<()> {
         let mut lab = Lab::default();
         let (first_tx, first_rx) = mpsc::channel();
@@ -729,7 +871,7 @@ mod tests {
                 name: name.into(),
             };
             assert!(lab.play(&device, true).is_err());
-            assert!(lab.record(&device).is_err());
+            assert!(lab.record(&device, None).is_err());
             assert!(!lab.busy());
         }
         let headphones = Device {

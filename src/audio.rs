@@ -48,6 +48,7 @@ pub(crate) fn test_player_id() -> String {
 #[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
     Engine {
+        taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report: mpsc::channel().1,
         worker: thread::spawn(|| {}),
@@ -150,11 +151,19 @@ impl Input {
             processed: 0.,
         })
     }
-    fn tick(&mut self, c: &Channel, solo: bool, reference: Option<&Block>) -> Result<bool> {
+    fn tick(
+        &mut self,
+        c: &Channel,
+        solo: bool,
+        reference: Option<&Block>,
+        tap: &mut Option<compare::LiveTap>,
+    ) -> Result<bool> {
         let before = self.capture.path;
         self.block = self
             .capture
             .read(c, Instant::now(), Source::new, Source::packet);
+        // Copy only the requested physical input, before any processing or sends.
+        compare::LiveTap::offer(tap, &c.source.id, self.capture.path, &self.block);
         if self.capture.path == Path::Offline {
             return Ok(false);
         }
@@ -276,6 +285,7 @@ impl Meters {
 // with the exact routing edit that adds the virtual output.
 type Update = (Session, Option<Arc<Feed>>);
 pub struct Engine {
+    taps: Sender<compare::LiveTap>,
     pub update: Sender<Update>,
     pub report: Receiver<Result<Meters>>,
     worker: thread::JoinHandle<()>,
@@ -288,18 +298,20 @@ impl Engine {
     }
 }
 pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
+    let (taps, requests) = mpsc::channel();
     let (update, rx) = mpsc::channel();
     let (tx, report) = mpsc::sync_channel(4);
     let worker = thread::Builder::new()
         .name("VoxArc mixer".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            if let Err(e) = run(session, rx, &tx, feed) {
+            if let Err(e) = run(session, rx, &tx, feed, requests) {
                 let _ = tx.send(Err(e));
             }
         })
         .expect("audio worker");
     Engine {
+        taps,
         update,
         report,
         worker,
@@ -340,8 +352,10 @@ fn run(
     rx: Receiver<Update>,
     tx: &SyncSender<Result<Meters>>,
     mut feed: Option<Arc<Feed>>,
+    requests: Receiver<compare::LiveTap>,
 ) -> Result<()> {
     backend::init()?;
+    let mut tap = None;
     'setup: loop {
         ensure!(
             !s.inputs.is_empty() && !s.outputs.is_empty(),
@@ -443,10 +457,19 @@ fn run(
             } else {
                 Some(SILENCE)
             };
+            if let Ok(request) = requests.try_recv() {
+                tap = Some(request);
+            }
+            if tap
+                .as_ref()
+                .is_some_and(|t| !s.inputs.iter().any(|c| c.source.id == t.id))
+            {
+                tap = None;
+            }
             let solo = s.inputs.iter().any(|c| c.solo);
             for ((input, c), m) in inputs.iter_mut().zip(&s.inputs).zip(&mut stats.inputs) {
                 let audible = input
-                    .tick(c, solo, far.as_ref())
+                    .tick(c, solo, far.as_ref(), &mut tap)
                     .with_context(|| c.source.name.clone())?;
                 if input.capture.path == Path::Offline {
                     *m = InputMeter {
@@ -598,6 +621,7 @@ fn stop_retires_writer_before_restart() {
         done.send(()).unwrap();
     });
     let retiring = Engine {
+        taps: mpsc::channel().0,
         update,
         report,
         worker,
@@ -629,6 +653,7 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     s.nv.devices = physical.clone();
     let (update, changes) = mpsc::channel();
     s.engine = Some(Engine {
+        taps: mpsc::channel().0,
         update,
         report: mpsc::channel().1,
         worker: thread::spawn(|| {}),
@@ -659,6 +684,7 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     s.session.add_bus(Device::virtual_mic());
     s.session.inputs.push(Channel::new(Device::default(), 1));
     s.engine = Some(Engine {
+        taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report: mpsc::channel().1,
         worker: thread::spawn(|| {}),
@@ -742,6 +768,7 @@ fn exiting_a_soloed_player_never_transmits_a_blocked_mic() {
     app.source.id = "pid:8:456".into();
     s.session.inputs.push(app);
     s.engine = Some(Engine {
+        taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report: mpsc::channel().1,
         worker: thread::spawn(|| {}),
@@ -784,6 +811,7 @@ fn meter_reports_follow_devices_across_live_routing_edits() {
     }
     let (tx, report) = mpsc::channel();
     s.engine = Some(Engine {
+        taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report,
         worker: thread::spawn(|| {}),
