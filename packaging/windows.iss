@@ -201,7 +201,7 @@ begin
   SetLength(Command, Length(Expected));
   Size := Length(Expected) * 2;
   if (ReadRegistryValue(NativeHkcu, '{#RunKey}', '{#RunValue}', ReadRegSz, 0, Command, Size) = 0) and
-      (Size = Length(Expected) * 2) and (Command = Expected) then
+      (Size = Length(Expected) * 2) and (CompareText(Command, Expected) = 0) then
     if not RegDeleteValue(HKCU, '{#RunKey}', '{#RunValue}') then
       Log('Could not remove the VoxArc sign-in entry.');
 end;

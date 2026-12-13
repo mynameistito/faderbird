@@ -102,13 +102,28 @@ fn close_to_tray_value(status: WIN32_ERROR, value: u32) -> io::Result<bool> {
 
 fn current_run_command() -> Result<Vec<u16>> {
     let path = std::env::current_exe().context("Find the VoxArc executable")?;
-    Ok(run_command(&path))
+    // Resolve short names and aliases before comparing with the installer path.
+    Ok(run_command(
+        &path.canonicalize().context("Resolve VoxArc installation")?,
+    ))
+}
+
+fn wide_prefix(value: &str) -> Vec<u16> {
+    value.encode_utf16().collect()
 }
 
 fn run_command(path: &Path) -> Vec<u16> {
     // Windows executable paths cannot contain literal quotes or end in a separator.
+    // canonicalize uses verbatim paths. Store ordinary drive and UNC paths
+    // for Windows Run and the installer's ownership check.
+    let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if units.starts_with(&wide_prefix(r"\\?\UNC\")) {
+        units.splice(..8, wide_prefix(r"\\"));
+    } else if units.starts_with(&wide_prefix(r"\\?\")) && units.get(5) == Some(&u16::from(b':')) {
+        units.drain(..4);
+    }
     "\"".encode_utf16()
-        .chain(path.as_os_str().encode_wide())
+        .chain(units)
         .chain("\" --login\0".encode_utf16())
         .collect()
 }
@@ -243,6 +258,22 @@ mod tests {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    #[test]
+    fn verbatim_paths_match_installer_spelling() {
+        for (extended, normal) in [
+            (
+                r"\\?\C:\Program Files\VoxArc.exe",
+                r"C:\Program Files\VoxArc.exe",
+            ),
+            (r"\\?\UNC\host\share\VoxArc.exe", r"\\host\share\VoxArc.exe"),
+        ] {
+            assert_eq!(
+                run_command(Path::new(extended)),
+                run_command(Path::new(normal))
+            );
+        }
+    }
 
     #[test]
     fn quotes_the_entire_path_and_only_passes_login() {

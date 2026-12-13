@@ -15,14 +15,18 @@ use anyhow::{Context, Result, ensure};
 use rune::{AppHandle, WindowHandle, raw_window_handle::RawWindowHandle};
 use windows_sys::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_TIMEOUT, WPARAM},
+        Foundation::{
+            ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
+            WAIT_TIMEOUT, WPARAM,
+        },
         Security::{GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
         System::{
             LibraryLoader::GetModuleHandleW,
             Threading::{
-                GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-                OpenProcessToken, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+                CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+                OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+                WaitForSingleObject,
             },
         },
         UI::{
@@ -37,8 +41,7 @@ use windows_sys::{
                 CreatePopupMenu, DestroyIcon, DestroyMenu, EndMenu, EnumWindows, GetCursorPos,
                 GetPropW, GetSystemMetrics, GetWindowThreadProcessId, IMAGE_ICON, LoadImageW,
                 MF_STRING, MSGFLT_ALLOW, MSGFLT_RESET, PostMessageW, RegisterWindowMessageW,
-                RemovePropW, SM_CXSMICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-                SMTO_ERRORONEXIT, SendMessageTimeoutW, SetForegroundWindow, SetMenuDefaultItem,
+                RemovePropW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem,
                 SetPropW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
                 WM_CONTEXTMENU, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
             },
@@ -428,21 +431,60 @@ fn popup_menu(hwnd: HWND) -> i32 {
     }
 }
 
-/// Ask a marked VoxArc window from the same installation and Windows user to open.
-pub(crate) fn restore_existing() -> bool {
-    // SAFETY: The message name is static and the current process handle is
-    // a borrowed pseudo-handle, valid for these queries.
+// Separate from the installer mutex. Exactly one desktop per installation,
+// Windows user and interactive session may initialize the audio engine.
+pub(crate) fn claim_desktop() -> Result<Option<OwnedHandle>> {
+    use sha2::{Digest, Sha256};
+    // SAFETY: The current process pseudo-handle is valid for the query.
+    let identity =
+        ProcessIdentity::read(unsafe { GetCurrentProcess() }).context("Identify VoxArc desktop")?;
+    let mut hash = Sha256::new();
+    hash.update(&identity.user_sid);
+    for unit in &identity.image {
+        hash.update(unit.to_le_bytes());
+    }
+    let name: Vec<u16> = format!("Local\\VoxArc.Desktop.{:x}\0", hash.finalize())
+        .encode_utf16()
+        .collect();
+    for _ in 0..50 {
+        if let Some(owner) = claim_name(&name)? {
+            return Ok(Some(owner));
+        }
+        if restore_existing(&identity) {
+            return Ok(None);
+        }
+        // A simultaneous cold launch may still be creating its window.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // An unresponsive owner must never lead to a second live mixer.
+    Ok(None)
+}
+
+fn claim_name(name: &[u16]) -> Result<Option<OwnedHandle>> {
+    ensure!(name.last() == Some(&0), "Missing desktop lock terminator");
+    // SAFETY: The name is NUL terminated. Each successful call acquires
+    // one handle, immediately released if another process already owns it.
+    unsafe {
+        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return Err(Error::last_os_error()).context("Claim VoxArc desktop");
+        }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let handle = OwnedHandle::from_raw_handle(handle);
+        Ok((!existing).then_some(handle))
+    }
+}
+
+fn restore_existing(identity: &ProcessIdentity) -> bool {
+    // SAFETY: The message name is static and enumeration is synchronous.
     unsafe {
         let message = RegisterWindowMessageW(RESTORE_MESSAGE);
         if message == 0 {
             return false;
         }
-        let Some(identity) = ProcessIdentity::read(GetCurrentProcess()) else {
-            return false;
-        };
         let mut request = Restore {
             pid: GetCurrentProcessId(),
-            identity,
+            identity: identity.clone(),
             message,
             accepted: false,
         };
@@ -497,22 +539,13 @@ unsafe extern "system" fn restore_window(hwnd: HWND, data: LPARAM) -> i32 {
         }
 
         AllowSetForegroundWindow(pid);
-        let mut reply = 0;
-        request.accepted = SendMessageTimeoutW(
-            hwnd,
-            request.message,
-            pid as usize,
-            0,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-            300,
-            &mut reply,
-        ) != 0
-            && reply == RESTORE_REPLY as usize;
+        // Queue restoration even if the UI is busy processing another command.
+        request.accepted = PostMessageW(hwnd, request.message, pid as usize, 0) != 0;
         i32::from(!request.accepted)
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ProcessIdentity {
     image: Vec<u16>,
     user_sid: Vec<u8>,
@@ -572,6 +605,26 @@ impl ProcessIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_launches_have_one_owner_until_it_exits() {
+        let name: Vec<u16> = format!("Local\\VoxArc.Test.{}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+        let barrier = std::sync::Barrier::new(2);
+        let owners = std::thread::scope(|scope| {
+            let launch = || {
+                barrier.wait();
+                claim_name(&name).unwrap()
+            };
+            let other = scope.spawn(launch);
+            [launch(), other.join().unwrap()]
+        });
+        assert_eq!(owners.iter().flatten().count(), 1);
+        assert!(claim_name(&name).unwrap().is_none());
+        drop(owners);
+        assert!(claim_name(&name).unwrap().is_some());
+    }
 
     #[test]
     fn notification_dispatch_checks_icon_id_and_supports_keyboard() {

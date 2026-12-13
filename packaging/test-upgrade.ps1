@@ -43,22 +43,6 @@ $info.UseShellExecute = $false
 $info.RedirectStandardInput = $true
 $info.RedirectStandardOutput = $true
 $info.CreateNoWindow = $true
-$proxy = [Diagnostics.Process]::Start($info)
-try {
-    Test-VoxArcProxy $proxy 1
-    Set-Content -LiteralPath (Join-Path $folder 'README.md') -Value 'Previous installation'
-    Install-TestVoxArc
-    if ($proxy.HasExited) { throw 'Upgrading interrupted the stdio proxy.' }
-    Test-VoxArcProxy $proxy 2
-    $version = & (Join-Path $folder 'voxarcctl.exe') --version
-    if ($LASTEXITCODE -or $version -ne (& .\target\release\voxarcctl.exe --version)) {
-        throw 'The upgraded CLI cannot report its version.'
-    }
-} finally {
-    $proxy.StandardInput.Close()
-    if (!$proxy.WaitForExit(10000)) { throw 'The proxy did not exit on EOF.' }
-}
-
 # Only the disposable hosted runner above may exercise the real uninstall hook.
 function Uninstall-TestVoxArc {
     $uninstaller = Join-Path $folder 'unins000.exe'
@@ -73,6 +57,23 @@ try {
     if ($run.GetValueNames() -contains 'VoxArc') { throw 'Unexpected sign-in registration after installation.' }
     $command = '"' + $info.FileName + '" --login'
     $run.SetValue('VoxArc', $command)
+    $proxy = [Diagnostics.Process]::Start($info)
+    try {
+        Test-VoxArcProxy $proxy 1
+        Set-Content -LiteralPath (Join-Path $folder 'README.md') -Value 'Previous installation'
+        Install-TestVoxArc
+        if ($run.GetValue('VoxArc') -cne $command) { throw 'Upgrade lost the sign-in opt-in.' }
+        if ($proxy.HasExited) { throw 'Upgrading interrupted the stdio proxy.' }
+        Test-VoxArcProxy $proxy 2
+        $version = & (Join-Path $folder 'voxarcctl.exe') --version
+        if ($LASTEXITCODE -or $version -ne (& .\target\release\voxarcctl.exe --version)) {
+            throw 'The upgraded CLI cannot report its version.'
+        }
+    } finally {
+        $proxy.StandardInput.Close()
+        if (!$proxy.WaitForExit(10000)) { throw 'The proxy did not exit on EOF.' }
+    }
+
     Uninstall-TestVoxArc
     if ($run.GetValueNames() -contains 'VoxArc') { throw 'Uninstall left an orphaned sign-in registration.' }
 
@@ -83,5 +84,6 @@ try {
     if ($run.GetValue('VoxArc') -cne $foreign) { throw 'A different installation lost its sign-in registration.' }
 } finally {
     if ($foreign -and $run.GetValue('VoxArc') -ceq $foreign) { $run.DeleteValue('VoxArc') }
+    if ($command -and $run.GetValue('VoxArc') -ceq $command) { $run.DeleteValue('VoxArc') }
     $run.Dispose()
 }

@@ -1087,9 +1087,21 @@ fn main() {
         std::process::exit(audio::self_test::run_cli());
     }
     #[cfg(windows)]
-    if std::env::args().skip(1).all(|arg| arg == "--login") && tray::restore_existing() {
-        return;
-    }
+    let _owner = if cfg!(debug_assertions)
+        && std::env::args()
+            .any(|arg| matches!(arg.as_str(), "--snap" | "--tree" | "--script" | "--scene"))
+    {
+        None
+    } else {
+        match tray::claim_desktop() {
+            Ok(Some(owner)) => Some(owner),
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+        }
+    };
     #[cfg(windows)]
     let _desktop = updates::desktop_lock();
     let _ = rune::set_app_icon(include_bytes!("../assets/voxarc.png").as_slice());
