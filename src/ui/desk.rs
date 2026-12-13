@@ -73,7 +73,7 @@ fn short_name(d: &Device) -> &str {
         .unwrap_or(name)
 }
 
-fn source(s: &State, i: usize, width: f32) -> El {
+fn source(s: &State, i: usize, width: f32, check: El) -> El {
     let ch = &s.session.inputs[i];
     let d = &ch.source;
     let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
@@ -95,7 +95,12 @@ fn source(s: &State, i: usize, width: f32) -> El {
     col()
         .w(width)
         .gap(5.)
-        .child(label(short_name(d), 15., 650., WHITE).max_lines(1))
+        .child(
+            bar()
+                .gap(7.)
+                .child(label(short_name(d), 15., 650., WHITE).grow(1.).max_lines(1))
+                .child(check),
+        )
         .child(
             bar()
                 .gap(7.)
@@ -373,6 +378,24 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
     // hand its drag to the device that moves into the same list index.
     let id = &ch.source.id;
     let solo_id = id.clone();
+    let check_id = id.clone();
+    let check = button("Check", false, move |s| {
+        let Some(i) = input_index(s, &check_id) else {
+            return;
+        };
+        s.select(i);
+        s.source_edit.clear();
+        s.desk.close_picker();
+        if let Some(j) = s.desk.selected(&s.session) {
+            s.guide
+                .set_signal_output(s.session.outputs[j].device.id.clone());
+        }
+        s.tab = 4;
+    })
+    .key(format!("deskCheck{id}"))
+    .label(format!("Check signal for {}", ch.source.name))
+    .px(6.)
+    .h(24.);
     let w = columns.level;
     let mut strip = bar()
         .key(format!("deskChannel{id}"))
@@ -380,7 +403,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
         .py(11.)
         .radius(10.)
         .fill(c(RAISED))
-        .child(source(s, i, columns.source))
+        .child(source(s, i, columns.source, check))
         .child(fader(
             s,
             format!("deskGain{id}"),
@@ -773,6 +796,72 @@ mod tests {
         assert_eq!(remaining.source.id, "active");
         assert_eq!(remaining.sends, [true]);
         assert_eq!(remaining.send_gain, [-3.]);
+    }
+
+    #[test]
+    fn check_opens_signal_for_the_clicked_input_and_selected_output() {
+        let mut s = State::test_state();
+        s.session.add_bus(Device::virtual_mic());
+        s.session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        for (i, (id, name)) in [
+            ("one", "Desk mic"),
+            ("two", "Microphone (USB Audio Interface Microphone Input)"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut ch = Channel::new(
+                Device {
+                    id: id.into(),
+                    name: name.into(),
+                },
+                2,
+            );
+            ch.sends[i] = true;
+            ch.send_gain = vec![-10., -3.];
+            s.session.inputs.push(ch);
+        }
+        let session = s.session.clone();
+        let mut rt = rune::Runtime::new(
+            s,
+            super::super::view,
+            (1070., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        assert_eq!(rt.state.selected, 0);
+        assert_eq!(rt.state.desk.selected(&rt.state.session), Some(0));
+        assert!(rt.find("deskCheckone").is_some());
+        assert!(rt.find("deskTunetwo").is_some());
+        assert!(rt.find("deskRemovetwo").is_some());
+        rt.click("deskOutputphones");
+        rt.click("removeOutputphones");
+        rt.click("deskGaintwo");
+        assert!(rt.state.number.is_some());
+        assert!(rt.find("confirmRemoveOutputphones").is_some());
+        rt.update(|s, _| s.desk.picker = Some(Picker::Mic));
+        rt.frame(0.02);
+
+        rt.click("deskChecktwo");
+
+        assert_eq!(rt.state.tab, 4);
+        assert_eq!(rt.state.selected, 1);
+        assert_eq!(
+            rt.state.guide.selected_signal_output(&rt.state.session),
+            Some(1)
+        );
+        assert!(rt.find("whySilentCard").is_some());
+        assert!(rt.state.number.is_none());
+        assert!(rt.state.desk.picker.is_none());
+        assert!(
+            source_edit::output_removal_confirm(&rt.state, 1, &rt.state.session.outputs[1])
+                .is_none()
+        );
+        assert!(rt.state.session == session);
+        assert!(rt.state.save.is_none());
     }
 
     #[test]
