@@ -345,11 +345,13 @@ impl State {
                 percent: percent.unwrap_or(current.percent).round(),
                 mute: mute.unwrap_or(current.mute),
             };
+            self.discovery.volume_edited(&id, level);
             self.devices.volumes.insert(id, level);
             return Ok(level);
         }
         let _ = current;
         let level = audio::set_volume(id.clone(), percent, mute)?;
+        self.discovery.volume_edited(&id, level);
         self.devices.volumes.insert(id, level);
         Ok(level)
     }
@@ -430,6 +432,7 @@ impl State {
     fn revalidate_preset_preview(&mut self) -> bool {
         if self.preset_preview.is_some() && self.active_preset_preview().is_none() {
             self.preset_preview = None;
+            self.guide.clear_verified();
             self.history.fill(dsp::StageLevel::default());
             return true;
         }
@@ -444,6 +447,7 @@ impl State {
     }
     fn cancel_preset_preview(&mut self) {
         if self.preset_preview.take().is_some() {
+            self.guide.clear_verified();
             self.history.fill(dsp::StageLevel::default());
             self.update_live();
         }
@@ -461,6 +465,7 @@ impl State {
                 self.error.clear();
                 if self.preset_preview != next {
                     self.preset_preview = next;
+                    self.guide.clear_verified();
                     self.history.fill(dsp::StageLevel::default());
                     self.update_live();
                 }
@@ -507,7 +512,8 @@ impl State {
             self.session.clone()
         };
         if let Some(preview) = self.active_preset_preview() {
-            self.presets
+            next.audition = self
+                .presets
                 .overlay_preview(&mut next, self.selected, preview);
         }
         next

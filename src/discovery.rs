@@ -149,6 +149,8 @@ impl<T: Send + 'static> Slot<T> {
 
 pub struct Discovery {
     devices: Slot<DeviceScan>,
+    // Windows volume edits completed after the current scan started.
+    volume_edits: std::collections::BTreeMap<String, crate::audio::Volume>,
     plugins: Slot<Vec<PathBuf>>,
 }
 
@@ -185,6 +187,7 @@ impl Discovery {
 
     fn build(devices: ScanFn<DeviceScan>, plugins: ScanFn<Vec<PathBuf>>) -> Self {
         Self {
+            volume_edits: Default::default(),
             devices: Slot::new(
                 "voxarc-devices",
                 "Audio device scan stopped. Try again.",
@@ -203,6 +206,7 @@ impl Discovery {
     }
 
     pub fn scan_devices_sync(&mut self) -> Result<DeviceScan> {
+        self.volume_edits.clear();
         self.devices.run_sync()
     }
 
@@ -211,7 +215,21 @@ impl Discovery {
     }
 
     pub fn poll_devices(&mut self) -> (Option<DeviceScan>, bool) {
-        self.devices.poll()
+        let (mut scan, changed) = self.devices.poll();
+        if changed {
+            for (id, volume) in std::mem::take(&mut self.volume_edits) {
+                if let Some(level) = scan.as_mut().and_then(|s| s.devices.volumes.get_mut(&id)) {
+                    *level = volume;
+                }
+            }
+        }
+        (scan, changed)
+    }
+
+    pub fn volume_edited(&mut self, id: &str, level: crate::audio::Volume) {
+        if self.devices.scanning() {
+            self.volume_edits.insert(id.to_owned(), level);
+        }
     }
 
     pub fn poll_plugins(&mut self) -> (Option<Vec<PathBuf>>, bool) {
@@ -311,6 +329,45 @@ mod tests {
         while !predicate() {
             assert!(Instant::now() < deadline, "timed out waiting for scan");
             thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn volume_edit_survives_an_older_scan_but_not_a_fresh_one() {
+        let mut discovery = Discovery::with_scanners(
+            || {
+                let mut scan = DeviceScan::default();
+                scan.devices.volumes.insert(
+                    "out".into(),
+                    crate::audio::Volume {
+                        percent: 30.,
+                        mute: false,
+                    },
+                );
+                Ok(scan)
+            },
+            || Ok(vec![]),
+        );
+        for edited in [true, false] {
+            discovery.request_devices();
+            if edited {
+                let level = crate::audio::Volume {
+                    percent: 72.,
+                    mute: true,
+                };
+                discovery.volume_edited("out", level);
+                discovery.volume_edited("removed", level);
+            }
+            wait_until(|| {
+                let Some(scan) = discovery.poll_devices().0 else {
+                    return false;
+                };
+                assert_eq!(scan.devices.volumes.len(), 1);
+                let level = scan.devices.volumes["out"];
+                assert_eq!(level.mute, edited);
+                assert_eq!(level.percent, if edited { 72. } else { 30. });
+                true
+            });
         }
     }
 

@@ -292,6 +292,9 @@ pub struct Session {
     pub reference: Option<Device>,
     #[serde(default)]
     pub broadcast_mix: bool,
+    // Only set on the transient session sent to the audio worker.
+    #[serde(skip)]
+    pub audition: bool,
 }
 impl Session {
     pub fn main_output(&self) -> Option<usize> {
@@ -320,6 +323,9 @@ impl Session {
         false
     }
     pub fn add_bus(&mut self, device: Device) {
+        if self.outputs.iter().any(|bus| bus.device.id == device.id) {
+            return;
+        }
         self.outputs.push(Bus {
             device,
             ..Default::default()
@@ -608,7 +614,16 @@ mod tests {
         let mut s = Session::default();
         s.add_bus(Device::default());
         s.inputs.push(Channel::new(Device::default(), 1));
-        s.add_bus(Device::default());
+        s.add_bus(Device {
+            name: "Renamed".into(),
+            ..Default::default()
+        });
+        assert_eq!(s.outputs.len(), 1);
+        assert_eq!(s.inputs[0].sends, [true]);
+        s.add_bus(Device {
+            id: "second".into(),
+            ..Default::default()
+        });
         assert_eq!(s.inputs[0].sends, [true, false]);
         s.remove_bus(0);
         let ch = &mut s.inputs[0];

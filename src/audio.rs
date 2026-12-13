@@ -185,6 +185,20 @@ impl Default for Ceiling {
     }
 }
 impl Ceiling {
+    fn mix_routed<'a>(
+        &mut self,
+        session: &Session,
+        bus: usize,
+        blocks: impl Iterator<Item = &'a Block>,
+    ) -> Block {
+        self.mix(
+            &session.outputs[bus],
+            blocks
+                .zip(&session.inputs)
+                .filter(|(_, ch)| ch.sends[bus])
+                .map(|(block, ch)| (block, ch.send_gain[bus])),
+        )
+    }
     fn mix<'a>(&mut self, bus: &Bus, sources: impl Iterator<Item = (&'a Block, f32)>) -> Block {
         let mut out = SILENCE;
         if bus.mute {
@@ -248,6 +262,9 @@ impl Meters {
     }
     pub fn output_error(&self, i: usize) -> Option<&str> {
         self.output_errors.get(i).and_then(Option::as_deref)
+    }
+    pub fn audition(&self) -> bool {
+        self.setup.audition
     }
     pub fn matches(&self, s: &Session) -> bool {
         topology(&self.setup, s)
@@ -352,6 +369,11 @@ fn run(
                         if !keep {
                             continue 'setup;
                         }
+                        if stats.audition() != s.audition {
+                            // A held preview peak cannot verify the committed chain.
+                            stats.setup = Arc::new(s.clone());
+                            stats.inputs.fill(InputMeter::default());
+                        }
                     }
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -441,14 +463,7 @@ fn run(
                 }
             }
             for (i, (sink, bus)) in sinks.iter_mut().zip(&s.outputs).enumerate() {
-                let block = ceilings[i].mix(
-                    bus,
-                    inputs
-                        .iter()
-                        .zip(&s.inputs)
-                        .filter(|(_, ch)| ch.sends[i])
-                        .map(|(x, ch)| (&x.block, ch.send_gain[i])),
-                );
+                let block = ceilings[i].mix_routed(&s, i, inputs.iter().map(|input| &input.block));
                 if i == master {
                     sink.stream
                         .as_mut()

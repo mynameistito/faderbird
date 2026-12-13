@@ -774,6 +774,24 @@ fn input_list(s: &State) -> El {
         )
         .child(list)
 }
+fn toggle_input_mute(id: String) -> impl Fn(&mut State) {
+    move |s| {
+        if let Some(i) = input_index(s, &id) {
+            s.session.inputs[i].mute ^= true;
+            s.changed();
+        }
+    }
+}
+
+fn toggle_output_mute(id: String) -> impl Fn(&mut State) {
+    move |s| {
+        if let Some(j) = output_index(s, &id) {
+            s.session.outputs[j].mute ^= true;
+            s.changed();
+        }
+    }
+}
+
 fn send_switch(s: &State, input: usize, bus: usize) -> El {
     let ch = &s.session.inputs[input];
     let source_id = ch.source.id.clone();
@@ -1952,7 +1970,7 @@ fn routing(s: &State) -> El {
     }
     choices = choices.child(cap("ADD DESTINATION"));
     for d in &s.devices.outputs {
-        if d.name.contains("16ch") || s.session.outputs.iter().any(|b| b.device == *d) {
+        if d.name.contains("16ch") || s.session.outputs.iter().any(|b| b.device.id == d.id) {
             continue;
         }
         let dev = d.clone();
@@ -2506,6 +2524,32 @@ mod tests {
     use super::*;
     use crate::audio::Volume;
     use crate::model::ORDER;
+
+    #[test]
+    fn pending_mute_actions_follow_devices_across_row_removal() {
+        let mut state = State::test_state();
+        for id in ["first", "target", "last"] {
+            state.session.inputs.push(channel(id));
+        }
+        for id in ["first", "target", "last"] {
+            state.session.add_bus(Device {
+                id: id.into(),
+                name: id.into(),
+            });
+        }
+        let mute_input = toggle_input_mute("target".into());
+        let mute_output = toggle_output_mute("target".into());
+        state.session.inputs.remove(0);
+        state.session.remove_bus(0);
+        mute_input(&mut state);
+        mute_output(&mut state);
+        assert!(state.session.inputs[0].mute && state.session.outputs[0].mute);
+        state.session.inputs.remove(0);
+        state.session.remove_bus(0);
+        mute_input(&mut state);
+        mute_output(&mut state);
+        assert!(!state.session.inputs[0].mute && !state.session.outputs[0].mute);
+    }
 
     fn runtime(s: State) -> rune::Runtime<State> {
         let mut rt = rune::Runtime::new(

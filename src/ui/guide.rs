@@ -166,7 +166,10 @@ pub(crate) fn observe(s: &mut State) {
         s.guide.clear_verified();
         return;
     };
-    if !meters_fresh(s, i, j) {
+    if s.tab != TAB || s.guide.step != Step::VerifySignal {
+        return;
+    }
+    if !meters_fresh(s, i, j) || s.meters.audition() {
         s.guide.clear_verified();
         return;
     }
@@ -829,7 +832,7 @@ fn routing_ready(s: &State, i: usize, j: usize) -> bool {
 }
 
 fn signal_verified(s: &State, i: usize, j: usize) -> (bool, bool, bool) {
-    if !meters_fresh(s, i, j) {
+    if !meters_fresh(s, i, j) || s.meters.audition() {
         return (false, false, false);
     }
     let route = crate::signal::route(s, i, j);
@@ -862,7 +865,10 @@ fn step_ready(s: &State, step: Step, input: Option<usize>, output: Option<usize>
         },
         Step::SelectInCallApp => match (input, output) {
             (Some(i), Some(j)) => {
-                s.engine.is_some() && routing_ready(s, i, j) && output_ready(s, j)
+                let device = &s.session.outputs[j].device;
+                (device.is_mixer() || device.cable())
+                    && signal_verified(s, i, j).2
+                    && output_ready(s, j)
             }
             _ => false,
         },
@@ -1108,7 +1114,9 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
         .devices
         .outputs
         .iter()
-        .filter(|d| !d.name.contains("16ch") && !s.session.outputs.iter().any(|b| b.device == **d))
+        .filter(|d| {
+            !d.name.contains("16ch") && !s.session.outputs.iter().any(|b| b.device.id == d.id)
+        })
         .collect();
 
     content = content
@@ -1222,12 +1230,7 @@ fn step_review_routing(s: &State, input: Option<usize>, output: Option<usize>) -
                             button(
                                 if ch.mute { "Unmute input" } else { "Mute input" },
                                 ch.mute,
-                                move |s| {
-                                    if let Some(channel) = s.session.inputs.get_mut(i) {
-                                        channel.mute ^= true;
-                                        s.changed();
-                                    }
-                                },
+                                toggle_input_mute(in_id.clone()),
                             )
                             .key("guideToggleInputMute"),
                         ),
@@ -1270,12 +1273,7 @@ fn step_review_routing(s: &State, input: Option<usize>, output: Option<usize>) -
                                     "Mute output"
                                 },
                                 bus.mute,
-                                move |s| {
-                                    if let Some(output_bus) = s.session.outputs.get_mut(j) {
-                                        output_bus.mute ^= true;
-                                        s.changed();
-                                    }
-                                },
+                                toggle_output_mute(out_id.clone()),
                             )
                             .key("guideToggleOutputMute"),
                         ),
@@ -1619,53 +1617,50 @@ fn step_verify_signal(s: &State, input: Option<usize>, output: Option<usize>) ->
 }
 
 fn step_select_call_app(s: &State, input: Option<usize>, output: Option<usize>) -> El {
-    let endpoint_name = match output.and_then(|j| s.session.outputs.get(j)) {
-        Some(bus) if bus.device.is_mixer() && s.nv.through_mix() => {
-            "Microphone (NVIDIA Broadcast)".to_owned()
-        }
-        Some(bus) if bus.device.is_mixer() => s
-            .mic
-            .as_ref()
-            .map(|m| m.endpoint.clone())
-            .unwrap_or_else(|| "Microphone (VoxArc Mic)".to_owned()),
-        Some(bus) => bus.device.name.clone(),
-        None => "VoxArc Mic".to_owned(),
+    let device = output.map(|j| &s.session.outputs[j].device);
+    let (heading, name, hint) = match device {
+        Some(d) if d.is_mixer() && s.nv.through_mix() => (
+            "SELECT IN YOUR CALL APP",
+            "Microphone (NVIDIA Broadcast)",
+            "VoxArc Mic feeds NVIDIA Broadcast. Select its microphone in the call app.",
+        ),
+        Some(d) if d.is_mixer() => (
+            "SELECT IN YOUR CALL APP",
+            s.mic
+                .as_ref()
+                .map_or("Microphone (VoxArc Mic)", |m| m.endpoint.as_str()),
+            "Choose this microphone in the call app. Keep VoxArc open and the mix running.",
+        ),
+        Some(d) if d.cable() => (
+            "VIRTUAL CABLE",
+            d.name.as_str(),
+            "VoxArc sends to this playback endpoint. Choose the cable’s matching recording endpoint as the microphone in your call app.",
+        ),
+        Some(d) => (
+            "MONITOR OUTPUT",
+            d.name.as_str(),
+            "Headphones and speakers let you listen locally. For a call, choose VoxArc Mic on Windows or a virtual cable in Output setup. For a virtual device, select its recording side in the call app.",
+        ),
+        None => (
+            "NO OUTPUT",
+            "Choose an output",
+            "Return to Output setup to choose where the mix goes.",
+        ),
     };
-    let is_virtual = output
-        .and_then(|j| s.session.outputs.get(j))
-        .is_some_and(|b| b.device.is_mixer());
-
     let mut content = col()
         .gap(12.)
-        .child(
-            fine("In Discord, Zoom, Teams, OBS or another call app, open its audio settings and select this microphone endpoint:")
-                .wrap(),
-        )
         .child(
             col()
                 .key("guideEndpoint")
                 .padding(14.)
-                .gap(6.)
+                .gap(8.)
                 .radius(9.)
-                .fill(c(0x1d2926))
-                .border(1., c(0x336958))
-                .child(cap("SELECT IN YOUR CALL APP"))
-                .child(label(&endpoint_name, 16., 650., WHITE).wrap())
-                .child(
-                    fine(if is_virtual && s.nv.through_mix() {
-                        "VoxArc Mic is feeding NVIDIA Broadcast. Pick NVIDIA Broadcast in your call app."
-                    } else if is_virtual {
-                        "Keep VoxArc open and the mix Live while on your call."
-                    } else {
-                        "If this is a virtual cable or loopback sink, pick its matching input side in your call app."
-                    })
-                    .wrap(),
-                ),
+                .fill(c(RAISED))
+                .child(cap(heading))
+                .child(label(name, 16., 650., WHITE).wrap())
+                .child(body(hint).wrap()),
         )
-        .child(
-            fine("Run your call app's own mic test to confirm it receives audio. VoxArc measures up to its output endpoint, not inside downstream apps.")
-                .wrap(),
-        );
+        .child(fine("Run your call app’s microphone test to confirm it receives the mix.").wrap());
 
     if let (Some(i), Some(j)) = (input, output) {
         let out_id = s.session.outputs[j].device.id.clone();
@@ -2369,6 +2364,19 @@ mod tests {
         fresh.inputs[0].raw = 0.4;
         fresh.inputs[0].peak = 0.3;
         fresh.inputs[0].audible = true;
+        s.meters = fresh.clone();
+        observe(&mut s);
+        assert!(s.guide.verified.is_none());
+        s.tab = TAB;
+        s.guide.step = Step::VerifySignal;
+        let mut preview = s.session.clone();
+        preview.audition = true;
+        s.meters = Meters::for_session(&preview);
+        s.meters.frames = fresh.frames;
+        s.meters.inputs.clone_from(&fresh.inputs);
+        observe(&mut s);
+        assert!(!signal_verified(&s, 0, 0).2);
+        assert!(s.guide.verified.is_none());
         s.meters = fresh;
         observe(&mut s);
         assert_eq!(

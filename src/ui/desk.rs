@@ -307,10 +307,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
                     "Mute output"
                 },
                 bus.mute,
-                move |s| {
-                    s.session.outputs[j].mute ^= true;
-                    s.changed()
-                },
+                toggle_output_mute(bus.device.id.clone()),
             )
             .key(format!("deskMasterMute{}", bus.device.id)),
         );
@@ -357,6 +354,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
     // Rune follows a held control across rebuilds. A removed row must not
     // hand its drag to the device that moves into the same list index.
     let id = &ch.source.id;
+    let solo_id = id.clone();
     let w = columns.level;
     let mut strip = bar()
         .key(format!("deskChannel{id}"))
@@ -391,18 +389,17 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
                 .gap(6.)
                 .w(BUTTONS)
                 .child(
-                    button("Mute", ch.mute, move |s| {
-                        s.session.inputs[i].mute ^= true;
-                        s.changed()
-                    })
-                    .px(7.)
-                    .w(49.)
-                    .key(format!("deskMute{id}")),
+                    button("Mute", ch.mute, toggle_input_mute(id.clone()))
+                        .px(7.)
+                        .w(49.)
+                        .key(format!("deskMute{id}")),
                 )
                 .child(
                     button("Solo", ch.solo, move |s| {
-                        s.session.inputs[i].solo ^= true;
-                        s.changed()
+                        if let Some(i) = input_index(s, &solo_id) {
+                            s.session.inputs[i].solo ^= true;
+                            s.changed()
+                        }
                     })
                     .px(7.)
                     .w(45.)

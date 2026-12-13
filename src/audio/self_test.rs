@@ -162,14 +162,7 @@ fn process_channel(
 }
 
 fn mix_bus(ceiling: &mut Ceiling, session: &Session, bus_index: usize, blocks: &[Block]) -> Block {
-    ceiling.mix(
-        &session.outputs[bus_index],
-        blocks
-            .iter()
-            .zip(&session.inputs)
-            .filter(|(_, ch)| ch.sends[bus_index])
-            .map(|(block, ch)| (block, ch.send_gain[bus_index])),
-    )
+    ceiling.mix_routed(session, bus_index, blocks.iter())
 }
 
 fn failed(id: &'static str, name: &'static str, err: anyhow::Error) -> CheckResult {

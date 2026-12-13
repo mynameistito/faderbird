@@ -463,6 +463,7 @@ fn validate_and_apply_replace(s: &mut State, draft: &ReplaceDraft) -> Result<()>
     );
 
     s.session = next;
+    s.start_when_ready = false;
     s.selected = index;
     s.meters = crate::audio::Meters::default();
     s.history.fill(crate::dsp::StageLevel::default());
@@ -1249,7 +1250,9 @@ mod tests {
             // Commit with safe default OFF (do not toggle replaceRestoreSends).
             tap(&mut rt, "replaceSource");
             tap(&mut rt, "replacePick-mic-new");
+            rt.state.start_when_ready = true;
             tap(&mut rt, "confirmReplaceSource");
+            assert!(!rt.state.start_when_ready);
             assert!(rt.state.engine.is_none());
             assert!(rt.state.error.is_empty());
             let ch = &rt.state.session.inputs[0];

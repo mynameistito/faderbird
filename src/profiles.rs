@@ -685,16 +685,9 @@ mod tests {
         ));
         assert!(library.save(&dup_inputs, "DupIn", false).is_err());
 
-        // Duplicate output IDs are rejected.
-        let mut dup_outputs = Session::default();
-        dup_outputs.add_bus(Device {
-            id: "out".into(),
-            name: "Out A".into(),
-        });
-        dup_outputs.add_bus(Device {
-            id: "out".into(),
-            name: "Out B".into(),
-        });
+        // Simulate malformed stored data that bypassed add_bus.
+        let mut dup_outputs = sample_session();
+        dup_outputs.outputs[1].device.id = dup_outputs.outputs[0].device.id.clone();
         assert!(library.save(&dup_outputs, "DupOut", false).is_err());
 
         // Mismatched sends length / Echo without reference / tampered Plugin on disk.
