@@ -204,7 +204,16 @@ impl Chain {
             .collect()
     }
     pub fn new(c: &Channel) -> Result<Self> {
-        Ok(Self {
+        let insert = c.active(Plugin).then(|| Insert::open(c)).transpose()?;
+        Ok(Self::fresh(c, insert))
+    }
+    pub fn reset_capture(&mut self, c: &Channel) {
+        // Reset VoxArc's delay lines and envelopes without reloading a VST
+        // binary or losing the plug-in's live parameter state on a mic swap.
+        *self = Self::fresh(c, self.insert.take());
+    }
+    fn fresh(c: &Channel, insert: Option<Insert>) -> Self {
+        Self {
             levels: StageLevels::default(),
             hp: Default::default(),
             lp: Default::default(),
@@ -231,12 +240,8 @@ impl Chain {
             head: 0,
             noise: c.active(Suppression).then(|| speech(false)),
             echo: c.active(Echo).then(|| speech(true)),
-            insert: if c.active(Plugin) {
-                Some(Insert::open(c)?)
-            } else {
-                None
-            },
-        })
+            insert,
+        }
     }
     pub fn run(&mut self, c: &Channel, b: &mut Block, reference: &Block) -> Result<()> {
         let gain = amp(c.gain);
@@ -616,5 +621,9 @@ mod tests {
         assert_eq!(b, SILENCE);
         fx.run(&c, &mut b, &SILENCE).unwrap();
         assert_eq!(b, [[0.4, 0.]; N]);
+        fx.run(&c, &mut b, &SILENCE).unwrap();
+        fx.reset_capture(&c);
+        fx.run(&c, &mut b, &SILENCE).unwrap();
+        assert_eq!(b, SILENCE, "previous mic leaked through the delay");
     }
 }

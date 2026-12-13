@@ -2,8 +2,8 @@ use super::*;
 use crate::microphone::NAME;
 use std::collections::VecDeque;
 use wasapi::{
-    AudioCaptureClient, AudioClient, AudioRenderClient, DeviceEnumerator, Direction, Handle,
-    SampleType, SessionState, StreamMode, WaveFormat,
+    AudioCaptureClient, AudioClient, AudioRenderClient, DeviceEnumerator, DeviceState, Direction,
+    Handle, SampleType, SessionState, StreamMode, WaveFormat,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
@@ -79,9 +79,12 @@ fn stream(dev: &Device, dir: Direction) -> Result<AudioClient> {
     let mut client = if let Some(pid) = dev.app() {
         AudioClient::new_application_loopback_client(pid, true)?
     } else {
-        DeviceEnumerator::new()?
-            .get_device(dev.playback_id().unwrap_or(&dev.id))?
-            .get_iaudioclient()?
+        let device = DeviceEnumerator::new()?.get_device(dev.playback_id().unwrap_or(&dev.id))?;
+        ensure!(
+            matches!(device.get_state()?, DeviceState::Active),
+            "Device disconnected"
+        );
+        device.get_iaudioclient()?
     };
     let format = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
     let mode = if dir == Direction::Render {
@@ -120,7 +123,7 @@ impl Source {
             phase: 0.,
         })
     }
-    pub(super) fn read(&mut self) -> Result<Block> {
+    pub(super) fn packet(&mut self) -> Result<Option<Block>> {
         while self.capture.get_next_packet_size()?.unwrap_or(0) > 0 {
             let (n, _) = self.capture.read_from_device(&mut self.buf)?;
             if n == 0 {
@@ -139,7 +142,7 @@ impl Source {
         }
         if q.len() < N + 2 || (!self.primed && q.len() < N * 2) {
             self.primed = false;
-            return Ok(SILENCE);
+            return Ok(None);
         }
         self.primed = true;
         // Independent USB clocks drift. Nudge the read rate to keep about one block in reserve.
@@ -155,7 +158,7 @@ impl Source {
                 q.pop_front();
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 pub(super) struct Sink {

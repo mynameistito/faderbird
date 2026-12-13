@@ -431,7 +431,7 @@ fn input_list(s: &State) -> El {
             .child(label(name, 15., 650., WHITE).grow(1.).wrap());
         if m.backup {
             head = head.child(mono("BACKUP", RED))
-        } else if missing_mic(s, ch) {
+        } else if m.offline || missing_mic(s, ch) {
             head = head.child(mono("OFFLINE", 0xf0c574))
         }
         let mut card = col()
@@ -751,8 +751,10 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         .outputs
         .iter()
         .position(|bus| bus.device.is_mixer());
-    let warning = if missing_mic(s, ch) && ch.fallback.is_none() {
-        Some("Reconnect this mic, then click Start mix.")
+    let warning = if m.offline {
+        Some("Mic unavailable. Retrying automatically.")
+    } else if missing_mic(s, ch) && ch.fallback.is_none() {
+        Some("Mic offline. VoxArc will retry while the mix is live.")
     } else if s.engine.is_none() {
         Some("Standby. Start the mix to measure levels.")
     } else if s.meters.frames == 0 {

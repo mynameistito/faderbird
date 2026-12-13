@@ -87,6 +87,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         Some("Solo blocked")
     } else if s.meters.frames == 0 || s.meters.inputs.get(i).is_none() {
         Some("Starting")
+    } else if meter.offline {
+        Some("Reconnecting")
     } else if ch.key != 0 && !meter.audible {
         Some("Push key")
     } else if !meter.audible {
@@ -132,14 +134,16 @@ pub fn notes(s: &State, i: usize) -> Vec<&'static str> {
     if s.engine.is_none() {
         notes.push("Start the mix for live readings.")
     }
-    if m.backup {
-        notes.push("Using the fallback microphone.")
+    if m.offline {
+        notes.push("Microphone unavailable. VoxArc will reconnect automatically.")
+    } else if m.backup {
+        notes.push("Backup mic active. VoxArc will switch back when the primary returns.")
     }
     if ch.mute {
         notes.push("Input muted. Meters before mute still show processing.")
     } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
         notes.push("Another source is soloed.")
-    } else if ch.key != 0 && !m.audible && s.meters.frames > 0 && s.engine.is_some() {
+    } else if !m.offline && ch.key != 0 && !m.audible && s.meters.frames > 0 && s.engine.is_some() {
         notes.push("Push key is blocking this input.")
     }
     if !ch.sends.contains(&true) {
@@ -216,6 +220,7 @@ pub fn report(s: &State, i: usize) -> serde_json::Value {
     }).collect();
     json!({"input":ch.source.id,"name":ch.source.name,"running":s.engine.is_some(),"raw_peak_db":level(m.raw),
         "processed_peak_db":level(m.processed),"post_mute_peak_db":level(m.peak),"audible":m.audible,
+        "offline":m.offline,"using_fallback":m.backup,
         "compression_db":reduction(&m,Fx::Compress),"limiting_db":reduction(&m,Fx::Limit),
         "notes":notes(s,i),"routes":paths})
 }

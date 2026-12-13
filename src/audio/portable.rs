@@ -181,16 +181,17 @@ impl Source {
     pub(super) fn new(d: &Device) -> Result<Self> {
         Ok(Self(Port::start(d, true)?))
     }
-    pub(super) fn read(&mut self) -> Result<Block> {
+    pub(super) fn packet(&mut self) -> Result<Option<Block>> {
         self.0.check()?;
         let mut q = self.0.frames.lock().unwrap();
-        let mut block = SILENCE;
-        if q.len() >= N {
-            for frame in &mut block {
-                *frame = q.pop_front().unwrap();
-            }
+        if q.len() < N {
+            return Ok(None);
         }
-        Ok(block)
+        let mut block = SILENCE;
+        for frame in &mut block {
+            *frame = q.pop_front().unwrap();
+        }
+        Ok(Some(block))
     }
 }
 pub(super) struct Sink(Port, Instant);

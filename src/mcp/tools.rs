@@ -62,7 +62,7 @@ fn schema<T: JsonSchema>() -> Value {
 }
 tools! {
     Signal "check_signal" true "Trace one input from raw capture through effects, mute, sends and output mixes. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
-    Status "get_status" true "Read mix, virtual mic, MCP and Broadcast connection state, device IDs, gains, mute, solo, fallback, routes and live peaks. Null dB indicates silence." {},
+    Status "get_status" true "Read mix, virtual mic, MCP and Broadcast connection state, device IDs, gains, mute, solo, fallback, offline inputs, routes and live peaks. Null dB indicates silence." {},
     Devices "list_devices" true "Scan available microphones, active application playback sessions, outputs and installed VST3 plug-ins. Start playback before scanning. Use the returned IDs for changes." {},
     Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves VoxArc Mic connected and silent." {running:bool},
     Connect "connect_microphone" false "Retry attaching VoxArc Mic using the installed driver. Poll get_status for completion." {},
@@ -100,7 +100,7 @@ fn status(s: &State) -> Value {
         let sends:Vec<_>=s.session.outputs.iter().zip(&ch.sends).filter(|(_,on)|**on).map(|(o,_)|&o.device.id).collect();
         let gains: BTreeMap<_,_>=s.session.outputs.iter().zip(&ch.send_gain).map(|(o,g)|(&o.device.id,g)).collect();
         json!({"send_gain_db":gains,"id":ch.source.id,"name":ch.source.name,"gain_db":ch.gain,"mute":ch.mute,"solo":ch.solo,
-            "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,
+            "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,
             "key":if ch.key==0 {"Off".into()}else{format!("F{}",ch.key-111)},"hold_to_talk":ch.talk,
             "gate_open":m.gate_open,"peak_db":db(m.peak),"sends":sends})
     }).collect();
