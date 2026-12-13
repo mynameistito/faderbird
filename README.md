@@ -6,7 +6,7 @@ A native audio mixer built in Rust with [Rune](https://github.com/anomalyco/rune
 
 ## Install
 
-Download an installer and `SHA256SUMS` from the [latest release](https://github.com/mynameistito/voxarc/releases/latest). Close existing VoxArc windows and CLI bridges before updating.
+Download an installer and `SHA256SUMS` from the [latest release](https://github.com/mynameistito/voxarc/releases/latest). Close any existing VoxArc window before running a manual upgrade.
 
 | System | Installer | First launch |
 | --- | --- | --- |
@@ -17,6 +17,16 @@ Download an installer and `SHA256SUMS` from the [latest release](https://github.
 The private builds lack publisher certificates. The Mac app is ad hoc signed and the installer is not notarized. Windows SmartScreen or macOS Gatekeeper may block installation. Verify the download with `Get-FileHash` on Windows, `shasum -a 256` on macOS or `sha256sum` on Linux.
 
 Open **About** to search by package, version or license. Select a license to read the bundled notices offline. Links marked ↗ open a project page or download its source. See [third-party credits](THIRD_PARTY.md) and the [complete notices](THIRD-PARTY-NOTICES.txt). VoxArc's own code is [MIT licensed](LICENSE).
+
+### Update an existing installation
+
+Open **About → Check for updates**. Your installed version and any newer stable release appear here. Checks run only when requested. For private releases, install [GitHub CLI](https://cli.github.com/) and [sign in](https://cli.github.com/manual/gh_auth_login) to an account that can read this repository. VoxArc uses the CLI's existing login. It does not store a GitHub token. **Releases on GitHub** also works with a signed-in browser.
+
+1. Select **Download and verify**. You can keep mixing during the download. VoxArc checks the exact package name, size, format and GitHub SHA-256, then checks the staged file again before opening it. This verifies the download against the release. It does not provide a publisher signature.
+2. On Windows, end your call before choosing **Install and restart**. Setup updates the per-user installation, and VoxArc reopens in standby. Existing CLI and stdio sessions can keep using the previous program image. Reopen them to load the new tool catalog. On macOS and Linux, select **Open installer**, close VoxArc and complete the installation with your system package manager.
+3. Check your saved microphones, effects and sends before starting the mix again. App channels are session-only. Add them again in **Mixer**. VST3 inserts load bypassed until you enable them.
+
+If a check or verification fails, choose **Check again**. If setup was interrupted, reopen VoxArc from Start or Applications. You can rerun the matching [installer](https://github.com/mynameistito/voxarc/releases/latest) over the existing installation. Close any open VoxArc windows first. Your mix and presets live separately from the program files.
 
 ## Platform support
 

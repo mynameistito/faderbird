@@ -1,9 +1,11 @@
 # VoxArc 0.2.0
 
-- Balance mic, app and playback channels in the new Mixer. Choose an output to edit all of its sends together. Click **Tune** for detailed effects.
-- Add Spotify from **+ App** during playback. Windows groups related audio helpers so a silent duplicate is less likely to hide the playing session.
-- Unplugging a mic keeps other inputs live. VoxArc uses the configured backup or silence, then returns automatically when the original mic provides frames.
+- Choose an output in **Mixer** to line up faders and balance its sends. Open **Tune** for individual effects.
+- Add Spotify from **+ App**. Use **Show paused** to set up a player before the music starts.
+- Unplugging a mic keeps other inputs live. VoxArc switches back when the mic reconnects.
+- Check for updates from **About**. Verify the download while mixing and choose when to install.
 - Save and compare voice presets, inspect individual paths in Signal check and read EQ response and microphone status from the CLI or MCP.
+- Keep mixing when a secondary monitor goes offline. VoxArc reconnects the same endpoint and pauses inputs that depend on a missing echo reference.
 
 ## Choose a download
 
@@ -11,7 +13,7 @@
 - **macOS on Apple silicon** — use the PKG to install VoxArc in Applications. The app is ad hoc signed and the installer is not notarized. Gatekeeper may block it.
 - **Linux amd64** — the DEB targets Ubuntu 24.04. Install with `sudo apt install ./VoxArc-0.2.0-linux-amd64.deb`.
 
-Check the downloaded file against SHA256SUMS. These private builds do not carry a publisher certificate. Close older VoxArc windows and CLI bridges before updating. The app starts in standby.
+Check the downloaded file against SHA256SUMS. These private builds do not carry a publisher certificate. Close older VoxArc windows before a manual upgrade. The app starts in standby. Re-add app audio after restart. In-app updates from the private repository use your [GitHub CLI login](https://cli.github.com/manual/gh_auth_login).
 
 ## Limitations
 

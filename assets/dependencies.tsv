@@ -32,11 +32,13 @@ autocfg	1.5.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/autocfg/1.5.1/do
 axum	0.8.9	MIT	https://crates.io/api/v1/crates/axum/0.8.9/download
 axum-core	0.5.6	MIT	https://crates.io/api/v1/crates/axum-core/0.5.6/download
 base64	0.23.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/base64/0.23.1/download
+base64ct	1.8.3	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/base64ct/1.8.3/download
 bit-set	0.10.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/bit-set/0.10.0/download
 bit-vec	0.9.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/bit-vec/0.9.1/download
 bitflags	1.3.2	MIT/Apache-2.0	https://crates.io/api/v1/crates/bitflags/1.3.2/download
 bitflags	2.13.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/bitflags/2.13.2/download
 blake3	1.8.9	CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception	https://crates.io/api/v1/crates/blake3/1.8.9/download
+block-buffer	0.10.4	MIT OR Apache-2.0	https://crates.io/api/v1/crates/block-buffer/0.10.4/download
 block2	0.5.1	MIT	https://crates.io/api/v1/crates/block2/0.5.1/download
 block2	0.6.2	MIT	https://crates.io/api/v1/crates/block2/0.6.2/download
 blocking	1.7.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/blocking/1.7.0/download
@@ -64,17 +66,21 @@ core-graphics	0.23.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/core-grap
 core-graphics-types	0.1.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/core-graphics-types/0.1.3/download
 coreaudio-rs	0.14.2	MIT/Apache-2.0	https://crates.io/api/v1/crates/coreaudio-rs/0.14.2/download
 cpal	0.17.3	Apache-2.0	https://crates.io/api/v1/crates/cpal/0.17.3/download
+cpufeatures	0.2.17	MIT OR Apache-2.0	https://crates.io/api/v1/crates/cpufeatures/0.2.17/download
 cpufeatures	0.3.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/cpufeatures/0.3.2/download
 crc32fast	1.5.6	MIT OR Apache-2.0	https://crates.io/api/v1/crates/crc32fast/1.5.6/download
 crossbeam-queue	0.3.14	MIT OR Apache-2.0	https://crates.io/api/v1/crates/crossbeam-queue/0.3.14/download
 crossbeam-utils	0.8.23	MIT OR Apache-2.0	https://crates.io/api/v1/crates/crossbeam-utils/0.8.23/download
+crypto-common	0.1.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/crypto-common/0.1.7/download
 cursor-icon	1.2.0	MIT OR Apache-2.0 OR Zlib	https://crates.io/api/v1/crates/cursor-icon/1.2.0/download
 dasp_frame	0.11.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/dasp_frame/0.11.0/download
 dasp_sample	0.11.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/dasp_sample/0.11.0/download
 data-url	0.3.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/data-url/0.3.2/download
+der	0.8.3	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/der/0.8.3/download
 deranged	0.5.9	MIT OR Apache-2.0	https://crates.io/api/v1/crates/deranged/0.5.9/download
 derive_more	2.1.1	MIT	https://crates.io/api/v1/crates/derive_more/2.1.1/download
 derive_more-impl	2.1.1	MIT	https://crates.io/api/v1/crates/derive_more-impl/2.1.1/download
+digest	0.10.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/digest/0.10.7/download
 dispatch	0.2.0	MIT	https://crates.io/api/v1/crates/dispatch/0.2.0/download
 dispatch2	0.3.1	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/dispatch2/0.3.1/download
 displaydoc	0.2.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/displaydoc/0.2.7/download
@@ -105,8 +111,10 @@ foldhash	0.1.5	Zlib	https://crates.io/api/v1/crates/foldhash/0.1.5/download
 foldhash	0.2.0	Zlib	https://crates.io/api/v1/crates/foldhash/0.2.0/download
 font-types	0.12.7	MIT OR Apache-2.0	https://crates.io/api/v1/crates/font-types/0.12.7/download
 fontique	0.12.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/fontique/0.12.0/download
+foreign-types	0.3.2	MIT/Apache-2.0	https://crates.io/api/v1/crates/foreign-types/0.3.2/download
 foreign-types	0.5.0	MIT/Apache-2.0	https://crates.io/api/v1/crates/foreign-types/0.5.0/download
 foreign-types-macros	0.2.4	MIT/Apache-2.0	https://crates.io/api/v1/crates/foreign-types-macros/0.2.4/download
+foreign-types-shared	0.1.1	MIT/Apache-2.0	https://crates.io/api/v1/crates/foreign-types-shared/0.1.1/download
 foreign-types-shared	0.3.1	MIT/Apache-2.0	https://crates.io/api/v1/crates/foreign-types-shared/0.3.1/download
 form_urlencoded	1.2.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/form_urlencoded/1.2.3/download
 futures-core	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/futures-core/0.3.34/download
@@ -115,6 +123,7 @@ futures-lite	2.6.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/futures-lit
 futures-macro	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/futures-macro/0.3.34/download
 futures-task	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/futures-task/0.3.34/download
 futures-util	0.3.34	MIT OR Apache-2.0	https://crates.io/api/v1/crates/futures-util/0.3.34/download
+generic-array	0.14.7	MIT	https://crates.io/api/v1/crates/generic-array/0.14.7/download
 gethostname	1.1.0	Apache-2.0	https://crates.io/api/v1/crates/gethostname/1.1.0/download
 getrandom	0.3.4	MIT OR Apache-2.0	https://crates.io/api/v1/crates/getrandom/0.3.4/download
 getrandom	0.4.4	MIT OR Apache-2.0	https://crates.io/api/v1/crates/getrandom/0.4.4/download
@@ -181,6 +190,7 @@ mio	1.2.6	MIT	https://crates.io/api/v1/crates/mio/1.2.6/download
 moxcms	0.8.2	BSD-3-Clause OR Apache-2.0	https://crates.io/api/v1/crates/moxcms/0.8.2/download
 naga	30.0.1	MIT OR Apache-2.0	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
 naga-types	30.0.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/naga-types/30.0.2/download
+native-tls	0.2.18	MIT OR Apache-2.0	https://crates.io/api/v1/crates/native-tls/0.2.18/download
 nom	8.0.0	MIT	https://crates.io/api/v1/crates/nom/8.0.0/download
 num-conv	0.2.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/num-conv/0.2.2/download
 num-integer	0.1.47	MIT OR Apache-2.0	https://crates.io/api/v1/crates/num-integer/0.1.47/download
@@ -214,6 +224,10 @@ objc2-quartz-core	0.2.2	MIT	https://crates.io/api/v1/crates/objc2-quartz-core/0.
 objc2-quartz-core	0.3.2	Zlib OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/objc2-quartz-core/0.3.2/download
 object	0.39.1	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/object/0.39.1/download
 once_cell	1.21.4	MIT OR Apache-2.0	https://crates.io/api/v1/crates/once_cell/1.21.4/download
+openssl	0.10.82	Apache-2.0	https://crates.io/api/v1/crates/openssl/0.10.82/download
+openssl-macros	0.1.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/openssl-macros/0.1.2/download
+openssl-probe	0.2.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/openssl-probe/0.2.2/download
+openssl-sys	0.9.118	MIT	https://crates.io/api/v1/crates/openssl-sys/0.9.118/download
 ordered-float	5.5.1	MIT	https://crates.io/api/v1/crates/ordered-float/5.5.1/download
 ordered-stream	0.2.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ordered-stream/0.2.0/download
 os_pipe	1.2.3	MIT	https://crates.io/api/v1/crates/os_pipe/1.2.3/download
@@ -226,6 +240,7 @@ parley	0.12.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/parley/0.12.0/do
 parley_data	0.12.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/parley_data/0.12.0/download
 parley_emoji	0.12.0	MIT	https://crates.io/api/v1/crates/parley_emoji/0.12.0/download
 parley_engine	0.12.0	Apache-2.0 OR MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+pem-rfc7468	1.0.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/pem-rfc7468/1.0.0/download
 percent-encoding	2.3.2	MIT OR Apache-2.0	https://crates.io/api/v1/crates/percent-encoding/2.3.2/download
 petgraph	0.8.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/petgraph/0.8.3/download
 phf	0.14.0	MIT	https://crates.io/api/v1/crates/phf/0.14.0/download
@@ -292,12 +307,16 @@ rustc-hash	2.1.4	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/rustc-hash/2.
 rustc_version	0.4.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/rustc_version/0.4.1/download
 rustix	0.38.44	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/rustix/0.38.44/download
 rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://crates.io/api/v1/crates/rustix/1.1.6/download
+rustls-pki-types	1.16.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/rustls-pki-types/1.16.0/download
 rustversion	1.0.23	MIT OR Apache-2.0	https://crates.io/api/v1/crates/rustversion/1.0.23/download
+schannel	0.1.31	MIT	https://crates.io/api/v1/crates/schannel/0.1.31/download
 schemars	1.2.3	MIT	https://crates.io/api/v1/crates/schemars/1.2.3/download
 schemars_derive	1.2.3	MIT	https://crates.io/api/v1/crates/schemars_derive/1.2.3/download
 scoped-tls	1.0.1	MIT/Apache-2.0	https://crates.io/api/v1/crates/scoped-tls/1.0.1/download
 scopeguard	1.2.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/scopeguard/1.2.0/download
 sctk-adwaita	0.10.1	MIT	https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2
+security-framework	3.7.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/security-framework/3.7.0/download
+security-framework-sys	2.17.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/security-framework-sys/2.17.0/download
 semver	1.0.28	MIT OR Apache-2.0	https://crates.io/api/v1/crates/semver/1.0.28/download
 serde	1.0.230	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde/1.0.230/download
 serde_core	1.0.230	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_core/1.0.230/download
@@ -307,6 +326,7 @@ serde_json	1.0.157	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_json/
 serde_path_to_error	0.1.20	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_path_to_error/0.1.20/download
 serde_repr	0.1.21	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_repr/0.1.21/download
 serde_spanned	1.1.3	MIT OR Apache-2.0	https://crates.io/api/v1/crates/serde_spanned/1.1.3/download
+sha2	0.10.9	MIT OR Apache-2.0	https://crates.io/api/v1/crates/sha2/0.10.9/download
 shlex	2.0.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/shlex/2.0.1/download
 signal-hook-registry	1.4.8	MIT OR Apache-2.0	https://crates.io/api/v1/crates/signal-hook-registry/1.4.8/download
 simd-adler32	0.3.10	MIT	https://crates.io/api/v1/crates/simd-adler32/0.3.10/download
@@ -369,6 +389,7 @@ tracing-attributes	0.1.32	MIT	https://crates.io/api/v1/crates/tracing-attributes
 tracing-core	0.1.37	MIT	https://crates.io/api/v1/crates/tracing-core/0.1.37/download
 tree_magic_mini	3.2.2	MIT	https://crates.io/api/v1/crates/tree_magic_mini/3.2.2/download
 ttf-parser	0.25.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/ttf-parser/0.25.1/download
+typenum	1.20.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/typenum/1.20.1/download
 uds_windows	1.2.1	MIT	https://crates.io/api/v1/crates/uds_windows/1.2.1/download
 unicode-ident	1.0.27	(MIT OR Apache-2.0) AND Unicode-3.0	https://crates.io/api/v1/crates/unicode-ident/1.0.27/download
 unicode-segmentation	1.14.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/unicode-segmentation/1.14.0/download
@@ -383,6 +404,7 @@ utf8-zero	0.8.1	MIT OR Apache-2.0	https://crates.io/api/v1/crates/utf8-zero/0.8.
 utf8_iter	1.1.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/utf8_iter/1.1.0/download
 utf_types	1.0.0	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/utf_types/1.0.0/download
 uuid	1.29.3	Apache-2.0 OR MIT	https://crates.io/api/v1/crates/uuid/1.29.3/download
+vcpkg	0.2.15	MIT/Apache-2.0	https://crates.io/api/v1/crates/vcpkg/0.2.15/download
 version_check	0.9.5	MIT/Apache-2.0	https://crates.io/api/v1/crates/version_check/0.9.5/download
 vst3	0.3.0	MIT OR Apache-2.0	https://crates.io/api/v1/crates/vst3/0.3.0/download
 vst3-host	0.12.0	MIT	https://crates.io/api/v1/crates/vst3-host/0.12.0/download

@@ -13,6 +13,7 @@ mod model;
 mod presets;
 mod signal;
 mod ui;
+mod updates;
 
 use audio::{Devices, Engine, Meters};
 use broadcast::{Action, Broadcast};
@@ -48,6 +49,7 @@ struct State {
     tab: usize,
     desk: ui::Desk,
     credits: ui::Credits,
+    updates: updates::Updates,
     selected: usize,
     fx: Fx,
     inspector: Inspector,
@@ -119,6 +121,13 @@ fn plugins() -> Vec<PathBuf> {
 impl State {
     fn init() -> Self {
         let mut error = String::new();
+        if cfg!(windows)
+            && std::env::args().any(|a| a == "--updated")
+            && cli::available()
+            && let Err(e) = cli::install()
+        {
+            error = format!("VoxArc updated. Use Reinstall CLI to refresh your command. {e}");
+        }
         let devices = audio::scan().unwrap_or_else(|e| {
             error = e.to_string();
             Devices::default()
@@ -208,6 +217,7 @@ impl State {
             tab: 0,
             desk: ui::Desk::default(),
             credits: ui::Credits::default(),
+            updates: updates::Updates::default(),
             selected,
             fx: Fx::Compress,
             inspector: Inspector::Effect,
@@ -535,6 +545,7 @@ impl State {
     }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
         let mut draw = self.retiring.is_some() && !self.stopping();
+        draw |= self.updates.poll(tx);
         if let Some(rx) = &self.attaching {
             match rx.try_recv() {
                 Ok(result) => {
@@ -669,6 +680,7 @@ impl State {
             }
         }
         if self.engine.is_some()
+            || self.updates.busy()
             || self.retiring.is_some()
             || self.waiting.is_some()
             || self.save.is_some()
@@ -703,6 +715,8 @@ fn main() {
         }
         return;
     }
+    #[cfg(windows)]
+    let _desktop = updates::desktop_lock();
     let _ = rune::set_app_icon(include_bytes!("../assets/voxarc.png").as_slice());
     let app = rune::App::new(AppSpec {
         min_size: Some((1070., 650.)),

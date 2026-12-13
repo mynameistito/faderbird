@@ -1,6 +1,7 @@
 #ifndef Version
   #error Version must come from Cargo.toml
 #endif
+#define DesktopMutex "VoxArcDesktop-21C53983-176E-47E0-BCF7-AD463E2CC011"
 [Setup]
 AppId={{21C53983-176E-47E0-BCF7-AD463E2CC011}
 AppName=VoxArc
@@ -20,7 +21,10 @@ OutputDir=..\dist
 OutputBaseFilename=VoxArc-{#Version}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
+; Leave background stdio clients connected during a desktop upgrade.
 CloseApplications=no
+AppMutex={#DesktopMutex}
+SetupMutex=VoxArcSetup-21C53983-176E-47E0-BCF7-AD463E2CC011
 RestartApplications=no
 VersionInfoVersion={#Version}.0
 [Files]
@@ -35,3 +39,102 @@ Source: "..\assets\voxarc.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 Name: "{userprograms}\VoxArc"; Filename: "{app}\VoxArc.exe"; WorkingDir: "{app}"
 [Run]
 Filename: "{app}\VoxArc.exe"; Parameters: "--setup"; Description: "Launch VoxArc"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\VoxArc.exe"; Parameters: "--updated"; Flags: nowait; Check: FromDesktop
+
+[Code]
+var
+  OldDesktop, OldCli: String;
+  Installed: Boolean;
+
+function FromDesktop: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:VOXARCUPDATE|0}') = '1');
+end;
+
+function InitializeSetup: Boolean;
+var
+  Attempt: Integer;
+begin
+  Result := True;
+  if FromDesktop then
+    for Attempt := 1 to 150 do begin
+      if not CheckForMutexes('{#DesktopMutex}') then exit;
+      Sleep(100);
+    end;
+  // AppMutex still prevents replacing files if shutdown timed out.
+end;
+
+// Old proxies can outlive an upgrade. Only reclaim a backup if its
+// contents still match the checksum recorded in its name.
+procedure CleanBackups(const Path: String);
+var
+  Found: TFindRec;
+  Prefix, Candidate, Hash: String;
+begin
+  Prefix := ExtractFileName(Path) + '.voxarc-old-';
+  if FindFirst(ExtractFilePath(Path) + Prefix + '*', Found) then
+  try
+    repeat
+      Candidate := ExtractFilePath(Path) + Found.Name;
+      Hash := Copy(Found.Name, Length(Prefix) + 1, 64);
+      if (Length(Hash) = 64) and (Copy(Found.Name, Length(Prefix) + 65, 1) = '-') and
+          FileExists(Candidate) then
+        try
+          if Hash = GetSHA256OfFile(Candidate) then DeleteFile(Candidate);
+        except
+          Log('Leaving an inaccessible previous version in place.');
+        end;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+// The GUI holds the app mutex. A running stdio client can still own the
+// executable image after the GUI has stopped. Rename it without killing it.
+procedure Stage(const Name: String; var Backup: String);
+var
+  Path, Candidate, Prefix: String;
+  Slot: Integer;
+begin
+  Path := ExpandConstant('{app}\') + Name;
+  if not FileExists(Path) then exit;
+  CleanBackups(Path);
+  Prefix := Path + '.voxarc-old-' + GetSHA256OfFile(Path) + '-';
+  for Slot := 0 to 15 do begin
+    Candidate := Prefix + IntToStr(Slot);
+    if not FileExists(Candidate) and RenameFile(Path, Candidate) then begin
+      Backup := Candidate;
+      exit;
+    end;
+  end;
+  RaiseException('Close VoxArc and its CLI sessions, then retry the upgrade.');
+end;
+
+procedure Finish(const Name, Backup: String);
+var
+  Path: String;
+begin
+  if Backup = '' then exit;
+  Path := ExpandConstant('{app}\') + Name;
+  if Installed then begin
+    if not DeleteFile(Backup) then
+      Log('A running client still uses the previous version. Cleanup will retry at the next upgrade.');
+  end else if not FileExists(Path) then
+    RenameFile(Backup, Path);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then begin
+    Stage('VoxArc.exe', OldDesktop);
+    Stage('voxarcctl.exe', OldCli);
+  end else if CurStep = ssPostInstall then
+    Installed := True;
+end;
+
+procedure DeinitializeSetup;
+begin
+  Finish('VoxArc.exe', OldDesktop);
+  Finish('voxarcctl.exe', OldCli);
+end;
