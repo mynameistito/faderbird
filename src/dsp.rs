@@ -207,11 +207,11 @@ impl Chain {
         let insert = c.active(Plugin).then(|| Insert::open(c)).transpose()?;
         Ok(Self::fresh(c, insert))
     }
-    pub fn finish_preview(&mut self, audible: &Channel, committed: &Channel) -> Result<()> {
-        // Keep changes only A/B metadata. Revert must discard every preview-fed
+    pub fn update_preview(&mut self, before: &Channel, after: &Channel) -> Result<()> {
+        // Keep changes only A/B metadata. Switching sounds must clear every
         // delay line, including tails owned by the VST3 instance.
-        if audible.stages != committed.stages {
-            *self = Self::new(committed)?;
+        if before.stages != after.stages {
+            *self = Self::new(after)?;
         }
         Ok(())
     }
@@ -470,13 +470,13 @@ mod tests {
         let mut b = [[0.4; 2]; N];
         fx.run(&c, &mut b, &SILENCE).unwrap();
         assert!((b[10][0] - 0.2).abs() < 0.0001);
-        fx.finish_preview(&c, &c).unwrap();
+        fx.update_preview(&c, &c).unwrap();
         assert_eq!(fx.insert.as_ref().unwrap().applied.get(&0), Some(&0.5));
 
         // Reverting a portable edit must also replace the preview-fed insert.
         let mut restored = c.clone();
         restored.stages.swap(0, 1);
-        fx.finish_preview(&c, &restored).unwrap();
+        fx.update_preview(&c, &restored).unwrap();
         assert!(fx.insert.as_ref().unwrap().applied.is_empty());
         let mut b = [[0.4; 2]; N];
         fx.run(&restored, &mut b, &SILENCE).unwrap();
@@ -645,7 +645,7 @@ mod tests {
             };
             committed.delay = preview.delay;
             committed.alternate = Some(original.stages.clone().into());
-            chain.finish_preview(&preview, &committed).unwrap();
+            chain.update_preview(&preview, &committed).unwrap();
             chain.run(&committed, &mut block, &SILENCE).unwrap();
             assert_eq!(peak(&block) > 0., keep);
         }

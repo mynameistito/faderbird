@@ -325,6 +325,14 @@ fn can_keep_streams(a: &Session, b: &Session) -> bool {
         })
         && a.reference == b.reference
 }
+// Called only when streams are reusable, so input indices are stable.
+fn preview_transitions(a: &Session, b: &Session) -> impl Iterator<Item = usize> {
+    (0..a.inputs.len()).filter(move |&i| {
+        (a.audition == Some(i) || b.audition == Some(i))
+            && (a.audition != b.audition || a.inputs[i].stages != b.inputs[i].stages)
+    })
+}
+
 fn run(
     mut s: Session,
     rx: Receiver<Update>,
@@ -368,17 +376,17 @@ fn run(
                             s = next;
                             continue 'setup;
                         }
+                        // Apply every queued transition before rendering. A → B → Keep
+                        // must discard A even if no block ran between B and Keep.
+                        for i in preview_transitions(&s, &next) {
+                            inputs[i]
+                                .fx
+                                .update_preview(&s.inputs[i], &next.inputs[i])
+                                .with_context(|| next.inputs[i].source.name.clone())?;
+                            stats.inputs[i] = InputMeter::default();
+                        }
                         if s.audition != next.audition {
-                            // Stream reuse preserves input order. Compare the last audible
-                            // settings, which can change across consecutive previews.
-                            if let Some(i) = s.audition {
-                                inputs[i]
-                                    .fx
-                                    .finish_preview(&s.inputs[i], &next.inputs[i])
-                                    .with_context(|| next.inputs[i].source.name.clone())?;
-                            }
                             stats.setup = Arc::new(next.clone());
-                            stats.inputs.fill(InputMeter::default());
                         }
                         s = next;
                     }
@@ -509,6 +517,42 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keeping_a_quiet_second_preview_cannot_replay_the_first() -> Result<()> {
+        let mut a = Session::default();
+        let mut mic = Channel::new(Device::default(), 0);
+        mic.delay = 30.;
+        for stage in &mut mic.stages {
+            stage.on = false;
+        }
+        a.inputs.push(mic);
+        a.audition = Some(0);
+        let mut b = a.clone();
+        let gate = b.inputs[0]
+            .stages
+            .iter_mut()
+            .find(|s| s.kind == Fx::Gate)
+            .unwrap();
+        gate.on = true;
+        gate.values[0] = -10.;
+        let mut kept = b.clone();
+        kept.audition = None;
+        for blocks_before_keep in [0, 1] {
+            let mut fx = Chain::new(&a.inputs[0])?;
+            fx.run(&a.inputs[0], &mut [[0.4; 2]; N], &SILENCE)?;
+            for (from, to, blocks) in [(&a, &b, blocks_before_keep), (&b, &kept, 4)] {
+                for i in preview_transitions(from, to) {
+                    fx.update_preview(&from.inputs[i], &to.inputs[i])?;
+                }
+                for _ in 0..blocks {
+                    let mut block = [[0.01; 2]; N];
+                    fx.run(&to.inputs[0], &mut block, &SILENCE)?;
+                    assert_eq!(block, SILENCE);
+                }
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn sum_and_ceiling() {
         let a = [[0.8, -0.1]; N];
