@@ -20,7 +20,11 @@ Get the installer for your system and `SHA256SUMS` from the [latest release](htt
 
 **Before installing** — The installers lack publisher certificates. SmartScreen or Gatekeeper may block them. The Mac app is ad hoc signed and its installer is unnotarized. Use `Get-FileHash` on Windows, `shasum -a 256` on macOS or `sha256sum` on Linux to check the download.
 
-**Already installed?** Open **Settings → About → Check for updates** (in 0.4.0 and earlier, open **About** directly). End your call before installing. For a manual upgrade, close VoxArc first.
+**Already installed?** End your call before upgrading.
+
+- **0.4.1 and later** — Open **Settings → About → Check for updates**.
+- **0.2.0 through 0.4.0** — Open **About → Check for updates**.
+- **0.1.0 or any manual upgrade** — Download the [latest installer](https://github.com/mynameistito/voxarc/releases/latest), close VoxArc and any CLI bridges, then run the installer.
 
 <details>
 <summary>Upgrade, verification and recovery</summary>
