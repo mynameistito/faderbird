@@ -95,17 +95,13 @@ fn source(s: &State, i: usize, width: f32, check: El) -> El {
     col()
         .w(width)
         .gap(5.)
+        .child(label(short_name(d), 15., 650., WHITE).max_lines(1))
         .child(
             bar()
-                .gap(7.)
-                .child(label(short_name(d), 15., 650., WHITE).grow(1.).max_lines(1))
-                .child(check),
-        )
-        .child(
-            bar()
-                .gap(7.)
+                .gap(5.)
                 .child(mono(format!("{:02}", i + 1), RED))
-                .child(mono(kind, color)),
+                .child(mono(kind, color).grow(1.).max_lines(1))
+                .child(check),
         )
         .child(meter(m.processed, width))
 }
@@ -384,18 +380,12 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
             return;
         };
         s.select(i);
-        s.source_edit.clear();
-        s.desk.close_picker();
-        if let Some(j) = s.desk.selected(&s.session) {
-            s.guide
-                .set_signal_output(s.session.outputs[j].device.id.clone());
-        }
-        s.tab = 4;
+        navigate(s, 4);
     })
     .key(format!("deskCheck{id}"))
     .label(format!("Check signal for {}", ch.source.name))
     .px(6.)
-    .h(24.);
+    .h(21.);
     let w = columns.level;
     let mut strip = bar()
         .key(format!("deskChannel{id}"))
@@ -595,21 +585,11 @@ pub(super) fn view(s: &State, width: f32) -> El {
         } else {
             bar()
                 .child(
-                    fine("Input gain affects every output. Send level affects only the selected output.")
+                    fine("Select an output to edit its sends. Choose Check to trace a channel to that output.")
                         .grow(1.)
                         .wrap(),
                 )
                 .child(button("First call", false, |s| {s.source_edit.clear();guide::open(s)}).key("deskFirstCall"))
-                .child(button("Signal check", false, |s| {
-                    s.number = None;
-                    s.source_edit.clear();
-                    s.desk.close_picker();
-                    if let Some(j) = s.desk.selected(&s.session) {
-                        s.guide
-                            .set_signal_output(s.session.outputs[j].device.id.clone());
-                    }
-                    s.tab = 4
-                }))
         };
         desk = desk
             .child(line())

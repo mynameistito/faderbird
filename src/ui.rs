@@ -625,8 +625,9 @@ fn top(s: &State) -> El {
                     .max_lines(1),
                 ),
         );
+    let root = col().key("navigation").child(header.key("primaryNav"));
     if !settings_open(s) {
-        return header;
+        return root;
     }
     let mut sections = bar()
         .px(20.)
@@ -637,10 +638,8 @@ fn top(s: &State) -> El {
             sections = sections.child(navigation_button(tab, name, s.tab == tab));
         }
     }
-    col()
-        .gap(2.)
-        .child(header)
-        .child(sections)
+    root.gap(2.)
+        .child(sections.key("settingsNav"))
         .child(el().h(8.))
 }
 fn missing_mic(s: &State, ch: &Channel) -> bool {
