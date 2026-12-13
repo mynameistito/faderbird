@@ -62,6 +62,7 @@ struct State {
     desk: ui::Desk,
     guide: ui::Guide,
     self_test: ui::SelfTest,
+    source_edit: ui::SourceEdit,
     credits: ui::Credits,
     updates: updates::Updates,
     selected: usize,
@@ -247,6 +248,7 @@ impl State {
             desk: ui::Desk::default(),
             guide: ui::Guide::default(),
             self_test: ui::SelfTest::default(),
+            source_edit: ui::SourceEdit::default(),
             credits: ui::Credits::default(),
             updates: updates::Updates::default(),
             selected,
@@ -390,6 +392,7 @@ impl State {
     fn select(&mut self, i: usize) {
         if self.selected != i {
             self.preset_name = rune::TextEdit::new(String::new());
+            self.source_edit.clear_input();
         }
         self.remove_preset = None;
         self.selected = i;
@@ -720,6 +723,21 @@ impl State {
         );
         Ok(())
     }
+    fn incomplete_mix(&self) -> Option<&'static str> {
+        if self.session.inputs.is_empty() && self.session.outputs.is_empty() {
+            Some("Add at least one input and one output in Routing before starting the mix.")
+        } else if self.session.inputs.is_empty() {
+            Some("Add at least one input in Routing before starting the mix.")
+        } else if self.session.outputs.is_empty() {
+            Some("Add at least one output in Routing before starting the mix.")
+        } else if self.session.inputs.iter().any(|c| c.active(Fx::Echo))
+            && self.session.reference.is_none()
+        {
+            Some("Choose an echo reference in Routing before starting the mix.")
+        } else {
+            None
+        }
+    }
     fn toggle(&mut self) {
         self.start_when_ready = false;
         self.error.clear();
@@ -732,6 +750,11 @@ impl State {
         }
         if self.stopping() {
             self.error = "Audio devices are still closing. Try starting again in a moment.".into();
+            return;
+        }
+        if let Some(guidance) = self.incomplete_mix() {
+            self.tab = 1;
+            self.error = guidance.into();
             return;
         }
         if !self.stop_feedback() {

@@ -43,7 +43,6 @@ pub(crate) fn test_player_id() -> String {
     #[cfg(any(not(windows), feature = "portable"))]
     format!("loopback:test-{pid}")
 }
-
 #[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
     Engine {

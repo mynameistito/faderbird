@@ -11,6 +11,7 @@ pub(super) use guide::{Guide, observe as observe_guide};
 mod preset_view;
 mod profiles;
 mod self_test;
+mod source_edit;
 use crate::{
     dsp::db,
     model::{Channel, Device, Fx, Param, Stage},
@@ -19,6 +20,7 @@ pub(super) use profiles::Profiles;
 use rune::{Color, Cx, Drag, El, Phase, ScrollSpec, col, el, row, text, tok::TextStyle};
 pub(super) use self_test::SelfTest;
 use serde_json::{Value, json};
+pub(super) use source_edit::SourceEdit;
 
 const BG: u32 = 0x101115;
 const PANEL: u32 = 0x191a20;
@@ -401,6 +403,7 @@ fn top(s: &State) -> El {
                 .on_press(move |s: &mut State| {
                     s.number = None;
                     s.desk.close_picker();
+                    s.source_edit.clear();
                     if i != 4 {
                         s.self_test.close();
                     }
@@ -1042,7 +1045,11 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
 fn input_editor(s: &State, ch: &Channel) -> El {
     let mut form = scroll("input-editor")
         .gap(15.)
-        .child(body(&ch.source.name).wrap())
+        .child(body(&ch.source.name).wrap());
+    if let Some(replace) = source_edit::replace_section(s, ch) {
+        form = form.child(replace).child(line());
+    }
+    form = form
         .child(slider(
             s,
             "pan".into(),
@@ -1114,12 +1121,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
             s.changed()
         }))
     }
-    form = form.child(line()).child(button("Remove input", false, |s| {
-        s.session.inputs.remove(s.selected);
-        s.select(0);
-        s.set_inspector(Inspector::Effect);
-        s.changed()
-    }));
+    form = form.child(line()).child(source_edit::input_removal(s, ch));
     panel()
         .w(362.)
         .child(
@@ -1127,6 +1129,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
                 .child(title("Input settings"))
                 .child(space())
                 .child(button("Done", false, |s| {
+                    s.source_edit.clear_input();
                     s.set_inspector(Inspector::Effect)
                 })),
         )
@@ -1464,6 +1467,7 @@ fn routing(s: &State) -> El {
     for (i, bus) in s.session.outputs.iter().enumerate() {
         let p = s.meters.outputs.get(i).copied().unwrap_or_default();
         let mut card = col()
+            .key(format!("busCard{}", bus.device.id))
             .gap(12.)
             .padding(14.)
             .fill(c(0x1e2027))
@@ -1472,11 +1476,12 @@ fn routing(s: &State) -> El {
                 bar()
                     .child(mono(format!("{:02}", i + 1), RED))
                     .child(body(&bus.device.name).grow(1.).wrap())
-                    .child(button("Remove", false, move |s| {
-                        s.session.remove_bus(i);
-                        s.changed()
-                    })),
-            )
+                    .child(source_edit::output_remove_button(s, bus)),
+            );
+        if let Some(confirm) = source_edit::output_removal_confirm(s, i, bus) {
+            card = card.child(confirm);
+        }
+        card = card
             .child(bar().child(meter(p, 218.)).child(mono(readout(p), MUTED)))
             .child(
                 bar()
