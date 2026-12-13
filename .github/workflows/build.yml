@@ -51,7 +51,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libfontconfig1-dev libdbus-1-dev dpkg-dev
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libfontconfig1-dev libdbus-1-dev libssl-dev pkg-config dpkg-dev
       - name: Install the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -71,6 +71,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup is required' }
           }
           ./packaging/windows.ps1
+      - name: Test Windows in-place upgrade with an open MCP client
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/test-upgrade.ps1
       - name: Build and check native package
         if: runner.os != 'Windows'
         run: bash packaging/unix.sh

@@ -72,6 +72,13 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             ),
         },
         Entry {
+            name: "GitHub CLI",
+            version: "Optional · Private releases",
+            license: "MIT",
+            source: "https://cli.github.com/",
+            terms: Terms::Link("https://github.com/cli/cli/blob/trunk/LICENSE"),
+        },
+        Entry {
             name: "Inno Setup",
             version: "Windows packaging",
             license: "Inno Setup license",
@@ -285,24 +292,225 @@ fn catalog(credits: &Credits) -> El {
         .child(footer)
 }
 
+// Keep the summary short at the minimum window size. The release page
+// includes the full notes, links, platform instructions and limitations.
+fn highlights(notes: &str) -> impl Iterator<Item = String> + '_ {
+    notes
+        .lines()
+        .map(str::trim)
+        .take_while(|line| !line.starts_with("## "))
+        .filter_map(|line| line.strip_prefix("- "))
+        .filter(|line| !line.is_empty() && !line.contains("]("))
+        .take(4)
+        .map(|line| line.replace("**", "").replace('`', ""))
+}
+
+fn updates(s: &State) -> El {
+    use crate::updates::Screen;
+    let mut content = scroll("desktopUpdates").gap(15.);
+    let mut action = None;
+    match &s.updates.screen {
+        Screen::Idle => {}
+        Screen::Busy(message) => {
+            content = content
+                .child(body(*message))
+                .child(fine("You can keep mixing."));
+        }
+        Screen::Current => {
+            content = content
+                .child(label("You're up to date", 18., 650., GREEN))
+                .child(fine("There is no newer stable release on GitHub."));
+        }
+        Screen::Error(error) => {
+            content = content
+                .child(label("Update stopped", 17., 650., RED))
+                .child(body(error).wrap())
+                .child(link("GitHub CLI", "https://cli.github.com/"));
+        }
+        Screen::Available(offer) => {
+            content = content
+                .child(label(
+                    format!("VoxArc {} is available", offer.version),
+                    18.,
+                    650.,
+                    GREEN,
+                ))
+                .child(fine(format!("{}  ·  {:.1} MB", offer.filename(), offer.mb())).wrap())
+                .child(
+                    fine("Downloading keeps your mix running. You decide when to install.").wrap(),
+                )
+                .child(line())
+                .child(cap("WHAT'S NEW"));
+            let mut notes = highlights(&offer.notes).peekable();
+            if notes.peek().is_none() {
+                content = content
+                    .child(body("See Releases on GitHub for the full release notes.").wrap());
+            }
+            for note in notes {
+                content = content.child(
+                    row()
+                        .gap(9.)
+                        .child(mono("•", GREEN))
+                        .child(body(note).grow(1.).wrap()),
+                );
+            }
+            action = Some(
+                button("Download and verify", true, |s| s.updates.download()).key("downloadUpdate"),
+            );
+        }
+        Screen::Ready(package) => {
+            let ready = format!("VoxArc {} is ready", package.offer.version);
+            let signature = "The checksum matches the GitHub release. These builds do not have publisher certificates.";
+            content = content
+                .child(label(ready, 18., 650., GREEN))
+                .child(body(package.offer.filename()).wrap())
+                .child(mono("SHA-256 verified", GREEN))
+                .child(fine(signature).wrap())
+                .child(line());
+            let text = if cfg!(windows) {
+                "VoxArc will close, install the update and restart in standby. Your saved devices, effects and presets stay in place. Add app audio again after restarting."
+            } else {
+                "Finish the upgrade in your system installer. Quit VoxArc before applying the update, then open the updated app."
+            };
+            if s.engine.is_some() {
+                content = content.child(
+                    label(
+                        "Your mix is live. Closing VoxArc interrupts audio.",
+                        14.,
+                        650.,
+                        0xf0c574,
+                    )
+                    .wrap(),
+                );
+            }
+            content = content.child(body(text).wrap());
+            action = Some(
+                button(
+                    if cfg!(windows) {
+                        "Install and restart"
+                    } else {
+                        "Open installer"
+                    },
+                    true,
+                    |s| {
+                        if let Err(error) = crate::save_pending(&mut s.save, || s.session.save()) {
+                            s.error = format!("Could not save your mix. {error}");
+                            return;
+                        }
+                        s.updates.install();
+                    },
+                )
+                .key("installUpdate"),
+            );
+        }
+        Screen::Started(path) => {
+            #[cfg(target_os = "linux")]
+            {
+                content = content.child(body("If a package installer opened, finish there. Otherwise paste this command into a terminal, close VoxArc and run the command.").wrap());
+                if let Some(command) = crate::updates::apt_command(path) {
+                    let copy = if s.updates.clipboard.is_some() {
+                        "Copied · Copy again"
+                    } else {
+                        "Copy install command"
+                    };
+                    content = content.child(body(&command).wrap()).child(
+                        button(copy, false, move |s| {
+                            match arboard::Clipboard::new().and_then(|mut clipboard| {
+                                clipboard.set_text(command.clone())?;
+                                Ok(clipboard)
+                            }) {
+                                Ok(clipboard) => s.updates.clipboard = Some(clipboard),
+                                Err(_) => s.error = "Could not copy the install command.".into(),
+                            }
+                        })
+                        .key("copyInstallCommand"),
+                    );
+                } else {
+                    content = content.child(fine(path.display().to_string()).wrap());
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                content = content
+                    .child(body("Complete the update in your system installer."))
+                    .child(fine(path.display().to_string()).wrap());
+            }
+        }
+    }
+    let mut actions = bar()
+        .child(link("Releases on GitHub", crate::updates::RELEASES).w(192.))
+        .child(space());
+    if !s.updates.busy() {
+        if let Some(action) = action {
+            actions = actions
+                .child(
+                    button("Discard", false, |s| {
+                        if !s.updates.busy() {
+                            s.updates = Default::default();
+                        }
+                    })
+                    .key("discardUpdate"),
+                )
+                .child(action);
+        } else {
+            actions = actions
+                .child(button("Check again", false, |s| s.updates.check()).key("checkAgain"));
+        }
+    }
+    panel()
+        .grow(1.)
+        .child(bar().child(title("Software update")).child(space()).child(
+            button("Back to licenses", false, |s| s.updates.visible = false).key("backToLicenses"),
+        ))
+        .child(mono(format!("INSTALLED    {}", APP.version), MUTED))
+        .child(line())
+        .child(content)
+        .child(line())
+        .child(actions)
+}
+
 pub(super) fn view(s: &State) -> El {
+    use crate::updates::Screen;
+    let action = match s.updates.screen {
+        Screen::Idle | Screen::Error(_) | Screen::Current => "Check for updates",
+        Screen::Busy(_) => "View progress",
+        _ => "View update",
+    };
     let left = panel()
         .w(308.)
         .child(logo())
         .child(mono(format!("v{}   /   MIT", APP.version), GREEN))
+        .child(button(action, false, |s| s.updates.show()).key("checkForUpdates"))
         .child(line())
         .child(body("Built with Rust and Rune."))
         .child(fine("Select a license to read the included notices. Links marked ↗ open a website or download source files.").wrap())
-        .child(button("VoxArc license", false, |s| s.credits.reading = Some(&APP)).key("voxarcLicense"))
+        .child(button("VoxArc license", false, |s| {
+            s.updates.visible = false;
+            s.credits.reading = Some(&APP);
+        }).key("voxarcLicense"))
         .child(link("VoxArc on GitHub", APP.source))
         .child(link("Setup guide", "https://github.com/mynameistito/voxarc#readme"))
         .child(space())
         .child(fine("© 2026 My Name is Tito and VoxArc contributors").wrap());
-    let right = match s.credits.reading {
-        Some(entry) => reader(entry),
-        None => catalog(&s.credits),
+    let right = if s.updates.visible {
+        updates(s)
+    } else {
+        match s.credits.reading {
+            Some(entry) => reader(entry),
+            None => catalog(&s.credits),
+        }
     };
     row().grow(1.).gap(14.).child(left).child(right)
+}
+
+#[test]
+fn summary_keeps_only_plain_release_highlights() {
+    let notes = "# Version\n\n- **Tune** a mic.\n- [More](https://example.org/)\n- Open `Mixer`.\n## Downloads\n- Setup instructions";
+    assert_eq!(
+        highlights(notes).collect::<Vec<_>>(),
+        ["Tune a mic.", "Open Mixer."]
+    );
+    assert_eq!(highlights(&"- A note\n".repeat(8)).count(), 4);
 }
 
 #[test]

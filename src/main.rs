@@ -13,6 +13,7 @@ mod model;
 mod presets;
 mod signal;
 mod ui;
+mod updates;
 
 use audio::{Devices, Engine, Meters};
 use broadcast::{Action, Broadcast};
@@ -48,6 +49,7 @@ struct State {
     tab: usize,
     desk: ui::Desk,
     credits: ui::Credits,
+    updates: updates::Updates,
     selected: usize,
     fx: Fx,
     inspector: Inspector,
@@ -72,6 +74,22 @@ struct State {
     history: [dsp::StageLevel; 80],
     number: Option<ui::NumberEdit>,
 }
+// A failed autosave still represents unsaved user edits. Keep it pending
+// with a backoff, including when an update needs to flush it immediately.
+fn save_pending(
+    pending: &mut Option<Instant>,
+    save: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if pending.is_some() {
+        if let Err(error) = save() {
+            *pending = Some(Instant::now() + Duration::from_secs(5));
+            return Err(error);
+        }
+        *pending = None;
+    }
+    Ok(())
+}
+
 fn plugins() -> Vec<PathBuf> {
     fn walk(path: PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
         if depth == 0 {
@@ -119,6 +137,13 @@ fn plugins() -> Vec<PathBuf> {
 impl State {
     fn init() -> Self {
         let mut error = String::new();
+        if cfg!(windows)
+            && std::env::args().any(|a| a == "--updated")
+            && cli::available()
+            && let Err(e) = cli::install()
+        {
+            error = format!("VoxArc updated. Use Reinstall CLI to refresh your command. {e}");
+        }
         let devices = audio::scan().unwrap_or_else(|e| {
             error = e.to_string();
             Devices::default()
@@ -208,6 +233,7 @@ impl State {
             tab: 0,
             desk: ui::Desk::default(),
             credits: ui::Credits::default(),
+            updates: updates::Updates::default(),
             selected,
             fx: Fx::Compress,
             inspector: Inspector::Effect,
@@ -661,14 +687,19 @@ impl State {
             }
         }
         mcp::finish(self);
-        if self.save.is_some_and(|when| Instant::now() >= when) {
-            self.save = None;
-            if let Err(e) = self.session.save() {
-                self.error = e.to_string();
-                draw = true
-            }
+        if self.save.is_some_and(|when| Instant::now() >= when)
+            && let Err(e) = save_pending(&mut self.save, || self.session.save())
+        {
+            self.error = format!("Changes not saved. Retrying in 5 seconds. {e}");
+            draw = true;
         }
+        // Broadcast and MCP callbacks above can still edit this session.
+        // Flush the final state before handing off to Windows setup.
+        draw |= self
+            .updates
+            .poll(tx, || save_pending(&mut self.save, || self.session.save()));
         if self.engine.is_some()
+            || self.updates.busy()
             || self.retiring.is_some()
             || self.waiting.is_some()
             || self.save.is_some()
@@ -703,6 +734,8 @@ fn main() {
         }
         return;
     }
+    #[cfg(windows)]
+    let _desktop = updates::desktop_lock();
     let _ = rune::set_app_icon(include_bytes!("../assets/voxarc.png").as_slice());
     let app = rune::App::new(AppSpec {
         min_size: Some((1070., 650.)),
@@ -740,9 +773,7 @@ fn main() {
     .on_quit(|s, _| {
         s.retire_engine();
         s.mic = None;
-        if s.save.take().is_some() {
-            let _ = s.session.save();
-        }
+        let _ = save_pending(&mut s.save, || s.session.save());
     })
     .run()
 }
