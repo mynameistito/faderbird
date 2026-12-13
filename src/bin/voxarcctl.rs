@@ -386,7 +386,7 @@ fn print_status(s: &Value) {
             } else {
                 "on"
             };
-            let capture = if ch["offline"] == true {
+            let availability = if ch["offline"] == true {
                 "  reconnecting"
             } else if ch["using_fallback"] == true {
                 "  backup mic"
@@ -394,9 +394,9 @@ fn print_status(s: &Value) {
                 ""
             };
             let sends = if list == "inputs" {
-                format!("{capture}  -> {}", ch["sends"])
+                format!("{availability}  -> {}", ch["sends"])
             } else {
-                String::new()
+                availability.to_owned()
             };
             println!(
                 "  {:6} {:30} {:4}   gain {:>5} dB   {:>10}{}",
@@ -406,8 +406,14 @@ fn print_status(s: &Value) {
                 number(&ch["gain_db"]),
                 level,
                 sends
-            )
+            );
+            if let Some(error) = ch["output_error"].as_str() {
+                println!("    {error}")
+            }
         }
+    }
+    if let Some(error) = s["echo_reference_error"].as_str() {
+        println!("  Waiting for echo reference. {error}")
     }
     for e in [&s["error"], &s["microphone"]["error"]] {
         if let Some(msg) = e.as_str().filter(|v| !v.is_empty()) {

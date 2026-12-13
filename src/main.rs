@@ -459,7 +459,9 @@ impl State {
             self.session.clone()
         };
         if let Some(engine) = &self.engine {
-            let _ = engine.update.send(next);
+            let _ = engine
+                .update
+                .send((next, self.mic.as_ref().map(|m| m.feed.clone())));
         }
     }
     fn retire_engine(&mut self) {
@@ -476,6 +478,13 @@ impl State {
             self.retiring = None;
         }
         self.retiring.is_some()
+    }
+    fn check_mic_output(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.engine.is_none() || self.mic.is_some(),
+            "Connect VoxArc Mic before adding it to a live mix."
+        );
+        Ok(())
     }
     fn toggle(&mut self) {
         self.start_when_ready = false;

@@ -1260,6 +1260,10 @@ fn signal_view(s: &State) -> El {
             .child(meter_range(path.contribution, 278., 80.))
             .child(line())
             .child(cap("FULL MIX"));
+        if let Some(error) = s.meters.output_error(i) {
+            card = card
+                .child(label(format!("Reconnecting output. {error}"), 12., 550., 0xf0c574).wrap());
+        }
         for (name, value, unit) in [
             ("Momentary · 400 ms", l.momentary_lufs, "LUFS"),
             ("Short term · 3 s", l.short_term_lufs, "LUFS"),
@@ -1409,9 +1413,12 @@ fn routing(s: &State) -> El {
                         s.session.outputs[i].mute ^= true;
                         s.changed()
                     })),
-            )
-            .child(line())
-            .child(cap("SEND TO THIS OUTPUT"));
+            );
+        if let Some(error) = s.meters.output_error(i) {
+            card = card
+                .child(label(format!("Reconnecting output. {error}"), 12., 550., 0xf0c574).wrap());
+        }
+        card = card.child(line()).child(cap("SEND TO THIS OUTPUT"));
         for (j, ch) in s.session.inputs.iter().enumerate() {
             card = card.child(
                 bar()
@@ -1471,6 +1478,11 @@ fn routing(s: &State) -> El {
         }
         if !s.session.outputs.iter().any(|b| b.device.is_mixer()) {
             choices = choices.child(button("+   VoxArc Mic", false, |s| {
+                if let Err(e) = s.check_mic_output() {
+                    s.error = e.to_string();
+                    return;
+                }
+                s.error.clear();
                 s.session.add_bus(Device::virtual_mic());
                 s.changed()
             }));

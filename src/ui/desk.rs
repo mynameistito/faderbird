@@ -219,7 +219,9 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
                             if count == 1 { "send" } else { "sends" }
                         )))
                         .child(space())
-                        .child(if b.mute {
+                        .child(if s.meters.output_error(index).is_some() {
+                            mono("OFFLINE", 0xf0c574)
+                        } else if b.mute {
                             mono("MUTED", RED)
                         } else {
                             mono(readout(peak), MUTED)
@@ -360,6 +362,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
             "Solo blocked" => "Soloed out",
             "Input quiet" => "Quiet",
             "Reconnecting" => "Retrying",
+            "Output offline" => "Out offline",
             "Send off" => "Off",
             other => other,
         };

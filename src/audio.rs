@@ -19,7 +19,7 @@ mod backend;
 mod capture;
 use backend::{Sink, Source};
 pub use backend::{scan, set_volume};
-use capture::{Capture, Path};
+use capture::{Capture, Path, Slot};
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub struct Volume {
@@ -100,7 +100,7 @@ impl Input {
             processed: 0.,
         })
     }
-    fn tick(&mut self, c: &Channel, solo: bool, reference: &Block) -> Result<bool> {
+    fn tick(&mut self, c: &Channel, solo: bool, reference: Option<&Block>) -> Result<bool> {
         let before = self.capture.path;
         self.block = self
             .capture
@@ -112,10 +112,17 @@ impl Input {
             self.fx.reset_capture(c);
         }
         self.raw = peak(&self.block);
-        self.fx.run(c, &mut self.block, reference)?;
+        let blocked = reference.is_none() && c.active(Fx::Echo);
+        if blocked {
+            // Never feed mic samples recorded without an echo reference
+            // into a delay line that could replay them after reconnection.
+            self.block = SILENCE;
+        }
+        self.fx
+            .run(c, &mut self.block, reference.unwrap_or(&SILENCE))?;
         self.processed = peak(&self.block);
         let pressed = backend::pressed(c.key);
-        let audible = c.audible(solo, pressed);
+        let audible = !blocked && c.audible(solo, pressed);
         if !audible {
             self.block = SILENCE
         }
@@ -175,6 +182,8 @@ pub struct Meters {
     pub controls: Vec<std::sync::Arc<[(u32, String, f32)]>>,
     pub inputs: Vec<InputMeter>,
     pub outputs: Vec<f32>,
+    pub output_errors: Vec<Option<Arc<str>>>,
+    pub reference_error: Option<Arc<str>>,
     pub loudness: Vec<crate::signal::Loudness>,
     pub frames: u64,
 }
@@ -184,16 +193,23 @@ impl Meters {
             setup: Arc::new(s.clone()),
             inputs: vec![InputMeter::default(); s.inputs.len()],
             outputs: vec![0.; s.outputs.len()],
+            output_errors: vec![None; s.outputs.len()],
             loudness: vec![Default::default(); s.outputs.len()],
             ..Default::default()
         }
+    }
+    pub fn output_error(&self, i: usize) -> Option<&str> {
+        self.output_errors.get(i).and_then(Option::as_deref)
     }
     pub fn matches(&self, s: &Session) -> bool {
         topology(&self.setup, s)
     }
 }
+// A feed can attach after a playback-only mix was started. Keep it paired
+// with the exact routing edit that adds the virtual output.
+type Update = (Session, Option<Arc<Feed>>);
 pub struct Engine {
-    pub update: Sender<Session>,
+    pub update: Sender<Update>,
     pub report: Receiver<Result<Meters>>,
     worker: thread::JoinHandle<()>,
 }
@@ -240,9 +256,9 @@ fn topology(a: &Session, b: &Session) -> bool {
 }
 fn run(
     mut s: Session,
-    rx: Receiver<Session>,
+    rx: Receiver<Update>,
     tx: &SyncSender<Result<Meters>>,
-    feed: Option<Arc<Feed>>,
+    mut feed: Option<Arc<Feed>>,
 ) -> Result<()> {
     backend::init()?;
     'setup: loop {
@@ -252,14 +268,11 @@ fn run(
             "Select at least one input and one output in Routing"
         );
         let mut reference = if s.inputs.iter().any(|c| c.active(Fx::Echo)) {
-            Some(
-                Source::new(
-                    s.reference
-                        .as_ref()
-                        .context("Choose an echo reference in Routing")?,
-                )
-                .context("Echo reference")?,
-            )
+            let device = s
+                .reference
+                .clone()
+                .context("Choose an echo reference in Routing")?;
+            Some((device, Slot::idle(Instant::now())))
         } else {
             None
         };
@@ -268,14 +281,17 @@ fn run(
             .iter()
             .map(|ch| Input::new(ch).with_context(|| ch.source.name.clone()))
             .collect::<Result<Vec<_>>>()?;
-        let mut sinks = s
+        let master = s.main_output().context("Choose an output in Routing")?;
+        let mut sinks: Vec<_> = s
             .outputs
             .iter()
-            .map(|b| {
-                Destination::new(&b.device, feed.as_ref()).with_context(|| b.device.name.clone())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let master = s.main_output().context("Choose an output in Routing")?;
+            .map(|_| Slot::idle(Instant::now()))
+            .collect();
+        // Only the clock source is required. Secondary devices open and
+        // recover independently without changing their configured sends.
+        let device = &s.outputs[master].device;
+        sinks[master].stream =
+            Some(Destination::new(device, feed.as_ref()).with_context(|| device.name.clone())?);
         let mut meters = (0..sinks.len())
             .map(|_| crate::signal::Analyzer::new())
             .collect::<Result<Vec<_>>>()?;
@@ -287,7 +303,8 @@ fn run(
         loop {
             loop {
                 match rx.try_recv() {
-                    Ok(next) => {
+                    Ok((next, next_feed)) => {
+                        feed = next_feed;
                         let same = topology(&s, &next);
                         s = next;
                         if !same {
@@ -298,7 +315,11 @@ fn run(
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
-            let master_period = match &mut sinks[master] {
+            let master_period = match sinks[master]
+                .stream
+                .as_mut()
+                .context("Main output unavailable")?
+            {
                 #[cfg(windows)]
                 Destination::Virtual(writer) => {
                     writer.pace();
@@ -311,15 +332,18 @@ fn run(
                     sink.period()
                 }
             };
-            let far = if let Some(r) = &mut reference {
-                r.read()?
+            let now = Instant::now();
+            let far = if let Some((device, slot)) = &mut reference {
+                let block = slot.use_stream(now, || Source::new(device), Source::read);
+                stats.reference_error = slot.error.clone();
+                block
             } else {
-                SILENCE
+                Some(SILENCE)
             };
             let solo = s.inputs.iter().any(|c| c.solo);
             for ((input, c), m) in inputs.iter_mut().zip(&s.inputs).zip(&mut stats.inputs) {
                 let audible = input
-                    .tick(c, solo, &far)
+                    .tick(c, solo, far.as_ref())
                     .with_context(|| c.source.name.clone())?;
                 if input.capture.path == Path::Offline {
                     *m = InputMeter {
@@ -361,10 +385,30 @@ fn run(
                         .filter(|(_, ch)| ch.sends[i])
                         .map(|(x, ch)| (&x.block, ch.send_gain[i])),
                 );
+                if i == master {
+                    sink.stream
+                        .as_mut()
+                        .context("Main output unavailable")?
+                        .write(&block, master_period)
+                        .with_context(|| bus.device.name.clone())?;
+                } else if sink
+                    .use_stream(
+                        now,
+                        || Destination::new(&bus.device, feed.as_ref()),
+                        |dest| dest.write(&block, master_period),
+                    )
+                    .is_none()
+                {
+                    stats.outputs[i] = 0.;
+                    stats.loudness[i] = Default::default();
+                    stats.output_errors[i] = sink.error.clone();
+                    ceilings[i] = Ceiling::default();
+                    continue;
+                } else if stats.output_errors[i].take().is_some() {
+                    meters[i] = crate::signal::Analyzer::new()?;
+                }
                 stats.loudness[i] = meters[i].push(&block, ceilings[i].0)?;
                 stats.outputs[i] = peak(&block).max(stats.outputs[i] * 0.94);
-                sink.write(&block, master_period)
-                    .with_context(|| bus.device.name.clone())?;
             }
             stats.frames += N as u64;
             if stats.frames.is_multiple_of(4 * N as u64) {
@@ -461,18 +505,18 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     s.reads_mic = true;
     s.begin_refresh();
     assert!(s.feedback(&s.session));
-    assert_eq!(changes.try_recv().unwrap().inputs[0].sends, [false, true]);
+    assert_eq!(changes.try_recv().unwrap().0.inputs[0].sends, [false, true]);
     assert_eq!(crate::signal::route(&s, 0, 0).label, "Refreshing");
     s.session.inputs[0].gain = -6.;
     s.changed();
     s.save = None;
-    let edited = changes.try_recv().unwrap();
+    let (edited, _) = changes.try_recv().unwrap();
     assert_eq!(edited.inputs[0].gain, -6.);
     assert_eq!(edited.inputs[0].sends, [false, true]);
     s.waiting = None;
     s.nv.devices = physical;
     s.update_live();
-    let restored = changes.try_recv().unwrap();
+    let (restored, _) = changes.try_recv().unwrap();
     assert_eq!(restored.inputs[0].gain, -6.);
     assert_eq!(restored.inputs[0].sends, [true, true]);
 }
@@ -520,6 +564,28 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     s.session.outputs[0].gain = -3.;
     let active = crate::signal::route(&s, 0, 0);
     assert!(active.signal_present && (db(active.contribution) + 29.).abs() < 0.01);
+    s.meters.output_errors[0] = Some("Monitor unavailable".into());
+    let lost = crate::signal::report(&s, 0);
+    assert_eq!(lost["routes"][0]["output_error"], "Monitor unavailable");
+    assert_eq!(lost["routes"][0]["status"], "Output offline");
+    assert_eq!(lost["routes"][0]["passing"], false);
+    s.meters.output_errors[0] = None;
+    s.meters.reference_error = Some("Headset unplugged".into());
+    assert!(crate::signal::route(&s, 0, 0).passing);
+    s.session.inputs[0]
+        .stages
+        .iter_mut()
+        .find(|fx| fx.kind == Fx::Echo)
+        .unwrap()
+        .on = true;
+    s.session.inputs[0].key = 112;
+    s.meters.inputs[0].audible = false;
+    let blocked = crate::signal::report(&s, 0);
+    assert_eq!(blocked["routes"][0]["status"], "Echo offline");
+    assert!(!blocked["notes"].to_string().contains("Push key"));
+    s.meters.reference_error = None;
+    s.session.inputs[0].key = 0;
+    s.meters.inputs[0].audible = true;
     s.session.inputs[0].mute = true;
     assert!(!crate::signal::route(&s, 0, 0).passing);
     s.session.inputs[0].sends[0] = false;
