@@ -5,7 +5,9 @@ pub(super) use desk::Desk;
 pub(super) const TUNE: usize = 6;
 pub(super) const PROFILES: usize = 7;
 mod equalizer;
+mod guide;
 pub(super) use credits::Credits;
+pub(super) use guide::{Guide, observe as observe_guide};
 mod preset_view;
 mod profiles;
 use crate::{
@@ -1107,7 +1109,11 @@ fn signal_view(s: &State) -> El {
             .grow(1.)
             .center()
             .child(title("Add an input to check its signal"))
-            .child(button("Open routing", true, |s| s.tab = 1));
+            .child(
+                bar()
+                    .child(button("Open routing", true, |s| s.tab = 1))
+                    .child(button("First call", false, guide::open).key("signalFirstCall")),
+            );
     };
     let mut sources = scroll("check-inputs");
     for (i, input) in s.session.inputs.iter().enumerate() {
@@ -1120,6 +1126,7 @@ fn signal_view(s: &State) -> El {
             .trim_end_matches(')');
         sources = sources.child(
             col()
+                .key(format!("signalInput{}", input.source.id))
                 .padding(12.)
                 .gap(10.)
                 .radius(9.)
@@ -1229,7 +1236,8 @@ fn signal_view(s: &State) -> El {
                 .child(mono("dBFS", MUTED)),
         )
         .child(path);
-    let mut out = scroll("signal-buses");
+    let mut out = scroll("signal-buses").child(guide::why_silent(s));
+    let selected_bus = s.guide.selected_signal_output(&s.session);
     for note in crate::signal::notes(s, s.selected) {
         out = out.child(label(note, 13., 500., 0xf0c574).wrap());
     }
@@ -1239,6 +1247,8 @@ fn signal_view(s: &State) -> El {
     for (i, bus) in s.session.outputs.iter().enumerate() {
         let l = s.meters.loudness.get(i).copied().unwrap_or_default();
         let path = crate::signal::route(s, s.selected, i);
+        let selected = selected_bus == Some(i);
+        let bus_id = bus.device.id.clone();
         let tint = if path.signal_present {
             GREEN
         } else if path.passing {
@@ -1247,10 +1257,19 @@ fn signal_view(s: &State) -> El {
             MUTED
         };
         let mut card = col()
+            .key(format!("signalBus{bus_id}"))
             .padding(14.)
             .gap(12.)
             .radius(9.)
-            .fill(c(RAISED))
+            .fill(c(if selected { 0x2b2129 } else { RAISED }))
+            .border(1., c(if selected { 0x994353 } else { LINE }))
+            .hover(c(0x353641))
+            .role("button")
+            .focusable(true)
+            .label(&bus.device.name)
+            .on_press(move |s: &mut State| {
+                s.guide.set_signal_output(bus_id.clone());
+            })
             .child(
                 bar()
                     .child(body(&bus.device.name).grow(1.).wrap())
@@ -1912,6 +1931,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         4 => signal_view(s),
         5 => credits::view(s),
         PROFILES => profiles::view(s),
+        guide::TAB => guide::view(s),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
             if let Some(ch) = s.session.inputs.get(s.selected) {

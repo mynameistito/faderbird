@@ -43,6 +43,15 @@ pub(crate) fn test_player_id() -> String {
     format!("loopback:test-{pid}")
 }
 
+#[cfg(test)]
+pub(crate) fn test_engine() -> Engine {
+    Engine {
+        update: mpsc::channel().0,
+        report: mpsc::channel().1,
+        worker: thread::spawn(|| {}),
+    }
+}
+
 // The creation time travels with the ID, so refreshing the device list
 // cannot change the meaning of a selection held by another client.
 fn check_app(device: &Device) -> Result<()> {
@@ -227,7 +236,7 @@ pub struct Meters {
     pub frames: u64,
 }
 impl Meters {
-    fn for_session(s: &Session) -> Self {
+    pub(crate) fn for_session(s: &Session) -> Self {
         Self {
             setup: Arc::new(s.clone()),
             inputs: vec![InputMeter::default(); s.inputs.len()],

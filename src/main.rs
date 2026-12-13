@@ -49,6 +49,7 @@ struct State {
     meters: Meters,
     tab: usize,
     desk: ui::Desk,
+    guide: ui::Guide,
     credits: ui::Credits,
     updates: updates::Updates,
     selected: usize,
@@ -244,6 +245,7 @@ impl State {
             meters: Meters::default(),
             tab: 0,
             desk: ui::Desk::default(),
+            guide: ui::Guide::default(),
             credits: ui::Credits::default(),
             updates: updates::Updates::default(),
             selected,
@@ -526,6 +528,7 @@ impl State {
     }
     fn changed(&mut self) {
         self.number = None;
+        self.guide.clear_verified();
         self.save = Some(Instant::now() + Duration::from_millis(350));
         self.update_live();
     }
@@ -577,6 +580,7 @@ impl State {
     fn toggle(&mut self) {
         self.start_when_ready = false;
         self.error.clear();
+        self.guide.clear_verified();
         self.meters = Meters::default();
         self.history.fill(dsp::StageLevel::default());
         if self.engine.is_some() {
@@ -700,6 +704,7 @@ impl State {
             }
             draw = true;
         }
+        let mut observed = false;
         if let Some(e) = &self.engine {
             let mut stopped = false;
             loop {
@@ -717,6 +722,7 @@ impl State {
                             self.history.fill(Default::default());
                         }
                         self.meters = stats;
+                        observed = true;
                         self.history.rotate_left(1);
                         self.history[79] = self
                             .meters
@@ -745,8 +751,13 @@ impl State {
                 }
                 self.meters = Meters::default();
                 self.history.fill(dsp::StageLevel::default());
+                self.guide.clear_verified();
+                observed = false;
                 draw = true
             }
+        }
+        if observed {
+            ui::observe_guide(self);
         }
         mcp::finish(self);
         if self.save.is_some_and(|when| Instant::now() >= when)

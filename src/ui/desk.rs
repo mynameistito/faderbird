@@ -31,7 +31,16 @@ impl Desk {
         self.close_picker();
     }
 
-    fn selected(&self, session: &crate::model::Session) -> Option<usize> {
+    pub(super) fn select_destination(&mut self, id: String) {
+        self.destination = Some(id);
+    }
+
+    pub(super) fn open_app_picker(&mut self) {
+        self.show_paused = false;
+        self.picker = Some(Picker::App);
+    }
+
+    pub(super) fn selected(&self, session: &crate::model::Session) -> Option<usize> {
         session
             .outputs
             .iter()
@@ -466,16 +475,27 @@ pub(super) fn view(s: &State, width: f32) -> El {
     let columns = Columns::new(width);
     let mut desk = panel().grow(1.).child(actions);
     if s.session.inputs.is_empty() {
-        desk = desk.child(
-            col()
-                .grow(1.)
-                .center()
-                .gap(8.)
-                .child(title("Add your first channel"))
-                .child(fine(
-                    "Choose a source above, then turn on its send to an output.",
-                )),
-        );
+        desk = desk
+            .child(
+                col()
+                    .grow(1.)
+                    .center()
+                    .gap(8.)
+                    .child(title("Add your first channel"))
+                    .child(fine(
+                        "Choose a source above, then turn on its send to an output.",
+                    )),
+            )
+            .child(line())
+            .child(
+                bar()
+                    .child(
+                        fine("New to VoxArc? Walk through setting up your first call.")
+                            .grow(1.)
+                            .wrap(),
+                    )
+                    .child(button("First call", false, guide::open).key("deskFirstCall")),
+            );
     } else {
         let mut channels = scroll("deskChannels").gap(8.);
         for i in 0..s.session.inputs.len() {
@@ -511,10 +531,20 @@ pub(super) fn view(s: &State, width: f32) -> El {
                     .key(format!("deskClearSolo{}", app.id)),
                 )
         } else {
-            bar().child(fine("Input gain affects every output. Send level affects only the selected output.").grow(1.).wrap())
+            bar()
+                .child(
+                    fine("Input gain affects every output. Send level affects only the selected output.")
+                        .grow(1.)
+                        .wrap(),
+                )
+                .child(button("First call", false, guide::open).key("deskFirstCall"))
                 .child(button("Signal check", false, |s| {
                     s.number = None;
                     s.desk.close_picker();
+                    if let Some(j) = s.desk.selected(&s.session) {
+                        s.guide
+                            .set_signal_output(s.session.outputs[j].device.id.clone());
+                    }
                     s.tab = 4
                 }))
         };
