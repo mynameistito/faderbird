@@ -151,6 +151,29 @@ impl State {
         {
             error = e.to_string();
         }
+        let mut s = Self::with_session(session, devices);
+        s.error = error;
+        s.start_when_ready = std::env::args().any(|a| a == "--start-mix");
+        s.plugins = plugins();
+        s.nv_detected = broadcast::detected()
+            || s.devices
+                .inputs
+                .iter()
+                .any(|d| d.name.contains("NVIDIA Broadcast"));
+        if s.nv_detected {
+            s.nvidia(Action::Refresh);
+        }
+        s
+    }
+
+    #[cfg(test)]
+    fn test_state() -> Self {
+        // Unit tests provide their own inputs. Don't open real audio, load
+        // a user's saved session or make a Broadcast request on test threads.
+        Self::with_session(Session::default(), Devices::default())
+    }
+
+    fn with_session(session: Session, devices: Devices) -> Self {
         let solo = session.inputs.iter().any(|ch| ch.solo);
         let selected = session
             .inputs
@@ -171,7 +194,7 @@ impl State {
                     .position(|ch| !ch.mute && (!solo || ch.solo))
             })
             .unwrap_or(0);
-        let mut s = Self {
+        Self {
             mcp: mcp::Control::default(),
             session,
             engine: None,
@@ -180,7 +203,7 @@ impl State {
             attaching: None,
             mic_error: String::new(),
             installing: false,
-            start_when_ready: std::env::args().any(|a| a == "--start-mix"),
+            start_when_ready: false,
             meters: Meters::default(),
             tab: 0,
             desk: ui::Desk::default(),
@@ -195,11 +218,7 @@ impl State {
             remove_preset: None,
             nv: Broadcast::default(),
             waiting: None,
-            nv_detected: broadcast::detected()
-                || devices
-                    .inputs
-                    .iter()
-                    .any(|d| d.name.contains("NVIDIA Broadcast")),
+            nv_detected: false,
             nv_error: String::new(),
             restore_broadcast: false,
             refresh_after_attach: false,
@@ -207,17 +226,13 @@ impl State {
             reads_mic: false,
             devices,
             section: 0,
-            error,
+            error: String::new(),
             save: None,
-            plugins: plugins(),
+            plugins: Vec::new(),
             drag: None,
             history: [dsp::StageLevel::default(); 80],
             number: None,
-        };
-        if s.nv_detected {
-            s.nvidia(Action::Refresh);
         }
-        s
     }
     fn attach(&mut self) {
         self.connect(false)
@@ -793,9 +808,7 @@ mod tests {
         thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
-                let mut s = State::init();
-                s.select(0);
-                s.session = Session::default();
+                let mut s = State::test_state();
                 s.session.inputs.push(Channel::new(
                     model::Device {
                         name: "Input".into(),
@@ -803,7 +816,6 @@ mod tests {
                     },
                     0,
                 ));
-                s.waiting = None;
                 s.session.add_bus(Device {
                     name: "Headphones".into(),
                     id: "phones".into(),

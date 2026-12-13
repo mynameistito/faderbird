@@ -172,6 +172,12 @@ For a silent Discord mic, call `get_status` and find the C-1U input ID. Check it
 
 ## Development and delivery
 
+Use Python 3.11 or newer, stable Rust with rustfmt and Clippy, and the native dependencies below. Run `python tools/preflight.py` before opening a PR. It checks release metadata, the generated notices, formatting, strict Clippy and tests. On Windows it also exercises the portable audio backend. Install [actionlint](https://github.com/rhysd/actionlint) to lint workflows locally. CI runs that check on every change.
+
+- `python tools/preflight.py --quick` runs the checks that require no Rust compilation.
+- `python tools/preflight.py --test` runs Clippy and tests for the current platform.
+- Before tagging, pass `--tag vX.Y.Z` with the intended version. After packaging, pass `--package Windows`, `--package macOS` or `--package Linux` to verify the expected filename and file header in `dist`. Use `--package all` for the combined download.
+
 Pull requests and pushes to `main` run formatting, strict Clippy, tests, release builds and native packaging on Windows, macOS and Ubuntu. The [workflow](.github/workflows/build.yml) uploads each installer as a build artifact. After merging a reviewed change, update the package version and [release notes](RELEASE.md) as needed in a reviewed commit. Push a tag matching the package version, such as `v0.2.0`, on the tested commit. The release job verifies all three filenames and checksums, then publishes the installers, SHA-256 manifest and dependency notices in the repository. It uses GitHub's built-in workflow token.
 
 Run `python tools/notices.py` after changing dependencies and review the resulting notices and About inventory. Before public distribution, test on native hardware, arrange signing, review licenses and replace the prototype USB identity. CI does not install drivers.

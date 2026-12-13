@@ -434,8 +434,7 @@ fn stop_retires_writer_before_restart() {
 #[test]
 fn live_edits_during_refresh_keep_only_the_return_paused() {
     use crate::State;
-    let mut s = State::init();
-    s.session = Session::default();
+    let mut s = State::test_state();
     s.session.add_bus(Device::virtual_mic());
     s.session.add_bus(Device {
         id: "monitor".into(),
@@ -480,8 +479,7 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
 
 #[test]
 fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
-    let mut s = crate::State::init();
-    s.session = Session::default();
+    let mut s = crate::State::test_state();
     s.session.add_bus(Device::virtual_mic());
     s.session.inputs.push(Channel::new(Device::default(), 1));
     s.engine = Some(Engine {
@@ -530,9 +528,7 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
 
 #[test]
 fn meter_reports_follow_devices_across_live_routing_edits() {
-    let mut s = crate::State::init();
-    s.waiting = None;
-    s.session = Session::default();
+    let mut s = crate::State::test_state();
     for id in ["one", "two"] {
         let device = Device {
             id: id.into(),
