@@ -47,7 +47,7 @@ fn standby(s: &State) -> bool {
 }
 
 fn eligible(d: &Device) -> bool {
-    !d.media() && !d.is_mixer() && !d.cable()
+    crate::audio::compare::check_selection(d).is_ok()
 }
 
 fn listen_output(d: &Device) -> bool {
@@ -94,7 +94,11 @@ pub(crate) fn poll(s: &mut State) -> bool {
         cmp.error = format!("{e:#}");
         cmp.pending = false;
     } else if cmp.pending && !cmp.busy() {
-        cmp.render();
+        if cmp.lab.duration() > 0. {
+            cmp.render();
+        } else {
+            cmp.pending = false;
+        }
     }
     true
 }
@@ -386,7 +390,9 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while rt.state.comparison.busy() || rt.state.comparison.pending {
             assert!(std::time::Instant::now() < deadline);
-            poll(&mut rt.state);
+            rt.update(|s, _| {
+                poll(s);
+            });
             std::thread::yield_now();
         }
         rt.frame(0.03);

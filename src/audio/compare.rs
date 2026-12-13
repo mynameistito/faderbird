@@ -299,7 +299,7 @@ fn seconds(frames: usize) -> f32 {
     frames as f32 / RATE as f32
 }
 
-fn check_selection(device: &Device) -> Result<()> {
+pub(crate) fn check_selection(device: &Device) -> Result<()> {
     let id = device.id.to_ascii_lowercase();
     ensure!(
         !id.trim().is_empty()
