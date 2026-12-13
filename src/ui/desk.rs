@@ -470,9 +470,7 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
-                let mut s = State::init();
-                s.session = Session::default();
-                s.waiting = None;
+                let mut s = State::test_state();
                 s.session.add_bus(Device {
                     id: "speaker".into(),
                     name: "Speakers (Output)".into(),

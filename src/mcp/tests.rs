@@ -5,8 +5,7 @@ use std::time::Duration;
 
 #[test]
 fn mixer_commands_are_atomic() {
-    let mut state = State::init();
-    state.session = Session::default();
+    let mut state = State::test_state();
     state.session.add_bus(Device::virtual_mic());
     state.session.inputs.push(Channel::new(
         Device {
@@ -22,7 +21,6 @@ fn mixer_commands_are_atomic() {
         },
         1,
     ));
-    state.waiting = None;
     let mut call = |name: &str, args: Value| {
         let (tx, rx) = oneshot::channel();
         tools::Tool::parse(name, args)?.dispatch(&mut state, tx);
@@ -141,7 +139,7 @@ fn authenticated_http_and_rebind() -> Result<()> {
     let app = rune::App::new(rune::AppSpec::new(
         "MCP test",
         (1220., 810.),
-        State::init,
+        State::test_state,
         ui::view,
     ));
     let path = std::env::temp_dir().join(format!("voxarc-mcp-test-{}.json", std::process::id()));
@@ -166,18 +164,27 @@ fn authenticated_http_and_rebind() -> Result<()> {
             .header("Accept", "application/json, text/event-stream")
     };
     let list = json!({"jsonrpc":"2.0","id":"client","method":"tools/list"});
-    assert_eq!(agent.post(&url).send_json(&list)?.status(), 401);
+    assert_eq!(
+        agent
+            .post(&url)
+            .send_json(&list)
+            .context("guest response")?
+            .status(),
+        401
+    );
     assert_eq!(
         request(&url)
             .header("Origin", "https://example.org")
-            .send_json(&list)?
+            .send_json(&list)
+            .context("origin rejection")?
             .status(),
         403
     );
     assert_eq!(
         request(&url)
             .header("MCP-Protocol-Version", "bad")
-            .send_json(&list)?
+            .send_json(&list)
+            .context("version rejection")?
             .status(),
         400
     );
@@ -185,34 +192,62 @@ fn authenticated_http_and_rebind() -> Result<()> {
         agent
             .get(&url)
             .header("Authorization", &auth)
-            .call()?
+            .call()
+            .context("unsupported method")?
             .status(),
         405
     );
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}});
-    let result: Value = request(&url).send_json(&init)?.body_mut().read_json()?;
+    let result: Value = request(&url)
+        .send_json(&init)
+        .context("initialize")?
+        .body_mut()
+        .read_json()?;
     assert_eq!(result["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(
         request(&url)
-            .send_json(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?
+            .send_json(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .context("initialized notification")?
             .status(),
         202
     );
-    let body: Value = request(&url).send_json(&list)?.body_mut().read_json()?;
+    let body: Value = request(&url)
+        .send_json(&list)
+        .context("tools list")?
+        .body_mut()
+        .read_json()?;
     assert_eq!(body["id"], "client");
     assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 28);
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     server.port = TextEdit::new(occupied.local_addr()?.port().to_string());
     assert!(server.configure(true, false, &path).is_err());
     assert_eq!(server.url(), url);
-    assert_eq!(request(&url).send_json(&list)?.status(), 200);
+    assert_eq!(
+        request(&url)
+            .send_json(&list)
+            .context("original listener after a failed bind")?
+            .status(),
+        200
+    );
     server.port = TextEdit::new(free_port().to_string());
     server.configure(true, false, &path)?;
     assert_ne!(url, server.url());
     assert!(request(&url).send_json(&list).is_err());
-    assert_eq!(request(&server.url()).send_json(&list)?.status(), 200);
+    assert_eq!(
+        request(&server.url())
+            .send_json(&list)
+            .context("new listener after a successful bind")?
+            .status(),
+        200
+    );
     server.configure(true, true, &path)?;
-    assert_eq!(request(&server.url()).send_json(&list)?.status(), 401);
+    assert_eq!(
+        request(&server.url())
+            .send_json(&list)
+            .context("rotated key response")?
+            .status(),
+        401
+    );
     server.configure(false, false, &path)?;
     assert!(request(&server.url()).send_json(&list).is_err());
     let saved: Config = serde_json::from_slice(&fs::read(&path)?)?;
@@ -224,8 +259,7 @@ fn authenticated_http_and_rebind() -> Result<()> {
 
 #[test]
 fn remote_eq_preserves_history_and_reports_narrow_peaks() -> Result<()> {
-    let mut s = State::init();
-    s.session = Session::default();
+    let mut s = State::test_state();
     s.session.inputs = vec![Channel::new(Device::default(), 0)];
     s.select(0);
     s.fx = Fx::Eq;
