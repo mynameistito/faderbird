@@ -54,10 +54,13 @@ class DesktopRelease(unittest.TestCase):
                 self.assertIn(f"VoxArc-{new}-{suffix}", notes)
             self.assertIn("A fix (#7)", notes)
             self.assertIn(f"compare/v{old}...v{new}", notes)
-            render(root, new, "0.12.0", "Match the vst3-host dependency")
+            path = root / "Cargo.toml"
+            with path.open("a", encoding="utf8") as stream:
+                stream.write('\n[dependencies.example]\nversion = "0.12.0"\n')
+            render(root, new, "0.12.0", "Match a dependency")
             render(root, "0.12.0", "0.12.1", "Patch")
             manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))
-            self.assertEqual(manifest["dependencies"]["vst3-host"]["version"], "0.12.0")
+            self.assertEqual(manifest["dependencies"]["example"]["version"], "0.12.0")
 
     @patch("release.api")
     def test_only_bot_release_merge_can_publish(self, api):

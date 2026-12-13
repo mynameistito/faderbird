@@ -125,7 +125,7 @@ def merged_prs(previous):
 
 
 def check_base():
-    if api("git/ref/heads/main")["object"]["sha"] != os.environ["GITHUB_SHA"]:
+    if api("git/ref/heads/main")["object"]["sha"] != command("git", "rev-parse", "HEAD"):
         raise ValueError("main advanced. Run Prepare release again on main.")
 
 
@@ -173,10 +173,10 @@ def prepare():
     command("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1")
     title = f"Prepare VoxArc {version}"
     message = f"{title}\n\nBase: {previous}\nBump: {override}"
+    check_base()
     command("git", "add", "--", *FILES)
     command("git", "-c", "user.name=github-actions[bot]", "-c",
             "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit", "-m", message)
-    check_base()
     command("git", "push", f"--force-with-lease=refs/heads/{BRANCH}:{old}",
             "origin", f"HEAD:refs/heads/{BRANCH}")
     body = (f"Merging publishes v{version} after all desktop builds pass. "

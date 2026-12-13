@@ -29,7 +29,10 @@ jobs:
       - name: Check versions, formatting and license inventory
         run: python tools/preflight.py --quick
       - name: Verify generated notes cover the current main branch
-        if: github.head_ref == 'automation/voxarc-release' || github.ref == 'refs/heads/automation/voxarc-release'
+        if: >-
+          (github.event.pull_request.head.repo.full_name == github.repository &&
+           github.head_ref == 'automation/voxarc-release') ||
+          github.ref == 'refs/heads/automation/voxarc-release'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -117,7 +120,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -145,7 +147,13 @@ jobs:
             fi
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "VoxArc $version" --notes-file ../RELEASE.md "${files[@]}" SHA256SUMS ../THIRD-PARTY-NOTICES.txt
+  refresh:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
       - name: Include PRs merged while the installers were building
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run prepare-release.yml --ref main -f bump=keep
+        run: gh workflow run prepare-release.yml --repo "$GITHUB_REPOSITORY" --ref main -f bump=keep

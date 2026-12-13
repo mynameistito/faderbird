@@ -18,11 +18,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: voxarc-release-preparation
+  # An automatic refresh must never evict a pending manual override.
+  group: voxarc-release-${{ (inputs.version || (inputs.bump && inputs.bump != 'keep')) && 'manual' || 'refresh' }}
   cancel-in-progress: false
 
 jobs:
   prepare:
+    # Only one run from each lane can reach this lock. With one running and
+    # at most one waiting, both share the release branch without races.
+    concurrency: voxarc-release-branch
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -33,6 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
       - name: Update the release PR and run desktop checks
         env:
