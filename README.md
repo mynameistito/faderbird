@@ -184,7 +184,7 @@ Use **Signal check** to distinguish a missing mic from a closed gate. Both `get_
 
 ## Voice setup
 
-Choose **Tune** on a microphone or other input, then select a stage. Each input has its own effects. **Tune** never unmutes a source. Click a numeric value such as **120 ms**, type a number such as **137.5**, then press Enter or click the check mark. The unit stays fixed. Use the × to cancel. The level graph shows the last 3.2 seconds of stage input in pink and stage output in green, before channel mute and routing. Its vertical scale runs from −80 to 0 dB. Drag the gold line to adjust the threshold or limiter ceiling. A gate earlier in the chain can silence the input to later stages.
+Choose **Tune** on a microphone or other input, then select a stage. Each input has its own effects. **Tune** never unmutes a source. Click a numeric value such as **120 ms**, type a number such as **137.5**, then press Enter or click the check mark. The unit stays fixed. Use the × to cancel. The **Before** trace and **After** bars show the last 3.2 seconds at the selected stage, before channel mute and routing. Both plots run from −80 to 0 dBFS. A positive change means the stage made the signal louder. Drag the gold line in either plot to adjust the threshold or limiter ceiling. A gate earlier in the chain can silence the input to later stages.
 
 The same change over MCP uses `set_effect` with `{"input":"<device ID>","effect":"Expand","parameters":{"Release":137.5}}`. Add `"enabled":true` to enable the stage as part of the change. The tool returns the updated chain. Use `get_chain` to read current parameter limits, units and stage peaks. Each microphone has its own chain.
 

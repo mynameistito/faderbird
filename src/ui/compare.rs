@@ -201,7 +201,7 @@ fn controls(s: &State, ch: &Channel) -> El {
 
 fn trace(cmp: &Comparison, width: f32, after: bool) -> El {
     let index = usize::from(after);
-    let color = if after { GREEN } else { 0x95afff };
+    let color = if after { GREEN } else { BEFORE };
     let name = if after { "After" } else { "Before" };
     let peaks = cmp.lab.peaks();
     let peak = peaks.iter().map(|pair| pair[index]).fold(0., f32::max);

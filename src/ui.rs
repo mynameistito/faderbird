@@ -37,6 +37,7 @@ const MUTED: u32 = 0xa2a5b3;
 const DIM: u32 = 0x828697;
 const RED: u32 = 0xff5369;
 const WINE: u32 = 0x39222c;
+const BEFORE: u32 = 0x95afff;
 const GREEN: u32 = 0x63dfb1;
 fn c(hex: u32) -> Color {
     Color::srgb(hex)
@@ -1085,7 +1086,7 @@ fn scope_plot(history: &[StageLevel], before: bool, threshold: Option<f32>) -> E
             .chain(samples)
             .chain(std::iter::once([SCOPE_PLOT_WIDTH, SCOPE_BOTTOM]))
             .collect();
-        shape = shape.fill(area, c(RED).alpha(0.72));
+        shape = shape.fill(area, c(BEFORE).alpha(0.72));
     } else {
         for (i, p) in history.iter().enumerate() {
             let y = scope_y(db(p.after));
@@ -1172,7 +1173,7 @@ fn scope(s: &State, ch: &Channel, fx: &Stage, level: StageLevel) -> El {
             bar()
                 .gap(0.)
                 .child(fine("dBFS").w(SCOPE_AXIS_WIDTH))
-                .child(legend("Before", level.before, RED))
+                .child(legend("Before", level.before, BEFORE))
                 .child(el().w(SCOPE_GAP))
                 .child(legend("After", level.after, GREEN)),
         )
