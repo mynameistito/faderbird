@@ -561,9 +561,6 @@ impl State {
     }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
         let mut draw = self.retiring.is_some() && !self.stopping();
-        draw |= self
-            .updates
-            .poll(tx, || save_pending(&mut self.save, || self.session.save()));
         if let Some(rx) = &self.attaching {
             match rx.try_recv() {
                 Ok(result) => {
@@ -696,6 +693,11 @@ impl State {
             self.error = format!("Changes not saved. Retrying in 5 seconds. {e}");
             draw = true;
         }
+        // Broadcast and MCP callbacks above can still edit this session.
+        // Flush the final state before handing off to Windows setup.
+        draw |= self
+            .updates
+            .poll(tx, || save_pending(&mut self.save, || self.session.save()));
         if self.engine.is_some()
             || self.updates.busy()
             || self.retiring.is_some()

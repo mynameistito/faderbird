@@ -117,7 +117,6 @@ var
 begin
   Path := ExpandConstant('{app}\') + Name;
   if not FileExists(Path) then exit;
-  CleanBackups(Path);
   Prefix := Path + '.voxarc-old-' + GetSHA256OfFile(Path) + '-';
   for Slot := 0 to 15 do begin
     Candidate := Prefix + IntToStr(Slot);
@@ -173,4 +172,10 @@ procedure DeinitializeSetup;
 begin
   Finish('VoxArc.exe', OldDesktop);
   Finish('voxarcctl.exe', OldCli);
+  // A previous rollback might have been unable to restore a locked path.
+  // Keep those copies through every failed attempt.
+  if Installed then begin
+    CleanBackups(ExpandConstant('{app}\VoxArc.exe'));
+    CleanBackups(ExpandConstant('{app}\voxarcctl.exe'));
+  end;
 end;
