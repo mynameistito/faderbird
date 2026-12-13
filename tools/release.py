@@ -124,17 +124,20 @@ def merged_prs(previous):
                 yield pr
 
 
-def check_base():
-    if api("git/ref/heads/main")["object"]["sha"] != command("git", "rev-parse", "HEAD"):
-        raise ValueError("main advanced. Run Prepare release again on main.")
-
-
 def require_fresh(head, base):
     if api(f"commits/{head}")["parents"][0]["sha"] != base:
         raise ValueError("Release notes are stale. Regenerate the PR against current main.")
 
 
 def prepare():
+    # Recompute against a moving base before touching the generated branch.
+    # The queued push refresh inherits the override even if main moves again.
+    for attempt in range(3):
+        if prepare_once(attempt == 2):
+            return
+
+
+def prepare_once(final_attempt):
     previous = version_info(ROOT)
     manual = os.environ.get("BUMP", "")
     repo = os.environ["GITHUB_REPOSITORY"]
@@ -143,7 +146,7 @@ def prepare():
         if manual:
             raise ValueError(f"Wait for v{previous} to publish before preparing another version")
         print(f"Waiting for v{previous}")
-        return
+        return True
     remote = command("git", "ls-remote", "--heads", "origin", f"refs/heads/{BRANCH}")
     old = remote.split()[0] if remote else ""
     prs = api(f"pulls?state=open&base=main&head={owner}:{BRANCH}")
@@ -159,13 +162,16 @@ def prepare():
         if prs and match[1] == previous and not manual:
             override = match[2]
     result = plan(previous, merged_prs(previous), override)
+    if not final_attempt and api("git/ref/heads/main")["object"]["sha"] != command("git", "rev-parse", "HEAD"):
+        command("git", "fetch", "--tags", "origin", "main")
+        command("git", "switch", "--detach", "FETCH_HEAD")
+        return False
     if not result:
         if prs:
-            check_base()
             # Closing the bot PR also clears its override. Never delete a branch.
             api(f"pulls/{prs[0]['number']}", "-X", "PATCH", "-f", "state=closed")
         print("No release needed")
-        return
+        return True
     version, changes = result
     if command("git", "tag", "--list", f"v{version}"):
         raise ValueError(f"v{version} already exists")
@@ -173,7 +179,6 @@ def prepare():
     command("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1")
     title = f"Prepare VoxArc {version}"
     message = f"{title}\n\nBase: {previous}\nBump: {override}"
-    check_base()
     command("git", "add", "--", *FILES)
     command("git", "-c", "user.name=github-actions[bot]", "-c",
             "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit", "-m", message)
@@ -188,6 +193,7 @@ def prepare():
         pr = api("pulls", "-f", f"head={BRANCH}", "-f", "base=main", *fields)
     print(pr["html_url"])
     command("gh", "workflow", "run", "build.yml", "--ref", BRANCH)
+    return True
 
 
 def publication_tag(repo, sha, prs, version):
