@@ -18,12 +18,16 @@ pub(crate) struct Desk {
     destination: Option<String>,
     picker: Option<Picker>,
     show_paused: bool,
+    pub(super) routing_paused: bool,
+    #[cfg(test)]
+    pub(super) test_virtual_mic: Option<route_status::VirtualMicProbe>,
 }
 
 impl Desk {
     pub(crate) fn close_picker(&mut self) {
         self.picker = None;
         self.show_paused = false;
+        self.routing_paused = false;
     }
 
     pub(crate) fn reset(&mut self) {
@@ -236,7 +240,8 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         let selected = index == j;
         let name = &b.device.name;
         let id = b.device.id.clone();
-        let peak = s.meters.outputs.get(index).copied().unwrap_or_default();
+        let status = route_status::output(s, index);
+        let peak = status.meter_peak();
         let count = s.session.inputs.iter().filter(|ch| ch.sends[index]).count();
         choices = choices.child(
             col()
@@ -272,13 +277,11 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
                             if count == 1 { "send" } else { "sends" }
                         )))
                         .child(space())
-                        .child(if s.meters.output_error(index).is_some() {
-                            mono("OFFLINE", 0xf0c574)
-                        } else if b.mute {
-                            mono("MUTED", RED)
-                        } else {
-                            mono(readout(peak), MUTED)
-                        }),
+                        .child(
+                            status
+                                .badge()
+                                .key(format!("deskOutputStatus{}", b.device.id)),
+                        ),
                 ),
         )
     }
@@ -408,24 +411,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
         );
     if let Some(j) = target {
         let dest = &s.session.outputs[j].device.id;
-        let route = crate::signal::route(s, i, j);
-        let status = match route.label {
-            "Output muted" => "Out muted",
-            "Input muted" => "Muted",
-            "Solo blocked" => "Soloed out",
-            "Input quiet" => "Quiet",
-            "Reconnecting" => "Retrying",
-            "Output offline" => "Out offline",
-            "Send off" => "Off",
-            other => other,
-        };
-        let color = if route.signal_present {
-            GREEN
-        } else if ch.sends[j] && s.engine.is_some() && !route.passing {
-            0xf0c574
-        } else {
-            MUTED
-        };
+        let send = route_status::SendStatus::for_route(s, i, j);
         strip = strip
             .child(send_switch(s, i, j).key(format!("deskSend{id}|{dest}")))
             .child(fader(
@@ -434,14 +420,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
                 ("Send level", -60., 12., 0., "dB"),
                 ch.send_gain[j],
                 w,
-                Some((
-                    if route.signal_present {
-                        mono(readout(route.contribution), color)
-                    } else {
-                        label(status, 12., 550., color).max_lines(1)
-                    },
-                    ch.sends[j],
-                )),
+                Some((send.caption(true, None), send.enabled)),
                 send_gain(id.clone(), dest.clone()),
             ));
     } else {

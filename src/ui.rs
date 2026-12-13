@@ -10,6 +10,7 @@ pub(super) use credits::Credits;
 pub(super) use guide::{Guide, observe as observe_guide};
 mod preset_view;
 mod profiles;
+mod route_status;
 mod self_test;
 mod source_edit;
 use crate::{
@@ -180,6 +181,7 @@ fn fader(
         v.to_string()
     };
     let editing = s.number.as_ref().filter(|draft| draft.key == key);
+    let dimmed = caption.as_ref().is_some_and(|(_, active)| !active);
     let track_key = format!("{key}Track");
     // Keep the value and suffix in the same column while the editor is open.
     let field_width = if width < 250. { 82. } else { 96. };
@@ -251,7 +253,7 @@ fn fader(
         bar()
             .key(&key)
             .radius(6.)
-            .fill(c(0x303139))
+            .fill(c(if dimmed { 0x262830 } else { 0x303139 }))
             .hover(c(0x42434d))
             .role("button")
             .focusable(true)
@@ -259,7 +261,7 @@ fn fader(
             .child(field_shell(
                 text(&formatted)
                     .font(number_style)
-                    .color(c(WHITE))
+                    .color(c(if dimmed { MUTED } else { WHITE }))
                     .w(digits),
             ))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -279,7 +281,6 @@ fn fader(
     };
     let step_value = set.clone();
     let set_value = set.clone();
-    let dimmed = caption.as_ref().is_some_and(|(_, active)| !active);
     let unity = if caption.is_some() && lo < 0. && hi > 0. {
         // 0 dB is the same reference level on every channel in this column.
         el().size(2., 10.)
@@ -418,63 +419,54 @@ fn top(s: &State) -> El {
                 .child(label(name, 14., 600., if active { WHITE } else { MUTED })),
         )
     }
-    let live = s.engine.is_some();
-    let needs_mic =
-        !live && s.mic.is_none() && s.session.outputs.iter().any(|b| b.device.is_mixer());
+    let head = route_status::header(s);
     bar()
         .h(74.)
-        .px(24.)
-        .gap(16.)
+        .px(20.)
+        .gap(12.)
         .child(logo())
         .child(tabs)
         .child(space())
         .child(
             bar()
                 .gap(7.)
+                .child(el().size(7., 7.).radius(4.).fill(c(head.dot)))
                 .child(
-                    el().size(7., 7.)
-                        .radius(4.)
-                        .fill(c(if live { GREEN } else { DIM })),
-                )
-                .child(fine(if live {
-                    "Live"
-                } else if s.retiring.is_some() {
-                    "Stopping"
-                } else {
-                    "Standby"
-                })),
+                    label(head.status, 12., 500., head.status_color)
+                        .max_lines(1)
+                        .key("headerStatus"),
+                ),
         )
         .child(
             bar()
-                .px(19.)
+                .key("headerAction")
+                .px(16.)
                 .h(38.)
                 .radius(9.)
-                .fill(c(if live { WINE } else { RED }))
-                .hover(c(if live { 0x562c39 } else { 0xff7182 }))
+                .fill(c(if head.stop_style { WINE } else { RED }))
+                .hover(c(if head.stop_style { 0x562c39 } else { 0xff7182 }))
                 .role("button")
-                .label(if needs_mic {
-                    "Set up VoxArc Mic"
-                } else {
-                    "Toggle mixer"
-                })
+                .label(head.cta_label)
                 .focusable(true)
-                .on_press(
-                    move |s: &mut State| {
-                        if needs_mic { s.set_tab(1) } else { s.toggle() }
-                    },
-                )
-                .child(label(
-                    if live {
-                        "Stop mix"
-                    } else if needs_mic {
-                        "Set up mic"
-                    } else {
-                        "Start mix"
-                    },
-                    14.,
-                    700.,
-                    if live { RED } else { 0x201017 },
-                )),
+                .on_press(move |s: &mut State| match head.action {
+                    route_status::HeaderAction::OpenRouting => {
+                        s.number = None;
+                        if s.tab != 1 {
+                            s.desk.close_picker();
+                        }
+                        s.set_tab(1);
+                    }
+                    route_status::HeaderAction::ToggleMix => s.toggle(),
+                })
+                .child(
+                    label(
+                        head.cta,
+                        14.,
+                        700.,
+                        if head.stop_style { RED } else { 0x201017 },
+                    )
+                    .max_lines(1),
+                ),
         )
 }
 fn missing_mic(s: &State, ch: &Channel) -> bool {
@@ -1398,27 +1390,57 @@ fn signal_view(s: &State) -> El {
 fn routing(s: &State) -> El {
     let mut sources = scroll("source-picker");
     let loopbacks = s.devices.loopbacks();
-    for (group, items) in [
-        ("MICROPHONES", &s.devices.inputs),
-        ("APP AUDIO", &s.devices.apps),
-        ("SPEAKER AUDIO", &loopbacks),
+    let show_paused = s.desk.routing_paused;
+    let paused_apps = if show_paused {
+        s.devices.paused_apps.as_slice()
+    } else {
+        &[]
+    };
+    let show_apps = cfg!(all(windows, not(feature = "portable")))
+        || !s.devices.apps.is_empty()
+        || !s.devices.paused_apps.is_empty();
+    for (group, items, paused) in [
+        ("MICROPHONES", s.devices.inputs.as_slice(), &[][..]),
+        ("APP AUDIO", s.devices.apps.as_slice(), paused_apps),
+        ("SPEAKER AUDIO", loopbacks.as_slice(), &[][..]),
     ] {
-        if group != "MICROPHONES" {
-            if items.is_empty() && (group == "SPEAKER AUDIO" || !cfg!(windows)) {
+        if group == "APP AUDIO" {
+            if !show_apps {
+                continue;
+            }
+            let mut header = bar().child(cap(group)).child(space());
+            if !s.devices.paused_apps.is_empty() {
+                header = header.child(
+                    button(
+                        if show_paused {
+                            "Hide paused"
+                        } else {
+                            "Show paused"
+                        },
+                        show_paused,
+                        |s| s.desk.routing_paused = !s.desk.routing_paused,
+                    )
+                    .key("routingPaused"),
+                );
+            }
+            sources = sources.child(line()).child(header).child(
+                fine(
+                    "Start playback or show paused apps. App sources last until you close VoxArc.",
+                )
+                .wrap(),
+            );
+        } else if group == "SPEAKER AUDIO" {
+            if items.is_empty() {
                 continue;
             }
             sources = sources.child(line()).child(cap(group)).child(
-                fine(if group == "SPEAKER AUDIO" {
-                    "Capture everything playing on one device. Keep calls off their own return."
-                } else {
-                    "Play sound, then refresh. App sources last until you close VoxArc."
-                })
-                .wrap(),
+                fine("Capture everything playing on one device. Keep calls off their own return.")
+                    .wrap(),
             );
         } else {
             sources = sources.child(cap(group));
         }
-        for d in items {
+        for d in items.iter().chain(paused) {
             if d.cable() {
                 continue;
             }
@@ -1428,14 +1450,19 @@ fn routing(s: &State) -> El {
                 .inputs
                 .iter()
                 .position(|ch| ch.source.id == dev.id);
-            sources = sources.child(button(
+            let is_paused = paused.contains(d);
+            let name = d.name.trim_start_matches("Playback · ");
+            let label_text = if is_paused {
                 format!(
-                    "{}  {}",
+                    "{}  {} · Paused",
                     if added.is_some() { "✓" } else { "+" },
-                    d.name.trim_start_matches("Playback · ")
-                ),
-                added.is_some(),
-                move |s| {
+                    name
+                )
+            } else {
+                format!("{}  {}", if added.is_some() { "✓" } else { "+" }, name)
+            };
+            sources = sources.child(
+                button(label_text, added.is_some(), move |s| {
                     if let Some(i) = added {
                         s.select(i);
                         s.inspector = Inspector::Effect;
@@ -1443,8 +1470,9 @@ fn routing(s: &State) -> El {
                     } else {
                         add_input(s, &dev)
                     }
-                },
-            ))
+                })
+                .key(format!("routingSource-{}", d.id)),
+            )
         }
     }
     let mut left = panel().w(316.).child(
@@ -1465,7 +1493,8 @@ fn routing(s: &State) -> El {
     let left = left.child(sources);
     let mut buses = scroll("buses");
     for (i, bus) in s.session.outputs.iter().enumerate() {
-        let p = s.meters.outputs.get(i).copied().unwrap_or_default();
+        let status = route_status::output(s, i);
+        let p = status.meter_peak();
         let mut card = col()
             .key(format!("busCard{}", bus.device.id))
             .gap(12.)
@@ -1482,7 +1511,13 @@ fn routing(s: &State) -> El {
             card = card.child(confirm);
         }
         card = card
-            .child(bar().child(meter(p, 218.)).child(mono(readout(p), MUTED)))
+            .child(
+                bar().child(meter(p, 176.)).child(space()).child(
+                    status
+                        .badge()
+                        .key(format!("routingOutputStatus{}", bus.device.id)),
+                ),
+            )
             .child(
                 bar()
                     .child(slider(
@@ -1505,21 +1540,36 @@ fn routing(s: &State) -> El {
         }
         card = card.child(line()).child(cap("SEND TO THIS OUTPUT"));
         for (j, ch) in s.session.inputs.iter().enumerate() {
-            card = card.child(
-                bar()
-                    .child(body(&ch.source.name).grow(1.).wrap())
-                    .child(send_switch(s, j, i)),
-            );
-            if ch.sends[i] {
-                card = card.child(slider(
+            let send = route_status::SendStatus::for_route(s, j, i);
+            let src = &ch.source.id;
+            let dst = &bus.device.id;
+            card = card
+                .child(
+                    bar()
+                        .child(
+                            label(
+                                &ch.source.name,
+                                14.,
+                                500.,
+                                if send.enabled { WHITE } else { MUTED },
+                            )
+                            .grow(1.)
+                            .wrap(),
+                        )
+                        .child(send_switch(s, j, i).key(format!("routingSend{src}|{dst}"))),
+                )
+                .child(fader(
                     s,
-                    format!("sendGain{}|{}", ch.source.id, bus.device.id),
+                    format!("sendGain{src}|{dst}"),
                     ("Send level", -60., 12., 0., "dB"),
                     ch.send_gain[i],
                     248.,
-                    send_gain(ch.source.id.clone(), bus.device.id.clone()),
+                    Some((
+                        send.caption(false, Some(format!("routingRoute{src}|{dst}"))),
+                        send.enabled,
+                    )),
+                    send_gain(src.clone(), dst.clone()),
                 ));
-            }
         }
         buses = buses.child(card)
     }
@@ -2015,20 +2065,27 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(button("Dismiss", false, |s| s.error.clear()).key("dismissError"))
     } else {
         let main = s.session.main_output();
-        let p = main
-            .and_then(|i| s.meters.outputs.get(i))
-            .copied()
-            .unwrap_or_default();
+        foot = foot.child(cap("MAIN OUT"));
+        if let Some(i) = main {
+            let status = route_status::output(s, i);
+            let p = status.meter_peak();
+            foot = foot
+                .child(body(&s.session.outputs[i].device.name).max_lines(1))
+                .child(meter(p, 155.))
+                .child(status.badge().key("mainOutStatus"));
+        } else {
+            foot = foot
+                .child(body("No output").key("mainOutStatus"))
+                .child(meter(0., 155.));
+        }
         foot = foot
-            .child(cap("MAIN OUT"))
-            .child(body(main.map_or("No output", |i| {
-                s.session.outputs[i].device.name.as_str()
-            })))
-            .child(meter(p, 155.))
-            .child(mono(readout(p), MUTED))
             .child(space())
             .child(mono("48 kHz   /   Stereo", DIM))
             .child(button("Route", false, |s| {
+                s.number = None;
+                if s.tab != 1 {
+                    s.desk.close_picker();
+                }
                 s.refresh_devices();
                 s.set_tab(1)
             }))
