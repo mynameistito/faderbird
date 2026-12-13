@@ -2,6 +2,7 @@
 mod audio;
 mod broadcast;
 mod cli;
+mod discovery;
 mod dsp;
 mod mcp;
 #[cfg(windows)]
@@ -48,6 +49,7 @@ struct State {
     session: Session,
     session_store: session_store::SessionStore,
     devices: Devices,
+    discovery: discovery::Discovery,
     engine: Option<Engine>,
     retiring: Option<thread::JoinHandle<()>>,
     mic: Option<Microphone>,
@@ -107,50 +109,6 @@ fn save_pending(
     Ok(())
 }
 
-fn plugins() -> Vec<PathBuf> {
-    fn walk(path: PathBuf, out: &mut Vec<PathBuf>, depth: usize) {
-        if depth == 0 {
-            return;
-        }
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .extension()
-                    .is_some_and(|x| x.eq_ignore_ascii_case("vst3"))
-                {
-                    out.push(path)
-                } else if entry.file_type().is_ok_and(|f| f.is_dir()) {
-                    walk(path, out, depth - 1)
-                }
-            }
-        }
-    }
-    let mut result = vec![];
-    for root in ["CommonProgramFiles", "LOCALAPPDATA"] {
-        if let Some(dir) = std::env::var_os(root) {
-            let mut path = PathBuf::from(dir);
-            if root == "LOCALAPPDATA" {
-                path.push("Programs/Common")
-            }
-            walk(path.join("VST3"), &mut result, 5)
-        }
-    }
-    #[cfg(unix)]
-    {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        if cfg!(target_os = "macos") {
-            walk("/Library/Audio/Plug-Ins/VST3".into(), &mut result, 5);
-            walk(home.join("Library/Audio/Plug-Ins/VST3"), &mut result, 5);
-        } else {
-            walk("/usr/lib/vst3".into(), &mut result, 5);
-            walk("/usr/local/lib/vst3".into(), &mut result, 5);
-            walk(home.join(".vst3"), &mut result, 5);
-        }
-    }
-    result.sort();
-    result
-}
 impl State {
     fn default_session(devices: &Devices) -> Session {
         let mut s = Session::default();
@@ -240,7 +198,7 @@ impl State {
             start_mix: std::env::args().any(|a| a == "--start-mix"),
         };
         let mut s = Self::init_from(Session::path(), devices, flags, error);
-        s.plugins = plugins();
+        s.plugins = s.discovery.scan_plugins_sync().unwrap_or_default();
         s.nv_detected = broadcast::detected()
             || s.devices
                 .inputs
@@ -256,11 +214,13 @@ impl State {
     fn test_state() -> Self {
         // Unit tests provide their own inputs. Don't open real audio, load
         // a user's saved session or make a Broadcast request on test threads.
-        Self::with_store(
+        let mut state = Self::with_store(
             Session::default(),
             Devices::default(),
             session_store::SessionStore::ephemeral(),
-        )
+        );
+        state.discovery = discovery::Discovery::noop();
+        state
     }
 
     fn with_store(
@@ -273,6 +233,7 @@ impl State {
             mcp: mcp::Control::default(),
             session,
             session_store,
+            discovery: discovery::Discovery::new(),
             engine: None,
             retiring: None,
             mic: None,
@@ -308,7 +269,6 @@ impl State {
             refresh_after_attach: false,
             pending_mic: None,
             reads_mic: false,
-            devices,
             section: 0,
             error: String::new(),
             save: None,
@@ -791,25 +751,49 @@ impl State {
             ))
         }
     }
-    fn refresh(&mut self) {
-        match audio::scan() {
-            Ok(devices) => {
-                self.devices = devices;
-                self.error.clear()
-            }
-            Err(e) => self.error = e.to_string(),
-        }
-        self.nv_detected = broadcast::detected()
+    fn apply_devices(&mut self, scan: discovery::DeviceScan) {
+        self.devices = scan.devices;
+        self.nv_detected = scan.broadcast_detected
             || !self.nv.transport.is_empty()
             || self
                 .devices
                 .inputs
                 .iter()
                 .any(|d| d.name.contains("NVIDIA Broadcast"));
-        self.plugins = plugins();
+    }
+    fn refresh_devices(&mut self) {
+        self.discovery.request_devices();
+    }
+    fn refresh_plugins(&mut self) {
+        self.discovery.request_plugins();
+    }
+    fn refresh(&mut self) {
+        let mut error = None;
+        match self.discovery.scan_devices_sync() {
+            Ok(scan) => self.apply_devices(scan),
+            Err(e) => error = Some(e.to_string()),
+        }
+        match self.discovery.scan_plugins_sync() {
+            Ok(plugins) => self.plugins = plugins,
+            Err(e) if error.is_none() => error = Some(e.to_string()),
+            Err(_) => {}
+        }
+        match error {
+            Some(e) => self.error = e,
+            None => self.error.clear(),
+        }
     }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
         let mut draw = self.retiring.is_some() && !self.stopping();
+        let (devices, devices_changed) = self.discovery.poll_devices();
+        if let Some(scan) = devices {
+            self.apply_devices(scan);
+        }
+        let (plugins, plugins_changed) = self.discovery.poll_plugins();
+        if let Some(plugins) = plugins {
+            self.plugins = plugins;
+        }
+        draw |= devices_changed || plugins_changed;
         if let Some(rx) = &self.attaching {
             match rx.try_recv() {
                 Ok(result) => {
@@ -929,9 +913,7 @@ impl State {
             }
             if stopped {
                 self.retire_engine();
-                if let Ok(devices) = audio::scan() {
-                    self.devices = devices;
-                }
+                self.refresh_devices();
                 self.meters = Meters::default();
                 self.history.fill(dsp::StageLevel::default());
                 self.guide.clear_verified();
@@ -959,6 +941,7 @@ impl State {
             || self.waiting.is_some()
             || self.save.is_some()
             || self.attaching.is_some()
+            || self.discovery.active()
         {
             tx.wake_after(Duration::from_millis(35))
         }
@@ -1414,6 +1397,230 @@ mod tests {
                     other => panic!("expected saved session, got {other:?}"),
                 };
                 assert!(saved.inputs[0].mute);
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+    #[test]
+    fn ui_refresh_decouples_plugins_keeps_cache_and_handles_failure_retry() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct GateSlot {
+            entered: mpsc::SyncSender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        type Gate = Arc<Mutex<Option<GateSlot>>>;
+        fn arm(gate: &Gate) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+            let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            *gate.lock().unwrap() = Some(GateSlot {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            (entered_rx, release_tx)
+        }
+
+        thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let device_calls = Arc::new(AtomicUsize::new(0));
+                let plugin_calls = Arc::new(AtomicUsize::new(0));
+                let device_gate: Gate = Arc::new(Mutex::new(None));
+                let plugin_gate: Gate = Arc::new(Mutex::new(None));
+                let device_fail = Arc::new(AtomicBool::new(false));
+                let plugin_fail = Arc::new(AtomicBool::new(false));
+
+                let d_calls = Arc::clone(&device_calls);
+                let d_gate = Arc::clone(&device_gate);
+                let d_fail = Arc::clone(&device_fail);
+                let p_calls = Arc::clone(&plugin_calls);
+                let p_gate = Arc::clone(&plugin_gate);
+                let p_fail = Arc::clone(&plugin_fail);
+
+                let discovery = discovery::Discovery::with_scanners(
+                    move || {
+                        let n = d_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let slot = d_gate.lock().unwrap().take();
+                        if let Some(slot) = slot {
+                            let _ = slot.entered.send(());
+                            let _ = slot.release.recv_timeout(Duration::from_secs(3));
+                        }
+                        if d_fail.load(Ordering::SeqCst) {
+                            anyhow::bail!("fake device error {n}");
+                        }
+                        Ok(discovery::DeviceScan {
+                            devices: Devices {
+                                inputs: vec![Device {
+                                    id: format!("mic-{n}"),
+                                    name: format!("Mic {n}"),
+                                }],
+                                ..Default::default()
+                            },
+                            broadcast_detected: false,
+                        })
+                    },
+                    move || {
+                        let n = p_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let slot = p_gate.lock().unwrap().take();
+                        if let Some(slot) = slot {
+                            let _ = slot.entered.send(());
+                            let _ = slot.release.recv_timeout(Duration::from_secs(3));
+                        }
+                        if p_fail.load(Ordering::SeqCst) {
+                            anyhow::bail!("fake vst3 error {n}");
+                        }
+                        Ok(vec![PathBuf::from(format!("Fresh{n}.vst3"))])
+                    },
+                );
+
+                let mut session = Session::default();
+                session.inputs.push(Channel::new(
+                    Device {
+                        id: "cached".into(),
+                        name: "Cached Mic".into(),
+                    },
+                    0,
+                ));
+                let initial_devices = Devices {
+                    inputs: vec![Device {
+                        id: "cached".into(),
+                        name: "Cached Mic".into(),
+                    }],
+                    ..Default::default()
+                };
+                let mut state = State::with_store(
+                    session,
+                    initial_devices,
+                    session_store::SessionStore::ephemeral(),
+                );
+                state.discovery = discovery;
+                state.plugins = vec![PathBuf::from("Cached.vst3")];
+
+                let mut rt = rune::Runtime::new(
+                    state,
+                    ui::view,
+                    (1220., 810.),
+                    rune::Env {
+                        system_dark: true,
+                        scale: 1.,
+                    },
+                );
+                rt.frame(0.);
+
+                let tap = |rt: &mut rune::Runtime<State>, key: &str| {
+                    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                    rt.frame(0.02);
+                };
+                let wait_idle = |rt: &mut rune::Runtime<State>| {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while rt.state.discovery.active() {
+                        assert!(Instant::now() < deadline, "timed out waiting for discovery");
+                        rt.update(|s, tx| {
+                            s.poll(0., tx);
+                        });
+                        rt.frame(0.02);
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                };
+
+                // 1. Opening Mixer + Mic picker scans devices off the UI thread,
+                // keeps cached devices visible while scanning, and never walks plugins.
+                let (entered, release) = arm(&device_gate);
+                tap(&mut rt, "deskAddMic");
+                entered
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("deskAddMic should start device scan");
+                assert!(rt.find("deskScanStatus").is_some());
+                assert!(rt.find("pick-cached").is_some());
+                assert_eq!(plugin_calls.load(Ordering::SeqCst), 0);
+                release.send(()).unwrap();
+                wait_idle(&mut rt);
+                assert!(rt.find("deskScanStatus").is_none());
+                assert!(rt.find("pick-mic-1").is_some());
+                assert_eq!(plugin_calls.load(Ordering::SeqCst), 0);
+
+                // 2. Device refresh failure keeps cached devices and shows an error; retry recovers.
+                device_fail.store(true, Ordering::SeqCst);
+                tap(&mut rt, "deskRescan");
+                wait_idle(&mut rt);
+                assert!(rt.find("deskScanError").is_some());
+                assert!(rt.find("pick-mic-1").is_some());
+                assert_eq!(rt.state.devices.inputs[0].id, "mic-1");
+
+                device_fail.store(false, Ordering::SeqCst);
+                tap(&mut rt, "deskRescan");
+                wait_idle(&mut rt);
+                assert!(rt.find("deskScanError").is_none());
+                assert!(rt.find("pick-mic-3").is_some());
+                assert_eq!(plugin_calls.load(Ordering::SeqCst), 0);
+
+                // 3. Opening Routing and refreshing Routing only scans devices, never plugins.
+                let (entered, release) = arm(&device_gate);
+                tap(&mut rt, "nav1");
+                entered
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("nav1 should start device scan");
+                assert!(rt.find("routingScanStatus").is_some());
+                assert_eq!(rt.state.devices.inputs[0].id, "mic-3");
+                release.send(()).unwrap();
+                wait_idle(&mut rt);
+                assert!(rt.find("routingScanStatus").is_none());
+                assert_eq!(rt.state.devices.inputs[0].id, "mic-4");
+                assert_eq!(plugin_calls.load(Ordering::SeqCst), 0);
+
+                // 4. Explicit VST3 rescan only runs plugin scan, shows scanning/error,
+                // preserves cached plugins on failure, and replaces them on retry.
+                let devices_before_vst3 = device_calls.load(Ordering::SeqCst);
+                tap(&mut rt, "nav6");
+                rt.update(|_, tx| tx.scroll_into_view("stagePlugin"));
+                rt.frame(0.02);
+                tap(&mut rt, "stagePlugin");
+
+                let (entered, release) = arm(&plugin_gate);
+                plugin_fail.store(true, Ordering::SeqCst);
+                tap(&mut rt, "rescanPlugins");
+                entered
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("rescanPlugins should start plugin scan");
+                assert!(rt.find("pluginScanStatus").is_some());
+                assert_eq!(rt.state.plugins, vec![PathBuf::from("Cached.vst3")]);
+                release.send(()).unwrap();
+                wait_idle(&mut rt);
+                assert!(rt.find("pluginScanStatus").is_none());
+                assert!(rt.find("pluginScanError").is_some());
+                assert_eq!(rt.state.plugins, vec![PathBuf::from("Cached.vst3")]);
+                assert_eq!(device_calls.load(Ordering::SeqCst), devices_before_vst3);
+
+                plugin_fail.store(false, Ordering::SeqCst);
+                tap(&mut rt, "rescanPlugins");
+                wait_idle(&mut rt);
+                assert!(rt.find("pluginScanError").is_none());
+                assert_eq!(rt.state.plugins, vec![PathBuf::from("Fresh2.vst3")]);
+                assert_eq!(device_calls.load(Ordering::SeqCst), devices_before_vst3);
+
+                // 5. Synchronous full refresh (MCP list_devices) stays fresh and
+                // discards any older in-flight async device scan.
+                let (entered, release) = arm(&device_gate);
+                rt.update(|s, _| s.refresh_devices());
+                entered
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("refresh_devices should start device scan");
+                rt.update(|s, _| s.refresh());
+                let fresh_device = rt.state.devices.inputs[0].id.clone();
+                let fresh_plugins = rt.state.plugins.clone();
+                assert_eq!(fresh_device, "mic-6");
+                assert_eq!(fresh_plugins, vec![PathBuf::from("Fresh3.vst3")]);
+                assert!(rt.state.error.is_empty());
+                release.send(()).unwrap();
+                wait_idle(&mut rt);
+                assert_eq!(rt.state.devices.inputs[0].id, fresh_device);
+                assert_eq!(rt.state.plugins, fresh_plugins);
             })
             .unwrap()
             .join()

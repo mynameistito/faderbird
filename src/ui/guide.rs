@@ -957,7 +957,7 @@ fn step_choose_mic(s: &State, selected_input: Option<usize>) -> El {
 
     content.child(
         bar()
-            .child(button("Refresh devices", false, State::refresh).key("guideRefreshMics"))
+            .child(button("Refresh devices", false, State::refresh_devices).key("guideRefreshMics"))
             .child(button("Open Routing", false, |s| s.tab = 1).key("guideOpenRouting")),
     )
 }
@@ -1146,7 +1146,9 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
 
     content.child(
         bar()
-            .child(button("Refresh devices", false, State::refresh).key("guideRefreshOutputs"))
+            .child(
+                button("Refresh devices", false, State::refresh_devices).key("guideRefreshOutputs"),
+            )
             .child(button("Open Routing", false, |s| s.tab = 1).key("guideOpenRouting")),
     )
 }

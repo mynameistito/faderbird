@@ -52,7 +52,7 @@ impl Desk {
 fn routing(s: &mut State) {
     s.number = None;
     s.desk.close_picker();
-    s.refresh();
+    s.refresh_devices();
     s.tab = 1;
 }
 
@@ -106,7 +106,7 @@ fn picker_button(s: &State, kind: Picker, name: &str, key: &str) -> El {
         if s.desk.picker == Some(kind) {
             s.desk.close_picker()
         } else {
-            s.refresh();
+            s.refresh_devices();
             s.desk.show_paused = false;
             s.desk.picker = Some(kind);
         }
@@ -180,10 +180,11 @@ fn picker_panel(s: &State, kind: Picker) -> El {
                 }),
         )
     }
-    if items.iter().chain(paused).all(Device::cable) {
+    if items.iter().chain(paused).all(Device::cable) && !s.discovery.devices_scanning() {
         list = list.child(fine("No matching sources.").wrap())
     }
-    let mut actions = bar().child(button("Refresh", false, State::refresh).key("deskRescan"));
+    let mut actions =
+        bar().child(button("Refresh", false, State::refresh_devices).key("deskRescan"));
     if kind == Picker::App && !s.devices.paused_apps.is_empty() {
         actions = actions.child(
             button(
@@ -196,7 +197,7 @@ fn picker_panel(s: &State, kind: Picker) -> El {
             .key("deskPaused"),
         );
     }
-    panel()
+    let mut side = panel()
         .w(SIDE)
         .child(
             bar()
@@ -205,8 +206,17 @@ fn picker_panel(s: &State, kind: Picker) -> El {
                 .child(button("Done", false, |s| s.desk.close_picker())),
         )
         .child(fine(hint).wrap())
-        .child(actions)
-        .child(list)
+        .child(actions);
+    if s.discovery.devices_scanning() {
+        side = side.child(fine("Scanning devices…").key("deskScanStatus").wrap());
+    } else if let Some(error) = s.discovery.devices_error() {
+        side = side.child(
+            label(format!("Device refresh failed. {error}"), 12., 500., RED)
+                .key("deskScanError")
+                .wrap(),
+        );
+    }
+    side.child(list)
         .child(line())
         .child(fine("New channels start with all sends off.").wrap())
 }

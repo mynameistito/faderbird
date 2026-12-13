@@ -571,7 +571,9 @@ fn review_panel(s: &State, profile: &Profile) -> El {
         .child(
             bar()
                 .child(title(&profile.name).grow(1.).wrap())
-                .child(button("Refresh devices", false, State::refresh).key("profilesRefresh"))
+                .child(
+                    button("Refresh devices", false, State::refresh_devices).key("profilesRefresh"),
+                )
                 .child(
                     button("Close", false, |s| {
                         s.profiles_ui.close_review();

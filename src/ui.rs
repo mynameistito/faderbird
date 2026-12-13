@@ -407,7 +407,7 @@ fn top(s: &State) -> El {
                     s.profiles_ui.clear_confirmations();
                     s.set_tab(i);
                     if i == 1 {
-                        s.refresh()
+                        s.refresh_devices()
                     } else if i == 2 {
                         s.nvidia(Action::Refresh)
                     }
@@ -615,7 +615,7 @@ fn input_list(s: &State) -> El {
                 .child(title("Inputs"))
                 .child(space())
                 .child(button("+ Add", false, |s| {
-                    s.refresh();
+                    s.refresh_devices();
                     s.set_tab(1)
                 })),
         )
@@ -976,8 +976,23 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
                 ));
             }
         }
-        form = form.child(button("Rescan VST3 folders", false, State::refresh));
-        if s.plugins.is_empty() {
+        form = form.child(
+            button("Rescan VST3 folders", false, State::refresh_plugins).key("rescanPlugins"),
+        );
+        if s.discovery.plugins_scanning() {
+            form = form.child(
+                fine("Scanning VST3 folders…")
+                    .key("pluginScanStatus")
+                    .wrap(),
+            );
+        } else if let Some(error) = s.discovery.plugins_error() {
+            form = form.child(
+                label(format!("VST3 scan failed. {error}"), 12., 500., RED)
+                    .key("pluginScanError")
+                    .wrap(),
+            );
+        }
+        if s.plugins.is_empty() && !s.discovery.plugins_scanning() {
             form = form.child(fine("No VST3 effects found in the standard folders."))
         }
         for path in &s.plugins {
@@ -1365,7 +1380,7 @@ fn signal_view(s: &State) -> El {
         )
         .child(out)
         .child(button("Edit routing", false, |s| {
-            s.refresh();
+            s.refresh_devices();
             s.tab = 1;
         }));
     col().grow(1.).gap(10.).child(self_test::strip(s)).child(
@@ -1429,14 +1444,22 @@ fn routing(s: &State) -> El {
             ))
         }
     }
-    let left = panel()
-        .w(316.)
-        .child(bar().child(title("Sources")).child(space()).child(button(
-            "Refresh",
-            false,
-            State::refresh,
-        )))
-        .child(sources);
+    let mut left = panel().w(316.).child(
+        bar()
+            .child(title("Sources"))
+            .child(space())
+            .child(button("Refresh", false, State::refresh_devices).key("routingRescan")),
+    );
+    if s.discovery.devices_scanning() {
+        left = left.child(fine("Scanning devices…").key("routingScanStatus").wrap());
+    } else if let Some(error) = s.discovery.devices_error() {
+        left = left.child(
+            label(format!("Device refresh failed. {error}"), 12., 500., RED)
+                .key("routingScanError")
+                .wrap(),
+        );
+    }
+    let left = left.child(sources);
     let mut buses = scroll("buses");
     for (i, bus) in s.session.outputs.iter().enumerate() {
         let p = s.meters.outputs.get(i).copied().unwrap_or_default();
@@ -1972,7 +1995,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .center()
                         .child(title("Select a microphone to begin"))
                         .child(button("Choose an input", true, |s| {
-                            s.refresh();
+                            s.refresh_devices();
                             s.set_tab(1)
                         })),
                 )
@@ -2001,7 +2024,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(space())
             .child(mono("48 kHz   /   Stereo", DIM))
             .child(button("Route", false, |s| {
-                s.refresh();
+                s.refresh_devices();
                 s.set_tab(1)
             }))
     }
