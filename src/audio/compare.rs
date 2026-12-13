@@ -645,7 +645,7 @@ fn play_take(device: &Device, take: &[Frame], gain: f32, control: &Control) -> R
         return Ok(());
     }
     // Retain ownership through the final write, drain and Sink destruction.
-    let _monitor = super::MonitorLease::claim(&device.id)?;
+    let _monitor = super::MonitorLease::playback(&device.id)?;
     let mut sink = Sink::new(device).context("Open comparison playback endpoint")?;
     for frames in take.chunks(N) {
         if !write_when_ready(&mut sink, &playback_block(frames, gain), control)? {
@@ -788,19 +788,24 @@ mod tests {
         let (release, drain) = mpsc::channel();
         let mut lab = Lab::default();
         lab.start(Operation::Play(true), RECORD_LIMIT, move |_| {
-            let _lease = MonitorLease::claim(id)?;
+            let _lease = MonitorLease::playback(id)?;
             ready.send(())?;
             drain.recv_timeout(IO_GRACE)?;
             Ok(Completed::Played)
         })?;
         opened.recv_timeout(IO_GRACE)?;
         lab.clear();
-        assert!(MonitorLease::claim(id).is_err());
-        let _other = MonitorLease::claim("other-test-output")?;
+        assert!(MonitorLease::capture(id).is_err());
+        let _other = MonitorLease::playback("other-test-output")?;
         release.send(())?;
         finish(&mut lab)?;
-        let _loopback = MonitorLease::claim(id)?;
-        assert!(MonitorLease::claim(id).is_err());
+        let loopback = MonitorLease::capture(id)?;
+        let echo = MonitorLease::capture(id)?;
+        assert!(MonitorLease::playback(id).is_err());
+        drop(loopback);
+        assert!(MonitorLease::playback(id).is_err());
+        drop(echo);
+        assert!(MonitorLease::playback(id).is_ok());
         Ok(())
     }
 

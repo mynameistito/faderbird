@@ -137,28 +137,51 @@ impl Source {
 // A mixer loopback and comparison playback must never own the same
 // endpoint, even while routing edits or cancellation are in flight.
 // Only open/close operations use the registry. No lock crosses device I/O.
-static MONITORS: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static MONITORS: std::sync::Mutex<std::collections::BTreeMap<String, MonitorUse>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+enum MonitorUse {
+    Playback,
+    Capture(usize),
+}
 
 struct MonitorLease(String);
 
 impl MonitorLease {
-    fn claim(id: &str) -> Result<Self> {
+    fn playback(id: &str) -> Result<Self> {
         let mut active = MONITORS.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
-            active.insert(id.to_owned()),
-            "Headphones in use by speaker capture or comparison playback. Try again shortly."
+            !active.contains_key(id),
+            "Headphones in use by speaker capture, Echo or comparison playback. Try again shortly."
         );
+        active.insert(id.to_owned(), MonitorUse::Playback);
+        Ok(Self(id.to_owned()))
+    }
+
+    // Speaker capture and the Echo reference may share the same endpoint.
+    fn capture(id: &str) -> Result<Self> {
+        let mut active = MONITORS.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = active
+            .entry(id.to_owned())
+            .or_insert(MonitorUse::Capture(0));
+        let MonitorUse::Capture(count) = entry else {
+            anyhow::bail!("Waiting for comparison playback to finish")
+        };
+        *count += 1;
         Ok(Self(id.to_owned()))
     }
 }
 
 impl Drop for MonitorLease {
     fn drop(&mut self) {
-        MONITORS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+        let mut active = MONITORS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(MonitorUse::Capture(count)) = active.get_mut(&self.0)
+            && *count > 1
+        {
+            *count -= 1;
+        } else {
+            active.remove(&self.0);
+        }
     }
 }
 
@@ -170,7 +193,11 @@ struct InputStream {
 
 impl InputStream {
     fn open(device: &Device) -> Result<Self> {
-        let monitor = device.playback_id().map(MonitorLease::claim).transpose()?;
+        Self::open_with_monitor(device, device.playback_id())
+    }
+
+    fn open_with_monitor(device: &Device, endpoint: Option<&str>) -> Result<Self> {
+        let monitor = endpoint.map(MonitorLease::capture).transpose()?;
         Ok(Self {
             source: Source::new(device)?,
             _monitor: monitor,
@@ -505,7 +532,11 @@ fn run(
             };
             let now = Instant::now();
             let far = if let Some((device, slot)) = &mut reference {
-                let block = slot.use_stream(now, || Source::new(device), Source::read);
+                let block = slot.use_stream(
+                    now,
+                    || InputStream::open_with_monitor(device, Some(&device.id)),
+                    |stream| stream.source.read(),
+                );
                 stats.reference_error = slot.error.clone();
                 block
             } else {

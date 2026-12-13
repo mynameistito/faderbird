@@ -26,6 +26,8 @@ impl Comparison {
                 .inputs
                 .iter()
                 .any(|ch| ch.source.playback_id() == Some(id))
+                || (session.reference.as_ref().is_some_and(|d| d.id == id)
+                    && session.inputs.iter().any(|ch| ch.active(Fx::Echo)))
         })
     }
 
@@ -201,7 +203,7 @@ fn play(s: &mut State, after: bool) {
     };
     if s.engine.is_some() && s.comparison.output_captured(&s.session) {
         s.comparison.error =
-            "This output is captured by the live mix. Choose other headphones or stop the mix."
+            "These headphones are captured by speaker audio or Echo. Choose another output or stop the mix."
                 .into();
         return;
     }
@@ -489,6 +491,34 @@ mod tests {
             "{}",
             rt.state.comparison.error
         );
+    }
+
+    #[test]
+    fn only_active_echo_reserves_the_selected_headphones() {
+        let mut s = State::test_state();
+        let device = Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        };
+        s.session.reference = Some(device);
+        s.session.inputs.push(Channel::new(
+            Device {
+                id: "mic".into(),
+                name: "Desk".into(),
+            },
+            0,
+        ));
+        s.comparison.output = Some("phones".into());
+        assert!(!s.comparison.output_captured(&s.session));
+        s.session.inputs[0]
+            .stages
+            .iter_mut()
+            .find(|stage| stage.kind == Fx::Echo)
+            .unwrap()
+            .on = true;
+        assert!(s.comparison.output_captured(&s.session));
+        s.comparison.output = Some("other".into());
+        assert!(!s.comparison.output_captured(&s.session));
     }
 
     #[test]
