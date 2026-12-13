@@ -43,6 +43,8 @@ struct StartupFlags {
     setup: bool,
     start_mix: bool,
 }
+#[cfg(test)]
+type VolumeCall = (String, Option<f32>, Option<bool>);
 
 struct State {
     mcp: mcp::Control,
@@ -90,9 +92,11 @@ struct State {
     error: String,
     save: Option<Instant>,
     plugins: Vec<PathBuf>,
-    drag: Option<usize>,
+    drag: Option<ui::StageDrag>,
     history: [dsp::StageLevel; 80],
     number: Option<ui::NumberEdit>,
+    #[cfg(test)]
+    volume_calls: Option<Vec<VolumeCall>>,
 }
 // A failed autosave still represents unsaved user edits. Keep it pending
 // with a backoff, including when an update needs to flush it immediately.
@@ -221,6 +225,7 @@ impl State {
             session_store::SessionStore::ephemeral(),
         );
         state.discovery = discovery::Discovery::noop();
+        state.volume_calls = Some(Vec::new());
         state
     }
 
@@ -279,6 +284,8 @@ impl State {
             drag: None,
             history: [dsp::StageLevel::default(); 80],
             number: None,
+            #[cfg(test)]
+            volume_calls: None,
         }
     }
     fn attach(&mut self) {
@@ -327,10 +334,21 @@ impl State {
         percent: Option<f32>,
         mute: Option<bool>,
     ) -> anyhow::Result<audio::Volume> {
-        anyhow::ensure!(
-            self.devices.volumes.contains_key(&id),
-            "Choose a Windows speaker or headphone endpoint."
-        );
+        let current =
+            self.devices.volumes.get(&id).copied().ok_or_else(|| {
+                anyhow::anyhow!("Choose a Windows speaker or headphone endpoint.")
+            })?;
+        #[cfg(test)]
+        if let Some(calls) = &mut self.volume_calls {
+            calls.push((id.clone(), percent, mute));
+            let level = audio::Volume {
+                percent: percent.unwrap_or(current.percent).round(),
+                mute: mute.unwrap_or(current.mute),
+            };
+            self.devices.volumes.insert(id, level);
+            return Ok(level);
+        }
+        let _ = current;
         let level = audio::set_volume(id.clone(), percent, mute)?;
         self.devices.volumes.insert(id, level);
         Ok(level)
@@ -548,8 +566,19 @@ impl State {
         self.changed();
         Ok(())
     }
-    fn toggle_stage(&mut self, index: usize) {
-        let stage = &self.session.inputs[self.selected].stages[index];
+    fn toggle_stage(&mut self, source_id: &str, kind: Fx) {
+        let Some(ch) = self
+            .session
+            .inputs
+            .get(self.selected)
+            .filter(|ch| ch.source.id == source_id)
+        else {
+            return;
+        };
+        let Some(index) = ch.stages.iter().position(|stage| stage.kind == kind) else {
+            return;
+        };
+        let stage = &ch.stages[index];
         if !stage.on {
             if stage.kind == Fx::Echo && self.session.reference.is_none() {
                 self.error = if cfg!(windows) {
@@ -561,7 +590,7 @@ impl State {
                 return;
             }
             if stage.kind == Fx::Plugin
-                && !self.session.inputs[self.selected]
+                && !ch
                     .plugin
                     .as_ref()
                     .is_some_and(|path| self.plugins.contains(path))
@@ -571,11 +600,8 @@ impl State {
             }
         }
         self.error.clear();
-        self.input().stages[index].on ^= true;
+        self.session.inputs[self.selected].stages[index].on ^= true;
         self.changed()
-    }
-    fn input(&mut self) -> &mut Channel {
-        &mut self.session.inputs[self.selected]
     }
     fn feedback(&self, session: &Session) -> bool {
         Self::guarded_feedback(session, &self.nv, self.pending_mic.as_deref())
@@ -1152,33 +1178,33 @@ mod tests {
                 rt.pointer_up(x, y);
                 rt.frame(0.02);
                 assert_eq!(rt.state.tab, ui::TUNE);
-                let (x, y) = rt.find("stageGate").unwrap();
+                let (x, y) = rt.find("stagemock|Gate").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.02);
-                let (x, y) = rt.find("gripGate").unwrap();
-                let (_, next_y) = rt.find("gripExpand").unwrap();
+                let (x, y) = rt.find("gripmock|Gate").unwrap();
+                let (_, next_y) = rt.find("gripmock|Expand").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_move(x, next_y);
                 rt.pointer_up(x, next_y);
                 rt.frame(0.02);
                 rt.state.save = None;
                 assert_eq!(rt.state.session.inputs[0].stages[5].kind, Fx::Gate);
-                let (x, y) = rt.find("paramGate0Track").unwrap();
+                let (x, y) = rt.find("parammock|Gate|0Track").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_move(x + 75., y);
                 rt.pointer_up(x + 75., y);
                 rt.frame(0.02);
                 rt.state.save = None;
                 assert!(rt.state.session.inputs[0].stages[5].values[0] > -40.);
-                let (x, y) = rt.find("inputMute0").unwrap();
+                let (x, y) = rt.find("inputMutemock").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.02);
                 rt.state.save = None;
                 assert!(rt.state.session.inputs[0].mute);
                 for enabled in [true, false] {
-                    let (x, y) = rt.find("micSend0").unwrap();
+                    let (x, y) = rt.find("micSendmock").unwrap();
                     rt.pointer_down(x, y);
                     rt.pointer_up(x, y);
                     rt.frame(0.02);
@@ -1187,7 +1213,7 @@ mod tests {
                     assert_eq!(channel.sends, [false, enabled]);
                     assert!(channel.mute);
                 }
-                for element in ["stageExpand", "paramExpand2"] {
+                for element in ["stagemock|Expand", "parammock|Expand|2"] {
                     let (x, y) = rt.find(element).unwrap();
                     rt.pointer_down(x, y);
                     rt.pointer_up(x, y);
@@ -1200,19 +1226,19 @@ mod tests {
                 rt.state.save = None;
                 assert_eq!(rt.state.session.inputs[0].stages[4].values[2], 137.5);
                 assert!(rt.state.number.is_none());
-                let (x, y) = rt.find("dynamicsGraph").unwrap();
+                let (x, y) = rt.find("dynamicsGraphmock|Expand").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_move(x, y - 10.);
                 rt.pointer_up(x, y - 10.);
                 rt.frame(0.02);
                 rt.state.save = None;
                 assert!((rt.state.session.inputs[0].stages[4].values[0] + 30.).abs() < 1.);
-                let (x, y) = rt.find("stageEq").unwrap();
+                let (x, y) = rt.find("stagemock|Eq").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.02);
-                let origin = rt.find("paramEq1Value").unwrap();
-                let track = rt.find("paramEq1Track").unwrap();
+                let origin = rt.find("parammock|Eq|1Value").unwrap();
+                let track = rt.find("parammock|Eq|1Track").unwrap();
                 for (typed, action, expected) in [
                     ("-0.5", "applyNumber", -0.5),
                     ("1", "cancelNumber", -0.5),
@@ -1223,8 +1249,8 @@ mod tests {
                     rt.frame(0.02);
                     rt.key(rune::Key::Text(typed.into()).into());
                     rt.frame(0.02);
-                    assert_eq!(rt.find("paramEq1Value"), Some(origin));
-                    assert_eq!(rt.find("paramEq1Track"), Some(track));
+                    assert_eq!(rt.find("parammock|Eq|1Value"), Some(origin));
+                    assert_eq!(rt.find("parammock|Eq|1Track"), Some(track));
                     let (x, y) = rt.find(action).unwrap();
                     rt.pointer_down(x, y);
                     rt.pointer_up(x, y);
