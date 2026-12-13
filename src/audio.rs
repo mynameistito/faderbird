@@ -31,9 +31,30 @@ pub struct Devices {
     pub inputs: Vec<Device>,
     pub outputs: Vec<Device>,
     pub apps: Vec<Device>,
+    pub paused_apps: Vec<Device>,
+    pub app_starts: std::collections::BTreeMap<u32, u64>,
     pub volumes: std::collections::BTreeMap<String, Volume>,
 }
+pub(super) fn check_app(ch: &Channel) -> Result<()> {
+    if let (Some(pid), Some(start)) = (ch.source.app(), ch.app_started) {
+        ensure!(
+            backend::same_app(pid, start),
+            "App closed or restarted. Refresh and re-add it in Mixer."
+        );
+    }
+    Ok(())
+}
 impl Devices {
+    pub fn new_channel(&self, device: Device, outputs: usize) -> Result<Channel> {
+        let mut ch = Channel::new(device, outputs);
+        ch.sends.fill(false);
+        ch.app_started = ch
+            .source
+            .app()
+            .and_then(|id| self.app_starts.get(&id).copied());
+        check_app(&ch)?;
+        Ok(ch)
+    }
     pub fn loopbacks(&self) -> Vec<Device> {
         if !cfg!(all(windows, not(feature = "portable"))) {
             return vec![];
@@ -253,6 +274,7 @@ fn can_keep_streams(a: &Session, b: &Session) -> bool {
             .all(|(l, r)| l.device == r.device)
         && a.inputs.iter().zip(&b.inputs).all(|(l, r)| {
             l.source == r.source
+                && l.app_started == r.app_started
                 && l.fallback == r.fallback
                 && l.plugin == r.plugin
                 && l.active(Fx::Plugin) == r.active(Fx::Plugin)

@@ -17,11 +17,13 @@ enum Picker {
 pub(crate) struct Desk {
     destination: Option<String>,
     picker: Option<Picker>,
+    show_paused: bool,
 }
 
 impl Desk {
     pub(super) fn close_picker(&mut self) {
         self.picker = None;
+        self.show_paused = false;
     }
 
     fn selected(&self, session: &crate::model::Session) -> Option<usize> {
@@ -89,6 +91,7 @@ fn picker_button(s: &State, kind: Picker, name: &str, key: &str) -> El {
             s.desk.close_picker()
         } else {
             s.refresh();
+            s.desk.show_paused = false;
             s.desk.picker = Some(kind);
         }
     })
@@ -101,7 +104,7 @@ fn picker_panel(s: &State, kind: Picker) -> El {
         Picker::App => (
             "Add an app",
             &s.devices.apps,
-            "Play audio in the app, then refresh. App channels last until you close VoxArc.",
+            "Start playback or show paused apps. App channels last until VoxArc closes.",
         ),
         Picker::Mic => (
             "Add a mic",
@@ -115,12 +118,23 @@ fn picker_panel(s: &State, kind: Picker) -> El {
         ),
     };
     let mut list = scroll("deskSources").gap(7.);
-    for d in items.iter().filter(|d| !d.cable()) {
+    let show = kind == Picker::App && s.desk.show_paused;
+    let paused = if show {
+        s.devices.paused_apps.as_slice()
+    } else {
+        &[]
+    };
+    for d in items.iter().chain(paused).filter(|d| !d.cable()) {
         let device = d.clone();
         let added = s.session.inputs.iter().position(|ch| ch.source.id == d.id);
         let mut info = col().grow(1.).gap(3.).child(body(short_name(d)).wrap());
         if let Some(pid) = d.app() {
-            info = info.child(mono(format!("PID {pid}"), MUTED));
+            let status = if paused.contains(d) {
+                "PAUSED  ·  "
+            } else {
+                ""
+            };
+            info = info.child(mono(format!("{status}PID {pid}"), MUTED));
         }
         list = list.child(
             bar()
@@ -150,8 +164,21 @@ fn picker_panel(s: &State, kind: Picker) -> El {
                 }),
         )
     }
-    if items.iter().all(Device::cable) {
+    if items.iter().chain(paused).all(Device::cable) {
         list = list.child(fine("No matching sources.").wrap())
+    }
+    let mut actions = bar().child(button("Refresh", false, State::refresh).key("deskRescan"));
+    if kind == Picker::App && !s.devices.paused_apps.is_empty() {
+        actions = actions.child(
+            button(
+                if show { "Hide paused" } else { "Show paused" },
+                show,
+                |s| {
+                    s.desk.show_paused = !s.desk.show_paused;
+                },
+            )
+            .key("deskPaused"),
+        );
     }
     panel()
         .w(SIDE)
@@ -162,7 +189,7 @@ fn picker_panel(s: &State, kind: Picker) -> El {
                 .child(button("Done", false, |s| s.desk.close_picker())),
         )
         .child(fine(hint).wrap())
-        .child(button("Refresh", false, State::refresh).key("deskRescan"))
+        .child(actions)
         .child(list)
         .child(line())
         .child(fine("New channels start with all sends off.").wrap())
@@ -492,7 +519,8 @@ mod tests {
                     id: "pid:1234".into(),
                     name: "Player.exe · 1234".into(),
                 };
-                s.devices.apps = vec![app];
+                s.devices.apps.clear();
+                s.devices.paused_apps = vec![app];
                 s.desk.picker = Some(Picker::App);
                 let mut rt = rune::Runtime::new(
                     s,
@@ -511,6 +539,8 @@ mod tests {
                     rt.frame(0.02);
                     rt.state.save = None;
                 };
+                assert!(rt.find("pick-pid:1234").is_none());
+                tap(&mut rt, "deskPaused");
                 tap(&mut rt, "pick-pid:1234");
                 assert_eq!(rt.state.session.inputs[3].sends, [false, false]);
                 assert_eq!(

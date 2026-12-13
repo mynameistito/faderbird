@@ -150,7 +150,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         notes.push(if m.backup {
             "Backup mic active. Re-add the app to restore its audio."
         } else {
-            "Source unavailable. Re-add it in Mixer. VoxArc will keep trying the backup mic."
+            "Source unavailable. Re-add it in Mixer."
         })
     } else if ch.source.playback_id().is_some() && (m.offline || m.backup) {
         notes.push(

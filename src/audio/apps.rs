@@ -58,6 +58,18 @@ fn process(pid: u32) -> Option<Process> {
     }
 }
 
+// Inactive Windows sessions can outlive the process that made them.
+pub(super) fn player_start(pid: u32, expected: Option<&str>) -> Option<u64> {
+    let app = process(pid)?;
+    let path = String::from_utf16_lossy(&app.path);
+    if let Some(file) = expected
+        && !path.rsplit('\\').next()?.eq_ignore_ascii_case(file)
+    {
+        return None;
+    }
+    Some(app.created)
+}
+
 #[derive(Default)]
 pub(super) struct ProcessTree(HashMap<u32, u32>);
 

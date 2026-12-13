@@ -17,6 +17,9 @@ use std::{
 pub fn init() -> Result<()> {
     Ok(())
 }
+pub(super) fn same_app(_: u32, _: u64) -> bool {
+    false // Process loopback is only supported by WASAPI.
+}
 pub fn pressed(_: u8) -> bool {
     false
 }

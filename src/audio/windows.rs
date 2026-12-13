@@ -42,21 +42,15 @@ pub fn scan() -> Result<Devices> {
                     .and_then(|m| m.get_audiosessionenumerator())
                 {
                     for ctrl in (&sessions).into_iter().flatten() {
-                        // Apps such as Spotify can leave idle helper sessions on
-                        // the same endpoint. Only offer processes rendering now.
-                        if !matches!(ctrl.get_state(), Ok(SessionState::Active)) {
-                            continue;
-                        }
+                        let playing = match ctrl.get_state() {
+                            Ok(SessionState::Active) => true,
+                            Ok(SessionState::Inactive) => false,
+                            _ => continue,
+                        };
                         let Ok(pid) = ctrl.get_process_id() else {
                             continue;
                         };
                         if pid == 0 || pid == std::process::id() {
-                            continue;
-                        }
-                        let pid = tree.root(pid);
-                        if pid == std::process::id()
-                            || result.apps.iter().any(|a| a.app() == Some(pid))
-                        {
                             continue;
                         }
                         let label = ctrl.get_session_identifier().unwrap_or_default();
@@ -67,20 +61,68 @@ pub fn scan() -> Result<Devices> {
                             .split('%')
                             .next()
                             .unwrap_or("");
-                        result.apps.push(Device {
-                            id: format!("pid:{pid}"),
-                            name: format!("{file}  ·  {pid}"),
-                        })
+                        let pid = tree.root(pid);
+                        if let Some(start) = apps::player_start(pid, (!playing).then_some(file)) {
+                            result.app_starts.insert(pid, start);
+                        } else if !playing {
+                            continue;
+                        }
+                        if pid != std::process::id() {
+                            record_app(
+                                &mut result,
+                                Device {
+                                    id: format!("pid:{pid}"),
+                                    name: format!("{file}  ·  {pid}"),
+                                },
+                                playing,
+                            );
+                        }
                     }
                 }
             }
         }
         result.apps.sort_by_cached_key(|d| d.name.to_lowercase());
+        result
+            .paused_apps
+            .sort_by_cached_key(|d| d.name.to_lowercase());
         Ok(result)
     })
     .join()
     .map_err(|_| anyhow::anyhow!("Device scan failed"))?
 }
+pub(super) fn same_app(pid: u32, start: u64) -> bool {
+    apps::player_start(pid, None) == Some(start)
+}
+
+// One process tree may own active and inactive sessions on several devices.
+// Any playing session wins, regardless of enumeration order.
+fn record_app(devices: &mut Devices, app: Device, playing: bool) {
+    if devices.apps.iter().any(|d| d.id == app.id) {
+        return;
+    }
+    if playing {
+        devices.paused_apps.retain(|d| d.id != app.id);
+        devices.apps.push(app);
+    } else if !devices.paused_apps.iter().any(|d| d.id == app.id) {
+        devices.paused_apps.push(app);
+    }
+}
+
+#[test]
+fn active_session_wins_over_all_its_idle_helpers() {
+    let app = Device {
+        id: "pid:1234".into(),
+        name: "Music.exe".into(),
+    };
+    let mut devices = Devices::default();
+    for playing in [false, false, true, true, false] {
+        record_app(&mut devices, app.clone(), playing);
+        assert_eq!(devices.apps.len() + devices.paused_apps.len(), 1);
+    }
+    assert!(devices.paused_apps.is_empty());
+    assert_eq!(devices.apps[0].id, "pid:1234");
+}
+
 fn stream(dev: &Device, dir: Direction) -> Result<AudioClient> {
     let mut client = if let Some(pid) = dev.app() {
         AudioClient::new_application_loopback_client(pid, true)?

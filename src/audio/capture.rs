@@ -114,6 +114,16 @@ impl<S> Capture<S> {
     ) -> Result<Self> {
         let mut primary = Slot::idle(now);
         let mut backup = Slot::idle(now);
+        // An edit may recreate the input after its player has exited. Keep
+        // that source silent instead of opening a different process by PID.
+        if let Err(e) = check_app(c) {
+            primary.failed(now, e);
+            return Ok(Self {
+                path: Path::Offline,
+                primary,
+                backup,
+            });
+        }
         let path = match open(&c.source) {
             Ok(stream) => {
                 primary.stream = Some(stream);
@@ -256,6 +266,24 @@ mod tests {
                 .unwrap(),
             audio
         );
+    }
+
+    #[test]
+    fn stale_app_is_never_opened_after_an_edit() {
+        let mut ch = Channel::new(mic(&format!("pid:{}", std::process::id())), 1);
+        ch.app_started = Some(1);
+        let now = Instant::now();
+        let mut capture = Capture::<()>::new(&ch, now, |_| panic!("stale app opened")).unwrap();
+        assert_eq!(capture.path, Path::Offline);
+        let block = capture
+            .read(
+                &ch,
+                now + RETRY,
+                |_| panic!("reopened stale PID"),
+                |_| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(block, SILENCE);
     }
 
     #[test]
