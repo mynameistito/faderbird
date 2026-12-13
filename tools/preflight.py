@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tomllib
@@ -32,11 +33,34 @@ def version_info(root, tag=None):
     return version
 
 
+def installer_header(stream, platform):
+    # Fail on truncated headers even if the file has the expected magic bytes.
+    header = stream.read(72)
+    if len(header) < 72 or not header.startswith(PACKAGES[platform][1]):
+        return False
+    size = os.fstat(stream.fileno()).st_size
+    if platform == "Windows":
+        offset = int.from_bytes(header[60:64], "little")
+        if not 64 <= offset <= size - 24:
+            return False
+        stream.seek(offset)
+        return stream.read(4) == b"PE\0\0"
+    if platform == "macOS":
+        length, version, compressed, plain = struct.unpack_from(">HHQQ", header, 4)
+        return version == 1 and length >= 28 and plain > 0 and 0 < compressed < size - length
+    # Debian archives must start with the version member before control and data.
+    return (
+        header[8:24].rstrip(b" /") == b"debian-binary"
+        and header[56:66].strip() == b"4"
+        and header[66:] == b"\x60\n2.0\n"
+        and size > 72
+    )
+
+
 def package_path(folder, version, platform):
-    suffix, signature = PACKAGES[platform]
-    path = folder / f"VoxArc-{version}-{suffix}"
+    path = folder / f"VoxArc-{version}-{PACKAGES[platform][0]}"
     with path.open("rb") as stream:
-        if stream.read(len(signature)) != signature or not stream.read(1):
+        if not installer_header(stream, platform):
             raise ValueError(f"Missing or invalid {platform} installer header in {path}")
     return path
 
