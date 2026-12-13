@@ -1,0 +1,588 @@
+//! Mix one destination at a time, keeping the same columns on every input.
+use super::*;
+
+const SIDE: f32 = 260.;
+const BUTTONS: f32 = 100.;
+const EDIT: f32 = 54.;
+const SWITCH: f32 = 34.;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Picker {
+    Mic,
+    App,
+    Playback,
+}
+
+#[derive(Default)]
+pub(crate) struct Desk {
+    destination: Option<String>,
+    picker: Option<Picker>,
+}
+
+impl Desk {
+    pub(super) fn close_picker(&mut self) {
+        self.picker = None;
+    }
+
+    fn selected(&self, session: &crate::model::Session) -> Option<usize> {
+        session
+            .outputs
+            .iter()
+            .position(|b| Some(b.device.id.as_str()) == self.destination.as_deref())
+            .or_else(|| session.main_output())
+    }
+}
+
+fn routing(s: &mut State) {
+    s.number = None;
+    s.desk.close_picker();
+    s.refresh();
+    s.tab = 1;
+}
+
+fn short_name(d: &Device) -> &str {
+    let name = d.name.trim();
+    if d.app().is_some() {
+        let file = name.split('·').next().unwrap_or(name).trim();
+        return file.strip_suffix(".exe").unwrap_or(file);
+    }
+    name.strip_prefix("Microphone (")
+        .and_then(|n| n.strip_suffix(')'))
+        .or_else(|| name.strip_prefix("Playback · "))
+        .unwrap_or(name)
+}
+
+fn source(s: &State, i: usize, width: f32) -> El {
+    let ch = &s.session.inputs[i];
+    let d = &ch.source;
+    let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
+    let (kind, color) = if m.offline {
+        ("RETRYING".into(), 0xf0c574)
+    } else if m.backup {
+        ("BACKUP MIC".into(), 0xf0c574)
+    } else if missing_mic(s, ch) {
+        ("OFFLINE".into(), 0xf0c574)
+    } else if let Some(pid) = d.app() {
+        (format!("APP  ·  {pid}"), MUTED)
+    } else if d.media() {
+        ("PLAYBACK".into(), MUTED)
+    } else {
+        ("MIC".into(), MUTED)
+    };
+    col()
+        .w(width)
+        .gap(5.)
+        .child(label(short_name(d), 15., 650., WHITE).max_lines(1))
+        .child(
+            bar()
+                .gap(7.)
+                .child(mono(format!("{:02}", i + 1), RED))
+                .child(mono(kind, color)),
+        )
+        .child(meter(m.processed, width))
+}
+
+fn picker_button(s: &State, kind: Picker, name: &str, key: &str) -> El {
+    button(name, s.desk.picker == Some(kind), move |s| {
+        s.number = None;
+        if s.desk.picker == Some(kind) {
+            s.desk.close_picker()
+        } else {
+            s.refresh();
+            s.desk.picker = Some(kind);
+        }
+    })
+    .key(key)
+}
+
+fn picker_panel(s: &State, kind: Picker) -> El {
+    let loopbacks = s.devices.loopbacks();
+    let (name, items, hint) = match kind {
+        Picker::App => (
+            "Add an app",
+            &s.devices.apps,
+            "Play audio in the app, then refresh. App channels last until you close VoxArc.",
+        ),
+        Picker::Mic => (
+            "Add a mic",
+            &s.devices.inputs,
+            "Connect your microphone, then refresh.",
+        ),
+        Picker::Playback => (
+            "Speaker audio",
+            &loopbacks,
+            "Capture everything playing on a device. Keep calls off their own return.",
+        ),
+    };
+    let mut list = scroll("deskSources").gap(7.);
+    for d in items.iter().filter(|d| !d.cable()) {
+        let device = d.clone();
+        let added = s.session.inputs.iter().position(|ch| ch.source.id == d.id);
+        let mut info = col().grow(1.).gap(3.).child(body(short_name(d)).wrap());
+        if let Some(pid) = d.app() {
+            info = info.child(mono(format!("PID {pid}"), MUTED));
+        }
+        list = list.child(
+            bar()
+                .key(format!("pick-{}", d.id))
+                .px(10.)
+                .py(10.)
+                .role("button")
+                .focusable(true)
+                .label(&d.name)
+                .radius(8.)
+                .fill(c(RAISED))
+                .hover(c(LINE))
+                .child(info)
+                .child(if added.is_some() {
+                    label("Added", 12., 600., GREEN)
+                } else {
+                    label("+", 18., 600., WHITE)
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    if let Some(i) = added {
+                        s.select(i)
+                    } else {
+                        add_input(s, &device)
+                    }
+                    s.desk.close_picker();
+                    tx.scroll_into_view(format!("deskChannel{}", device.id));
+                }),
+        )
+    }
+    if items.iter().all(Device::cable) {
+        list = list.child(fine("No matching sources.").wrap())
+    }
+    panel()
+        .w(SIDE)
+        .child(
+            bar()
+                .child(title(name))
+                .child(space())
+                .child(button("Done", false, |s| s.desk.close_picker())),
+        )
+        .child(fine(hint).wrap())
+        .child(button("Refresh", false, State::refresh).key("deskRescan"))
+        .child(list)
+        .child(line())
+        .child(fine("New channels start with all sends off.").wrap())
+}
+
+fn outputs(s: &State, bus: Option<usize>) -> El {
+    let mut side = panel().w(SIDE).child(
+        bar()
+            .child(title("Outputs"))
+            .child(space())
+            .child(button("+ Add", false, routing).key("deskAddOutput")),
+    );
+    let Some(j) = bus else {
+        return side.child(fine("Add a destination to start routing channels.").wrap());
+    };
+    let mut choices = scroll("deskOutputs").gap(7.);
+    for (index, b) in s.session.outputs.iter().enumerate() {
+        let selected = index == j;
+        let name = &b.device.name;
+        let id = b.device.id.clone();
+        let peak = s.meters.outputs.get(index).copied().unwrap_or_default();
+        let count = s.session.inputs.iter().filter(|ch| ch.sends[index]).count();
+        choices = choices.child(
+            col()
+                .key(format!("deskOutput{id}"))
+                .gap(8.)
+                .padding(12.)
+                .radius(9.)
+                .fill(c(if selected { 0x2b2129 } else { RAISED }))
+                .border(1., c(if selected { 0x994353 } else { LINE }))
+                .hover(c(0x353641))
+                .role("button")
+                .label(name)
+                .focusable(true)
+                .on_press(move |s: &mut State| {
+                    s.number = None;
+                    s.desk.destination = Some(id.clone());
+                })
+                .child(
+                    bar()
+                        .gap(7.)
+                        .child(el().size(7., 7.).radius(4.).fill(c(if selected {
+                            RED
+                        } else {
+                            DIM
+                        })))
+                        .child(label(name, 14., 650., WHITE).grow(1.).wrap()),
+                )
+                .child(meter(peak, SIDE - 66.))
+                .child(
+                    bar()
+                        .child(fine(format!(
+                            "{count} {}",
+                            if count == 1 { "send" } else { "sends" }
+                        )))
+                        .child(space())
+                        .child(if b.mute {
+                            mono("MUTED", RED)
+                        } else {
+                            mono(readout(peak), MUTED)
+                        }),
+                ),
+        )
+    }
+    let bus = &s.session.outputs[j];
+    side = side
+        .child(choices)
+        .child(line())
+        .child(cap("SELECTED OUTPUT"))
+        .child(body(&bus.device.name).wrap())
+        .child(slider(
+            s,
+            format!("deskMaster{}", bus.device.id),
+            ("Gain", -48., 12., 0., "dB"),
+            bus.gain,
+            SIDE - 40.,
+            output_gain(bus.device.id.clone()),
+        ))
+        .child(
+            button(
+                if bus.mute {
+                    "Unmute output"
+                } else {
+                    "Mute output"
+                },
+                bus.mute,
+                move |s| {
+                    s.session.outputs[j].mute ^= true;
+                    s.changed()
+                },
+            )
+            .key(format!("deskMasterMute{}", bus.device.id)),
+        );
+    side
+}
+
+struct Columns {
+    source: f32,
+    level: f32,
+}
+impl Columns {
+    fn new(width: f32) -> Self {
+        // Window gutters, panel gap and padding, row insets and five column gaps.
+        let available = width - 40. - 14. - SIDE - 38. - 24. - 50. - BUTTONS - SWITCH - EDIT;
+        let source = (available * 0.34).min(270.).floor();
+        Self {
+            source,
+            level: ((available - source) * 0.5).floor(),
+        }
+    }
+
+    fn header(&self, name: &str) -> El {
+        let alias = name
+            .strip_prefix("Headphones (")
+            .or_else(|| name.strip_prefix("Speakers ("))
+            .and_then(|name| name.strip_suffix(')'))
+            .unwrap_or(name);
+        bar()
+            .px(12.)
+            .child(cap("SOURCE").w(self.source))
+            .child(cap("INPUT GAIN").w(self.level))
+            .child(cap("CHANNEL").w(BUTTONS))
+            .child(
+                cap(&format!("SEND TO {}", alias.to_uppercase()))
+                    .w(SWITCH + 10. + self.level)
+                    .max_lines(1),
+            )
+    }
+}
+
+fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El {
+    let ch = &s.session.inputs[i];
+    let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
+    // Rune follows a held control across rebuilds. A removed row must not
+    // hand its drag to the device that moves into the same list index.
+    let id = &ch.source.id;
+    let w = columns.level;
+    let mut strip = bar()
+        .key(format!("deskChannel{id}"))
+        .px(12.)
+        .py(11.)
+        .radius(10.)
+        .fill(c(RAISED))
+        .child(source(s, i, columns.source))
+        .child(fader(
+            s,
+            format!("deskGain{id}"),
+            ("Input gain", -36., 24., 0., "dB"),
+            ch.gain,
+            w,
+            Some((
+                mono(
+                    readout(m.processed),
+                    if m.processed >= 0.93 {
+                        RED
+                    } else if m.processed > 0.0001 {
+                        GREEN
+                    } else {
+                        MUTED
+                    },
+                ),
+                true,
+            )),
+            input_gain(id.clone()),
+        ))
+        .child(
+            bar()
+                .gap(6.)
+                .w(BUTTONS)
+                .child(
+                    button("Mute", ch.mute, move |s| {
+                        s.session.inputs[i].mute ^= true;
+                        s.changed()
+                    })
+                    .px(7.)
+                    .w(49.)
+                    .key(format!("deskMute{id}")),
+                )
+                .child(
+                    button("Solo", ch.solo, move |s| {
+                        s.session.inputs[i].solo ^= true;
+                        s.changed()
+                    })
+                    .px(7.)
+                    .w(45.)
+                    .key(format!("deskSolo{id}")),
+                ),
+        );
+    if let Some(j) = target {
+        let dest = &s.session.outputs[j].device.id;
+        let route = crate::signal::route(s, i, j);
+        let status = match route.label {
+            "Output muted" => "Out muted",
+            "Input muted" => "Muted",
+            "Solo blocked" => "Soloed out",
+            "Input quiet" => "Quiet",
+            "Reconnecting" => "Retrying",
+            "Send off" => "Off",
+            other => other,
+        };
+        let color = if route.signal_present {
+            GREEN
+        } else if ch.sends[j] && s.engine.is_some() && !route.passing {
+            0xf0c574
+        } else {
+            MUTED
+        };
+        strip = strip
+            .child(send_switch(s, i, j).key(format!("deskSend{id}|{dest}")))
+            .child(fader(
+                s,
+                format!("deskLevel{id}|{dest}"),
+                ("Send level", -60., 12., 0., "dB"),
+                ch.send_gain[j],
+                w,
+                Some((
+                    if route.signal_present {
+                        mono(readout(route.contribution), color)
+                    } else {
+                        label(status, 12., 550., color).max_lines(1)
+                    },
+                    ch.sends[j],
+                )),
+                send_gain(id.clone(), dest.clone()),
+            ));
+    } else {
+        strip = strip.child(space());
+    }
+    strip.child(
+        button("Tune", false, move |s| {
+            s.select(i);
+            s.tab = TUNE;
+            s.desk.close_picker();
+            s.inspector = Inspector::Effect
+        })
+        .key(format!("deskTune{id}"))
+        .px(8.)
+        .w(EDIT),
+    )
+}
+
+pub(super) fn view(s: &State, width: f32) -> El {
+    let bus = s.desk.selected(&s.session);
+    let mut actions = bar()
+        .child(title("Channels"))
+        .child(mono(s.session.inputs.len().to_string(), MUTED))
+        .child(space())
+        .child(picker_button(s, Picker::Mic, "+ Mic", "deskAddMic"));
+    if cfg!(all(windows, not(feature = "portable"))) {
+        actions = actions
+            .child(picker_button(s, Picker::App, "+ App", "deskAddApp"))
+            .child(picker_button(
+                s,
+                Picker::Playback,
+                "+ Speaker audio",
+                "deskAddPlayback",
+            ));
+    }
+    let columns = Columns::new(width);
+    let mut desk = panel().grow(1.).child(actions);
+    if s.session.inputs.is_empty() {
+        desk = desk.child(
+            col()
+                .grow(1.)
+                .center()
+                .gap(8.)
+                .child(title("Add your first channel"))
+                .child(fine(
+                    "Choose a source above, then turn on its send to an output.",
+                )),
+        );
+    } else {
+        let mut channels = scroll("deskChannels").gap(8.);
+        for i in 0..s.session.inputs.len() {
+            channels = channels.child(channel(s, i, bus, &columns))
+        }
+        let hint =
+            fine("Input gain affects every output. Send level affects only the selected output.");
+        let check = button("Signal check", false, |s| {
+            s.number = None;
+            s.desk.close_picker();
+            s.tab = 4
+        });
+        desk = desk
+            .child(line())
+            .child(columns.header(bus.map_or("…", |j| s.session.outputs[j].device.name.as_str())))
+            .child(channels)
+            .child(line())
+            .child(bar().child(hint.grow(1.).wrap()).child(check));
+    }
+    let side = match s.desk.picker {
+        Some(kind) => picker_panel(s, kind),
+        None => outputs(s, bus),
+    };
+    row().grow(1.).gap(14.).child(desk).child(side)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Session;
+
+    #[test]
+    fn minimum_window_keeps_number_edits_and_sends_on_their_own_rows() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut s = State::init();
+                s.session = Session::default();
+                s.waiting = None;
+                s.session.add_bus(Device {
+                    id: "speaker".into(),
+                    name: "Speakers (Output)".into(),
+                });
+                s.session.add_bus(Device::virtual_mic());
+                for id in ["one", "two", "three"] {
+                    s.session.inputs.push(Channel::new(
+                        Device {
+                            name: format!("Mic {id}"),
+                            id: id.into(),
+                        },
+                        2,
+                    ));
+                }
+                let app = Device {
+                    id: "pid:1234".into(),
+                    name: "Player.exe · 1234".into(),
+                };
+                s.devices.apps = vec![app];
+                s.desk.picker = Some(Picker::App);
+                let mut rt = rune::Runtime::new(
+                    s,
+                    super::super::view,
+                    (1070., 650.),
+                    rune::Env {
+                        system_dark: true,
+                        scale: 1.,
+                    },
+                );
+                rt.frame(0.);
+                let tap = |rt: &mut rune::Runtime<State>, key: &str| {
+                    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                    rt.frame(0.02);
+                    rt.state.save = None;
+                };
+                tap(&mut rt, "pick-pid:1234");
+                assert_eq!(rt.state.session.inputs[3].sends, [false, false]);
+                assert_eq!(
+                    rt.find("deskGainoneTrack").unwrap().0,
+                    rt.find("deskGainpid:1234Track").unwrap().0
+                );
+                let pos = rt.find("deskLevelpid:1234|voxarc:micValue").unwrap();
+                tap(&mut rt, "deskLevelpid:1234|voxarc:mic");
+                rt.key(rune::Key::Text("-8.75".into()).into());
+                rt.frame(0.02);
+                assert_eq!(rt.find("deskLevelpid:1234|voxarc:micValue").unwrap(), pos);
+                tap(&mut rt, "applyNumber");
+                assert_eq!(rt.state.session.inputs[3].send_gain, [0., -8.75]);
+                assert_eq!(rt.state.session.inputs[3].sends, [false, false]);
+                tap(&mut rt, "deskSendpid:1234|voxarc:mic");
+                tap(&mut rt, "deskMutepid:1234");
+                tap(&mut rt, "deskSolopid:1234");
+                tap(&mut rt, "deskOutputspeaker");
+                tap(&mut rt, "deskMasterMutespeaker");
+                assert!(rt.state.session.outputs[0].mute);
+                assert!(!rt.state.session.outputs[1].mute);
+                assert!(rt.find("deskLevelpid:1234|speaker").is_some());
+                assert!(rt.find("deskLevelpid:1234|voxarc:mic").is_none());
+                let app = &rt.state.session.inputs[3];
+                assert!(app.mute && app.solo);
+                assert_eq!(app.sends, [false, true]);
+                assert_eq!(app.gain, 0.);
+                assert_eq!(rt.state.session.inputs[0].sends, [true, false]);
+                // MCP can remove a source between pointer events. The old
+                // drag must be cancelled, not applied to the newly first row.
+                let (x, y) = rt.find("deskGainoneTrack").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_move(x + 22., y);
+                rt.update(|s, _| {
+                    s.session.inputs.remove(0);
+                    s.select(0);
+                    s.changed();
+                });
+                rt.frame(0.02);
+                rt.pointer_move(x + 48., y);
+                rt.pointer_up(x + 48., y);
+                rt.frame(0.02);
+                rt.state.save = None;
+                assert_eq!(rt.state.session.inputs[0].gain, 0.);
+                tap(&mut rt, "deskTunepid:1234");
+                assert_eq!(rt.state.selected, 2);
+                assert_eq!(rt.state.tab, TUNE);
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn output_selection_follows_device_after_removal() {
+        let mut s = Session::default();
+        let desk = Desk {
+            destination: Some("speaker".into()),
+            ..Default::default()
+        };
+        assert_eq!(desk.selected(&s), None);
+        s.add_bus(Device::default());
+        s.add_bus(Device::virtual_mic());
+        s.add_bus(Device {
+            id: "speaker".into(),
+            name: "Speakers".into(),
+        });
+        assert_eq!(s.main_output(), Some(1));
+        assert_eq!(Desk::default().selected(&s), Some(1));
+        assert_eq!(desk.selected(&s), Some(2));
+        s.remove_bus(0);
+        assert_eq!(desk.selected(&s), Some(1));
+        s.remove_bus(1);
+        assert_eq!(desk.selected(&s), Some(0));
+    }
+}

@@ -386,8 +386,15 @@ fn print_status(s: &Value) {
             } else {
                 "on"
             };
+            let capture = if ch["offline"] == true {
+                "  reconnecting"
+            } else if ch["using_fallback"] == true {
+                "  backup mic"
+            } else {
+                ""
+            };
             let sends = if list == "inputs" {
-                format!("  -> {}", ch["sends"])
+                format!("{capture}  -> {}", ch["sends"])
             } else {
                 String::new()
             };

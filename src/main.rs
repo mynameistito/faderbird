@@ -46,6 +46,7 @@ struct State {
     start_when_ready: bool,
     meters: Meters,
     tab: usize,
+    desk: ui::Desk,
     credits: ui::Credits,
     selected: usize,
     fx: Fx,
@@ -182,6 +183,7 @@ impl State {
             start_when_ready: std::env::args().any(|a| a == "--start-mix"),
             meters: Meters::default(),
             tab: 0,
+            desk: ui::Desk::default(),
             credits: ui::Credits::default(),
             selected,
             fx: Fx::Compress,
@@ -593,6 +595,15 @@ impl State {
                     Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
                     Ok(Ok(stats)) => {
                         draw = true;
+                        let source = |stats: &Meters| {
+                            stats
+                                .inputs
+                                .get(self.selected)
+                                .map(|m| (m.offline, m.backup))
+                        };
+                        if source(&self.meters) != source(&stats) {
+                            self.history.fill(Default::default());
+                        }
                         self.meters = stats;
                         self.history.rotate_left(1);
                         self.history[79] = self
@@ -675,7 +686,11 @@ fn main() {
         scenes: &[
             ("routing", |s| s.tab = 1),
             ("signal", |s| s.tab = 4),
-            ("presets", |s| s.inspector = Inspector::Presets),
+            ("tune", |s| s.tab = ui::TUNE),
+            ("presets", |s| {
+                s.tab = ui::TUNE;
+                s.inspector = Inspector::Presets
+            }),
             ("about", |s| s.tab = 5),
             ("mcp", |s| s.tab = 3),
             ("broadcast", |s| {
@@ -804,13 +819,20 @@ mod tests {
                     },
                 );
                 rt.frame(0.);
+                let (x, y) = rt.find("deskTunemock").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.02);
+                assert_eq!(rt.state.tab, ui::TUNE);
                 let (x, y) = rt.find("stageGate").unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.02);
-                rt.pointer_down(368., y);
-                rt.pointer_move(368., y + 51.);
-                rt.pointer_up(368., y + 51.);
+                let (x, y) = rt.find("gripGate").unwrap();
+                let (_, next_y) = rt.find("gripExpand").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_move(x, next_y);
+                rt.pointer_up(x, next_y);
                 rt.frame(0.02);
                 rt.state.save = None;
                 assert_eq!(rt.state.session.inputs[0].stages[5].kind, Fx::Gate);

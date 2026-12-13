@@ -69,7 +69,7 @@ pub struct Route {
 pub fn route(s: &State, i: usize, j: usize) -> Route {
     let ch = &s.session.inputs[i];
     let bus = &s.session.outputs[j];
-    let meter = s.meters.inputs.get(i).copied().unwrap_or_default();
+    let meter = s.meters.inputs.get(i).cloned().unwrap_or_default();
     let paused = s.refreshing()
         && State::broadcast_input(ch)
         && (bus.device.is_mixer() || bus.device.cable());
@@ -87,6 +87,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         Some("Solo blocked")
     } else if s.meters.frames == 0 || s.meters.inputs.get(i).is_none() {
         Some("Starting")
+    } else if meter.offline {
+        Some("Reconnecting")
     } else if ch.key != 0 && !meter.audible {
         Some("Push key")
     } else if !meter.audible {
@@ -125,21 +127,37 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
     }
 }
 
-pub fn notes(s: &State, i: usize) -> Vec<&'static str> {
+pub fn notes(s: &State, i: usize) -> Vec<&str> {
     let ch = &s.session.inputs[i];
-    let m = s.meters.inputs.get(i).copied().unwrap_or_default();
+    let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
     let mut notes = vec![];
     if s.engine.is_none() {
         notes.push("Start the mix for live readings.")
     }
-    if m.backup {
-        notes.push("Using the fallback microphone.")
+    if let Some(error) = s
+        .meters
+        .inputs
+        .get(i)
+        .and_then(|meter| meter.capture_error.as_deref())
+    {
+        notes.push(error);
+    }
+    if ch.source.media() && (m.offline || m.backup) {
+        notes.push(if m.backup {
+            "Backup mic active. Re-add the app or playback source to restore its audio."
+        } else {
+            "Source unavailable. Re-add it in Mixer. VoxArc will keep trying the backup mic."
+        })
+    } else if m.offline {
+        notes.push("Microphone unavailable. VoxArc will reconnect automatically.")
+    } else if m.backup {
+        notes.push("Backup mic active. VoxArc will switch back when the primary returns.")
     }
     if ch.mute {
         notes.push("Input muted. Meters before mute still show processing.")
     } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
         notes.push("Another source is soloed.")
-    } else if ch.key != 0 && !m.audible && s.meters.frames > 0 && s.engine.is_some() {
+    } else if !m.offline && ch.key != 0 && !m.audible && s.meters.frames > 0 && s.engine.is_some() {
         notes.push("Push key is blocking this input.")
     }
     if !ch.sends.contains(&true) {
@@ -205,7 +223,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&'static str> {
 pub fn report(s: &State, i: usize) -> serde_json::Value {
     use serde_json::json;
     let ch = &s.session.inputs[i];
-    let m = s.meters.inputs.get(i).copied().unwrap_or_default();
+    let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
     let level = |v: f32| (v > 0.).then(|| db(v));
     let paths:Vec<_>=s.session.outputs.iter().enumerate().map(|(j,b)|{
         let path = route(s,i,j);
@@ -216,6 +234,7 @@ pub fn report(s: &State, i: usize) -> serde_json::Value {
     }).collect();
     json!({"input":ch.source.id,"name":ch.source.name,"running":s.engine.is_some(),"raw_peak_db":level(m.raw),
         "processed_peak_db":level(m.processed),"post_mute_peak_db":level(m.peak),"audible":m.audible,
+        "offline":m.offline,"capture_error":m.capture_error.as_deref(),"using_fallback":m.backup,
         "compression_db":reduction(&m,Fx::Compress),"limiting_db":reduction(&m,Fx::Limit),
         "notes":notes(s,i),"routes":paths})
 }

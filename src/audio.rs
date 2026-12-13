@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
     sync::mpsc::{self, Receiver, Sender, SyncSender},
     thread,
+    time::Instant,
 };
 #[cfg(all(windows, not(feature = "portable")))]
 #[path = "audio/windows.rs"]
@@ -15,8 +16,10 @@ mod backend;
 #[cfg(any(not(windows), feature = "portable"))]
 #[path = "audio/portable.rs"]
 mod backend;
+mod capture;
 use backend::{Sink, Source};
 pub use backend::{scan, set_volume};
+use capture::{Capture, Path};
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub struct Volume {
@@ -75,51 +78,39 @@ impl Destination {
         }
     }
 }
+impl Source {
+    fn read(&mut self) -> Result<Block> {
+        Ok(self.packet()?.unwrap_or(SILENCE))
+    }
+}
 struct Input {
-    source: Source,
+    capture: Capture<Source>,
     fx: Chain,
-    backup: bool,
     block: Block,
     raw: f32,
     processed: f32,
 }
 impl Input {
     fn new(c: &Channel) -> Result<Self> {
-        let (source, backup) = match Source::new(&c.source) {
-            Ok(s) => (s, false),
-            Err(err) => {
-                if let Some(d) = &c.fallback {
-                    (Source::new(d)?, true)
-                } else {
-                    return Err(err);
-                }
-            }
-        };
         Ok(Self {
-            source,
+            capture: Capture::new(c, Instant::now(), Source::new)?,
             fx: Chain::new(c)?,
-            backup,
             block: SILENCE,
             raw: 0.,
             processed: 0.,
         })
     }
     fn tick(&mut self, c: &Channel, solo: bool, reference: &Block) -> Result<bool> {
-        self.block = match self.source.read() {
-            Ok(b) => b,
-            Err(e) => {
-                if let Some(d) = &c.fallback
-                    && !self.backup
-                {
-                    self.source = Source::new(d)?;
-                    self.backup = true;
-                    self.fx = Chain::new(c)?;
-                    SILENCE
-                } else {
-                    return Err(e);
-                }
-            }
-        };
+        let before = self.capture.path;
+        self.block = self
+            .capture
+            .read(c, Instant::now(), Source::new, Source::packet)?;
+        if self.capture.path == Path::Offline {
+            return Ok(false);
+        }
+        if self.capture.path != before {
+            self.fx.reset_capture(c);
+        }
         self.raw = peak(&self.block);
         self.fx.run(c, &mut self.block, reference)?;
         self.processed = peak(&self.block);
@@ -164,13 +155,15 @@ impl Ceiling {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct InputMeter {
+    pub capture_error: Option<Arc<str>>,
     pub raw: f32,
     pub processed: f32,
     pub peak: f32,
     pub gate_open: bool,
     pub backup: bool,
+    pub offline: bool,
     pub audible: bool,
     pub levels: StageLevels,
 }
@@ -282,11 +275,7 @@ fn run(
                 Destination::new(&b.device, feed.as_ref()).with_context(|| b.device.name.clone())
             })
             .collect::<Result<Vec<_>>>()?;
-        let master = s
-            .outputs
-            .iter()
-            .position(|b| b.device.is_mixer())
-            .unwrap_or(0);
+        let master = s.main_output().context("Choose an output in Routing")?;
         let mut meters = (0..sinks.len())
             .map(|_| crate::signal::Analyzer::new())
             .collect::<Result<Vec<_>>>()?;
@@ -329,9 +318,26 @@ fn run(
             };
             let solo = s.inputs.iter().any(|c| c.solo);
             for ((input, c), m) in inputs.iter_mut().zip(&s.inputs).zip(&mut stats.inputs) {
-                m.audible = input
+                let audible = input
                     .tick(c, solo, &far)
                     .with_context(|| c.source.name.clone())?;
+                if input.capture.path == Path::Offline {
+                    *m = InputMeter {
+                        offline: true,
+                        capture_error: input.capture.error().cloned(),
+                        ..Default::default()
+                    };
+                    continue;
+                }
+                let backup = input.capture.path == Path::Backup;
+                if m.backup != backup || m.offline {
+                    *m = InputMeter {
+                        backup,
+                        ..Default::default()
+                    };
+                }
+                m.capture_error = input.capture.error().cloned();
+                m.audible = audible;
                 m.raw = input.raw.max(m.raw * 0.94);
                 m.processed = input.processed.max(m.processed * 0.94);
                 m.peak = if m.audible {
@@ -340,7 +346,6 @@ fn run(
                     0.
                 };
                 m.gate_open = c.active(Fx::Gate) && input.fx.open;
-                m.backup = input.backup;
                 for (window, block) in m.levels.iter_mut().zip(&input.fx.levels) {
                     window.before = window.before.max(block.before);
                     window.after = window.after.max(block.after);
@@ -494,6 +499,21 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     assert_eq!(route["signal_present"], false);
     assert_eq!(route["status"], "Input quiet");
     assert!(route["mix_peak_db"].as_f64().unwrap() > -1.);
+    s.meters.inputs[0].offline = true;
+    s.meters.inputs[0].capture_error = Some("Unsupported input format".into());
+    s.meters.inputs[0].audible = false;
+    s.session.inputs[0].key = 112;
+    let offline = crate::signal::report(&s, 0);
+    assert_eq!(offline["offline"], true);
+    assert_eq!(offline["routes"][0]["status"], "Reconnecting");
+    assert_eq!(offline["routes"][0]["passing"], false);
+    assert_eq!(offline["capture_error"], "Unsupported input format");
+    assert_eq!(offline["notes"][0], "Unsupported input format");
+    assert!(!offline["notes"].to_string().contains("Push key"));
+    s.meters.inputs[0].capture_error = None;
+    s.session.inputs[0].key = 0;
+    s.meters.inputs[0].offline = false;
+    s.meters.inputs[0].audible = true;
     s.meters.inputs[0].raw = 0.25;
     assert_eq!(crate::signal::route(&s, 0, 0).label, "Gate closed");
     s.meters.inputs[0].gate_open = true;
