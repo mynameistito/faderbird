@@ -544,7 +544,6 @@ fn logo() -> El {
 }
 fn navigate(s: &mut State, tab: usize) {
     s.number = None;
-    s.desk.close_picker();
     s.source_edit.clear();
     if tab != 4 {
         s.self_test.close();

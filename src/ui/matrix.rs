@@ -48,8 +48,10 @@ fn begin_review(s: &mut State) {
         return;
     };
     for patch in &mut matrix.patches {
-        patch.expected_capture =
-            input_index(s, &patch.input).and_then(|i| crate::signal::capture_review(s, i));
+        if patch.enabled {
+            patch.expected_capture =
+                input_index(s, &patch.input).and_then(|i| crate::signal::capture_review(s, i));
+        }
     }
     matrix.reviewing = !matrix.patches.is_empty();
     s.desk.matrix = Some(matrix);
@@ -341,7 +343,12 @@ impl Matrix {
             let ch = &s.session.inputs[i];
             let bus = &s.session.outputs[j];
             let mut input = review_device(&ch.source, i, "Input");
-            if let (Some(backup), Some(review)) = (&ch.fallback, &patch.expected_capture) {
+            if let Some(backup) = &ch.fallback {
+                input = input
+                    .child(body(format!("Backup · {}", backup.name)).wrap())
+                    .child(mono(&backup.id, MUTED).wrap());
+            }
+            if let Some(review) = &patch.expected_capture {
                 let (status, color) = match review.state {
                     CaptureState::Standby => ("Standby", MUTED),
                     CaptureState::Starting => ("Waiting for capture", AMBER),
@@ -349,10 +356,7 @@ impl Matrix {
                     CaptureState::Primary => ("Using primary", GREEN),
                     CaptureState::Backup => ("Using backup", AMBER),
                 };
-                input = input
-                    .child(body(format!("Backup · {}", backup.name)).wrap())
-                    .child(mono(&backup.id, MUTED).wrap())
-                    .child(label(status, 13., 600., color));
+                input = input.child(label(status, 13., 600., color));
             }
             changes = changes.child(
                 bar()
@@ -527,7 +531,11 @@ mod tests {
         for leave in ["matrixCancel", "nav4"] {
             rt.click("deskMatrix");
             rt.click("matrixSendmic0|phones");
+            rt.click("nav0");
+            assert!(rt.find("matrixReview").is_some());
             rt.click("matrixReview");
+            rt.click("nav0");
+            assert!(rt.find("matrixApply").is_some());
             rt.click("matrixEdit");
             rt.click("matrixReview");
             rt.click(leave);
@@ -605,6 +613,17 @@ mod tests {
         assert!(contains(&rt, "Using backup"));
         rt.click("matrixApply");
         assert!(rt.state.session.inputs[0].sends[1]);
+        assert!(updates.try_recv().unwrap() == rt.state.session);
+
+        // Disabling a send needs no capture approval. Keep both device IDs
+        // visible without presenting a stale live status.
+        rt.click("matrixSendmic0|phones");
+        rt.click("matrixReview");
+        assert!(contains(&rt, "second-id"));
+        assert!(!contains(&rt, "Using backup"));
+        rt.update(|s, _| s.meters.inputs[0].backup = false);
+        rt.click("matrixApply");
+        assert!(!rt.state.session.inputs[0].sends[1]);
         assert!(updates.try_recv().unwrap() == rt.state.session);
     }
 
