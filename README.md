@@ -191,7 +191,7 @@ Full mix readings include every source sent to that mix. Momentary loudness cove
 
 ### When a microphone disconnects
 
-VoxArc keeps the mix running and retries the saved microphone ID once per second. While it is unavailable, the channel shows **Retrying** and contributes silence. If you configured a **Fallback mic** in **Tune → Edit**, the backup takes over and VoxArc switches back when the original starts delivering audio frames again. The mute, solo, effects and sends belong to the channel and survive the switch. A muted device that is still delivering frames stays selected.
+VoxArc keeps the mix running and retries the saved microphone ID once per second. While it is unavailable, the channel shows **Retrying** and contributes silence. If you configured a **Fallback mic** in **Tune → Edit**, the backup takes over and VoxArc switches back when the original starts delivering audio frames again. The mute, solo, effects and sends belong to the channel and survive the switch. A muted device that is still delivering frames stays selected. First Call labels the backup and requires a fresh signal from the primary to verify it. Status and Signal check report the capturing device as `active_source` while controls keep using the channel’s original ID.
 
 To keep a channel when you change USB ports or restart a player, stop the mix and select **Tune → Edit → Replace source**. Refresh the list and choose a microphone or app of the same type. Review the destinations. Send levels are retained, and the switches start off unless you choose **Restore active sends** before confirming.
 

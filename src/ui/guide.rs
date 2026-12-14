@@ -85,6 +85,12 @@ impl Guide {
         self.verified = None;
     }
 
+    pub(crate) fn capture_changed(&mut self, id: &str) {
+        if self.verified.as_ref().is_some_and(|(input, _)| input == id) {
+            self.clear_verified();
+        }
+    }
+
     pub(super) fn set_signal_output(&mut self, id: String) {
         self.signal_output = Some(id);
     }
@@ -154,6 +160,13 @@ pub(crate) fn meters_fresh(s: &State, i: usize, j: usize) -> bool {
     crate::signal::input_meters_fresh(s, i) && j < s.meters.outputs.len()
 }
 
+fn can_verify_primary(s: &State, i: usize, j: usize) -> bool {
+    meters_fresh(s, i, j)
+        && s.meters.audition_input().is_none()
+        && !s.meters.inputs[i].offline
+        && !s.meters.inputs[i].backup
+}
+
 pub(crate) fn observe(s: &mut State) {
     let Some(i) = s.guide.selected_input(&s.session, s.selected) else {
         s.guide.clear_verified();
@@ -163,11 +176,13 @@ pub(crate) fn observe(s: &mut State) {
         s.guide.clear_verified();
         return;
     };
-    if s.tab != TAB || s.guide.step != Step::VerifySignal {
+    // A switch away from the primary invalidates earlier verification even
+    // if the user has already moved on to the call app step.
+    if !can_verify_primary(s, i, j) {
+        s.guide.clear_verified();
         return;
     }
-    if !meters_fresh(s, i, j) || s.meters.audition_input().is_some() {
-        s.guide.clear_verified();
+    if s.tab != TAB || s.guide.step != Step::VerifySignal {
         return;
     }
     let route = crate::signal::route(s, i, j);
@@ -193,6 +208,23 @@ fn short_name(d: &Device) -> &str {
         .and_then(|n| n.strip_suffix(')'))
         .or_else(|| name.strip_prefix("Playback · "))
         .unwrap_or(name)
+}
+
+fn backup_name(s: &State, i: usize) -> Option<&str> {
+    let meter = crate::signal::live_input(s, i)?;
+    (meter.backup && !meter.offline).then(|| {
+        s.session.inputs[i]
+            .fallback
+            .as_ref()
+            .map_or("Backup microphone", short_name)
+    })
+}
+
+fn capture_name(s: &State, i: usize) -> String {
+    match backup_name(s, i) {
+        Some(name) => format!("{name} (backup)"),
+        None => short_name(&s.session.inputs[i].source).into(),
+    }
 }
 
 fn action_button(
@@ -315,7 +347,7 @@ fn diagnose_route(
     let bus = &s.session.outputs[j];
     let in_id = ch.source.id.clone();
     let out_id = bus.device.id.clone();
-    let in_name = short_name(&ch.source);
+    let in_name = capture_name(s, i);
     let out_name = short_name(&bus.device);
 
     // Static session / engine checks do not depend on live meter frames.
@@ -762,23 +794,18 @@ fn run_fix_action(action: FixAction, s: &mut State, tx: &mut rune::Tx) {
 
 /// Contextual "Why silent?" diagnosis panel embedded at the top of Signal check's output panel.
 pub(super) fn why_silent(s: &State) -> El {
-    let Some(ch) = s.session.inputs.get(s.selected) else {
+    if s.selected >= s.session.inputs.len() {
         return el();
-    };
+    }
     let selected_bus = s.guide.selected_signal_output(&s.session);
     let diagnosis = match selected_bus {
         Some(j) => diagnose(s, s.selected, j),
         None => no_output(),
     };
 
-    let target_line = match selected_bus {
-        Some(j) => format!(
-            "{}  →  {}",
-            short_name(&ch.source),
-            short_name(&s.session.outputs[j].device)
-        ),
-        None => format!("{}  →  No output", short_name(&ch.source)),
-    };
+    let destination =
+        selected_bus.map_or("No output", |j| short_name(&s.session.outputs[j].device));
+    let target_line = format!("{}  →  {destination}", capture_name(s, s.selected));
 
     let mut card = col()
         .key("whySilentCard")
@@ -888,7 +915,7 @@ fn routing_ready(s: &State, i: usize, j: usize) -> bool {
 }
 
 fn signal_verified(s: &State, i: usize, j: usize) -> (bool, bool, bool) {
-    if !meters_fresh(s, i, j) || s.meters.audition_input().is_some() {
+    if !can_verify_primary(s, i, j) {
         return (false, false, false);
     }
     let route = crate::signal::route(s, i, j);
@@ -907,7 +934,11 @@ fn step_ready(s: &State, step: Step, input: Option<usize>, output: Option<usize>
             let ch = &s.session.inputs[i];
             !ch.source.media()
                 && !missing_mic(s, ch)
-                && !s.meters.inputs.get(i).is_some_and(|m| m.offline)
+                && !s
+                    .meters
+                    .inputs
+                    .get(i)
+                    .is_some_and(|m| m.offline || m.backup)
         }),
         Step::ConnectOutput => output.is_some_and(|j| output_ready(s, j)),
         Step::ReviewRouting => match (input, output) {
@@ -948,6 +979,8 @@ fn step_choose_mic(s: &State, selected_input: Option<usize>) -> El {
                 missing_mic(s, ch) || s.meters.inputs.get(i).is_some_and(|meter| meter.offline);
             let badge = if offline {
                 ("OFFLINE", AMBER)
+            } else if s.meters.inputs.get(i).is_some_and(|m| m.backup) {
+                ("BACKUP MIC", AMBER)
             } else if active {
                 ("SELECTED", GREEN)
             } else if ch.source.media() {
@@ -1435,7 +1468,7 @@ fn step_start_mix(s: &State, input: Option<usize>, output: Option<usize>) -> El 
     let summary_route = match (input, output) {
         (Some(i), Some(j)) => format!(
             "{}  →  {}",
-            short_name(&s.session.inputs[i].source),
+            capture_name(s, i),
             short_name(&s.session.outputs[j].device)
         ),
         _ => "Choose an input and output first".into(),
@@ -1536,6 +1569,8 @@ fn step_verify_signal(s: &State, input: Option<usize>, output: Option<usize>) ->
 
     let (input_badge, input_color) = if !fresh {
         ("WAITING", MUTED)
+    } else if meter_in.backup {
+        ("BACKUP MIC", AMBER)
     } else if raw_present {
         ("SIGNAL DETECTED", GREEN)
     } else {
@@ -1544,6 +1579,8 @@ fn step_verify_signal(s: &State, input: Option<usize>, output: Option<usize>) ->
 
     let (route_badge, route_color) = if !fresh {
         ("WAITING", MUTED)
+    } else if meter_in.backup && route.signal_present {
+        ("BACKUP SIGNAL", AMBER)
     } else if route_present {
         ("SIGNAL REACHING OUTPUT", GREEN)
     } else {
@@ -1565,7 +1602,7 @@ fn step_verify_signal(s: &State, input: Option<usize>, output: Option<usize>) ->
                 .fill(c(RAISED))
                 .child(
                     bar()
-                        .child(body(format!("1. Input capture · {}", short_name(&ch.source))).grow(1.).wrap())
+                        .child(body(format!("1. Input capture · {}", capture_name(s, i))).grow(1.).wrap())
                         .child(mono(input_badge, input_color)),
                 )
                 .child(
@@ -1831,7 +1868,7 @@ pub(super) fn view(s: &State) -> El {
         );
 
     let ready = step_ready(s, current, input, output);
-    let body_content = match current {
+    let mut body_content = match current {
         Step::ChooseMic => step_choose_mic(s, input),
         Step::ConnectOutput => step_connect_output(s, output),
         Step::ReviewRouting => step_review_routing(s, input, output),
@@ -1839,6 +1876,22 @@ pub(super) fn view(s: &State) -> El {
         Step::VerifySignal => step_verify_signal(s, input, output),
         Step::SelectInCallApp => step_select_call_app(s, input, output),
     };
+    if let Some(i) = input
+        && let Some(backup) = backup_name(s, i)
+    {
+        let primary = short_name(&s.session.inputs[i].source);
+        let warning = format!(
+            "Using {backup} as the backup mic. Reconnect {primary} and speak again to verify it."
+        );
+        body_content = col()
+            .gap(12.)
+            .child(
+                label(warning, 13., 500., AMBER)
+                    .key("guideBackupWarning")
+                    .wrap(),
+            )
+            .child(body_content);
+    }
 
     let mut footer = bar();
     if let Some(prev) = current.prev() {
@@ -2070,6 +2123,7 @@ mod tests {
 
                 // Step 5c: Fresh meters with loud bus mix from elsewhere, quiet selected mic -> NOT verified.
                 rt.update(|s, _| {
+                    s.session.inputs[0].fallback = Some(s.devices.inputs[1].clone());
                     let mut fresh = Meters::for_session(&s.session);
                     fresh.frames = N as u64;
                     fresh.outputs[0] = 0.9;
@@ -2107,10 +2161,32 @@ mod tests {
                     s.meters.inputs[0].peak = 0.2;
                     s.meters.inputs[0].gate_open = true;
                     s.meters.inputs[0].audible = true;
+                    observe(s);
                 });
                 rt.frame(0.02);
+                assert!(rt.state.guide.is_latched("mic-a", "phones"));
                 assert!(rt.find("guideVerifiedBanner").is_some());
                 assert!(step_ready(&rt.state, Step::VerifySignal, Some(0), Some(0)));
+
+                // A switch can start and end between two draws. Returning
+                // to a silent primary must not revive an earlier success.
+                rt.update(|s, _| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    s.engine.as_mut().unwrap().report = rx;
+                    let mut backup = s.meters.clone();
+                    backup.inputs[0].backup = true;
+                    let mut quiet = s.meters.clone();
+                    quiet.inputs[0].raw = 0.;
+                    quiet.inputs[0].peak = 0.;
+                    tx.send(Ok(backup)).unwrap();
+                    tx.send(Ok(quiet)).unwrap();
+                    assert!(s.drain_reports());
+                    assert!(!signal_verified(s, 0, 0).2);
+                    s.meters.inputs[0].raw = 0.25;
+                    s.meters.inputs[0].peak = 0.2;
+                    observe(s);
+                    assert!(s.guide.is_latched("mic-a", "phones"));
+                });
 
                 // Step 6: Select endpoint in call app, then finish back to Mixer.
                 tap(&mut rt, "guideNext");
@@ -2129,6 +2205,60 @@ mod tests {
                     Some(0),
                     Some(0)
                 ));
+
+                // Failover on the final step must revoke even a latched success.
+                rt.update(|s, _| {
+                    s.meters.inputs[0].backup = true;
+                    assert!(!signal_verified(s, 0, 0).2);
+                    observe(s);
+                });
+                rt.frame(0.02);
+                assert!(rt.state.guide.verified.is_none());
+                assert!(rt.find("guideBackupWarning").is_some());
+                for step in [Step::ChooseMic, Step::VerifySignal, Step::SelectInCallApp] {
+                    assert!(!step_ready(&rt.state, step, Some(0), Some(0)));
+                }
+                tap(&mut rt, "guideBack");
+                rt.update(|s, _| observe(s));
+                rt.frame(0.02);
+                assert!(rt.find("guideVerifiedBanner").is_none());
+                assert!(rt.state.guide.verified.is_none());
+                assert!(
+                    diagnose(&rt.state, 0, 0)
+                        .summary
+                        .contains("Headset (backup)")
+                );
+                let report = crate::signal::report(&rt.state, 0);
+                assert_eq!(report["input"], "mic-a");
+                assert_eq!(report["active_source"]["id"], "mic-b");
+                assert_eq!(report["active_source"]["name"], "Microphone (Headset)");
+                assert_eq!(report["using_fallback"], true);
+                assert_eq!(report["routes"][0]["passing"], true);
+                assert_eq!(report["routes"][0]["signal_present"], true);
+
+                // The primary must contribute again before verification resumes.
+                rt.update(|s, _| {
+                    s.meters.inputs[0].backup = false;
+                    s.meters.inputs[0].raw = 0.;
+                    s.meters.inputs[0].peak = 0.;
+                    observe(s);
+                });
+                rt.frame(0.02);
+                assert!(rt.find("guideBackupWarning").is_none());
+                assert!(rt.find("guideVerifiedBanner").is_none());
+                let report = crate::signal::report(&rt.state, 0);
+                assert_eq!(report["active_source"]["id"], "mic-a");
+                assert_eq!(report["using_fallback"], false);
+                assert_eq!(report["routes"][0]["signal_present"], false);
+                rt.update(|s, _| {
+                    s.meters.inputs[0].raw = 0.25;
+                    s.meters.inputs[0].peak = 0.2;
+                    observe(s);
+                });
+                rt.frame(0.02);
+                assert!(rt.find("guideVerifiedBanner").is_some());
+                assert!(rt.state.guide.is_latched("mic-a", "phones"));
+                tap(&mut rt, "guideNext");
                 tap(&mut rt, "guideConfirmEndpoint");
                 assert!(!step_ready(
                     &rt.state,

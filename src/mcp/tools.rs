@@ -113,10 +113,12 @@ tools! {
 fn status(s: &State) -> Value {
     let mic = crate::ui::MicrophoneStatus::from_state(s);
     let inputs:Vec<_>=s.session.inputs.iter().enumerate().map(|(i,ch)|{
-        let m=s.meters.inputs.get(i).cloned().unwrap_or_default();
+        let meter = crate::signal::live_input(s, i);
+        let m = meter.cloned().unwrap_or_default();
         let sends = crate::ui::active_send_ids(&s.session.outputs, ch);
         let gains: BTreeMap<_,_>=s.session.outputs.iter().zip(&ch.send_gain).map(|(o,g)|(&o.device.id,g)).collect();
         json!({"send_gain_db":gains,"id":ch.source.id,"name":ch.source.name,"gain_db":ch.gain,"mute":ch.mute,"solo":ch.solo,
+            "active_source":crate::signal::active_source(ch, meter),
             "capture_review":crate::signal::capture_review(s, i),
             "why_silent":crate::signal::main_diagnosis(s, i, &mic),"first_quiet_effect":crate::signal::first_quiet_effect(s, i),
             "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,"capture_error":m.capture_error.as_deref(),

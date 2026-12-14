@@ -450,6 +450,13 @@ fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<
     }
     let current = call_tool(&mut s, "get_status", json!({}))?;
     assert_eq!(current["inputs"][0]["capture_review"]["state"], "backup");
+    assert_eq!(current["inputs"][0]["id"], "mic");
+    assert_eq!(current["inputs"][0]["active_source"]["id"], "backup");
+    let signal = call_tool(&mut s, "check_signal", json!({"input":"mic"}))?;
+    assert_eq!(
+        signal["active_source"],
+        current["inputs"][0]["active_source"]
+    );
     batch["patches"][1]["expected_capture"] = current["inputs"][0]["capture_review"].clone();
     // A switch on another mic must not invalidate this review.
     let mut unrelated = s.meters.clone();
