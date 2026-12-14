@@ -399,6 +399,16 @@ fn write_quiet_effect(out: &mut impl Write, data: &Value) -> io::Result<()> {
     Ok(())
 }
 
+fn write_backup(out: &mut impl Write, input: &Value) -> io::Result<()> {
+    let device = &input["active_source"];
+    if input["using_fallback"] == true
+        && let (Some(name), Some(id)) = (device["name"].as_str(), device["id"].as_str())
+    {
+        writeln!(out, "    Capturing from backup  {name}  [{id}]")?;
+    }
+    Ok(())
+}
+
 fn write_signal(out: &mut impl Write, result: &Value) -> io::Result<()> {
     let measure = |n: &Value| {
         n.as_f64()
@@ -418,6 +428,7 @@ fn write_signal(out: &mut impl Write, result: &Value) -> io::Result<()> {
         measure(&result["compression_db"]),
         measure(&result["limiting_db"])
     )?;
+    write_backup(out, result)?;
     write_quiet_effect(out, result)?;
     if result["routes"].as_array().is_none_or(Vec::is_empty) {
         write_diagnosis(out, result)?;
@@ -502,6 +513,7 @@ fn write_status(out: &mut impl Write, s: &Value) -> io::Result<()> {
                 sends
             )?;
             if list == "inputs" {
+                write_backup(out, ch)?;
                 write_diagnosis(out, ch)?;
                 write_quiet_effect(out, ch)?;
             }
@@ -1129,6 +1141,19 @@ mod tests {
                 serde_json::from_str::<Value>(&render(name, &data, true)?)?,
                 data
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn status_and_check_identify_the_capturing_backup_when_names_match() -> Result<()> {
+        let mic = json!({"id":"primary","name":"USB","using_fallback":true,
+            "active_source":{"name":"USB","id":"second-id"}});
+        let status = json!({"inputs":[mic]});
+        for (name, value) in [("get_status", status), ("check_signal", mic)] {
+            let mut out = Vec::new();
+            write_report(&mut out, name, &value, false)?;
+            assert!(String::from_utf8(out)?.contains("Capturing from backup  USB  [second-id]"));
         }
         Ok(())
     }

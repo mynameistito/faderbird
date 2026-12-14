@@ -934,11 +934,7 @@ fn step_ready(s: &State, step: Step, input: Option<usize>, output: Option<usize>
             let ch = &s.session.inputs[i];
             !ch.source.media()
                 && !missing_mic(s, ch)
-                && !s
-                    .meters
-                    .inputs
-                    .get(i)
-                    .is_some_and(|m| m.offline || m.backup)
+                && !crate::signal::live_input(s, i).is_some_and(|m| m.offline || m.backup)
         }),
         Step::ConnectOutput => output.is_some_and(|j| output_ready(s, j)),
         Step::ReviewRouting => match (input, output) {
@@ -975,12 +971,11 @@ fn step_choose_mic(s: &State, selected_input: Option<usize>) -> El {
         for (i, ch) in s.session.inputs.iter().enumerate() {
             let active = selected_input == Some(i);
             let id = ch.source.id.clone();
-            let offline =
-                missing_mic(s, ch) || s.meters.inputs.get(i).is_some_and(|meter| meter.offline);
-            let badge = if offline {
-                ("OFFLINE", AMBER)
-            } else if s.meters.inputs.get(i).is_some_and(|m| m.backup) {
+            let meter = crate::signal::live_input(s, i);
+            let badge = if meter.is_some_and(|m| m.backup && !m.offline) {
                 ("BACKUP MIC", AMBER)
+            } else if missing_mic(s, ch) || meter.is_some_and(|m| m.offline) {
+                ("OFFLINE", AMBER)
             } else if active {
                 ("SELECTED", GREEN)
             } else if ch.source.media() {
