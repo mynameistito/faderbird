@@ -167,9 +167,17 @@ impl Matrix {
     }
 
     pub(super) fn view(&self, s: &State, width: f32) -> El {
-        if self.reviewing {
-            return self.review(s);
-        }
+        // The outer Mixer page keeps its navigation key across all three views.
+        // Give the grid and review distinct identities for focus and automation.
+        let content = if self.reviewing {
+            self.review(s).key("matrixReviewPanel")
+        } else {
+            self.grid(s, width).key("matrixGrid")
+        };
+        col().grow(1.).child(content)
+    }
+
+    fn grid(&self, s: &State, width: f32) -> El {
         let inputs = &s.session.inputs;
         let outputs = &s.session.outputs;
         let mut header = bar().child(title("Send matrix")).child(space());
