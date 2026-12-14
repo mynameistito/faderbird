@@ -634,11 +634,9 @@ mod tests {
                     rt.frame(now);
                 };
                 rt.update(|s, _| {
-                    s.meters = Meters::default();
+                    s.meters = Meters::for_session(&s.session);
                     s.meters.frames = N as u64;
-                    s.meters.inputs.resize_with(2, Default::default);
-                    s.meters.outputs = vec![0.25, 0.];
-                    s.meters.output_errors = vec![None, None];
+                    s.meters.outputs[0] = 0.25;
                     s.meters.inputs[0].audible = true;
                     s.meters.inputs[0].raw = 0.25;
                     s.meters.inputs[0].peak = 0.25;
@@ -689,6 +687,9 @@ mod tests {
                         .find(|fx| fx.kind == Fx::Echo)
                         .unwrap()
                         .on = true;
+                    s.meters = Meters::for_session(&s.session);
+                    s.meters.frames = N as u64;
+                    s.meters.inputs[0].audible = true;
                     s.meters.reference_error = Some("Unplugged".into());
                 });
                 settle(&mut rt);

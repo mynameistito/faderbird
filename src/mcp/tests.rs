@@ -125,12 +125,58 @@ fn reports_follow_effect_order_and_avoid_stale_meter_diagnoses() -> Result<()> {
     let stale = reports(&mut s)?;
     assert!(stale["first_quiet_effect"].is_null());
     assert_eq!(stale["why_silent"]["status"], "Updating meters");
+    assert_eq!(stale["routes"][0]["passing"], false);
+    assert_eq!(stale["routes"][0]["status"], "Updating meters");
+    assert!(!stale["notes"].to_string().contains("gain"));
     s.engine = None;
     s.session.remove_bus(1);
     s.session.remove_bus(0);
     let no_output = reports(&mut s)?;
     assert_eq!(no_output["why_silent"]["status"], "No output");
     assert!(no_output["why_silent"]["output"].is_null());
+    Ok(())
+}
+
+#[test]
+fn quiet_diagnoses_follow_the_first_effect_and_only_the_previewed_channel() -> Result<()> {
+    let mut s = diagnostic_state();
+    let mut other = s.session.inputs[0].clone();
+    other.source.id = "other".into();
+    other.stages.sort_by_key(|stage| stage.kind != Fx::Expand);
+    other.stages[0].on = true;
+    s.session.inputs.push(other);
+    s.engine = Some(crate::audio::test_engine());
+    let quiet = |session: &crate::Session| {
+        let mut meters = crate::audio::Meters::for_session(session);
+        meters.frames = 480;
+        for meter in &mut meters.inputs {
+            meter.audible = true;
+            meter.raw = 0.00056;
+        }
+        meters.inputs[1].levels[Fx::Expand as usize].before = 0.00056;
+        meters
+    };
+    s.meters = quiet(&s.session);
+    s.set_tab(ui::TUNE);
+    s.set_inspector(crate::Inspector::Presets);
+    s.start_preset_preview("Busy room");
+    let preview = s.live_session(false);
+    assert_eq!(preview.audition, Some(0));
+    assert!(!preview.inputs[0].active(Fx::Gate));
+    assert_eq!(reports(&mut s)?["why_silent"]["status"], "Updating meters");
+    s.meters = quiet(&preview);
+    let current = reports(&mut s)?;
+    assert_eq!(current["why_silent"]["status"], "Preview quiet");
+    assert!(current["why_silent"]["action"].is_null());
+    assert!(!current["notes"].to_string().contains("Gate closed"));
+    let other = call_tool(&mut s, "check_signal", json!({"input":"other"}))?;
+    assert_eq!(other["first_quiet_effect"], "Expand");
+    assert_eq!(other["why_silent"]["action"], "Tune Expander");
+    assert!(!other["notes"].to_string().contains("Gate closed"));
+    s.cancel_preset_preview();
+    assert_eq!(reports(&mut s)?["why_silent"]["status"], "Updating meters");
+    s.meters = quiet(&s.session);
+    assert_eq!(reports(&mut s)?["why_silent"]["status"], "Gate closed");
     Ok(())
 }
 

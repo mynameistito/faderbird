@@ -66,10 +66,12 @@ pub(crate) fn input_meters_fresh(s: &State, i: usize) -> bool {
         && s.meters.frames > 0
         && s.meters.matches(&s.session)
         && i < s.meters.inputs.len()
+        && (s.meters.audition_input() == Some(i))
+            == (s.selected == i && s.active_preset_preview().is_some())
 }
 
 pub(crate) fn first_quiet_effect(s: &State, i: usize) -> Option<Fx> {
-    if !input_meters_fresh(s, i) || s.meters.audition() {
+    if !input_meters_fresh(s, i) || s.meters.audition_input() == Some(i) {
         return None;
     }
     let meter = &s.meters.inputs[i];
@@ -80,6 +82,13 @@ pub(crate) fn first_quiet_effect(s: &State, i: usize) -> Option<Fx> {
         let level = meter.levels[stage.kind as usize];
         (stage.on && level.before >= FLOOR && level.after < FLOOR).then_some(stage.kind)
     })
+}
+
+// A gate may close because an earlier effect has already silenced its input.
+fn gate_blocked(s: &State, i: usize, meter: &InputMeter) -> bool {
+    !meter.gate_open
+        && s.session.inputs[i].active(Fx::Gate)
+        && first_quiet_effect(s, i).is_none_or(|fx| fx == Fx::Gate)
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +132,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         Some("Solo blocked")
     } else if s.meters.frames == 0 || s.meters.inputs.get(i).is_none() {
         Some("Starting")
+    } else if !input_meters_fresh(s, i) || j >= s.meters.outputs.len() {
+        Some("Updating meters")
     } else if s.meters.output_error(j).is_some() {
         Some("Output offline")
     } else if meter.offline && ch.source.app().is_some() {
@@ -158,7 +169,9 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         "Input quiet"
     } else if meter.peak >= FLOOR {
         "Low send"
-    } else if ch.active(Fx::Gate) && !meter.gate_open {
+    } else if s.meters.audition_input() == Some(i) {
+        "Preview quiet"
+    } else if gate_blocked(s, i, &meter) {
         "Gate closed"
     } else {
         "Chain quiet"
@@ -172,6 +185,9 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
 }
 
 pub fn notes(s: &State, i: usize) -> Vec<&str> {
+    if s.engine.is_some() && !input_meters_fresh(s, i) {
+        return vec!["Waiting for updated meter readings."];
+    }
     let ch = &s.session.inputs[i];
     let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
     let mut notes = vec![];
@@ -258,7 +274,9 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
                 "No raw signal above −80 dBFS. Speak and check the device mute and input level.",
             );
         } else if m.peak < FLOOR {
-            if ch.active(Fx::Gate) && !m.gate_open {
+            if s.meters.audition_input() == Some(i) {
+                notes.push("Finish the preset preview to check the saved chain.");
+            } else if gate_blocked(s, i, &m) {
                 notes.push("Gate closed. Check the threshold while speaking.");
             } else {
                 notes.push("The raw signal is present. Check gain and the first quiet effect in the chain.");
@@ -269,6 +287,9 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         }) {
             notes.push("Check the send and output gain on the quiet route.");
         }
+    }
+    if s.meters.audition_input() == Some(i) {
+        return notes;
     }
     if ch.active(Fx::Agc) && ch.active(Fx::Normalize) {
         notes.push("Auto gain and normalisation are both adjusting level. Try one at a time.")

@@ -166,7 +166,7 @@ pub(crate) fn observe(s: &mut State) {
     if s.tab != TAB || s.guide.step != Step::VerifySignal {
         return;
     }
-    if !meters_fresh(s, i, j) || s.meters.audition() {
+    if !meters_fresh(s, i, j) || s.meters.audition_input().is_some() {
         s.guide.clear_verified();
         return;
     }
@@ -620,6 +620,15 @@ fn diagnose_route(
             ),
             action: Some(("Check devices in Routing".into(), FixAction::Routing)),
         },
+        "Preview quiet" => Diagnosis {
+            kind: DiagnosisKind::ChainQuiet,
+            status: "Preview quiet",
+            color: AMBER,
+            summary: format!(
+                "The preset preview on {in_name} is quiet. Keep or cancel it before checking the saved effects."
+            ),
+            action: None,
+        },
         "Gate closed" => Diagnosis {
             kind: DiagnosisKind::GateClosed,
             status: "Gate closed",
@@ -879,7 +888,7 @@ fn routing_ready(s: &State, i: usize, j: usize) -> bool {
 }
 
 fn signal_verified(s: &State, i: usize, j: usize) -> (bool, bool, bool) {
-    if !meters_fresh(s, i, j) || s.meters.audition() {
+    if !meters_fresh(s, i, j) || s.meters.audition_input().is_some() {
         return (false, false, false);
     }
     let route = crate::signal::route(s, i, j);
