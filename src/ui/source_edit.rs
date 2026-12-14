@@ -1126,7 +1126,7 @@ mod tests {
             };
             let output_confirm = RemoveConfirm {
                 target_id: "voxarc:mic".into(),
-                target_name: "VoxArc Mic".into(),
+                target_name: "Faderbird Mic".into(),
             };
             s.source_edit.replace = Some(draft.clone());
             s.source_edit.remove_output = Some(output_confirm.clone());
@@ -1540,7 +1540,7 @@ mod tests {
             assert_eq!(rt.state.session.inputs[0].send_gain, vec![-4., -9.5]);
             assert_eq!(rt.state.session.inputs[0].fallback, Some(mic_backup));
 
-            // Feedback guard blocks replacing with NVIDIA Broadcast while restoring send to VoxArc Mic.
+            // Feedback guard blocks replacing with NVIDIA Broadcast while restoring send to Faderbird Mic.
             tap(&mut rt, "replaceSource");
             tap(&mut rt, "replacePick-mic-nv");
             tap(&mut rt, "replaceRestoreSends");

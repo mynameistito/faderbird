@@ -28,7 +28,7 @@ def element(ident, name="", role="button", extra=(), interfaces=("Action",), kid
 
 disabled = element("disabled", "Duplicate")
 disabled.states.remove("ENABLED")
-root = element("root", "VoxArc", "frame", kids=[
+root = element("root", "Faderbird", "frame", kids=[
     element("check", role="toggle", extra=["PRESSED"]),
     element("gain", interfaces=["Value"]),
     element("edit", "Edit", extra=["EDITABLE", "FOCUSABLE"], interfaces=["EditableText", "Component"]),
@@ -43,11 +43,11 @@ GLib = Obj(Error=type("AtspiError", (RuntimeError,), {}))
 delays = []
 time = Obj(sleep=delays.append)
 root.clear_cache = lambda: None
-os.path.samefile = lambda path, exe: path == "/proc/42/exe" and exe == "/app/voxarc"
+os.path.samefile = lambda path, exe: path == "/proc/42/exe" and exe == "/app/faderbird"
 
 
 def invoke(op, key="", value=None, by="id"):
-    return desktop(dict(op=op, exe="/app/voxarc", key=key, value=value, by=by))
+    return desktop(dict(op=op, exe="/app/faderbird", key=key, value=value, by=by))
 
 
 def rejects(*args):
@@ -133,7 +133,7 @@ root.get_child_at_index = gone
 rejects("list")
 assert calls == [0, 0, 0]
 calls.clear()
-other = element("other", "VoxArc", "frame", kids=[snapshot(0)])
+other = element("other", "Faderbird", "frame", kids=[snapshot(0)])
 original_child = app.get_child_at_index
 
 

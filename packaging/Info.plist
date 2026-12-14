@@ -2,13 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>io.github.mynameistito.voxarc</string>
-  <key>CFBundleExecutable</key><string>voxarc</string>
-  <key>CFBundleName</key><string>VoxArc</string>
-  <key>CFBundleIconFile</key><string>VoxArc.icns</string>
+  <key>CFBundleExecutable</key><string>faderbird</string>
+  <key>CFBundleName</key><string>Faderbird</string>
+  <key>CFBundleIconFile</key><string>Faderbird.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>0.6.0</string>
   <key>CFBundleShortVersionString</key><string>0.6.0</string>
-  <key>NSAppleEventsUsageDescription</key><string>Open the VoxArc command prompt in Terminal when you choose Open CLI.</string>
-  <key>NSMicrophoneUsageDescription</key><string>VoxArc mixes the microphone inputs you select with your other audio sources.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Open the Faderbird command prompt in Terminal when you choose Open CLI.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Faderbird mixes the microphone inputs you select with your other audio sources.</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

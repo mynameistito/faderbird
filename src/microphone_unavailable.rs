@@ -1,5 +1,5 @@
 //! Windows USB capture is optional. Other platforms use installed playback destinations.
-pub const NAME: &str = "VoxArc Mic";
+pub const NAME: &str = "Faderbird Mic";
 pub enum Feed {}
 pub struct Microphone {
     pub feed: std::sync::Arc<Feed>,

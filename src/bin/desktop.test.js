@@ -31,12 +31,12 @@ const root = element({}, [], [
     element({AXTitle: "Duplicate", AXIdentifier: "name:Edit"}, ["AXPress"]),
     element({AXTitle: "Duplicate", AXIdentifier: "disabled", AXEnabled: false}, ["AXPress"])
 ]);
-root.name = () => "VoxArc";
+root.name = () => "Faderbird";
 const $ = path => ({stringByResolvingSymlinksInPath: path});
 const ObjC = {unwrap: x => x};
 $.NSWorkspace = {sharedWorkspace: {runningApplications: {
     count: 2, objectAtIndex: i => ({processIdentifier: i + 1,
-        executableURL: {isNil: () => false, path: $(i ? "/app/voxarc" : "/other/voxarc")}})
+        executableURL: {isNil: () => false, path: $(i ? "/app/faderbird" : "/other/faderbird")}})
 }}};
 function Application(name) {
     check(name === "System Events");
@@ -45,7 +45,7 @@ function Application(name) {
         return [{unixId: () => 2, windows: () => [root, {name: () => "Other"}]}];
     }}};
 }
-const windows = voxarcWindows("/app/voxarc");
+const windows = faderbirdWindows("/app/faderbird");
 const invoke = (op, key, value, by = "id") => desktop({op, key, value, by}, windows);
 function rejects(...args) {
     try { invoke(...args); } catch (error) { return; }

@@ -229,7 +229,7 @@ impl Library {
     fn commit(&mut self, saved: Vec<Preset>) -> Result<()> {
         ensure!(
             self.problem.is_none(),
-            "Repair presets.json and reopen VoxArc before saving."
+            "Repair presets.json and reopen Faderbird before saving."
         );
         let tmp = self
             .path
@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn presets_roundtrip_and_keep_device_controls_out_of_the_library() -> Result<()> {
         let path = std::env::temp_dir().join(format!(
-            "voxarc-presets-{:016x}.json",
+            "faderbird-presets-{:016x}.json",
             getrandom::u64().unwrap()
         ));
         let mut library = Library::open(path.clone());
@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn preview_overlay_keeps_original_device_state_and_ab_until_commit() -> Result<()> {
         let path = std::env::temp_dir().join(format!(
-            "voxarc-preview-{:016x}.json",
+            "faderbird-preview-{:016x}.json",
             getrandom::u64().unwrap()
         ));
         let mut library = Library::open(path.clone());

@@ -13,7 +13,7 @@ use windows_sys::{
 };
 
 const RUN_KEY: *const u16 = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const RUN_VALUE: *const u16 = w!("VoxArc");
+const RUN_VALUE: *const u16 = w!("Faderbird");
 const SETTINGS_KEY: *const u16 = w!(r"Software\VoxArc");
 const CLOSE_TO_TRAY: *const u16 = w!("CloseToTray");
 const MAX_RUN_COMMAND: usize = 260;
@@ -26,7 +26,7 @@ pub fn enabled() -> Result<bool> {
     };
     Ok(key
         .run_entry(&command)
-        .context("Read the VoxArc sign-in entry")?
+        .context("Read the Faderbird sign-in entry")?
         == RunEntry::Owned)
 }
 
@@ -36,7 +36,7 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
     let key = if enabled {
         ensure!(
             command.len() <= MAX_RUN_COMMAND + 1,
-            "The VoxArc executable path is too long for Windows sign-in launch"
+            "The Faderbird executable path is too long for Windows sign-in launch"
         );
         Key::create(RUN_KEY, access).context("Open or create the Windows sign-in Run key")?
     } else {
@@ -48,20 +48,20 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
 
     let entry = key
         .run_entry(&command)
-        .context("Read the VoxArc sign-in entry")?;
+        .context("Read the Faderbird sign-in entry")?;
     match entry.change(enabled)? {
         RunChange::Keep => Ok(()),
         RunChange::Write => {
             let data: Vec<u8> = command.into_iter().flat_map(u16::to_le_bytes).collect();
             key.write(RUN_VALUE, REG_SZ, &data)
-                .context("Write the VoxArc sign-in entry")
+                .context("Write the Faderbird sign-in entry")
         }
         RunChange::Delete => {
             // SAFETY: The key is open for value writes and RUN_VALUE is nul-terminated.
             let status = unsafe { RegDeleteValueW(key.0, RUN_VALUE) };
             match status {
                 ERROR_FILE_NOT_FOUND => Ok(()),
-                status => registry_result(status).context("Remove the VoxArc sign-in entry"),
+                status => registry_result(status).context("Remove the Faderbird sign-in entry"),
             }
         }
     }
@@ -82,15 +82,15 @@ pub fn close_to_tray() -> Result<bool> {
             &mut size,
         )
     };
-    close_to_tray_value(status, value).context("Read the VoxArc close-to-tray preference")
+    close_to_tray_value(status, value).context("Read the Faderbird close-to-tray preference")
 }
 
 pub fn set_close_to_tray(enabled: bool) -> Result<()> {
     let value = u32::from(enabled).to_le_bytes();
     Key::create(SETTINGS_KEY, KEY_SET_VALUE)
-        .context("Open or create the VoxArc preferences key")?
+        .context("Open or create the Faderbird preferences key")?
         .write(CLOSE_TO_TRAY, REG_DWORD, &value)
-        .context("Write the VoxArc close-to-tray preference")
+        .context("Write the Faderbird close-to-tray preference")
 }
 
 fn close_to_tray_value(status: WIN32_ERROR, value: u32) -> io::Result<bool> {
@@ -101,10 +101,12 @@ fn close_to_tray_value(status: WIN32_ERROR, value: u32) -> io::Result<bool> {
 }
 
 fn current_run_command() -> Result<Vec<u16>> {
-    let path = std::env::current_exe().context("Find the VoxArc executable")?;
+    let path = std::env::current_exe().context("Find the Faderbird executable")?;
     // Resolve short names and aliases before comparing with the installer path.
     Ok(run_command(
-        &path.canonicalize().context("Resolve VoxArc installation")?,
+        &path
+            .canonicalize()
+            .context("Resolve Faderbird installation")?,
     ))
 }
 
@@ -172,7 +174,7 @@ impl RunEntry {
             (Self::Missing, true) => Ok(RunChange::Write),
             (Self::Owned, false) => Ok(RunChange::Delete),
             (Self::Foreign, true) => {
-                bail!("The VoxArc sign-in entry is already used by another command")
+                bail!("The Faderbird sign-in entry is already used by another command")
             }
             _ => Ok(RunChange::Keep),
         }
@@ -263,10 +265,13 @@ mod tests {
     fn verbatim_paths_match_installer_spelling() {
         for (extended, normal) in [
             (
-                r"\\?\C:\Program Files\VoxArc.exe",
-                r"C:\Program Files\VoxArc.exe",
+                r"\\?\C:\Program Files\Faderbird.exe",
+                r"C:\Program Files\Faderbird.exe",
             ),
-            (r"\\?\UNC\host\share\VoxArc.exe", r"\\host\share\VoxArc.exe"),
+            (
+                r"\\?\UNC\host\share\Faderbird.exe",
+                r"\\host\share\Faderbird.exe",
+            ),
         ] {
             assert_eq!(
                 run_command(Path::new(extended)),
@@ -277,8 +282,8 @@ mod tests {
 
     #[test]
     fn quotes_the_entire_path_and_only_passes_login() {
-        let path = Path::new(r"C:\Users\Māia\Vox Arc (test)\VoxArc.exe");
-        let expected = "\"C:\\Users\\Māia\\Vox Arc (test)\\VoxArc.exe\" --login\0";
+        let path = Path::new(r"C:\Users\Māia\Vox Arc (test)\Faderbird.exe");
+        let expected = "\"C:\\Users\\Māia\\Vox Arc (test)\\Faderbird.exe\" --login\0";
         assert_eq!(
             run_command(path),
             expected.encode_utf16().collect::<Vec<_>>()
@@ -287,9 +292,9 @@ mod tests {
 
     #[test]
     fn preserves_native_path_units() {
-        let mut units: Vec<_> = r"C:\VoxArc ".encode_utf16().collect();
+        let mut units: Vec<_> = r"C:\Faderbird ".encode_utf16().collect();
         units.push(0xd800);
-        units.extend(r"\VoxArc.exe".encode_utf16());
+        units.extend(r"\Faderbird.exe".encode_utf16());
         let path = OsString::from_wide(&units);
         let command = run_command(Path::new(&path));
         assert_eq!(&command[1..1 + units.len()], units);
@@ -297,7 +302,7 @@ mod tests {
 
     #[test]
     fn changes_only_an_owned_or_missing_entry() {
-        let path = Path::new(r"C:\Apps\VoxArc.exe");
+        let path = Path::new(r"C:\Apps\Faderbird.exe");
         let command = run_command(path);
         let mock_query = |status, kind, size, buffer: &[u16]| {
             RunEntry::from_query(status, kind, size as u32, buffer, &command).unwrap()
@@ -324,9 +329,9 @@ mod tests {
         );
 
         let cases = [
-            mock_string(&run_command(Path::new(r"C:\Other\VoxArc.exe"))),
+            mock_string(&run_command(Path::new(r"C:\Other\Faderbird.exe"))),
             mock_string(
-                &"\"C:\\Apps\\VoxArc.exe\" --login --extra\0"
+                &"\"C:\\Apps\\Faderbird.exe\" --login --extra\0"
                     .encode_utf16()
                     .collect::<Vec<_>>(),
             ),

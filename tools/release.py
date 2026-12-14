@@ -9,7 +9,7 @@ import sys
 
 from preflight import ROOT, version_info
 
-BRANCH = "automation/voxarc-release"
+BRANCH = "automation/faderbird-release"
 LEVELS = ("none", "patch", "minor", "major")
 FILES = ["Cargo.toml", "Cargo.lock", "packaging/Info.plist", "RELEASE.md"]
 
@@ -98,7 +98,7 @@ def render(root, previous, version, changes):
     package = package.replace(field, f'version = "{version}"', 1)
     manifest.write_text(before + header + package + next_section + tail, encoding="utf8", newline="\n")
     for name, prefix, suffix, count in [
-        ("Cargo.lock", 'name = "voxarc"\nversion = "', '"', 1),
+        ("Cargo.lock", 'name = "faderbird"\nversion = "', '"', 1),
         ("packaging/Info.plist", "<string>", "</string>", 2),
     ]:
         path = root / name
@@ -162,7 +162,7 @@ def prepare_once(final_attempt):
     if old:
         command("git", "fetch", "origin", BRANCH)
         message = command("git", "log", "-1", "--format=%B", old)
-        match = re.fullmatch(r"Prepare VoxArc [0-9.]+\n\nBase: ([0-9.]+)\nBump: ([a-z0-9.]+)", message)
+        match = re.fullmatch(r"Prepare Faderbird [0-9.]+\n\nBase: ([0-9.]+)\nBump: ([a-z0-9.]+)", message)
         if not match:
             raise ValueError(f"Refusing to overwrite manual edits on {BRANCH}")
         if prs and match[1] == previous and not manual:
@@ -185,7 +185,7 @@ def prepare_once(final_attempt):
         raise ValueError(f"v{version} already exists")
     render(ROOT, previous, version, changes)
     command("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1")
-    title = f"Prepare VoxArc {version}"
+    title = f"Prepare Faderbird {version}"
     message = f"{title}\n\nBase: {previous}\nBump: {override}"
     command("git", "add", "--", *FILES)
     command("git", "-c", "user.name=github-actions[bot]", "-c",

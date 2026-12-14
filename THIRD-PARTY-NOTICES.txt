@@ -1,4 +1,4 @@
-VoxArc dependency inventory, including build and platform-specific crates
+Faderbird dependency inventory, including build and platform-specific crates
 Package | Version | License expression | Corresponding source
 
 ab_glyph	0.2.33	Apache-2.0	https://crates.io/api/v1/crates/ab_glyph/0.2.33/download

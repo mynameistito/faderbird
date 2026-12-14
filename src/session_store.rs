@@ -204,12 +204,12 @@ impl SessionStore {
         let (state, message) = if self.is_blocked() {
             (
                 "paused",
-                Some("Session load failed. Review recovery options in VoxArc."),
+                Some("Session load failed. Review recovery options in Faderbird."),
             )
         } else if pending && self.save_error.is_some() {
             (
                 "retrying",
-                Some("Changes are unsaved. VoxArc will retry automatically."),
+                Some("Changes are unsaved. Faderbird will retry automatically."),
             )
         } else if pending {
             ("pending", None)

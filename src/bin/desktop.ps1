@@ -7,7 +7,7 @@ try {
     # reported by Process.MainWindowHandle. Match the desktop by title and PID.
     # Open CLI uses a canonical path. Get-Process may report the same
     # executable with or without the extended drive or UNC prefix.
-    function Get-VoxArcImagePath([string]$image) {
+    function Get-FaderbirdImagePath([string]$image) {
         $path = [IO.Path]::GetFullPath($image)
         if ($path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
             return '\\' + $path.Substring(8)
@@ -15,15 +15,15 @@ try {
         if ($path -match '^\\\\\?\\[A-Za-z]:\\') { return $path.Substring(4) }
         return $path
     }
-    $exe = Get-VoxArcImagePath $request.exe
-    $owners = @(Get-Process -Name VoxArc -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and (Get-VoxArcImagePath $_.Path) -eq $exe } | Select-Object -ExpandProperty Id)
-    $missing = 'Expected one visible VoxArc window. Run voxarc ui open first.'
+    $exe = Get-FaderbirdImagePath $request.exe
+    $owners = @(Get-Process -Name Faderbird -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and (Get-FaderbirdImagePath $_.Path) -eq $exe } | Select-Object -ExpandProperty Id)
+    $missing = 'Expected one visible Faderbird window. Run faderbird ui open first.'
     if (!$owners.Count) { throw $missing }
     Add-Type -AssemblyName UIAutomationClient
     $desktop = [System.Windows.Automation.AutomationElement]::RootElement
     $named = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::NameProperty, 'VoxArc')
+        [System.Windows.Automation.AutomationElement]::NameProperty, 'Faderbird')
     $windows = @($desktop.FindAll([System.Windows.Automation.TreeScope]::Children, $named) |
         Where-Object { $_.Current.ProcessId -in $owners -and !$_.Current.IsOffscreen })
     if ($windows.Count -ne 1) { throw $missing }
@@ -31,15 +31,15 @@ try {
     $ownerId = $root.Current.ProcessId
     # A password field may itself contain accessible children. Prune the
     # whole subtree before reading labels or matching selectors.
-    function Get-VoxArcControl($parent) {
+    function Get-FaderbirdControl($parent) {
         foreach ($node in $parent.FindAll([System.Windows.Automation.TreeScope]::Children,
                 [System.Windows.Automation.Condition]::TrueCondition)) {
             if ($node.Current.ProcessId -ne $ownerId -or $node.Current.IsPassword) { continue }
             $node
-            Get-VoxArcControl $node
+            Get-FaderbirdControl $node
         }
     }
-    $nodes = @(Get-VoxArcControl $root)
+    $nodes = @(Get-FaderbirdControl $root)
     if ($request.op -eq 'list') {
         $rows = foreach ($node in $nodes) {
             $info = $node.Current
@@ -71,7 +71,7 @@ try {
         elseif ($request.by -eq 'node') { ($_.GetRuntimeId() -join '.') -ceq $key }
         else { $_.Current.AutomationId -ceq $key }
     })
-    if ($targets.Count -ne 1) { throw 'Expected one matching control. Run voxarc ui list.' }
+    if ($targets.Count -ne 1) { throw 'Expected one matching control. Run faderbird ui list.' }
     $node = $targets[0]
     if (!$node.Current.IsEnabled -or $node.Current.IsPassword) { throw 'Control unavailable.' }
     $pattern = $null

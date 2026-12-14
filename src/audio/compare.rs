@@ -236,7 +236,7 @@ impl Lab {
         let worker_control = control.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
-            .name("VoxArc voice comparison".into())
+            .name("Faderbird voice comparison".into())
             .spawn(move || {
                 let _ = tx.send(run(&worker_control));
             })?;
@@ -432,7 +432,7 @@ fn check_endpoint_name(name: &str) -> Result<()> {
     let name = name.to_ascii_lowercase();
     ensure!(
         ![
-            "voxarc mic",
+            "faderbird mic",
             "bloodmixer",
             "cable",
             "loopback",
@@ -964,7 +964,7 @@ mod tests {
         for (id, name) in [
             ("", "Default"),
             ("voxarc:mic", "Renamed"),
-            ("local-id", "Microphone (VoxArc Mic)"),
+            ("local-id", "Microphone (Faderbird Mic)"),
             ("local-id", "CABLE Input (16ch)"),
             ("pid:stale", "Player"),
             ("loopback:local-id", "Headphones"),

@@ -29,22 +29,22 @@ pub(super) fn view(s: &State) -> El {
     let mut content = scroll("desktopPreferences").gap(18.)
         .child(title("Startup and background"))
         .child(line())
-        .child(preference("Start VoxArc when I sign in",
+        .child(preference("Start Faderbird when I sign in",
             "Open in standby after you sign in to Windows. Audio starts only when you choose Start mix.",
             &desktop.login, "startAtLogin", |s| s.desktop.toggle_login()))
         .child(line())
         .child(preference("Close to system tray",
-            "Keep the mix running when you close the window. Select the VoxArc icon near the clock to reopen it.",
+            "Keep the mix running when you close the window. Select the Faderbird icon near the clock to reopen it.",
             &desktop.close_to_tray, "closeToTray", |s| s.desktop.toggle_close()))
         .child(line())
         .child(bar().child(col().grow(1.).gap(5.)
-            .child(body("Quit VoxArc"))
+            .child(body("Quit Faderbird"))
             .child(fine("Stop audio and exit completely. You can also right-click the tray icon and choose Quit.").wrap()))
-            .child(button_base("Quit VoxArc", false).key("quitDesktop")
+            .child(button_base("Quit Faderbird", false).key("quitDesktop")
                 .on_press(|_: &mut State, tx: &mut rune::Tx| tx.quit())));
     if desktop.tray.as_ref().is_some_and(|tray| !tray.available()) {
         content = content.child(
-            fine("The tray icon is unavailable. Closing the window will quit VoxArc.").wrap(),
+            fine("The tray icon is unavailable. Closing the window will quit Faderbird.").wrap(),
         );
     }
     if !desktop.tray_error.is_empty() {

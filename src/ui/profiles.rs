@@ -77,7 +77,8 @@ fn request_save(s: &mut State) {
     }
     if s.profiles.problem.is_some() {
         s.profiles_ui.confirm_overwrite = None;
-        s.error = "Repair or remove profiles.json and reopen VoxArc before saving profiles.".into();
+        s.error =
+            "Repair or remove profiles.json and reopen Faderbird before saving profiles.".into();
         return;
     }
     if let Some(existing) = s.profiles.find(&raw) {
@@ -210,7 +211,7 @@ fn sidebar(s: &State, selected_name: Option<&str>) -> El {
                 .border(1., c(0x854152))
                 .child(label(err, 13., 550., RED).wrap())
                 .child(
-                    fine("The existing profiles.json file was preserved untouched. Repair or remove it and reopen VoxArc.")
+                    fine("The existing profiles.json file was preserved untouched. Repair or remove it and reopen Faderbird.")
                         .wrap(),
                 ),
         );
@@ -717,7 +718,7 @@ mod tests {
                 app.sends = vec![false, true];
                 s.session.inputs.push(app);
 
-                // Only mic-main and phones are connected; fallback & VoxArc Mic are missing/offline.
+                // Only mic-main and phones are connected; fallback & Faderbird Mic are missing/offline.
                 s.devices.inputs = vec![
                     Device {
                         id: "mic-main".into(),
@@ -939,7 +940,7 @@ mod tests {
         s.session = nv_session;
         s.save_profile("NV Return", false).unwrap();
 
-        // Replace current session with a clean mic and switch Broadcast active mic to VoxArc Mic.
+        // Replace current session with a clean mic and switch Broadcast active mic to Faderbird Mic.
         s.session = Session::default();
         s.session.add_bus(Device::virtual_mic());
         s.nv.devices["microphones"][0]["active"] = false.into();

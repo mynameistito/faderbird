@@ -189,11 +189,11 @@ impl Discovery {
         Self {
             volume_edits: Default::default(),
             devices: Slot::new(
-                "voxarc-devices",
+                "faderbird-devices",
                 "Audio device scan stopped. Try again.",
                 devices,
             ),
-            plugins: Slot::new("voxarc-vst3", "VST3 scan stopped. Try again.", plugins),
+            plugins: Slot::new("faderbird-vst3", "VST3 scan stopped. Try again.", plugins),
         }
     }
 

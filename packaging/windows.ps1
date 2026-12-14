@@ -11,8 +11,8 @@ $compiler = @(
 if (!$compiler) { throw 'Install Inno Setup 6 to compile the Windows installer.' }
 & $compiler /Q "/DVersion=$version" packaging/windows.iss
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
-$installer = "dist/VoxArc-$version-windows-x64-setup.exe"
+$installer = "dist/Faderbird-$version-windows-x64-setup.exe"
 if (!(Test-Path -LiteralPath $installer)) { throw 'Missing installer' }
-$actual = & ./target/release/voxarc-cli.exe --version
-if ($actual -ne "voxarc $version") { throw 'CLI version mismatch' }
+$actual = & ./target/release/faderbird-cli.exe --version
+if ($actual -ne "faderbird $version") { throw 'CLI version mismatch' }
 Get-FileHash -LiteralPath $installer

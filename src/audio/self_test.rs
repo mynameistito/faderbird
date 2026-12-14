@@ -1,6 +1,6 @@
 //! Deterministic in-memory audio pipeline self-test.
 //!
-//! Exercises VoxArc's real DSP chain, bus mixer, sends, gain, mute, solo,
+//! Exercises Faderbird's real DSP chain, bus mixer, sends, gain, mute, solo,
 //! loudness analyzer, and channel/bus limiters on synthetic 48 kHz stereo
 //! signals without touching devices, drivers, VST3 plug-ins, or the network.
 
@@ -53,7 +53,7 @@ impl Report {
         let verdict = if self.passed() { "PASS" } else { "FAIL" };
         let _ = writeln!(
             out,
-            "VoxArc native audio self-test: {verdict} ({}/{} checks passed)",
+            "Faderbird native audio self-test: {verdict} ({}/{} checks passed)",
             self.passed_count(),
             self.checks.len()
         );

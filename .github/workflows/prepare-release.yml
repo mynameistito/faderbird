@@ -19,14 +19,14 @@ permissions:
 
 concurrency:
   # An automatic refresh must never evict a pending manual override.
-  group: voxarc-release-${{ (inputs.version || (inputs.bump && inputs.bump != 'keep')) && 'manual' || 'refresh' }}
+  group: faderbird-release-${{ (inputs.version || (inputs.bump && inputs.bump != 'keep')) && 'manual' || 'refresh' }}
   cancel-in-progress: false
 
 jobs:
   prepare:
     # Only one run from each lane can reach this lock. With one running and
     # at most one waiting, both share the release branch without races.
-    concurrency: voxarc-release-branch
+    concurrency: faderbird-release-branch
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

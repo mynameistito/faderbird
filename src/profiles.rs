@@ -376,7 +376,7 @@ impl Library {
     fn commit(&mut self, saved: Vec<Profile>) -> Result<()> {
         ensure!(
             self.problem.is_none(),
-            "Repair or remove profiles.json and reopen VoxArc before saving profiles."
+            "Repair or remove profiles.json and reopen Faderbird before saving profiles."
         );
         let nonce = getrandom::u64().unwrap_or(0);
         let tmp = self

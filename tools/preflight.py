@@ -28,8 +28,8 @@ def version_info(root, tag=None):
     if tag is not None and tag != "v" + version:
         raise ValueError(f"Release tag {tag!r} does not match v{version}")
     first = (root / "RELEASE.md").read_text(encoding="utf8").split("\n", 1)[0]
-    if first.removeprefix("# ").split()[:2] != ["VoxArc", version]:
-        raise ValueError(f"Start RELEASE.md with '# VoxArc {version}'")
+    if first.removeprefix("# ").split()[:2] != ["Faderbird", version]:
+        raise ValueError(f"Start RELEASE.md with '# Faderbird {version}'")
     return version
 
 
@@ -58,7 +58,7 @@ def installer_header(stream, platform):
 
 
 def package_path(folder, version, platform):
-    path = folder / f"VoxArc-{version}-{PACKAGES[platform][0]}"
+    path = folder / f"Faderbird-{version}-{PACKAGES[platform][0]}"
     with path.open("rb") as stream:
         if not installer_header(stream, platform):
             raise ValueError(f"Missing or invalid {platform} installer header in {path}")

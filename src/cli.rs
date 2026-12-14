@@ -4,8 +4,8 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn bundled() -> Result<PathBuf> {
     let path = env::current_exe()?
         .canonicalize()?
-        .with_file_name(format!("voxarc-cli{}", env::consts::EXE_SUFFIX));
-    ensure!(path.is_file(), "Reinstall VoxArc with the bundled CLI");
+        .with_file_name(format!("faderbird-cli{}", env::consts::EXE_SUFFIX));
+    ensure!(path.is_file(), "Reinstall Faderbird with the bundled CLI");
     Ok(path)
 }
 fn installed() -> Result<PathBuf> {
@@ -15,7 +15,7 @@ fn installed() -> Result<PathBuf> {
         // Do not claim or update it from an unrelated side-by-side installation.
         let standard =
             PathBuf::from(env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
-                .join(r"Programs\VoxArc\VoxArc.exe");
+                .join(r"Programs\Faderbird\Faderbird.exe");
         let current = env::current_exe()?.canonicalize()?;
         ensure!(
             standard
@@ -30,7 +30,7 @@ fn installed() -> Result<PathBuf> {
     )
     .join(".local")
     .join("bin")
-    .join(format!("voxarc{}", env::consts::EXE_SUFFIX)))
+    .join(format!("faderbird{}", env::consts::EXE_SUFFIX)))
 }
 pub fn available() -> bool {
     let Ok(dest) = installed() else { return false };
@@ -126,7 +126,7 @@ fn retire_command(
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dest)
-        .context("Close other VoxArc CLI sessions before updating")?;
+        .context("Close other Faderbird CLI sessions before updating")?;
     ensure!(
         file.metadata()?.is_file(),
         "Expected a regular file at {}",
@@ -136,7 +136,7 @@ fn retire_command(
     file.read_to_end(&mut old)?;
     ensure!(
         fs::read(receipt).is_ok_and(|digest| digest == Sha256::digest(&old)[..]),
-        "Another voxarc.exe exists at {}",
+        "Another faderbird.exe exists at {}",
         dest.display()
     );
     let backup = stage_command(dest, &old)?;
@@ -190,7 +190,7 @@ fn publish_upgrade(
         if let Err(restore) = backup.persist_noclobber(dest) {
             let (_, path) = restore.file.keep()?;
             anyhow::bail!(
-                "Could not update voxarc.exe: {err}. Previous command saved at {}",
+                "Could not update faderbird.exe: {err}. Previous command saved at {}",
                 path.display()
             );
         }
@@ -229,7 +229,7 @@ pub fn install() -> Result<String> {
         } else {
             ensure!(
                 dest.canonicalize()? == desktop,
-                "Another voxarc command is installed"
+                "Another faderbird command is installed"
             );
         }
     }
@@ -237,7 +237,7 @@ pub fn install() -> Result<String> {
     let on_path = env::var_os("PATH")
         .is_some_and(|path| env::split_paths(&path).any(|p| same_command_folder(&p, folder)));
     Ok(if on_path {
-        "Installed voxarc for your account.".into()
+        "Installed faderbird for your account.".into()
     } else {
         format!(
             "Installed at {}. Add its folder to your user PATH for other terminals.",
@@ -267,7 +267,7 @@ pub fn open() -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Request a real console even when VoxArc was launched from a terminal.
+        // Request a real console even when Faderbird was launched from a terminal.
         const CREATE_NEW_CONSOLE: u32 = 0x10;
         Command::new(bundled()?)
             .arg("shell")
@@ -320,8 +320,8 @@ mod tests {
     #[test]
     fn another_command_can_claim_the_name_during_an_upgrade() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let dest = dir.path().join("voxarc.exe");
-        let source = dir.path().join("voxarc-cli.exe");
+        let dest = dir.path().join("faderbird.exe");
+        let source = dir.path().join("faderbird-cli.exe");
         let receipt = dir.path().join("cli.sha256");
         fs::write(&source, b"first")?;
         install_command(&dest, &source, &receipt)?;
@@ -345,13 +345,13 @@ mod tests {
     #[test]
     fn upgrades_only_the_recorded_command_or_an_identical_copy() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let dest = dir.path().join("voxarc.exe");
-        let source = dir.path().join("voxarc-cli.exe");
+        let dest = dir.path().join("faderbird.exe");
+        let source = dir.path().join("faderbird-cli.exe");
         let receipt = dir.path().join("cli.sha256");
         fs::write(&source, b"first")?;
         fs::write(
             &dest,
-            "VoxArc CLI   •   voxarc <command> [options] [--json]",
+            "Faderbird CLI   •   faderbird <command> [options] [--json]",
         )?;
         assert!(install_command(&dest, &source, &receipt).is_err());
         fs::copy(&source, &dest)?;
@@ -367,11 +367,11 @@ mod tests {
     }
 
     #[test]
-    fn migration_only_recognizes_the_previous_voxarc_command() -> Result<()> {
+    fn migration_only_recognizes_the_previous_faderbird_command() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let dest = dir
             .path()
-            .join(format!("voxarc{}", env::consts::EXE_SUFFIX));
+            .join(format!("faderbird{}", env::consts::EXE_SUFFIX));
         let previous = dir
             .path()
             .join(format!("voxarcctl{}", env::consts::EXE_SUFFIX));

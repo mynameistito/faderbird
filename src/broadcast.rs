@@ -49,7 +49,7 @@ impl Client {
                 .build()
                 .into(),
         );
-        client.rpc("initialize",json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"VoxArc","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}),1)?;
+        client.rpc("initialize",json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"Faderbird","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}),1)?;
         client.rpc("notifications/initialized", json!({}), 0)?;
         Ok(client)
     }
@@ -223,14 +223,14 @@ mod tests {
             ..Default::default()
         };
         let fresh =
-            json!({"microphones":[{"id":"default","name":"System Default < VoxArc Mic >"}]});
+            json!({"microphones":[{"id":"default","name":"System Default < Faderbird Mic >"}]});
         assert!(validate_target(&cached, &fresh, "microphone", "default").is_err());
         assert!(validate_target(&cached, &cached.devices, "microphone", "default").is_ok());
     }
     #[test]
     fn explicit_mic_is_distinct_from_default_alias() {
         let b = Broadcast {
-            devices: json!({"microphones":[{"id":"default","name":"System Default < Microphone (VoxArc Mic) >","active":true},{"id":"mix","name":"Microphone (VoxArc Mic)","active":false}]}),
+            devices: json!({"microphones":[{"id":"default","name":"System Default < Microphone (Faderbird Mic) >","active":true},{"id":"mix","name":"Microphone (Faderbird Mic)","active":false}]}),
             ..Default::default()
         };
         assert_eq!(b.mix_device().unwrap()["id"], "mix");

@@ -45,7 +45,7 @@ for p in sorted(packages, key=lambda p: (p["name"], p["version"])):
 
 rows = "\n".join(index) + "\n"
 header = (
-    "VoxArc dependency inventory, including build and platform-specific crates\n"
+    "Faderbird dependency inventory, including build and platform-specific crates\n"
     "Package | Version | License expression | Corresponding source\n\n"
 )
 body = "".join(

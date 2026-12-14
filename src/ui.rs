@@ -45,7 +45,7 @@ const DIM: u32 = 0x828697;
 const RED: u32 = 0xff5369;
 const WINE: u32 = 0x39222c;
 const BEFORE: u32 = 0x95afff;
-const GREEN: u32 = 0x63dfb1;
+const GREEN: u32 = 0x70f5c0;
 fn c(hex: u32) -> Color {
     Color::srgb(hex)
 }
@@ -543,14 +543,14 @@ fn readout(p: f32) -> String {
 fn logo() -> El {
     thread_local! {
         static MARK: rune::Pixels = {
-            let rgba = include_bytes!(concat!(env!("OUT_DIR"), "/voxarc-mark.rgba"));
+            let rgba = include_bytes!(concat!(env!("OUT_DIR"), "/faderbird-mark.rgba"));
             rune::Pixels::from_rgba(160, 160, rgba.to_vec())
         };
     }
     let mark = MARK.with(|p| el().size(40., 40.).pixels(p));
     bar().gap(12.).child(mark).child(
-        text("VOXARC")
-            .font(TextStyle::new(20., 800.).tracking(1.8))
+        text("Faderbird")
+            .font(TextStyle::new(21., 800.).tracking(0.3))
             .color(c(WHITE)),
     )
 }
@@ -638,8 +638,8 @@ fn top(s: &State) -> El {
                 .px(16.)
                 .h(38.)
                 .radius(9.)
-                .fill(c(if head.stop_style { WINE } else { RED }))
-                .hover(c(if head.stop_style { 0x562c39 } else { 0xff7182 }))
+                .fill(c(if head.stop_style { WINE } else { GREEN }))
+                .hover(c(if head.stop_style { 0x562c39 } else { 0x9afad3 }))
                 .role("button")
                 .label(head.cta_label)
                 .focusable(true)
@@ -658,7 +658,7 @@ fn top(s: &State) -> El {
                         head.cta,
                         14.,
                         700.,
-                        if head.stop_style { RED } else { 0x201017 },
+                        if head.stop_style { RED } else { 0x101c19 },
                     )
                     .max_lines(1),
                 ),
@@ -817,7 +817,7 @@ fn input_list(s: &State) -> El {
             card = card.child(
                 bar()
                     .child(label(
-                        "Send to VoxArc Mic",
+                        "Send to Faderbird Mic",
                         13.,
                         500.,
                         if enabled { WHITE } else { MUTED },
@@ -1285,13 +1285,13 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
     } else if m.offline {
         Some("Mic unavailable. Retrying the saved device ID.")
     } else if missing_mic(s, ch) && ch.fallback.is_none() {
-        Some("Mic offline. VoxArc will retry while the mix is live.")
+        Some("Mic offline. Faderbird will retry while the mix is live.")
     } else if s.engine.is_none() {
         Some("Standby. Start the mix to measure levels.")
     } else if s.meters.frames == 0 {
         Some("Waiting for the first audio readings.")
     } else if ch.mute && mixer.is_some_and(|j| !ch.sends[j]) {
-        Some("Muted · VoxArc Mic send off")
+        Some("Muted · Faderbird Mic send off")
     } else if ch.mute {
         Some("Input muted")
     } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
@@ -1301,9 +1301,9 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
     } else if ch.key != 0 && !m.audible {
         Some("Push key is blocking audio")
     } else if mixer.is_some_and(|j| !ch.sends[j]) {
-        Some("VoxArc Mic send off")
+        Some("Faderbird Mic send off")
     } else if mixer.is_some_and(|j| s.session.outputs[j].mute) {
-        Some("VoxArc Mic muted")
+        Some("Faderbird Mic muted")
     } else if !ch.sends.contains(&true) {
         Some("No output selected")
     } else if !m.gate_open && ch.stages[..i].iter().any(|f| f.kind == Fx::Gate && f.on) {
@@ -1416,7 +1416,7 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
             "Attenuates decaying room tails. For NVIDIA Room Echo Removal, open Broadcast."
         }
         Fx::Plugin => {
-            "Choose a trusted stereo effect, then enable the insert. VST3 code runs inside VoxArc."
+            "Choose a trusted stereo effect, then enable the insert. VST3 code runs inside Faderbird."
         }
         Fx::Gate => {
             "Below threshold, hold keeps the gate open through short pauses. Hysteresis prevents rapid switching."
@@ -1969,7 +1969,7 @@ fn routing(s: &State) -> El {
             }
             sources = sources.child(line()).child(header).child(
                 fine(
-                    "Start playback or show paused apps. App sources last until you close VoxArc.",
+                    "Start playback or show paused apps. App sources last until you close Faderbird.",
                 )
                 .wrap(),
             );
@@ -2141,33 +2141,34 @@ fn routing(s: &State) -> El {
         choices = choices.child(cap("VIRTUAL MICROPHONE"));
         if let Some(mic) = &s.mic {
             choices=choices.child(mono("CONNECTED",GREEN)).child(body(&mic.endpoint).wrap())
-            .child(fine("Choose this mic in your call or recording app. Keep VoxArc open to stay connected.").wrap());
+            .child(fine("Choose this mic in your call or recording app. Keep Faderbird open to stay connected.").wrap());
         } else if s.attaching.is_some() {
             choices = choices.child(
                 fine(if s.installing {
-                    "Setting up VoxArc Mic… Approve Windows setup when prompted."
+                    "Setting up Faderbird Mic… Approve Windows setup when prompted."
                 } else {
-                    "Connecting VoxArc Mic…"
+                    "Connecting Faderbird Mic…"
                 })
                 .wrap(),
             );
         } else if !crate::microphone::installed() {
-            choices=choices.child(title("VoxArc Mic"))
-            .child(fine("Install the signed USBip driver once to use VoxArc Mic as a Windows microphone. Windows will ask for administrator approval.").wrap())
+            choices=choices.child(title("Faderbird Mic"))
+            .child(fine("Install the signed USBip driver once to use Faderbird Mic as a Windows microphone. Windows will ask for administrator approval.").wrap())
             .child(fine("USB devices reconnect briefly. Finish calls and file transfers before setup.").wrap())
             .child(button("Install driver and connect",true,State::install_driver));
-            if !s.mic_error.is_empty() && !s.mic_error.contains("Install the VoxArc Mic driver") {
+            if !s.mic_error.is_empty() && !s.mic_error.contains("Install the Faderbird Mic driver")
+            {
                 choices = choices.child(label(&s.mic_error, 12., 500., RED).wrap());
             }
         } else {
             choices = choices.child(fine(&s.mic_error).wrap()).child(button(
-                "Connect VoxArc Mic",
+                "Connect Faderbird Mic",
                 false,
                 State::attach,
             ));
         }
         if !s.session.outputs.iter().any(|b| b.device.is_mixer()) {
-            choices = choices.child(button("+   VoxArc Mic", false, |s| {
+            choices = choices.child(button("+   Faderbird Mic", false, |s| {
                 if let Err(e) = s.check_mic_output() {
                     s.error = e.to_string();
                     return;
@@ -2193,7 +2194,7 @@ fn routing(s: &State) -> El {
     choices = choices.child(fine("New sources and outputs start with sends off.").wrap());
     if !s.devices.volumes.is_empty() {
         choices = choices.child(line()).child(cap("WINDOWS VOLUME")).child(
-            fine("Changes playback for all apps. Refresh to read changes made outside VoxArc.")
+            fine("Changes playback for all apps. Refresh to read changes made outside Faderbird.")
                 .wrap(),
         );
         for dev in &s.devices.outputs {
@@ -2405,9 +2406,9 @@ fn broadcast(s: &State) -> El {
     if kind == "microphone" {
         let active = s.nv.through_mix();
         devices=devices.child(cap("MIX THROUGH BROADCAST"))
-            .child(body("VoxArc Mic  →  NVIDIA Broadcast"))
-            .child(fine("Choose Microphone (NVIDIA Broadcast) in Discord for the processed mix. VoxArc restores this path on launch.").wrap())
-            .child(button(if active {"✓  Using VoxArc Mic"}else{"Use VoxArc Mic"},active,|s|{
+            .child(body("Faderbird Mic  →  NVIDIA Broadcast"))
+            .child(fine("Choose Microphone (NVIDIA Broadcast) in Discord for the processed mix. Faderbird restores this path on launch.").wrap())
+            .child(button(if active {"✓  Using Faderbird Mic"}else{"Use Faderbird Mic"},active,|s|{
                 match s.broadcast_mix(){Ok(action)=>s.nvidia(action),Err(e)=>s.error=e.to_string()}
             })).child(line()).child(cap("DIRECT INPUT"));
     }
@@ -2570,12 +2571,12 @@ fn mcp_settings(s: &State) -> El {
         .child(bar().child(cap("COMMAND LINE")).child(space()).child(mono(if server.cli_installed{"INSTALLED"}else{"OPTIONAL"},if server.cli_installed{GREEN}else{MUTED})))
         .child(bar().child(button(if live{"Open CLI"}else{"Start server + CLI"},true,|s|s.mcp.open_cli()).key("openCli"))
             .child(button(if server.cli_installed{"Reinstall CLI"}else{"Install CLI"},false,|s|s.mcp.install_cli()).key("installCli")))
-        .child(fine(if server.cli_installed{"Run voxarc in a terminal or open a connected prompt here."}else{"Install voxarc for your account or open a connected prompt here."}).wrap())
-        .child(mono("voxarc chain --input C1U",GREEN))
+        .child(fine(if server.cli_installed{"Run faderbird in a terminal or open a connected prompt here."}else{"Install faderbird for your account or open a connected prompt here."}).wrap())
+        .child(mono("faderbird chain --input C1U",GREEN))
         .child(line())
         .child(cap("STDIO"))
-        .child(body("Launch VoxArc with the argument --mcp-stdio.").wrap())
-        .child(fine("The local client follows your port and key automatically. Keep VoxArc open to control the mixer.").wrap())
+        .child(body("Launch Faderbird with the argument --mcp-stdio.").wrap())
+        .child(fine("The local client follows your port and key automatically. Keep Faderbird open to control the mixer.").wrap())
         .child(line()).child(cap("DIRECT HTTP"))
         .child(body("Paste the URL and key into your client.").wrap())
         .child(fine("Use Bearer authentication. The server accepts connections from this PC only.").wrap())

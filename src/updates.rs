@@ -16,7 +16,7 @@ use std::{
     thread,
 };
 
-pub const RELEASES: &str = "https://github.com/mynameistito/voxarc/releases/latest";
+pub const RELEASES: &str = "https://github.com/mynameistito/faderbird/releases/latest";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Deserialize)]
@@ -67,7 +67,7 @@ impl Release {
         if &version <= current {
             return Ok(None);
         }
-        let file = format!("VoxArc-{version}-{}", platform()?.0);
+        let file = format!("Faderbird-{version}-{}", platform()?.0);
         let mut matches = self.assets.into_iter().filter(|a| a.name == file);
         let asset = matches
             .next()
@@ -100,7 +100,7 @@ fn cache_dir() -> PathBuf {
 }
 
 // Handed-off installers must survive app exit. On the next manual check,
-// expire only week-old installer files in VoxArc's own staging folders.
+// expire only week-old installer files in Faderbird's own staging folders.
 fn expire_packages(root: &Path) {
     let (Ok(entries), Ok((platform, _))) = (std::fs::read_dir(root), platform()) else {
         return;
@@ -109,7 +109,7 @@ fn expire_packages(root: &Path) {
         if !dir
             .file_name()
             .to_string_lossy()
-            .starts_with("voxarc-update-")
+            .starts_with("faderbird-update-")
             || !dir.file_type().is_ok_and(|ty| ty.is_dir())
         {
             continue;
@@ -122,7 +122,7 @@ fn expire_packages(root: &Path) {
             let name = entry.file_name();
             let Some(version) = name
                 .to_str()
-                .and_then(|s| s.strip_prefix("VoxArc-"))
+                .and_then(|s| s.strip_prefix("Faderbird-"))
                 .and_then(|s| s.strip_suffix(platform))
                 .and_then(|s| s.strip_suffix('-'))
             else {
@@ -166,7 +166,7 @@ impl Offer {
         }
         let cache = cache_dir();
         std::fs::create_dir_all(&cache)?;
-        let folder = builder.prefix("voxarc-update-").tempdir_in(cache)?;
+        let folder = builder.prefix("faderbird-update-").tempdir_in(cache)?;
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -266,7 +266,7 @@ impl Package {
 #[cfg(windows)]
 fn installer(path: &Path) -> Command {
     let mut cmd = Command::new(path);
-    cmd.args(["/SP-", "/SILENT", "/NORESTART", "/VOXARCUPDATE=1"]);
+    cmd.args(["/SP-", "/SILENT", "/NORESTART", "/FADERBIRDUPDATE=1"]);
     cmd
 }
 
@@ -279,7 +279,7 @@ fn open_deb(path: &Path) {
         .spawn()
         .or_else(|_| Command::new("/usr/bin/gdebi-gtk").arg(path).spawn());
     // A desktop installer may stay open for the entire install. Show the
-    // fallback command immediately so the user can quit VoxArc at any time.
+    // fallback command immediately so the user can quit Faderbird at any time.
     if let Ok(mut child) = launched {
         thread::spawn(move || {
             let _ = child.wait();

@@ -130,7 +130,7 @@ fn parse(msg: &Value) -> RequestKind {
             };
             result(
                 id,
-                json!({"protocolVersion":selected,"capabilities":{"tools":{}},"serverInfo":{"name":"voxarc","version":env!("CARGO_PKG_VERSION")},
+                json!({"protocolVersion":selected,"capabilities":{"tools":{}},"serverInfo":{"name":"faderbird","version":env!("CARGO_PKG_VERSION")},
                 "instructions":"Start with get_status and list_devices. Use device IDs, not names. Sending to voxarc:mic can transmit live audio to other apps. Respect mute and routing intent."}),
             )
         }
@@ -179,7 +179,7 @@ async fn receive(
             let reply = match tokio::time::timeout(Duration::from_secs(22), rx).await {
                 Ok(Ok(data)) => data,
                 _ => Err(anyhow::anyhow!(
-                    "VoxArc is busy or closed. Check status before retrying."
+                    "Faderbird is busy or closed. Check status before retrying."
                 )),
             };
             Json(tool_result(&msg["id"], reply)).into_response()
@@ -190,7 +190,7 @@ async fn receive(
 // Resolve the live port on every call so a running stdio client survives a rebind.
 fn forward(agent: &ureq::Agent, msg: &Value) -> Result<Value> {
     let config = Config::load()?;
-    ensure!(config.enabled, "MCP is off in VoxArc");
+    ensure!(config.enabled, "MCP is off in Faderbird");
     let mut response = agent
         .post(config.url())
         .header("Authorization", format!("Bearer {}", config.token()?))
@@ -225,7 +225,7 @@ pub fn stdio() -> Result<()> {
                     tool_result(
                         &msg["id"],
                         Err(anyhow::anyhow!(
-                            "Open VoxArc and check that its MCP server is running."
+                            "Open Faderbird and check that its MCP server is running."
                         )),
                     )
                 }),

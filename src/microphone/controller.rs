@@ -31,7 +31,7 @@ pub(super) fn path() -> Result<OsString> {
             result == CR_SUCCESS,
             "USB/IP controller lookup failed ({result})"
         );
-        ensure!(len > 1, "Install the VoxArc Mic driver in Routing");
+        ensure!(len > 1, "Install the Faderbird Mic driver in Routing");
         let mut paths = vec![0; len as usize];
         // SAFETY: paths holds len UTF-16 units, including the list terminator.
         let result =

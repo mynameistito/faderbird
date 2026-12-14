@@ -114,7 +114,7 @@ impl Config {
         let key = protect(&self.protected_key, false)?;
         #[cfg(unix)]
         let key = &self.protected_key;
-        ensure!(key.len() == 32, "Invalid key. Reset it in VoxArc.");
+        ensure!(key.len() == 32, "Invalid key. Reset it in Faderbird.");
         Ok(key.iter().map(|n| format!("{n:02x}")).collect())
     }
     fn url(&self) -> String {
@@ -150,7 +150,7 @@ impl Listener {
         let (tx, rx) = oneshot::channel();
         let (key, auth) = tokio::sync::watch::channel(key);
         let worker = thread::Builder::new()
-            .name("voxarc-mcp".into())
+            .name("faderbird-mcp".into())
             .spawn(move || {
                 runtime.block_on(async move {
                     let router = protocol::router(port, auth, handle);
@@ -308,7 +308,7 @@ impl Control {
             || next.protected_key != self.config.protected_key
         {
             next.save(path).context(if !enabled && self.config.enabled {
-                "MCP server stopped. Could not save the disabled setting. The server may restart when VoxArc reopens."
+                "MCP server stopped. Could not save the disabled setting. The server may restart when Faderbird reopens."
             } else {
                 "Could not save MCP settings."
             })?;

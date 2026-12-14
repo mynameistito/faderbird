@@ -12,7 +12,7 @@ fn fixture() -> serde_json::Value {
     json!({
         "tag_name":"v0.10.0","draft":false,"prerelease":false,"body":"What changed",
         "assets":[{
-            "name":format!("VoxArc-0.10.0-{}", platform().unwrap().0),
+            "name":format!("Faderbird-0.10.0-{}", platform().unwrap().0),
             "id":17, "state":"uploaded","size":data().len(),
             "digest":format!("sha256:{:x}",Sha256::digest(data()))
         }]
@@ -37,7 +37,7 @@ fn only_new_stable_releases_with_an_exact_platform_digest_are_offered() {
         ("/prerelease", json!(true)),
         ("/tag_name", json!("v0.10.0-rc.1")),
         ("/tag_name", json!("../0.10.0")),
-        ("/assets/0/name", json!("VoxArc-0.10.0-other.pkg")),
+        ("/assets/0/name", json!("Faderbird-0.10.0-other.pkg")),
         ("/assets/0/digest", json!(null)),
         ("/assets/0/digest", json!("sha256:bad")),
         ("/assets/0/size", json!(0)),
@@ -111,7 +111,7 @@ fn failed_autosave_blocks_install_until_a_retry_succeeds() -> Result<()> {
 
 #[test]
 fn apt_fallback_quotes_the_verified_path_as_one_argument() {
-    let path = std::env::temp_dir().join("VoxArc's local package $test.deb");
+    let path = std::env::temp_dir().join("Faderbird's local package $test.deb");
     let command = apt_command(&path).unwrap();
     assert_eq!(
         shlex::split(&command).unwrap(),
@@ -124,12 +124,12 @@ fn apt_fallback_quotes_the_verified_path_as_one_argument() {
 #[test]
 fn cleanup_preserves_recent_packages_and_unrelated_files() -> Result<()> {
     let cache = tempfile::tempdir()?;
-    let staging = cache.path().join("voxarc-update-empty");
+    let staging = cache.path().join("faderbird-update-empty");
     std::fs::create_dir(&staging)?;
-    let older = cache.path().join("voxarc-update-older");
-    let newer = cache.path().join("voxarc-update-newer");
+    let older = cache.path().join("faderbird-update-older");
+    let newer = cache.path().join("faderbird-update-newer");
     let other = cache.path().join("other");
-    let file = format!("VoxArc-0.10.0-{}", platform()?.0);
+    let file = format!("Faderbird-0.10.0-{}", platform()?.0);
     for folder in [&older, &newer, &other] {
         std::fs::create_dir(folder)?;
         let artifact = File::create(folder.join(&file))?;

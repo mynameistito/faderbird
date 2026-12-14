@@ -64,7 +64,7 @@ impl Desktop {
             }
             Err(e) => {
                 self.tray_error = format!(
-                    "The tray icon is unavailable. Closing the window will quit VoxArc. {e:#}"
+                    "The tray icon is unavailable. Closing the window will quit Faderbird. {e:#}"
                 )
             }
         }

@@ -653,7 +653,7 @@ mod virtual_mic_tests {
 
     // Read from the same Windows endpoint as a calling app. Keep only the peak.
     #[test]
-    #[ignore = "requires a connected VoxArc Mic in standby"]
+    #[ignore = "requires a connected Faderbird Mic in standby"]
     fn standby_capture() {
         assert!(
             capture_peak(80) < 0.00001,
@@ -664,7 +664,7 @@ mod virtual_mic_tests {
     #[test]
     #[ignore = "requires a live mix with an audible input"]
     fn live_capture() {
-        assert!(capture_peak(350) > 0.0001, "VoxArc Mic returned silence");
+        assert!(capture_peak(350) > 0.0001, "Faderbird Mic returned silence");
     }
 
     fn capture_peak(intervals: usize) -> f32 {
@@ -675,7 +675,7 @@ mod virtual_mic_tests {
             .into_iter()
             .flatten()
             .find(|d| d.get_friendlyname().is_ok_and(|s| s.contains(NAME)))
-            .expect("VoxArc Mic is not attached");
+            .expect("Faderbird Mic is not attached");
         let device = Device {
             id: dev.get_id().unwrap(),
             name: dev.get_friendlyname().unwrap(),
