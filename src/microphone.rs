@@ -269,7 +269,7 @@ mod tests {
                 });
                 engine
                     .update
-                    .send((mix.clone(), Some(feed.clone())))
+                    .send((mix.clone(), Some(feed.clone()), 1))
                     .unwrap();
             }
             let meters = engine

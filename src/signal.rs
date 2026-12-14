@@ -142,15 +142,21 @@ pub struct Route {
     pub duck_reduction_db: f32,
 }
 
-pub fn duck_reduction_db(s: &State, j: usize) -> f32 {
+fn ducking_current(s: &State, j: usize) -> bool {
     let bus = &s.session.outputs[j];
-    if bus.duck_db == 0.
-        || bus.mute
-        || s.engine.is_none()
-        || s.meters.frames == 0
-        || !s.meters.matches(&s.session)
-        || s.meters.output_error(j).is_some()
-    {
+    bus.duck_db > 0.
+        && !bus.mute
+        && s.engine.is_some()
+        && s.meters.frames > 0
+        && s.meters.matches(&s.session)
+        && s.meters.output_error(j).is_none()
+        && s.duck_resets
+            .get(j)
+            .is_none_or(|reset| s.meters.edit >= *reset)
+}
+
+pub fn duck_reduction_db(s: &State, j: usize) -> f32 {
+    if !ducking_current(s, j) {
         return 0.;
     }
     s.meters.loudness.get(j).map_or(0., |m| m.duck_reduction_db)
@@ -234,24 +240,26 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
     }
     // Estimate this source alone before summing and bus limiting. A loud
     // second input must not make an otherwise silent mic appear healthy.
-    let duck_reduction_db = if ch.source.media() && !meter.backup {
-        duck_reduction_db(s, j)
+    let media = ch.source.media() && !meter.backup && ducking_current(s, j);
+    let duck_reduction_db = if media { duck_reduction_db(s, j) } else { 0. };
+    let gain = crate::dsp::amp(ch.send_gain[j] + bus.gain);
+    let peaks = if media {
+        s.meters.media_peak(i, j)
     } else {
-        0.
+        None
     };
-    let gain_db = ch.send_gain[j] + bus.gain;
-    let gain = crate::dsp::amp(gain_db - duck_reduction_db);
-    let peak = match bus.mode {
-        OutputMode::Mono => meter.mono_peak,
-        OutputMode::Stereo | OutputMode::Swap => meter.peak,
+    let (peak, measured) = match bus.mode {
+        OutputMode::Mono => (meter.mono_peak, peaks.map(|m| m.mono)),
+        OutputMode::Stereo | OutputMode::Swap => (meter.peak, peaks.map(|m| m.stereo)),
     };
-    let contribution = peak * gain;
+    let contribution = measured.unwrap_or(peak) * gain;
     let signal_present = contribution >= FLOOR;
     let label = if signal_present {
         "Signal"
-    } else if bus.mode == OutputMode::Mono && meter.peak * gain >= FLOOR {
+    } else if bus.mode == OutputMode::Mono && peaks.map_or(meter.peak, |m| m.stereo) * gain >= FLOOR
+    {
         MONO_QUIET
-    } else if duck_reduction_db > 0. && peak * crate::dsp::amp(gain_db) >= FLOOR {
+    } else if duck_reduction_db > 0. && peak * gain >= FLOOR {
         DUCK_QUIET
     } else if meter.raw < FLOOR {
         "Input quiet"

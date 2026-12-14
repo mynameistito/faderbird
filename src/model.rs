@@ -558,6 +558,16 @@ impl Session {
                 "Sync delay out of range for '{}'.",
                 ch.source.name
             );
+            if let Some(fb) = &ch.fallback {
+                ensure!(
+                    !fb.id.trim().is_empty()
+                        && !fb.media()
+                        && !fb.is_mixer()
+                        && fb.id != "blood:mic"
+                        && fb.id != ch.source.id,
+                    "Invalid fallback microphone."
+                );
+            }
             ensure!(
                 ch.push_key_name().is_some(),
                 "Invalid push key binding for '{}'.",
@@ -609,17 +619,6 @@ impl Session {
                 );
             }
             ensure!(seen_inputs.insert(id), "Duplicate input device ID: {id}");
-            if let Some(fb) = &ch.fallback {
-                ensure!(
-                    !fb.id.trim().is_empty()
-                        && fb.app().is_none()
-                        && fb.playback_id().is_none()
-                        && !fb.is_mixer()
-                        && fb.id != "blood:mic"
-                        && fb.id != ch.source.id,
-                    "Invalid fallback microphone."
-                );
-            }
             ensure!(
                 ch.sends.len() == self.outputs.len() && ch.send_gain.len() == self.outputs.len(),
                 "Channel sends do not match output count."
@@ -755,6 +754,28 @@ mod tests {
         assert!(serde_json::from_value::<Session>(value).is_err());
         Ok(())
     }
+    #[test]
+    fn saved_session_rejects_a_media_source_as_a_backup_mic() {
+        let mut session = Session::default();
+        session.add_bus(Device::virtual_mic());
+        let mut mic = Channel::new(
+            Device {
+                id: "primary".into(),
+                name: "Mic".into(),
+            },
+            1,
+        );
+        for id in ["loopback:phones", "pid:87:900"] {
+            mic.fallback = Some(Device {
+                id: id.into(),
+                name: "Media".into(),
+            });
+            session.inputs = vec![mic.clone()];
+            let bytes = serde_json::to_vec(&session).unwrap();
+            assert!(crate::session_store::parse_session(&bytes).is_err(), "{id}");
+        }
+    }
+
     #[test]
     fn session_ducking_defaults_off_round_trips_and_rejects_invalid_amounts() -> Result<()> {
         use crate::session_store::{parse_session, save_to};

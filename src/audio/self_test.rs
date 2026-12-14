@@ -214,6 +214,7 @@ fn mix_bus(ceiling: &mut Ceiling, session: &Session, bus_index: usize, blocks: &
         session,
         bus_index,
         blocks.iter().map(|b| (b, Path::Primary)),
+        None,
     )
 }
 
@@ -859,6 +860,46 @@ mod tests {
     }
 
     #[test]
+    fn duck_release_cannot_lift_a_decaying_peak_above_the_actual_signal() {
+        let mut s = crate::State::test_state();
+        s.session = duck_session();
+        s.session.outputs[0].duck_db = 24.;
+        s.engine = Some(crate::audio::test_engine());
+        s.meters = crate::audio::Meters::for_session(&s.session);
+        let mut bus = Ceiling::default();
+        let voice = [[0.2, 0.]; N];
+        for _ in 0..12 {
+            mix_bus(&mut bus, &s.session, 0, &[SILENCE, voice]);
+        }
+        s.meters.inputs[0].audible = true;
+        for n in 0..60 {
+            let media = if n == 0 {
+                [[0., amp(-58.)]; N]
+            } else {
+                SILENCE
+            };
+            let speech = if n == 0 { voice } else { SILENCE };
+            let mixed = bus.mix_routed(
+                &s.session,
+                0,
+                [(&media, Path::Primary), (&speech, Path::Primary)].into_iter(),
+                Some(&mut s.meters),
+            );
+            let peak = super::super::BlockPeaks::measure(&media);
+            s.meters.inputs[0].raw = peak.stereo[1];
+            s.meters.inputs[0].update_peaks(peak, true);
+            s.meters.loudness[0].duck_reduction_db = bus.ducking.reduction_db();
+            s.meters.frames += N as u64;
+            assert!(mixed.iter().all(|x| x[1].abs() < crate::signal::FLOOR));
+            let route = crate::signal::route(&s, 0, 0);
+            assert!(
+                !route.signal_present,
+                "block {n} reported {}",
+                db(route.contribution)
+            );
+        }
+    }
+    #[test]
     fn ducking_tracks_speech_sample_by_sample_and_releases_across_blocks() {
         let session = duck_session();
         let mut bus = Ceiling::default();
@@ -967,13 +1008,13 @@ mod tests {
         }
         let mut bus = Ceiling::default();
         let offline = [(&music, Path::Primary), (&voice, Path::Offline)];
-        assert_eq!(bus.mix_routed(&s, 0, offline.into_iter()), music);
+        assert_eq!(bus.mix_routed(&s, 0, offline.into_iter(), None), music);
         s.inputs[1].source = test_device("loopback:paused", "Playback");
         let backup = [(&music, Path::Primary), (&voice, Path::Backup)];
         for _ in 0..12 {
-            bus.mix_routed(&s, 0, backup.into_iter());
+            bus.mix_routed(&s, 0, backup.into_iter(), None);
         }
-        let out = bus.mix_routed(&s, 0, backup.into_iter());
+        let out = bus.mix_routed(&s, 0, backup.into_iter(), None);
         assert!((out[0][0] - (0.1 + 0.25 * amp(-12.))).abs() < 1e-5);
         Ok(())
     }

@@ -320,6 +320,7 @@ impl Ducking {
         &mut self,
         bus: &Bus,
         sources: impl Iterator<Item = (&'a Block, f32, bool)>,
+        gains: &mut [f32; N],
     ) -> Block {
         let mut out = SILENCE;
         let mut media = SILENCE;
@@ -354,7 +355,7 @@ impl Ducking {
         let target = 1. - amp(-bus.duck_db);
         let attack = 1. - (-1f32 / (48. * 8.)).exp();
         let release = (-1f32 / (48. * 120.)).exp();
-        for ((y, music), trigger) in out.iter_mut().zip(media).zip(triggers) {
+        for (((y, music), trigger), applied) in out.iter_mut().zip(media).zip(triggers).zip(gains) {
             if trigger {
                 self.hold_frames = 48 * 180;
             }
@@ -368,6 +369,7 @@ impl Ducking {
                 }
             }
             let gain = 1. - self.attenuation;
+            *applied = gain;
             y[0] += music[0] * gain;
             y[1] += music[1] * gain;
         }
@@ -437,10 +439,14 @@ impl Ceiling {
         &mut self,
         session: &Session,
         bus: usize,
-        blocks: impl Iterator<Item = (&'a Block, Path)>,
+        blocks: impl Iterator<Item = (&'a Block, Path)> + Clone,
+        meters: Option<&mut Meters>,
     ) -> Block {
         let output = &session.outputs[bus];
-        let sources = blocks.zip(&session.inputs).filter(|(_, ch)| ch.sends[bus]);
+        let sources = blocks
+            .clone()
+            .zip(&session.inputs)
+            .filter(|(_, ch)| ch.sends[bus]);
         if !output.mute && output.duck_db > 0. {
             // A fallback is a microphone even on an app or playback channel.
             let sends = sources.filter(|((_, path), _)| *path != Path::Offline).map(
@@ -449,7 +455,11 @@ impl Ceiling {
                     (block, ch.send_gain[bus], media)
                 },
             );
-            let out = self.ducking.mix(output, sends);
+            let mut gains = [1.; N];
+            let out = self.ducking.mix(output, sends, &mut gains);
+            if let Some(meters) = meters {
+                meters.measure_media(session, bus, blocks, &gains);
+            }
             self.limit(output, out)
         } else {
             // Preserve the original addition order and rounding when disabled.
@@ -586,6 +596,12 @@ impl InputMeter {
         }
     }
 }
+#[derive(Default, Clone, Copy)]
+pub(crate) struct MediaPeak {
+    pub stereo: f32,
+    pub mono: f32,
+}
+
 #[derive(Default, Clone)]
 pub struct Meters {
     // Compare reports with the same topology that caused the worker to
@@ -598,6 +614,9 @@ pub struct Meters {
     pub output_errors: Vec<Option<Arc<str>>>,
     pub reference_error: Option<Arc<str>>,
     pub loudness: Vec<crate::signal::Loudness>,
+    // Flat output-major storage, allocated alongside the other meters.
+    pub(crate) media: Vec<Option<MediaPeak>>,
+    pub(crate) edit: u64,
     pub frames: u64,
 }
 impl Meters {
@@ -609,8 +628,47 @@ impl Meters {
             stereo_outputs: vec![StereoMeter::default(); s.outputs.len()],
             output_errors: vec![None; s.outputs.len()],
             loudness: vec![Default::default(); s.outputs.len()],
+            media: vec![None; s.outputs.len() * s.inputs.len()],
             ..Default::default()
         }
+    }
+    // The end-of-block reduction cannot be applied to a decaying input peak.
+    // A releasing envelope would amplify a reading from an earlier block.
+    fn measure_media<'a>(
+        &mut self,
+        s: &Session,
+        j: usize,
+        blocks: impl Iterator<Item = (&'a Block, Path)>,
+        gains: &[f32; N],
+    ) {
+        let offset = j * s.inputs.len();
+        for (i, ((block, path), ch)) in blocks.zip(&s.inputs).enumerate() {
+            let entry = &mut self.media[offset + i];
+            if !ch.sends[j]
+                || !ch.source.media()
+                || path != Path::Primary
+                || !self.inputs[i].audible
+            {
+                *entry = None;
+                continue;
+            }
+            let peaks = entry.get_or_insert_default();
+            // A preview or insert change can reset the input between blocks.
+            // Never let an older media peak outlive its input reading.
+            peaks.stereo = (peaks.stereo * 0.94).min(self.inputs[i].peak);
+            peaks.mono = (peaks.mono * 0.94).min(self.inputs[i].mono_peak);
+            for (&frame, &gain) in block.iter().zip(gains) {
+                peaks.stereo = peaks.stereo.max(frame[0].abs().max(frame[1].abs()) * gain);
+                peaks.mono = peaks.mono.max(mono(frame).abs() * gain);
+            }
+        }
+    }
+    fn clear_media(&mut self, j: usize) {
+        let count = self.inputs.len();
+        self.media[j * count..(j + 1) * count].fill(None);
+    }
+    pub(crate) fn media_peak(&self, i: usize, j: usize) -> Option<MediaPeak> {
+        self.media.get(j * self.inputs.len() + i).copied().flatten()
     }
     pub(crate) fn capture_identity(&self, i: usize) -> Option<(bool, bool, u64)> {
         self.inputs
@@ -630,7 +688,7 @@ impl Meters {
 }
 // A feed can attach after a playback-only mix was started. Keep it paired
 // with the exact routing edit that adds the virtual output.
-type Update = (Session, Option<Arc<Feed>>);
+pub(crate) type Update = (Session, Option<Arc<Feed>>, u64);
 pub struct Engine {
     taps: Sender<compare::LiveTap>,
     pub update: Sender<Update>,
@@ -703,6 +761,7 @@ fn run(
 ) -> Result<()> {
     backend::init()?;
     let mut tap = None;
+    let mut edit = 0;
     'setup: loop {
         ensure!(
             !s.inputs.is_empty() && !s.outputs.is_empty(),
@@ -730,13 +789,16 @@ fn run(
         let mut meters = Vec::new();
         let mut ceilings: Vec<Ceiling> = Vec::new();
         let mut stats = Meters {
+            edit,
             controls: inputs.iter().map(|i| i.fx.controls().into()).collect(),
             ..Meters::for_session(&s)
         };
         loop {
             loop {
                 match rx.try_recv() {
-                    Ok((next, next_feed)) => {
+                    Ok((next, next_feed, revision)) => {
+                        edit = revision;
+                        stats.edit = revision;
                         feed = next_feed;
                         if !can_keep_streams(&s, &next) {
                             s = next;
@@ -745,9 +807,12 @@ fn run(
                         observe_capture_gates(&mut inputs, &next, reference_ready);
                         // A mute or disable can be followed by a second edit
                         // before we render another block. Still clear the hold.
-                        for (ceiling, bus) in ceilings.iter_mut().zip(&next.outputs) {
+                        for (j, (ceiling, bus)) in
+                            ceilings.iter_mut().zip(&next.outputs).enumerate()
+                        {
                             if bus.mute || bus.duck_db == 0. {
                                 ceiling.ducking = Ducking::default();
+                                stats.clear_media(j);
                             }
                         }
                         // Apply every queued transition before rendering. A → B → Keep
@@ -793,6 +858,7 @@ fn run(
                         .stereo_outputs
                         .resize(sinks.len(), StereoMeter::default());
                     stats.loudness.resize(sinks.len(), Default::default());
+                    stats.media.resize(sinks.len() * inputs.len(), None);
                     stats.output_errors.resize(sinks.len(), None);
                 }
             }
@@ -866,6 +932,7 @@ fn run(
                     inputs
                         .iter()
                         .map(|input| (&input.block, input.capture.path)),
+                    Some(&mut stats),
                 );
                 if i == master {
                     sink.stream
@@ -884,6 +951,7 @@ fn run(
                     stats.outputs[i] = 0.;
                     stats.stereo_outputs[i] = StereoMeter::default();
                     stats.loudness[i] = Default::default();
+                    stats.clear_media(i);
                     stats.output_errors[i] = sink.error.clone();
                     ceilings[i] = Ceiling::default();
                     continue;
@@ -1016,7 +1084,7 @@ mod tests {
             s.outputs[1].mode = mode;
             assert!(topology(&original, &s));
             let mix = |s: &Session, j| {
-                Ceiling::default().mix_routed(s, j, [(&block, Path::Primary)].into_iter())
+                Ceiling::default().mix_routed(s, j, [(&block, Path::Primary)].into_iter(), None)
             };
             assert_eq!(mix(&s, 0), block);
             for [left, right] in mix(&s, 1) {
@@ -1226,13 +1294,13 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     s.session.inputs[0].gain = -6.;
     s.changed();
     s.save = None;
-    let (edited, _) = changes.try_recv().unwrap();
+    let (edited, _, _) = changes.try_recv().unwrap();
     assert_eq!(edited.inputs[0].gain, -6.);
     assert_eq!(edited.inputs[0].sends, [false, true]);
     s.waiting = None;
     s.nv.devices = physical;
     s.update_live();
-    let (restored, _) = changes.try_recv().unwrap();
+    let (restored, _, _) = changes.try_recv().unwrap();
     assert_eq!(restored.inputs[0].gain, -6.);
     assert_eq!(restored.inputs[0].sends, [true, true]);
 }

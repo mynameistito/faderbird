@@ -92,6 +92,8 @@ struct State {
     meters: Meters,
     // A mic keeps its revision if rows move or it is removed and re-added.
     capture_revisions: HashMap<String, u64>,
+    live_edit: u64,
+    duck_resets: Vec<u64>,
     tab: usize,
     desk: ui::Desk,
     guide: ui::Guide,
@@ -226,6 +228,8 @@ impl State {
             start_when_ready: false,
             meters: Meters::default(),
             capture_revisions: HashMap::new(),
+            live_edit: 0,
+            duck_resets: Vec::new(),
             tab: 0,
             desk: ui::Desk::default(),
             guide: ui::Guide::default(),
@@ -820,13 +824,26 @@ impl State {
             let _ = sink.send(next.clone());
         }
         if let Some(engine) = &self.engine {
-            let _ = engine
-                .update
-                .send((next, self.mic.as_ref().map(|m| m.feed.clone())));
+            // A quick mute/unmute or off/on can straddle a queued meter report.
+            // Wait for the worker to acknowledge the reset on this output only.
+            self.live_edit += 1;
+            self.duck_resets.resize(next.outputs.len(), 0);
+            for (reset, bus) in self.duck_resets.iter_mut().zip(&next.outputs) {
+                if bus.mute || bus.duck_db == 0. {
+                    *reset = self.live_edit;
+                }
+            }
+            let _ = engine.update.send((
+                next,
+                self.mic.as_ref().map(|m| m.feed.clone()),
+                self.live_edit,
+            ));
         }
     }
     fn retire_engine(&mut self) {
         if let Some(engine) = self.engine.take() {
+            self.live_edit = 0;
+            self.duck_resets.clear();
             self.desk.discard_pending_sends();
             self.retiring = Some(engine.retire());
         }

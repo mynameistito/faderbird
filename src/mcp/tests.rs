@@ -611,7 +611,7 @@ fn send_batch_guards_the_final_playback_graph_and_pending_broadcast_device() -> 
 }
 
 #[test]
-fn output_ducking_patches_are_atomic_and_signal_reports_follow_the_active_source() -> Result<()> {
+fn output_ducking_patches_are_atomic_and_signalreports_follow_the_active_source() -> Result<()> {
     let tool = tools::catalog()
         .iter()
         .find(|t| t["name"] == "set_output")
@@ -637,7 +637,7 @@ fn output_ducking_patches_are_atomic_and_signal_reports_follow_the_active_source
     }
     let (updates, rx) = std::sync::mpsc::channel();
     s.live_sink = Some(updates);
-    let _reports = live_reports(&mut s);
+    let reports = live_reports(&mut s);
     s.meters = crate::audio::Meters::for_session(&s.session);
     s.meters.frames = crate::dsp::N as u64;
     for m in &mut s.meters.inputs {
@@ -677,6 +677,15 @@ fn output_ducking_patches_are_atomic_and_signal_reports_follow_the_active_source
     assert!(rx.try_recv()? == expected);
 
     s.meters.loudness[0].duck_reduction_db = 9.5;
+    let reduced = |db: f32| {
+        let peak = crate::dsp::amp(db - 9.5);
+        Some(crate::audio::MediaPeak {
+            stereo: peak,
+            mono: peak,
+        })
+    };
+    s.meters.media[1] = reduced(-20.);
+    s.meters.media[2] = reduced(-20.);
     let status = call(&mut s, "get_status", json!({}))?;
     assert_eq!(status["outputs"][0]["duck_reduction_db"], 9.5);
     assert_eq!(status["outputs"][1]["duck_reduction_db"], 0.);
@@ -692,6 +701,7 @@ fn output_ducking_patches_are_atomic_and_signal_reports_follow_the_active_source
     s.meters.inputs[1].backup = true;
     assert_eq!(crate::signal::route(&s, 1, 0).duck_reduction_db, 0.);
     s.meters.inputs[2].peak = crate::dsp::amp(-65.);
+    s.meters.media[2] = reduced(-65.);
     let quiet = call(&mut s, "check_signal", json!({"input":"loopback:player"}))?;
     assert_eq!(quiet["routes"][0]["signal_present"], false);
     assert_eq!(quiet["routes"][1]["signal_present"], true);
@@ -713,6 +723,36 @@ fn output_ducking_patches_are_atomic_and_signal_reports_follow_the_active_source
     )?;
     assert_eq!(disabled["outputs"][0]["duck_reduction_db"], 0.);
     assert_eq!(disabled["outputs"][0]["gain_db"], -3.);
+    let restored = call(
+        &mut s,
+        "set_output",
+        json!({"output":"voxarc:mic", "duck_db":3}),
+    )?;
+    assert_eq!(restored["outputs"][0]["duck_reduction_db"], 0.);
+    let mut report = s.meters.clone();
+    reports.send(Ok(report.clone()))?;
+    assert_eq!(
+        call(&mut s, "get_status", json!({}))?["outputs"][0]["duck_reduction_db"],
+        0.
+    );
+    report.edit = s.live_edit;
+    report.loudness[0].duck_reduction_db = 2.5;
+    reports.send(Ok(report))?;
+    assert_eq!(
+        call(&mut s, "get_status", json!({}))?["outputs"][0]["duck_reduction_db"],
+        2.5
+    );
+    call(
+        &mut s,
+        "set_output",
+        json!({"output":"voxarc:mic","mute":true}),
+    )?;
+    let unmuted = call(
+        &mut s,
+        "set_output",
+        json!({"output":"voxarc:mic","mute":false}),
+    )?;
+    assert_eq!(unmuted["outputs"][0]["duck_reduction_db"], 0.);
     assert!(s.session.inputs == expected.inputs);
     s.save = None;
     Ok(())
