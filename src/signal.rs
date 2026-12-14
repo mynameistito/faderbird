@@ -194,6 +194,14 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
     let meter = s.meters.inputs.get(i).cloned().unwrap_or_default();
     let paused =
         s.refreshing() && State::broadcast_input(ch) && State::virtual_returns(&s.session)[j];
+    // A newly enabled media send needs its first post-duck measurement.
+    // Falling back to its input level can report audio the listener never heard.
+    let media = bus.duck_db > 0. && ch.source.media() && !meter.backup;
+    let peaks = if media && ducking_current(s, j) {
+        s.meters.media_peak(i, j)
+    } else {
+        None
+    };
     let blocked = if !ch.sends[j] {
         Some("Send off")
     } else if bus.mute {
@@ -226,6 +234,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         Some("Push key")
     } else if !meter.audible {
         Some("Blocked")
+    } else if media && peaks.is_none() {
+        Some("Updating meters")
     } else {
         None
     };
@@ -240,14 +250,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
     }
     // Estimate this source alone before summing and bus limiting. A loud
     // second input must not make an otherwise silent mic appear healthy.
-    let media = ch.source.media() && !meter.backup && ducking_current(s, j);
     let duck_reduction_db = if media { duck_reduction_db(s, j) } else { 0. };
     let gain = crate::dsp::amp(ch.send_gain[j] + bus.gain);
-    let peaks = if media {
-        s.meters.media_peak(i, j)
-    } else {
-        None
-    };
     let (peak, measured) = match bus.mode {
         OutputMode::Mono => (meter.mono_peak, peaks.map(|m| m.mono)),
         OutputMode::Stereo | OutputMode::Swap => (meter.peak, peaks.map(|m| m.stereo)),

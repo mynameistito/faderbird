@@ -653,14 +653,20 @@ impl Meters {
                 continue;
             }
             let peaks = entry.get_or_insert_default();
-            // A preview or insert change can reset the input between blocks.
-            // Never let an older media peak outlive its input reading.
-            peaks.stereo = (peaks.stereo * 0.94).min(self.inputs[i].peak);
-            peaks.mono = (peaks.mono * 0.94).min(self.inputs[i].mono_peak);
+            peaks.stereo *= 0.94;
+            peaks.mono *= 0.94;
             for (&frame, &gain) in block.iter().zip(gains) {
                 peaks.stereo = peaks.stereo.max(frame[0].abs().max(frame[1].abs()) * gain);
                 peaks.mono = peaks.mono.max(mono(frame).abs() * gain);
             }
+        }
+    }
+    fn reset_input_levels(&mut self, i: usize) {
+        self.inputs[i].reset_levels();
+        // The new chain may have much lower gain. Discard the old reading on
+        // every destination without disturbing the other inputs or the hold.
+        for bus in self.media.chunks_exact_mut(self.inputs.len()) {
+            bus[i] = None;
         }
     }
     fn clear_media(&mut self, j: usize) {
@@ -822,7 +828,7 @@ fn run(
                                 .fx
                                 .update_preview(&s.inputs[i], &next.inputs[i])
                                 .with_context(|| next.inputs[i].source.name.clone())?;
-                            stats.inputs[i].reset_levels();
+                            stats.reset_input_levels(i);
                         }
                         for (input, ch) in inputs.iter_mut().zip(&next.inputs) {
                             input.fx.prepare_speech(ch);
@@ -903,19 +909,22 @@ fn run(
                 tap = None;
             }
             let solo = s.inputs.iter().any(|c| c.solo);
-            for ((input, c), m) in inputs.iter_mut().zip(&s.inputs).zip(&mut stats.inputs) {
+            for (i, (input, c)) in inputs.iter_mut().zip(&s.inputs).enumerate() {
                 let audible = input
                     .tick(c, solo, far.as_ref(), &mut tap)
                     .with_context(|| c.source.name.clone())?;
+                let m = &mut stats.inputs[i];
                 m.set_path(input.capture.path);
                 m.capture_error = input.capture.error().cloned();
                 if m.offline {
                     continue;
                 }
-                if m.plugin_meter_dry != input.fx.plugin_meter_dry() {
-                    m.reset_levels();
-                    m.plugin_meter_dry = input.fx.plugin_meter_dry();
+                let dry = input.fx.plugin_meter_dry();
+                if m.plugin_meter_dry != dry {
+                    stats.reset_input_levels(i);
                 }
+                let m = &mut stats.inputs[i];
+                m.plugin_meter_dry = dry;
                 m.raw = input.raw.max(m.raw * 0.94);
                 m.update_peaks(input.processed, audible);
                 m.gate_open = c.active(Fx::Gate) && input.fx.open;

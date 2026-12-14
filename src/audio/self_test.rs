@@ -860,6 +860,81 @@ mod tests {
     }
 
     #[test]
+    fn duck_meter_waits_for_a_newly_enabled_send() {
+        let mut s = crate::State::test_state();
+        s.session = duck_session();
+        s.session.outputs[0].duck_db = 24.;
+        s.session.inputs[0].sends[0] = false;
+        s.engine = Some(crate::audio::test_engine());
+        s.meters = crate::audio::Meters::for_session(&s.session);
+        s.meters.frames = N as u64;
+        s.meters.inputs[0].update_peaks(
+            super::super::BlockPeaks::measure(&[[amp(-60.); 2]; N]),
+            true,
+        );
+        s.meters.inputs[0].raw = amp(-60.);
+        s.meters.loudness[0].duck_reduction_db = 24.;
+        s.session.inputs[0].sends[0] = true;
+        let report = crate::signal::report(&s, 0);
+        let path = &report["routes"][0];
+        assert_eq!(path["status"], "Updating meters");
+        assert_eq!(path["why_silent"]["status"], "Updating meters");
+        assert_eq!(path["passing"], false);
+        assert_eq!(path["signal_present"], false);
+        assert!(path["contribution_peak_db"].is_null());
+        s.meters.media[0] = Some(crate::audio::MediaPeak {
+            stereo: amp(-84.),
+            mono: amp(-84.),
+        });
+        let route = crate::signal::route(&s, 0, 0);
+        assert_eq!(route.label, "Media ducked");
+        assert!(!route.signal_present);
+    }
+
+    #[test]
+    fn duck_meter_discards_only_the_reset_inputs_history_on_every_output() {
+        let mut session = duck_session();
+        session.add_bus(test_device("phones", "Phones"));
+        session.inputs[1].source = test_device("loopback:music", "Music");
+        for bus in &mut session.outputs {
+            bus.duck_db = 24.;
+        }
+        for ch in &mut session.inputs {
+            ch.sends.fill(true);
+        }
+        let mut meters = crate::audio::Meters::for_session(&session);
+        let before = [[amp(-36.); 2]; N];
+        let after = [[amp(-60.); 2]; N];
+        let gains = [amp(-24.); N];
+        for m in &mut meters.inputs {
+            m.update_peaks(super::super::BlockPeaks::measure(&before), true);
+        }
+        for j in 0..2 {
+            meters.measure_media(
+                &session,
+                j,
+                [(&before, Path::Primary); 2].into_iter(),
+                &gains,
+            );
+        }
+        meters.reset_input_levels(0);
+        meters.inputs[0].update_peaks(super::super::BlockPeaks::measure(&after), true);
+        for j in 0..2 {
+            meters.measure_media(
+                &session,
+                j,
+                [(&after, Path::Primary); 2].into_iter(),
+                &gains,
+            );
+            let preview = meters.media_peak(0, j).unwrap();
+            let other = meters.media_peak(1, j).unwrap();
+            assert!((db(preview.stereo) + 84.).abs() < 0.01);
+            assert!((db(preview.mono) + 84.).abs() < 0.01);
+            assert!(other.stereo > crate::signal::FLOOR && other.mono > crate::signal::FLOOR);
+        }
+    }
+
+    #[test]
     fn duck_release_cannot_lift_a_decaying_peak_above_the_actual_signal() {
         let mut s = crate::State::test_state();
         s.session = duck_session();

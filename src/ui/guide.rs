@@ -528,7 +528,7 @@ fn diagnose_route(
     }
 
     // Never make quiet, gate, offline, or passing claims from stale or uninitialized meters.
-    if !meters_fresh(s, i, j) || route.label == "Starting" {
+    if !meters_fresh(s, i, j) || matches!(route.label, "Starting" | "Updating meters") {
         return Diagnosis {
             kind: DiagnosisKind::WaitingForMeters,
             status: "Updating meters",
