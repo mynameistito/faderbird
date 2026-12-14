@@ -11,7 +11,7 @@ fn call_tool(s: &mut State, name: &str, args: Value) -> Result<Value> {
 
 fn live_reports(s: &mut State) -> std::sync::mpsc::Sender<Result<crate::audio::Meters>> {
     let (reports, rx) = std::sync::mpsc::channel();
-    let mut engine = crate::audio::test_engine();
+    let mut engine = crate::audio::test_engine_for(&s.session);
     engine.report = rx;
     s.engine = Some(engine);
     reports
@@ -635,7 +635,7 @@ fn ducked_routes_wait_for_their_own_mix_after_live_edits() -> Result<()> {
     let measure = |s: &State| {
         let mut m = crate::audio::Meters::for_session(&s.session);
         m.frames = crate::dsp::N as u64;
-        m.edit = s.live_edit;
+        m.edit = s.engine.as_ref().unwrap().edit;
         m.inputs[0].audible = true;
         m.inputs[0].peak = 0.2;
         for j in 0..2 {
@@ -688,6 +688,28 @@ fn ducked_routes_wait_for_their_own_mix_after_live_edits() -> Result<()> {
         reports.send(Ok(measure(&s)))?;
         assert_eq!(report(&mut s)?["routes"][0]["status"], "Signal");
     }
+    // While speakers are waiting, an edit on headphones must not prolong
+    // their wait. The first report is current only for speakers.
+    call_tool(
+        &mut s,
+        "set_output",
+        json!({"output":"speakers","gain_db":-4}),
+    )?;
+    let first = measure(&s);
+    for gain in [-2, -3, -4] {
+        call_tool(
+            &mut s,
+            "set_output",
+            json!({"output":"phones","gain_db":gain}),
+        )?;
+    }
+    reports.send(Ok(first))?;
+    let paths = &report(&mut s)?["routes"];
+    assert_eq!(paths[0]["status"], "Signal");
+    assert_eq!(paths[0]["duck_reduction_db"], 6.);
+    assert_eq!(paths[1]["status"], "Updating meters");
+    reports.send(Ok(measure(&s)))?;
+    assert_eq!(report(&mut s)?["routes"][1]["status"], "Signal");
     s.save = None;
     Ok(())
 }
@@ -758,7 +780,7 @@ fn output_ducking_patches_are_atomic_and_signalreports_follow_the_active_source(
     expected.outputs[0].duck_db = 24.;
     assert!(rx.try_recv()? == expected);
 
-    s.meters.edit = s.live_edit;
+    s.meters.edit = s.engine.as_ref().unwrap().edit;
     s.meters.loudness[0].duck_reduction_db = 9.5;
     let reduced = |db: f32| {
         let peak = crate::dsp::amp(db - 9.5);
@@ -818,7 +840,7 @@ fn output_ducking_patches_are_atomic_and_signalreports_follow_the_active_source(
         call(&mut s, "get_status", json!({}))?["outputs"][0]["duck_reduction_db"],
         0.
     );
-    report.edit = s.live_edit;
+    report.edit = s.engine.as_ref().unwrap().edit;
     report.loudness[0].duck_reduction_db = 2.5;
     reports.send(Ok(report))?;
     assert_eq!(

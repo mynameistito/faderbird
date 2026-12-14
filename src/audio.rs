@@ -47,7 +47,14 @@ pub(crate) fn test_player_id() -> String {
 }
 #[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
+    test_engine_for(&Session::default())
+}
+#[cfg(test)]
+pub(crate) fn test_engine_for(session: &Session) -> Engine {
     Engine {
+        submitted: Arc::new(session.clone()),
+        edit: 0,
+        duck_edits: Vec::new(),
         taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report: mpsc::channel().1,
@@ -669,39 +676,13 @@ impl Meters {
             bus[i] = None;
         }
     }
-    // Each microphone can drive the detector. A change to any of this bus's
-    // sends can therefore change the measured contribution of every media send.
-    pub(crate) fn media_mix_changed(&self, next: &Session, j: usize) -> bool {
-        let prev = &self.setup;
-        if prev.outputs.get(j) != next.outputs.get(j) || prev.inputs.len() != next.inputs.len() {
-            return true;
-        }
-        let solo = |s: &Session| s.inputs.iter().any(|ch| ch.solo);
-        solo(prev) != solo(next)
-            || prev.inputs.iter().zip(&next.inputs).any(|(a, b)| {
-                if !a.sends[j] || !b.sends[j] {
-                    return a.sends[j] != b.sends[j];
-                }
-                a.send_gain[j] != b.send_gain[j]
-                    || a.mute != b.mute
-                    || a.solo != b.solo
-                    || a.gain != b.gain
-                    || a.pan != b.pan
-                    || a.mono != b.mono
-                    || a.delay != b.delay
-                    || a.key != b.key
-                    || a.talk != b.talk
-                    || a.source != b.source
-                    || a.fallback != b.fallback
-            })
-    }
     fn edit_output(&mut self, j: usize, next: &Session, ceiling: &mut Ceiling) {
         let bus = &next.outputs[j];
         let reset = bus.mute || bus.duck_db == 0.;
         if reset {
             ceiling.ducking = Ducking::default();
         }
-        if reset || self.media_mix_changed(next, j) {
+        if reset || media_mix_changed(&self.setup, next, j) {
             self.clear_media(j);
         }
     }
@@ -732,12 +713,34 @@ impl Meters {
 // with the exact routing edit that adds the virtual output.
 pub(crate) type Update = (Arc<Session>, Option<Arc<Feed>>, u64);
 pub struct Engine {
+    submitted: Arc<Session>,
+    pub(crate) edit: u64,
+    duck_edits: Vec<u64>,
     taps: Sender<compare::LiveTap>,
     pub update: Sender<Update>,
     pub report: Receiver<Result<Meters>>,
     worker: thread::JoinHandle<()>,
 }
 impl Engine {
+    pub(crate) fn publish(&mut self, next: Session, feed: Option<Arc<Feed>>) {
+        // Compare consecutive submissions, even while reports are in flight.
+        // A quick off/on must invalidate the older report, but a headphone
+        // edit must not extend the wait for an earlier speaker edit.
+        self.edit += 1;
+        self.duck_edits.resize(next.outputs.len(), 0);
+        for (j, edit) in self.duck_edits.iter_mut().enumerate() {
+            if next.outputs[j].duck_db > 0. && media_mix_changed(&self.submitted, &next, j) {
+                *edit = self.edit;
+            }
+        }
+        self.submitted = Arc::new(next);
+        let _ = self.update.send((self.submitted.clone(), feed, self.edit));
+    }
+    pub(crate) fn media_current(&self, meters: &Meters, j: usize) -> bool {
+        self.duck_edits
+            .get(j)
+            .is_none_or(|edit| meters.edit >= *edit)
+    }
     // Dropping both channels requests shutdown and releases blocked sends.
     // The UI only polls completion; device teardown can block indefinitely.
     pub fn retire(self) -> thread::JoinHandle<()> {
@@ -748,22 +751,53 @@ pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
     let (taps, requests) = mpsc::channel();
     let (update, rx) = mpsc::channel();
     let (tx, report) = mpsc::sync_channel(4);
+    let submitted = Arc::new(session);
+    let initial = submitted.clone();
     let worker = thread::Builder::new()
         .name("VoxArc mixer".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            if let Err(e) = run(Arc::new(session), rx, &tx, feed, requests) {
+            if let Err(e) = run(initial, rx, &tx, feed, requests) {
                 let _ = tx.send(Err(e));
             }
         })
         .expect("audio worker");
     Engine {
+        submitted,
+        edit: 0,
+        duck_edits: Vec::new(),
         taps,
         update,
         report,
         worker,
     }
 }
+// Each microphone can drive the detector. A change to any of this bus's
+// sends can therefore change the measured contribution of every media send.
+fn media_mix_changed(prev: &Session, next: &Session, j: usize) -> bool {
+    if prev.outputs.get(j) != next.outputs.get(j) || prev.inputs.len() != next.inputs.len() {
+        return true;
+    }
+    let solo = |s: &Session| s.inputs.iter().any(|ch| ch.solo);
+    solo(prev) != solo(next)
+        || prev.inputs.iter().zip(&next.inputs).any(|(a, b)| {
+            if !a.sends[j] || !b.sends[j] {
+                return a.sends[j] != b.sends[j];
+            }
+            a.send_gain[j] != b.send_gain[j]
+                || a.mute != b.mute
+                || a.solo != b.solo
+                || a.gain != b.gain
+                || a.pan != b.pan
+                || a.mono != b.mono
+                || a.delay != b.delay
+                || a.key != b.key
+                || a.talk != b.talk
+                || a.source != b.source
+                || a.fallback != b.fallback
+        })
+}
+
 fn topology(a: &Session, b: &Session) -> bool {
     a.outputs.len() == b.outputs.len() && can_keep_streams(a, b)
 }
@@ -1322,6 +1356,9 @@ fn stop_retires_writer_before_restart() {
         done.send(()).unwrap();
     });
     let retiring = Engine {
+        submitted: Arc::default(),
+        edit: 0,
+        duck_edits: Vec::new(),
         taps: mpsc::channel().0,
         update,
         report,
@@ -1354,10 +1391,8 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     s.nv.devices = physical.clone();
     let (update, changes) = mpsc::channel();
     s.engine = Some(Engine {
-        taps: mpsc::channel().0,
         update,
-        report: mpsc::channel().1,
-        worker: thread::spawn(|| {}),
+        ..test_engine_for(&s.session)
     });
     s.waiting = Some(mpsc::channel().1);
     s.reads_mic = true;
@@ -1384,12 +1419,7 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     let mut s = crate::State::test_state();
     s.session.add_bus(Device::virtual_mic());
     s.session.inputs.push(Channel::new(Device::default(), 1));
-    s.engine = Some(Engine {
-        taps: mpsc::channel().0,
-        update: mpsc::channel().0,
-        report: mpsc::channel().1,
-        worker: thread::spawn(|| {}),
-    });
+    s.engine = Some(test_engine_for(&s.session));
     s.meters = Meters::for_session(&s.session);
     s.meters.frames = N as u64;
     s.meters.outputs[0] = 0.9;
@@ -1485,12 +1515,7 @@ fn exiting_a_soloed_player_never_transmits_a_blocked_mic() {
     s.session.inputs.push(app.clone());
     app.source.id = "pid:8:456".into();
     s.session.inputs.push(app);
-    s.engine = Some(Engine {
-        taps: mpsc::channel().0,
-        update: mpsc::channel().0,
-        report: mpsc::channel().1,
-        worker: thread::spawn(|| {}),
-    });
+    s.engine = Some(test_engine_for(&s.session));
     s.meters = Meters::for_session(&s.session);
     s.meters.frames = N as u64;
     s.meters.inputs[1].offline = true;
@@ -1529,10 +1554,8 @@ fn meter_reports_follow_devices_across_live_routing_edits() {
     }
     let (tx, report) = mpsc::channel();
     s.engine = Some(Engine {
-        taps: mpsc::channel().0,
-        update: mpsc::channel().0,
         report,
-        worker: thread::spawn(|| {}),
+        ..test_engine_for(&s.session)
     });
     let mut old = Meters::for_session(&s.session);
     old.frames = N as u64;

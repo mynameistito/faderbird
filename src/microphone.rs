@@ -258,7 +258,7 @@ mod tests {
         mix.inputs.push(mic);
         mix.inputs.push(Channel::new(missing.loopback(), 2));
         let feed = Arc::new(Feed::new());
-        let engine = crate::audio::start(mix.clone(), Some(feed.clone()));
+        let mut engine = crate::audio::start(mix.clone(), Some(feed.clone()));
         let mut frames = 0;
         let mut appended = false;
         for i in 0..9 {
@@ -267,10 +267,7 @@ mod tests {
                     id: "missing-speakers".into(),
                     name: "Speakers".into(),
                 });
-                engine
-                    .update
-                    .send((mix.clone().into(), Some(feed.clone()), 1))
-                    .unwrap();
+                engine.publish(mix.clone(), Some(feed.clone()));
             }
             let meters = engine
                 .report

@@ -146,13 +146,12 @@ fn ducking_current(s: &State, j: usize) -> bool {
     let bus = &s.session.outputs[j];
     bus.duck_db > 0.
         && !bus.mute
-        && s.engine.is_some()
+        && s.engine
+            .as_ref()
+            .is_some_and(|engine| engine.media_current(&s.meters, j))
         && s.meters.frames > 0
         && s.meters.matches(&s.session)
         && s.meters.output_error(j).is_none()
-        && s.duck_edits
-            .get(j)
-            .is_none_or(|edit| s.meters.edit >= *edit)
 }
 
 pub fn duck_reduction_db(s: &State, j: usize) -> f32 {
