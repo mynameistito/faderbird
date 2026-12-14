@@ -189,6 +189,7 @@ const CAPTURE_GAP: Duration = Duration::from_millis(100);
 struct CaptureBuffer {
     queue: VecDeque<Frame>,
     last_packet: Option<Instant>,
+    gate: CaptureGate,
     primed: bool,
     phase: f32,
 }
@@ -212,14 +213,14 @@ impl Source {
             },
         })
     }
-    pub(super) fn packet(&mut self) -> Result<Option<Block>> {
+    pub(super) fn capture(&mut self, open: bool) -> Result<Option<CapturePacket>> {
         if let Some(player) = &self.player {
             ensure!(
                 player.running(),
                 "Player closed. Re-add the app to resume capture."
             );
         }
-        self.buffer.poll(Instant::now(), |queue| {
+        self.buffer.poll(Instant::now(), open, |queue| {
             while self.capture.get_next_packet_size()?.unwrap_or(0) > 0 {
                 let (n, _) = self.capture.read_from_device(&mut self.buf)?;
                 if n == 0 {
@@ -241,13 +242,15 @@ impl CaptureBuffer {
     fn poll(
         &mut self,
         now: Instant,
+        open: bool,
         receive: impl FnOnce(&mut VecDeque<Frame>) -> Result<()>,
-    ) -> Result<Option<Block>> {
+    ) -> Result<Option<CapturePacket>> {
         if self
             .last_packet
             .is_some_and(|last| now.duration_since(last) >= CAPTURE_GAP)
         {
             self.queue.clear();
+            self.gate = CaptureGate::default();
             self.phase = 0.;
             self.primed = false;
             self.last_packet = None;
@@ -259,8 +262,11 @@ impl CaptureBuffer {
             self.last_packet = Some(now);
         }
         if q.len() > N * 5 {
-            q.drain(..q.len() - 2 * N);
+            let discard = q.len() - 2 * N;
+            q.drain(..discard);
+            self.gate.consume(discard);
         }
+        self.gate.begin(open, q.len());
         if q.len() < N + 2 || (!self.primed && q.len() < N * 2) {
             self.primed = false;
             return Ok(None);
@@ -269,7 +275,10 @@ impl CaptureBuffer {
         // Independent USB clocks drift. Nudge the read rate to keep about one block in reserve.
         let step = 1. + ((q.len() as f32 - 960.) * 0.000001).clamp(-0.001, 0.001);
         let mut out = SILENCE;
+        let mut blocked = 0;
         for f in &mut out {
+            // A fractional frame depends on both samples at the front.
+            blocked += usize::from(self.gate.remaining != 0);
             for (i, x) in f.iter_mut().enumerate() {
                 *x = q[0][i] + (q[1][i] - q[0][i]) * self.phase
             }
@@ -277,9 +286,10 @@ impl CaptureBuffer {
             while self.phase >= 1. {
                 self.phase -= 1.;
                 q.pop_front();
+                self.gate.consume(1);
             }
         }
-        Ok(Some(out))
+        Ok(Some(CapturePacket { raw: out, blocked }))
     }
 }
 
@@ -292,11 +302,40 @@ mod capture_buffer_tests {
 
     fn poll(buffer: &mut CaptureBuffer, now: Instant, frame: Frame, n: usize) -> Option<Block> {
         buffer
-            .poll(now, |queue| {
+            .poll(now, true, |queue| {
                 queue.extend(std::iter::repeat_n(frame, n));
                 Ok(())
             })
             .unwrap()
+            .map(|packet| packet.raw)
+    }
+
+    #[test]
+    fn queued_mute_keeps_raw_samples_but_excludes_them_on_reopen() -> Result<()> {
+        for reserve in [N, N + 37, 2 * N] {
+            let mut buf = CaptureBuffer::default();
+            let mut tick = |open: bool, frames: usize, sample: Frame| {
+                buf.poll(Instant::now(), open, |queue| {
+                    queue.extend(std::iter::repeat_n(sample, frames));
+                    Ok(())
+                })
+            };
+            let muted = tick(false, N + reserve, OLD)?.unwrap();
+            assert_eq!(muted.blocked, 0);
+            assert_eq!(muted.raw, [OLD; N]);
+            let mut fresh = false;
+            for _ in 0..6 {
+                let mut packet = tick(true, N, NEW)?.unwrap();
+                if !fresh && packet.blocked > 0 {
+                    assert!(packet.raw.iter().any(|&f| f != [0.; 2]));
+                }
+                packet.raw[..packet.blocked].fill([0.; 2]);
+                assert!(packet.raw.iter().all(|&f| f == [0.; 2] || f == NEW));
+                fresh |= packet.raw.contains(&NEW);
+            }
+            assert!(fresh);
+        }
+        Ok(())
     }
 
     #[test]

@@ -188,12 +188,14 @@ impl Output {
 struct Speech {
     live: AudioProcessing,
     meter: AudioProcessing,
+    meter_used: bool,
 }
 impl Speech {
     fn new(echo: bool) -> Self {
         Self {
             live: speech(echo),
             meter: speech(echo),
+            meter_used: false,
         }
     }
     fn run(
@@ -204,7 +206,12 @@ impl Speech {
     ) -> Result<()> {
         output.process_live(b, |input| enhance(&mut self.live, input, reference))?;
         if output == Output::MeterOnly {
+            self.meter_used = true;
             enhance(&mut self.meter, b, reference)?;
+        } else if self.meter_used {
+            // Keep overlap from a previous mute out of the next one.
+            let mut silence = SILENCE;
+            enhance(&mut self.meter, &mut silence, reference)?;
         }
         Ok(())
     }
@@ -286,6 +293,9 @@ pub(crate) fn delay_frames(c: &Channel) -> usize {
 }
 
 impl Chain {
+    pub fn plugin_meter_dry(&self) -> bool {
+        self.insert.is_some() && self.output != Output::Live
+    }
     pub fn controls(&self) -> Vec<(u32, String, f32)> {
         self.insert
             .as_ref()
@@ -606,6 +616,29 @@ mod tests {
         }
         c
     }
+    #[test]
+    fn speech_meters_do_not_replay_a_previous_mute_interval() -> Result<()> {
+        for echo in [true, false] {
+            let mut speech = Speech::new(echo);
+            let reference = echo.then_some((&SILENCE, 0));
+            let mut impulse = SILENCE;
+            impulse[N - 1] = [0.9; 2];
+            speech.run(&mut impulse, reference, Output::MeterOnly)?;
+            for _ in 0..30 {
+                let mut silent = SILENCE;
+                speech.run(&mut silent, reference, Output::AwaitingInput)?;
+            }
+            let mut silent = SILENCE;
+            speech.run(&mut silent, reference, Output::MeterOnly)?;
+            assert!(
+                peak(&silent) < 0.00001,
+                "echo={echo} peak={}",
+                peak(&silent)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn bypass_discards_effect_history() -> Result<()> {
         for kind in [Pitch, Reverb] {

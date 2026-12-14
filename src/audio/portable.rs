@@ -221,23 +221,53 @@ impl Port {
         Ok(())
     }
 }
-pub(super) struct Source(Port);
+pub(super) struct Source(Port, CaptureGate);
 impl Source {
     pub(super) fn new(d: &Device) -> Result<Self> {
-        Ok(Self(Port::start(d, true)?))
+        Ok(Self(Port::start(d, true)?, CaptureGate::default()))
     }
-    pub(super) fn packet(&mut self) -> Result<Option<Block>> {
+    pub(super) fn capture(&mut self, open: bool) -> Result<Option<CapturePacket>> {
         self.0.check()?;
         let mut q = self.0.frames.lock().unwrap();
-        if q.len() < N {
-            return Ok(None);
-        }
-        let mut block = SILENCE;
-        for frame in &mut block {
-            *frame = q.pop_front().unwrap();
-        }
-        Ok(Some(block))
+        Ok(capture_packet(&mut q, &mut self.1, open))
     }
+}
+
+fn capture_packet(
+    q: &mut VecDeque<Frame>,
+    gate: &mut CaptureGate,
+    open: bool,
+) -> Option<CapturePacket> {
+    gate.begin(open, q.len());
+    if q.len() < N {
+        return None;
+    }
+    let mut raw = SILENCE;
+    for frame in &mut raw {
+        *frame = q.pop_front().unwrap();
+    }
+    Some(CapturePacket {
+        raw,
+        blocked: gate.consume(N),
+    })
+}
+
+#[test]
+fn callback_reserve_and_partial_block_stay_out_of_the_reopened_mix() {
+    let mut q = VecDeque::from([[0.25; 2]; N + 17]);
+    let mut gate = CaptureGate::default();
+    let muted = capture_packet(&mut q, &mut gate, false).unwrap();
+    assert_eq!(muted.raw, [[0.25; 2]; N]);
+    assert_eq!(muted.blocked, 0);
+    q.extend([[0.5; 2]; 23]);
+    assert!(capture_packet(&mut q, &mut gate, true).is_none());
+    q.extend([[0.75; 2]; 2 * N]);
+    let packet = capture_packet(&mut q, &mut gate, true).unwrap();
+    assert_eq!(packet.blocked, 40);
+    assert_eq!(packet.raw[0], [0.25; 2]);
+    assert_eq!(packet.raw[39], [0.5; 2]);
+    assert_eq!(packet.raw[40], [0.75; 2]);
+    assert_eq!(capture_packet(&mut q, &mut gate, true).unwrap().blocked, 0);
 }
 pub(super) struct Sink(Port, Instant);
 impl Sink {

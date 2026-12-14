@@ -249,6 +249,24 @@ fn send_fixture() -> State {
 }
 
 #[test]
+fn dry_insert_meter_is_identified_on_all_level_reports() -> Result<()> {
+    let mut s = send_fixture();
+    s.engine = Some(crate::audio::test_engine());
+    s.meters = crate::audio::Meters::for_session(&s.session);
+    s.meters.frames = 480;
+    for dry in [true, false] {
+        s.meters.inputs[0].plugin_meter_dry = dry;
+        let status = call_tool(&mut s, "get_status", json!({}))?;
+        assert_eq!(status["inputs"][0]["plugin_meter_dry"], dry);
+        for tool in ["check_signal", "get_chain"] {
+            let report = call_tool(&mut s, tool, json!({"input":"mic"}))?;
+            assert_eq!(report["plugin_meter_dry"], dry, "{tool}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn send_batch_updates_once_and_preserves_the_live_session() -> Result<()> {
     let mut s = send_fixture();
     let (tx, updates) = std::sync::mpsc::channel();
