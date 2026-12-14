@@ -965,6 +965,40 @@ mod tests {
         assert_eq!(meter.processed, 0.5);
     }
     #[test]
+    fn mono_cancellation_advice_accounts_for_positive_send_gain() {
+        let mut s = crate::State::test_state();
+        s.session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        s.session.outputs[0].mode = OutputMode::Mono;
+        let mut ch = Channel::new(Device::default(), 1);
+        ch.mono = false;
+        ch.gain = -26.;
+        ch.sends[0] = true;
+        ch.send_gain[0] = 12.;
+        for stage in &mut ch.stages {
+            stage.on = false;
+        }
+        s.session.inputs.push(ch);
+        s.engine = Some(test_engine());
+        s.meters = Meters::for_session(&s.session);
+        s.meters.frames = N as u64;
+        let meter = &mut s.meters.inputs[0];
+        meter.raw = 0.001;
+        let value = meter.raw * amp(-26.);
+        meter.update_peaks(BlockPeaks::measure(&[[value, -value]; N]), true);
+        assert!(meter.peak < crate::signal::FLOOR);
+        let report = crate::signal::report(&s, 0);
+        assert_eq!(report["routes"][0]["why_silent"]["status"], "Mono quiet");
+        let notes = report["notes"].to_string();
+        assert!(notes.contains("Try Stereo"), "{notes}");
+        assert!(!notes.contains("first quiet effect"));
+        s.session.outputs[0].mode = OutputMode::Stereo;
+        assert!(crate::signal::route(&s, 0, 0).signal_present);
+        assert!(crate::signal::notes(&s, 0).is_empty());
+    }
+    #[test]
     fn output_mode_precedes_the_linked_ceiling() {
         let mut bus = Bus {
             mode: OutputMode::Mono,

@@ -331,11 +331,27 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         notes.push("Input at full scale. Lower the device gain before processing.")
     }
     if s.engine.is_some() && s.meters.frames > 0 && m.audible {
-        if m.raw < FLOOR {
+        // A positive send can bring a quiet pre-send signal above the floor.
+        // Diagnose the destination before recommending upstream changes.
+        let mut low_send = false;
+        let mut mono_quiet = false;
+        let mut signal_present = false;
+        for j in 0..s.session.outputs.len() {
+            let path = route(s, i, j);
+            signal_present |= path.signal_present;
+            match path.label {
+                MONO_QUIET => mono_quiet = true,
+                "Low send" => low_send = true,
+                _ => {}
+            }
+        }
+        if mono_quiet {
+            notes.push("Mono averages left and right. Opposite phases can cancel. Try Stereo on the quiet output.");
+        } else if !signal_present && m.raw < FLOOR {
             notes.push(
                 "No raw signal above −80 dBFS. Speak and check the device mute and input level.",
             );
-        } else if m.peak < FLOOR {
+        } else if !signal_present && m.peak < FLOOR {
             if s.meters.audition_input() == Some(i) {
                 notes.push("Finish the preset preview to check the saved chain.");
             } else if gate_blocked(s, i, &m) {
@@ -343,22 +359,9 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
             } else {
                 notes.push("The raw signal is present. Check gain and the first quiet effect in the chain.");
             }
-        } else {
-            let mut low_send = false;
-            let mut mono_quiet = false;
-            for j in 0..s.session.outputs.len() {
-                match route(s, i, j).label {
-                    MONO_QUIET => mono_quiet = true,
-                    "Low send" => low_send = true,
-                    _ => {}
-                }
-            }
-            if mono_quiet {
-                notes.push("Mono averages left and right. Opposite phases can cancel. Try Stereo on the quiet output.");
-            }
-            if low_send {
-                notes.push("Check the send and output gain on the quiet route.");
-            }
+        }
+        if low_send {
+            notes.push("Check the send and output gain on the quiet route.");
         }
     }
     if s.meters.audition_input() == Some(i) {
