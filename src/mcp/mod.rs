@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::ptr;
 use std::{
     fs,
+    io::Write,
     net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     thread,
@@ -86,21 +87,13 @@ impl Config {
         Ok(serde_json::from_slice(&fs::read(Self::path())?)?)
     }
     fn save(&self, path: &std::path::Path) -> Result<()> {
-        fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("json.tmp");
-        #[cfg(windows)]
-        fs::write(&tmp, serde_json::to_vec(self)?)?;
-        #[cfg(unix)]
-        {
-            use std::{io::Write, os::unix::fs::OpenOptionsExt};
-            let mut out = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            out.write_all(&serde_json::to_vec(self)?)?;
-        }
-        fs::rename(tmp, path)?;
+        let parent = path.parent().context("Invalid MCP settings path")?;
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&serde_json::to_vec(self)?)?;
+        tmp.as_file().sync_all()?;
+        // PersistError owns the temporary file. Drop it before returning a warning.
+        tmp.persist(path).map_err(std::io::Error::from)?;
         Ok(())
     }
     fn generate(&mut self) -> Result<()> {
@@ -177,6 +170,7 @@ impl Listener {
 
 pub struct Control {
     pub cli_installed: bool,
+    pub stop_pending: bool,
     opening_cli: bool,
     config: Config,
     handle: Option<AppHandle<State>>,
@@ -193,6 +187,7 @@ impl Default for Control {
     fn default() -> Self {
         Self {
             cli_installed: false,
+            stop_pending: false,
             opening_cli: false,
             config: Config {
                 port: DEFAULT_PORT,
@@ -278,6 +273,12 @@ impl Control {
         }
     }
     fn configure(&mut self, enabled: bool, rotate: bool, path: &std::path::Path) -> Result<()> {
+        if !enabled {
+            // Stop even on a read-only filesystem. Keep the last saved config
+            // until the write succeeds so another stop retries the save.
+            self.listener = None;
+            self.stop_pending = self.config.enabled;
+        }
         let mut next = self.config.clone();
         next.enabled = enabled;
         if enabled && !rotate {
@@ -306,14 +307,19 @@ impl Control {
             || next.enabled != self.config.enabled
             || next.protected_key != self.config.protected_key
         {
-            next.save(path)?;
+            next.save(path).context(if !enabled && self.config.enabled {
+                "MCP server stopped. Could not save the disabled setting. The server may restart when VoxArc reopens."
+            } else {
+                "Could not save MCP settings."
+            })?;
         }
-        if !enabled || new.is_some() {
+        if new.is_some() {
             self.listener = new
         } else if rotate && let Some(active) = &self.listener {
             active.key.send_replace(next.token()?);
         }
         self.config = next;
+        self.stop_pending = false;
         self.port = TextEdit::new(self.config.port.to_string());
         Ok(())
     }

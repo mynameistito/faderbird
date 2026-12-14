@@ -125,13 +125,10 @@ pub fn snapshot(session: &Session) -> Result<(Session, usize, usize)> {
 }
 
 fn key_label(ch: &Channel) -> Option<String> {
-    let key = match ch.key {
-        0x76 => "F7",
-        0x77 => "F8",
-        0x78 => "F9",
-        0x79 => "F10",
-        _ => return None,
-    };
+    if ch.key == 0 {
+        return None;
+    }
+    let key = ch.push_key_name()?;
     Some(if ch.talk {
         format!("Hold {key} to talk")
     } else {

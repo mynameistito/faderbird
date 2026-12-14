@@ -1583,13 +1583,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
                 })),
         );
         let mut keys = bar().gap(5.);
-        for (key, name) in [
-            (0, "Off"),
-            (0x76, "F7"),
-            (0x77, "F8"),
-            (0x78, "F9"),
-            (0x79, "F10"),
-        ] {
+        for (key, name) in Channel::PUSH_KEYS {
             let key_id = source_id.clone();
             keys = keys.child(button(name, ch.key == key, move |s| {
                 if s.inspector == Inspector::Input
@@ -2506,17 +2500,30 @@ fn mcp_settings(s: &State) -> El {
                 .child(space())
                 .child(button("Copy URL", false, |s| s.mcp.copy(false))),
         )
-        .child(bar().child(body("Local port")).child(port).child(button(
-            if live { "Apply port" } else { "Start server" },
-            true,
-            |s| s.mcp.apply(true, false),
-        )))
+        .child(
+            bar().child(body("Local port")).child(port).child(
+                button(
+                    if live { "Apply port" } else { "Start server" },
+                    true,
+                    |s| s.mcp.apply(true, false),
+                )
+                .key(if live {
+                    "applyMcpPort"
+                } else {
+                    "startMcpServer"
+                }),
+            ),
+        )
         .child(
             fine("Choose a port from 1024 to 65535. Changing it leaves the audio mix running.")
                 .wrap(),
         );
     if !server.problem.is_empty() {
-        connection = connection.child(label(&server.problem, 13., 500., RED).wrap());
+        connection = connection.child(
+            label(&server.problem, 13., 500., RED)
+                .key("mcpProblem")
+                .wrap(),
+        );
     }
     connection=connection.child(line()).child(cap("ACCESS KEY"))
         .child(fine("Only share your key with trusted clients. They can start microphones, route application audio and change NVIDIA Broadcast.").wrap())
@@ -2524,11 +2531,21 @@ fn mcp_settings(s: &State) -> El {
             .child(button("Replace key",false,|s|{let live=s.mcp.running();s.mcp.apply(live,true)})))
         .child(fine("Replacing the key disconnects direct HTTP clients until you update them.").wrap());
     if !server.notice.is_empty() {
-        connection = connection.child(label(&server.notice, 13., 500., GREEN).wrap())
+        connection = connection.child(
+            label(&server.notice, 13., 500., GREEN)
+                .key("mcpNotice")
+                .wrap(),
+        )
     }
     let mut header = bar().child(title("Local MCP server")).child(space());
     if live {
-        header = header.child(button("Stop server", false, |s| s.mcp.apply(false, false)))
+        header = header
+            .child(button("Stop server", false, |s| s.mcp.apply(false, false)).key("stopMcpServer"))
+    } else if server.stop_pending {
+        header = header.child(
+            button("Retry saving stop", false, |s| s.mcp.apply(false, false))
+                .key("retrySavingStop"),
+        );
     }
     let info=scroll("mcp-clients").gap(14.)
         .child(bar().child(cap("COMMAND LINE")).child(space()).child(mono(if server.cli_installed{"INSTALLED"}else{"OPTIONAL"},if server.cli_installed{GREEN}else{MUTED})))

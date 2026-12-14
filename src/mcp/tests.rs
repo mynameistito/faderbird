@@ -821,13 +821,24 @@ fn split_guest_post(port: u16) -> Result<()> {
 #[test]
 fn authenticated_http_and_rebind() -> Result<()> {
     let app = test_app();
-    let path = std::env::temp_dir().join(format!("voxarc-mcp-test-{}.json", std::process::id()));
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mcp.json");
+    let old_tmp = path.with_extension("json.tmp");
+    fs::write(&old_tmp, b"pre-existing file")?;
+    // Persisting a file over a directory fails even with elevated permissions.
+    let unwritable = dir.path().join("blocked.json");
+    fs::create_dir(&unwritable)?;
     let mut server = Control {
         handle: Some(app.handle()),
         port: TextEdit::new(free_port().to_string()),
         ..Default::default()
     };
     server.configure(true, false, &path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .http_status_as_error(false)
@@ -922,6 +933,15 @@ fn authenticated_http_and_rebind() -> Result<()> {
         200
     );
     server.port = TextEdit::new(free_port().to_string());
+    assert!(server.configure(true, false, &unwritable).is_err());
+    assert_eq!(server.url(), url);
+    assert_eq!(
+        request(&url)
+            .send_json(&list)
+            .context("original listener after a failed settings write")?
+            .status(),
+        200
+    );
     server.configure(true, false, &path)?;
     assert_ne!(url, server.url());
     assert!(request(&url).send_json(&list).is_err());
@@ -940,12 +960,22 @@ fn authenticated_http_and_rebind() -> Result<()> {
             .status(),
         401
     );
-    server.configure(false, false, &path)?;
+    let warning = server.configure(false, false, &unwritable).unwrap_err();
+    assert!(warning.to_string().contains("server stopped"));
+    assert!(warning.to_string().contains("may restart"));
+    assert!(server.stop_pending);
+    assert!(!server.running());
     assert!(request(&server.url()).send_json(&list).is_err());
+    assert!(serde_json::from_slice::<Config>(&fs::read(&path)?)?.enabled);
+
+    server.configure(false, false, &path)?;
+    assert!(!server.stop_pending);
+    assert!(!server.running());
     let saved: Config = serde_json::from_slice(&fs::read(&path)?)?;
     assert!(!saved.enabled);
     assert_eq!(saved.port, server.config.port);
-    fs::remove_file(path)?;
+    assert_eq!(fs::read(old_tmp)?, b"pre-existing file");
+    assert_eq!(fs::read_dir(dir.path())?.count(), 3);
     Ok(())
 }
 
