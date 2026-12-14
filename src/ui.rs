@@ -865,10 +865,14 @@ fn send_switch(s: &State, input: usize, bus: usize) -> El {
         else {
             return;
         };
-        let Some(send) = s.session.inputs[input].sends.get_mut(bus) else {
+        let channel = &mut s.session.inputs[input];
+        let Some(&on) = channel.sends.get(bus) else {
             return;
         };
-        *send ^= true;
+        if let Err(error) = channel.set_send(bus, !on) {
+            s.error = error.to_string();
+            return;
+        }
         if s.session.inputs[input].sends[bus]
             && (s.session.playback_cycle() || s.feedback(&s.session))
         {

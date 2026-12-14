@@ -57,7 +57,7 @@ pub(crate) fn test_engine() -> Engine {
 
 // The creation time travels with the ID, so refreshing the device list
 // cannot change the meaning of a selection held by another client.
-fn check_app(device: &Device) -> Result<()> {
+pub(crate) fn check_app(device: &Device) -> Result<()> {
     if let Some(raw) = device.id.strip_prefix("pid:") {
         let selected = raw
             .split_once(':')

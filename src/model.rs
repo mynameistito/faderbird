@@ -244,6 +244,17 @@ impl Channel {
     pub fn active(&self, fx: Fx) -> bool {
         self.stages.iter().any(|s| s.on && s.kind == fx)
     }
+    pub(crate) fn set_send(&mut self, output: usize, enabled: bool) -> Result<()> {
+        let Some(send) = self.sends.get_mut(output) else {
+            anyhow::bail!("Channel sends do not match output count.");
+        };
+        // An app channel can outlive the process. Leave stale routes removable.
+        if enabled && !*send {
+            crate::audio::check_app(&self.source)?;
+        }
+        *send = enabled;
+        Ok(())
+    }
     pub fn audible(&self, solo: bool, pressed: bool) -> bool {
         !self.mute && (!solo || self.solo) && (self.key == 0 || self.talk == pressed)
     }
@@ -397,7 +408,7 @@ impl Session {
                 self.inputs[i].sends[j] == patch.expected_enabled,
                 "Send in patch {number} changed since review. Check get_status."
             );
-            next.inputs[i].sends[j] = patch.enabled;
+            next.inputs[i].set_send(j, patch.enabled)?;
         }
         Ok(next)
     }

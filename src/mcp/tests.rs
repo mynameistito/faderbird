@@ -230,7 +230,8 @@ fn send_fixture() -> State {
         name: "Headphones".into(),
     });
     s.session.outputs[1].mute = true;
-    for id in ["mic", "pid:42:1234"] {
+    let player = crate::audio::test_player_id();
+    for id in ["mic", player.as_str()] {
         let mut ch = Channel::new(
             Device {
                 id: id.into(),
@@ -260,7 +261,7 @@ fn send_batch_updates_once_and_preserves_the_live_session() -> Result<()> {
     expected.inputs[1].sends[1] = true;
     let batch = json!({"patches":[
         {"input":"mic","output":"voxarc:mic","expected_enabled":true,"enabled":false},
-        {"input":"pid:42:1234","output":"phones","expected_enabled":false,"enabled":true}
+        {"input":s.session.inputs[1].source.id,"output":"phones","expected_enabled":false,"enabled":true}
     ]});
     let after = call_tool(&mut s, "set_sends", batch.clone())?;
     assert_eq!(after["inputs"][0]["sends"], json!([]));
@@ -289,6 +290,7 @@ fn send_batch_rejects_invalid_or_stale_cells_without_committing_a_valid_prefix()
     let valid = json!({"input":"mic","output":"phones","expected_enabled":false,"enabled":true});
     for invalid in [
         valid.clone(),
+        json!(["mic", "voxarc:mic", true, false]),
         json!({"input":"mic","output":"phones","expected_enabled":true,"enabled":false}),
         json!({"input":"mic","output":"voxarc:mic","expected_enabled":false,"enabled":true}),
         json!({"input":"removed","output":"phones","expected_enabled":false,"enabled":true}),
@@ -310,11 +312,44 @@ fn send_batch_rejects_invalid_or_stale_cells_without_committing_a_valid_prefix()
 }
 
 #[test]
+fn send_batch_rejects_a_reused_app_pid_but_can_still_turn_it_off() -> Result<()> {
+    let mut s = send_fixture();
+    let stale = format!("pid:{}:0", std::process::id());
+    s.session.inputs[1].source.id.clone_from(&stale);
+    s.session.inputs[1].sends[0] = true;
+    let before = s.session.clone();
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+    let patch = json!({"input":stale,"output":"phones","expected_enabled":false,"enabled":true});
+    let args = json!({"patches":[
+        {"input":"mic","output":"voxarc:mic","expected_enabled":true,"enabled":false},
+        patch
+    ]});
+    assert!(call_tool(&mut s, "set_sends", args).is_err());
+    assert!(
+        call_tool(
+            &mut s,
+            "set_send",
+            json!({"input":stale,"output":"phones","enabled":true})
+        )
+        .is_err()
+    );
+    assert!(s.session == before && s.save.is_none() && updates.try_recv().is_err());
+    let remove =
+        json!({"input":stale,"output":"voxarc:mic","expected_enabled":true,"enabled":false});
+    call_tool(&mut s, "set_sends", json!({"patches":[remove]}))?;
+    assert_eq!(s.session.inputs[1].sends, [false, false]);
+    assert!(s.session.inputs[0].sends[0]);
+    assert!(updates.try_recv()? == s.session && updates.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
 fn send_batch_follows_exact_ids_after_reordering() -> Result<()> {
     let mut s = send_fixture();
     let batch = json!({"patches":[
         {"input":"mic","output":"voxarc:mic","expected_enabled":true,"enabled":false},
-        {"input":"pid:42:1234","output":"phones","expected_enabled":false,"enabled":true}
+        {"input":s.session.inputs[1].source.id,"output":"phones","expected_enabled":false,"enabled":true}
     ]});
     s.session.inputs.swap(0, 1);
     s.session.outputs.swap(0, 1);
@@ -323,7 +358,7 @@ fn send_batch_follows_exact_ids_after_reordering() -> Result<()> {
         ch.send_gain.swap(0, 1);
     }
     let status = call_tool(&mut s, "set_sends", batch)?;
-    assert_eq!(status["inputs"][0]["id"], "pid:42:1234");
+    assert_eq!(status["inputs"][0]["id"], crate::audio::test_player_id());
     assert_eq!(status["inputs"][0]["sends"], json!(["phones"]));
     assert_eq!(status["inputs"][0]["send_gain_db"]["phones"], -12.25);
     assert_eq!(status["inputs"][1]["sends"], json!([]));

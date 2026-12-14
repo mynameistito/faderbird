@@ -37,6 +37,14 @@ macro_rules! tools {
         pub(super) enum Tool { $($id($id)),* }
         impl Tool {
             pub(super) fn parse(name:&str,args:Value)->Result<Self>{
+                // Serde can also decode a struct positionally. Routing consent
+                // requires the named fields advertised by the tool schema.
+                if name == "set_sends" {
+                    ensure!(
+                        args["patches"].as_array().is_some_and(|items| items.iter().all(Value::is_object)),
+                        "Provide an array of send patch objects."
+                    );
+                }
                 Ok(match name {
                     $($name=>Self::$id(serde_json::from_value(args)?),)*
                     _=>bail!("Unknown VoxArc tool")
@@ -471,7 +479,7 @@ impl Tool {
                     "Set enabled or gain_db"
                 );
                 if let Some(enabled) = a.enabled {
-                    c.sends[i] = enabled;
+                    c.set_send(i, enabled)?;
                 }
                 if let Some(db) = a.gain_db {
                     c.send_gain[i] = bounded(db, -60., 12.)?;
