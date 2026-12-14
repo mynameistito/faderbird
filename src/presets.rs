@@ -140,24 +140,18 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
 pub struct Library {
     path: PathBuf,
     saved: Vec<Preset>,
     pub problem: Option<String>,
 }
 
-impl Default for Library {
-    fn default() -> Self {
-        Self::open(Session::path().with_file_name("presets.json"))
-    }
-}
-
 impl Library {
     pub(crate) fn open(path: PathBuf) -> Self {
         let mut library = Self {
             path,
-            saved: vec![],
-            problem: None,
+            ..Self::default()
         };
         let load = |lib: &mut Self| -> Result<()> {
             if !lib.path.try_exists()? {

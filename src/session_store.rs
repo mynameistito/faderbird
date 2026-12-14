@@ -178,7 +178,6 @@ impl SessionStore {
         )
     }
 
-    #[cfg(test)]
     pub fn ephemeral() -> Self {
         Self {
             path: None,

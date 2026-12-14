@@ -250,24 +250,18 @@ impl Profile {
     }
 }
 
+#[derive(Default)]
 pub struct Library {
     path: PathBuf,
     saved: Vec<Profile>,
     pub problem: Option<String>,
 }
 
-impl Default for Library {
-    fn default() -> Self {
-        Self::open(Session::path().with_file_name("profiles.json"))
-    }
-}
-
 impl Library {
     pub fn open(path: PathBuf) -> Self {
         let mut library = Self {
             path,
-            saved: vec![],
-            problem: None,
+            ..Self::default()
         };
         let load = |lib: &mut Self| -> Result<()> {
             if !lib.path.try_exists()? {

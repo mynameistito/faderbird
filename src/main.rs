@@ -1,4 +1,4 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod audio;
 mod broadcast;
 mod cli;
@@ -6,6 +6,7 @@ mod cli;
 mod desktop;
 mod discovery;
 mod dsp;
+mod launch;
 mod mcp;
 #[cfg(windows)]
 mod microphone;
@@ -72,6 +73,7 @@ impl StartupFlags {
 type VolumeCall = (String, Option<f32>, Option<bool>);
 
 struct State {
+    loading: bool,
     #[cfg(windows)]
     desktop: desktop::Desktop,
     mcp: mcp::Control,
@@ -183,62 +185,6 @@ impl State {
             .unwrap_or(0)
     }
 
-    fn init_from(path: PathBuf, devices: Devices, flags: StartupFlags, mut error: String) -> Self {
-        let (store, outcome) = session_store::SessionStore::open(path);
-        let missing = matches!(outcome, session_store::LoadOutcome::Missing);
-        let mut session = match outcome {
-            session_store::LoadOutcome::Loaded(session) => session,
-            session_store::LoadOutcome::Missing | session_store::LoadOutcome::Failed(_) => {
-                Self::default_session(&devices)
-            }
-        };
-        if !store.is_blocked() {
-            if flags.migrate_mic
-                && session.migrate_main()
-                && let Err(e) = store.save(&session)
-            {
-                error = e.to_string();
-            }
-            if flags.setup
-                && missing
-                && let Err(e) = store.save(&session)
-            {
-                error = e.to_string();
-            }
-        }
-        let mut s = Self::with_store(session, devices, store);
-        s.error = error;
-        s.start_when_ready = flags.start_mix && !s.session_store.is_blocked();
-        s
-    }
-
-    fn init() -> Self {
-        let mut error = String::new();
-        if cfg!(windows)
-            && std::env::args().any(|a| a == "--updated")
-            && cli::should_update()
-            && let Err(e) = cli::install()
-        {
-            error = format!("VoxArc updated. Use Reinstall CLI to refresh your command. {e}");
-        }
-        let devices = audio::scan().unwrap_or_else(|e| {
-            error = e.to_string();
-            Devices::default()
-        });
-        let flags = StartupFlags::parse(std::env::args().skip(1));
-        let mut s = Self::init_from(Session::path(), devices, flags, error);
-        s.plugins = s.discovery.scan_plugins_sync().unwrap_or_default();
-        s.nv_detected = broadcast::detected()
-            || s.devices
-                .inputs
-                .iter()
-                .any(|d| d.name.contains("NVIDIA Broadcast"));
-        if s.nv_detected {
-            s.nvidia(Action::Refresh);
-        }
-        s
-    }
-
     #[cfg(test)]
     fn test_state() -> Self {
         // Unit tests provide their own inputs. Don't open real audio, load
@@ -262,6 +208,7 @@ impl State {
         Self {
             #[cfg(windows)]
             desktop: desktop::Desktop::default(),
+            loading: false,
             mcp: mcp::Control::default(),
             session,
             session_store,
@@ -932,6 +879,9 @@ impl State {
         }
     }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
+        if self.loading {
+            return false;
+        }
         let mut draw = self.retiring.is_some() && !self.stopping();
         let (devices, devices_changed) = self.discovery.poll_devices();
         if let Some(scan) = devices {
@@ -1108,6 +1058,18 @@ impl Drop for State {
             .flush_on_exit(&mut self.save, &self.session);
     }
 }
+
+#[cfg(windows)]
+fn attach_terminal() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: The documented parent selector takes no pointers. This only
+    // joins an existing console. Windows preserves redirected standard I/O
+    // supplied with STARTF_USESTDHANDLES.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
     #[cfg(unix)]
     if let Err(error) = cli::dispatch() {
@@ -1115,6 +1077,8 @@ fn main() {
         std::process::exit(1);
     }
     if std::env::args().nth(1).as_deref() == Some("--install-cli") {
+        #[cfg(windows)]
+        attach_terminal();
         match cli::install() {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
@@ -1131,13 +1095,12 @@ fn main() {
         return;
     }
     if std::env::args().any(|a| a == "--self-test") {
+        #[cfg(windows)]
+        attach_terminal();
         std::process::exit(audio::self_test::run_cli());
     }
     #[cfg(windows)]
-    let _owner = if cfg!(debug_assertions)
-        && std::env::args()
-            .any(|arg| matches!(arg.as_str(), "--snap" | "--tree" | "--script" | "--scene"))
-    {
+    let _owner = if rune::is_headless() {
         None
     } else {
         match tray::claim_desktop() {
@@ -1151,6 +1114,9 @@ fn main() {
     };
     #[cfg(windows)]
     let _desktop = updates::desktop_lock();
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
+    #[cfg(not(windows))]
     let _ = rune::set_app_icon(include_bytes!("../assets/voxarc.png").as_slice());
     let app = rune::App::new(AppSpec {
         min_size: Some((1070., 650.)),
@@ -1168,7 +1134,9 @@ fn main() {
             ("mcp", |s| s.tab = 3),
             ("broadcast", |s| {
                 s.tab = 2;
-                if let Ok(nv) = broadcast::request(Broadcast::default(), Action::Refresh) {
+                if rune::is_headless()
+                    && let Ok(nv) = broadcast::request(Broadcast::default(), Action::Refresh)
+                {
                     s.nv = nv;
                     s.waiting = None
                 }
@@ -1191,16 +1159,16 @@ fn main() {
         }
     });
     app.on_ready(move |_window| {
+        if rune::is_headless() {
+            return;
+        }
         #[cfg(windows)]
         let window = _window.clone();
         let control = handle.clone();
         handle.update(move |s, _| {
             #[cfg(windows)]
             s.desktop.init(&window, &control);
-            s.mcp.init(control);
-            if cfg!(windows) {
-                s.attach()
-            }
+            s.start_desktop(control);
         })
     })
     .on_quit(|s, _| {

@@ -192,7 +192,7 @@ pub struct Control {
 impl Default for Control {
     fn default() -> Self {
         Self {
-            cli_installed: crate::cli::available(),
+            cli_installed: false,
             opening_cli: false,
             config: Config {
                 port: DEFAULT_PORT,
