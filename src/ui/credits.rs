@@ -205,10 +205,9 @@ fn matches(query: &str) -> Vec<&'static Entry> {
 }
 
 fn catalog(credits: &Credits) -> El {
-    let input = rune::text_input(&credits.search, rune::tok::type_::BODY)
+    let input = single_line_input(&credits.search, rune::tok::type_::BODY, 8.)
         .key("creditsSearch")
         .label("Search by package, version or license")
-        .single_line()
         .placeholder("Search by package, version or license", c(MUTED))
         .fill(c(BG))
         .border(1., c(LINE))
@@ -216,7 +215,6 @@ fn catalog(credits: &Credits) -> El {
         .radius(7.)
         .h(36.)
         .grow(1.)
-        .padding(8.)
         .on_edit(|s: &mut State| {
             s.credits.page = 0;
             &mut s.credits.search

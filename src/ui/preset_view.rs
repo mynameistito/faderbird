@@ -112,14 +112,12 @@ pub(super) fn view(s: &State, ch: &Channel) -> El {
                 ),
         );
     }
-    let field = rune::text_input(&s.preset_name, rune::tok::type_::BODY)
+    let field = single_line_input(&s.preset_name, rune::tok::type_::BODY, 8.)
         .key("presetName")
         .label("Preset name")
-        .single_line()
         .placeholder("Name this sound", c(MUTED))
         .grow(1.)
         .h(34.)
-        .padding(8.)
         .radius(7.)
         .fill(c(BG))
         .border(1., c(LINE))
