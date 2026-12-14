@@ -1025,7 +1025,7 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
                     button("Install driver and connect", true, State::install_driver)
                         .key("guideInstallDriver"),
                 );
-            if !s.mic_error.is_empty() && !s.mic_error.starts_with("Install usbip-win2") {
+            if !s.mic_error.is_empty() && !s.mic_error.contains("Install the VoxArc Mic driver") {
                 content = content.child(label(&s.mic_error, 12., 500., RED).wrap());
             }
         } else {
