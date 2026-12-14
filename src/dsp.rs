@@ -11,8 +11,12 @@ pub const SILENCE: Block = [[0.; 2]; N];
 pub fn amp(db: f32) -> f32 {
     10f32.powf(db / 20.)
 }
+pub const LEVEL_READOUT_MIN: f32 = 0.00001;
 pub fn db(x: f32) -> f32 {
-    20. * x.max(0.00001).log10()
+    20. * x.max(LEVEL_READOUT_MIN).log10()
+}
+pub fn readout_db(x: f32) -> Option<f32> {
+    (x >= LEVEL_READOUT_MIN).then(|| db(x))
 }
 pub fn peak(x: &Block) -> f32 {
     x.iter().flatten().fold(0f32, |p, s| p.max(s.abs()))

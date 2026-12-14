@@ -106,7 +106,6 @@ fn source(s: &State, i: usize, width: f32, check: El) -> El {
                 .child(mono(kind, color).grow(1.).max_lines(1))
                 .child(check),
         )
-        .child(meter(m.processed, width))
 }
 
 fn picker_button(s: &State, kind: Picker, name: &str, key: &str) -> El {
@@ -421,7 +420,6 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         let name = &b.device.name;
         let id = b.device.id.clone();
         let status = route_status::output(s, index);
-        let peak = status.meter_peak();
         let count = s.session.inputs.iter().filter(|ch| ch.sends[index]).count();
         choices = choices.child(
             col()
@@ -451,7 +449,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
                         .child(label(name, 14., 650., WHITE).grow(1.).wrap())
                         .child(source_edit::output_remove_button(s, b).px(6.).h(26.)),
                 )
-                .child(meter(peak, SIDE - 66.))
+                .child(meters::output(s, index, status, SIDE - 66.))
                 .child(
                     bar()
                         .child(fine(format!(
@@ -551,11 +549,6 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
     .h(21.);
     let w = columns.level;
     let mut strip = bar()
-        .key(format!("deskChannel{id}"))
-        .px(12.)
-        .py(11.)
-        .radius(10.)
-        .fill(c(RAISED))
         .child(source(s, i, columns.source, check))
         .child(fader(
             s,
@@ -618,7 +611,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
         strip = strip.child(space());
     }
     let source_id = id.clone();
-    strip.child(
+    let controls = strip.child(
         col()
             .w(EDIT)
             .gap(4.)
@@ -644,7 +637,17 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
                     .w(EDIT)
                     .h(26.),
             ),
-    )
+    );
+    let width = columns.source + 2. * w + BUTTONS + SWITCH + EDIT + 50.;
+    col()
+        .key(format!("deskChannel{id}"))
+        .px(12.)
+        .py(11.)
+        .radius(10.)
+        .fill(c(RAISED))
+        .gap(8.)
+        .child(controls)
+        .child(meters::stereo(m.stereo, width, true))
 }
 
 pub(super) fn view(s: &State, width: f32) -> El {

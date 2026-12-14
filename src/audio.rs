@@ -210,7 +210,7 @@ struct Input {
     fx: Chain,
     block: Block,
     raw: f32,
-    processed: f32,
+    processed: Frame,
 }
 impl Input {
     fn new(c: &Channel) -> Result<Self> {
@@ -219,7 +219,7 @@ impl Input {
             fx: Chain::new(c)?,
             block: SILENCE,
             raw: 0.,
-            processed: 0.,
+            processed: [0.; 2],
         })
     }
     fn tick(
@@ -260,7 +260,7 @@ impl Input {
         }
         self.fx
             .run(c, &mut self.block, reference.unwrap_or(&SILENCE))?;
-        self.processed = peak(&self.block);
+        self.processed = stereo_peak(&self.block);
         let pressed = backend::pressed(c.key);
         let audible = !blocked && c.audible(solo, pressed);
         if !audible {
@@ -316,11 +316,42 @@ impl Ceiling {
     }
 }
 
+fn stereo_peak(block: &Block) -> Frame {
+    block
+        .iter()
+        .fold([0.; 2], |[l, r], [a, b]| [l.max(a.abs()), r.max(b.abs())])
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct StereoMeter {
+    pub level: Frame,
+    pub held: Frame,
+    hold_frames: [usize; 2],
+}
+
+impl StereoMeter {
+    fn update(&mut self, peaks: Frame) -> f32 {
+        for (i, peak) in peaks.into_iter().enumerate() {
+            self.level[i] = peak.max(self.level[i] * 0.94);
+            if peak >= self.held[i] {
+                self.held[i] = peak;
+                self.hold_frames[i] = 48_000;
+            } else if self.hold_frames[i] > 0 {
+                self.hold_frames[i] = self.hold_frames[i].saturating_sub(N);
+            } else {
+                self.held[i] = self.level[i].max(self.held[i] * 0.97);
+            }
+        }
+        self.level[0].max(self.level[1])
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct InputMeter {
     pub capture_error: Option<Arc<str>>,
     pub raw: f32,
     pub processed: f32,
+    pub stereo: StereoMeter,
     pub peak: f32,
     pub gate_open: bool,
     pub backup: bool,
@@ -336,6 +367,7 @@ pub struct Meters {
     pub controls: Vec<std::sync::Arc<[(u32, String, f32)]>>,
     pub inputs: Vec<InputMeter>,
     pub outputs: Vec<f32>,
+    pub stereo_outputs: Vec<StereoMeter>,
     pub output_errors: Vec<Option<Arc<str>>>,
     pub reference_error: Option<Arc<str>>,
     pub loudness: Vec<crate::signal::Loudness>,
@@ -347,6 +379,7 @@ impl Meters {
             setup: Arc::new(s.clone()),
             inputs: vec![InputMeter::default(); s.inputs.len()],
             outputs: vec![0.; s.outputs.len()],
+            stereo_outputs: vec![StereoMeter::default(); s.outputs.len()],
             output_errors: vec![None; s.outputs.len()],
             loudness: vec![Default::default(); s.outputs.len()],
             ..Default::default()
@@ -509,6 +542,9 @@ fn run(
                 if stats.outputs.len() != sinks.len() {
                     stats.setup = Arc::new(s.clone());
                     stats.outputs.resize(sinks.len(), 0.);
+                    stats
+                        .stereo_outputs
+                        .resize(sinks.len(), StereoMeter::default());
                     stats.loudness.resize(sinks.len(), Default::default());
                     stats.output_errors.resize(sinks.len(), None);
                 }
@@ -574,9 +610,11 @@ fn run(
                 m.capture_error = input.capture.error().cloned();
                 m.audible = audible;
                 m.raw = input.raw.max(m.raw * 0.94);
-                m.processed = input.processed.max(m.processed * 0.94);
+                m.processed = m.stereo.update(input.processed);
                 m.peak = if m.audible {
-                    peak(&input.block).max(m.peak * 0.94)
+                    input.processed[0]
+                        .max(input.processed[1])
+                        .max(m.peak * 0.94)
                 } else {
                     0.
                 };
@@ -604,6 +642,7 @@ fn run(
                     .is_none()
                 {
                     stats.outputs[i] = 0.;
+                    stats.stereo_outputs[i] = StereoMeter::default();
                     stats.loudness[i] = Default::default();
                     stats.output_errors[i] = sink.error.clone();
                     ceilings[i] = Ceiling::default();
@@ -612,7 +651,10 @@ fn run(
                     meters[i] = crate::signal::Analyzer::new()?;
                 }
                 stats.loudness[i] = meters[i].push(&block, ceilings[i].0)?;
-                stats.outputs[i] = peak(&block).max(stats.outputs[i] * 0.94);
+                if bus.mute {
+                    stats.stereo_outputs[i] = StereoMeter::default();
+                }
+                stats.outputs[i] = stats.stereo_outputs[i].update(stereo_peak(&block));
             }
             stats.frames += N as u64;
             if stats.frames.is_multiple_of(4 * N as u64) {
@@ -627,6 +669,21 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stereo_tracks_independent_transients_and_releases_after_one_second() {
+        let mut meter = StereoMeter::default();
+        let mut block = SILENCE;
+        block[0][0] = -0.95;
+        block[N - 1][1] = 0.1;
+        assert_eq!(meter.update(stereo_peak(&block)), 0.95);
+        assert_eq!(meter.level, [0.95, 0.1]);
+        for _ in 0..48_000 / N {
+            meter.update([0., 0.2]);
+        }
+        assert_eq!(meter.held, [0.95, 0.2]);
+        assert_eq!(meter.update([0., 0.2]), 0.2);
+        assert!(meter.held[0] < 0.95);
+    }
     #[test]
     fn keeping_a_quiet_second_preview_cannot_replay_the_first() -> Result<()> {
         let mut a = Session::default();
@@ -778,12 +835,27 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     s.meters.frames = N as u64;
     s.meters.outputs[0] = 0.9;
     s.meters.inputs[0].audible = true;
+    s.meters.inputs[0].stereo.level = [0.5, 1e-10];
+    s.meters.stereo_outputs[0].held = [0., 1.];
     let reading = crate::signal::report(&s, 0);
+    assert_eq!(
+        reading["processed_stereo"]["left_db"],
+        serde_json::json!(db(0.5))
+    );
+    assert!(reading["processed_stereo"]["right_db"].is_null());
+    assert_eq!(reading["routes"][0]["mix_stereo"]["right_hold_db"], 0.);
+    assert!(reading["routes"][0]["mix_stereo"]["left_hold_db"].is_null());
     let route = &reading["routes"][0];
     assert_eq!(route["passing"], true);
     assert_eq!(route["signal_present"], false);
     assert_eq!(route["status"], "Input quiet");
     assert!(route["mix_peak_db"].as_f64().unwrap() > -1.);
+    s.meters.outputs[0] = 1e-10;
+    s.meters.stereo_outputs[0].level = [1e-10, 0.];
+    let quiet = crate::signal::report(&s, 0);
+    assert!(quiet["routes"][0]["mix_peak_db"].is_null());
+    assert!(quiet["routes"][0]["mix_stereo"]["left_db"].is_null());
+    s.meters.outputs[0] = 0.9;
     s.meters.inputs[0].offline = true;
     s.meters.inputs[0].capture_error = Some("Unsupported input format".into());
     s.meters.inputs[0].audible = false;

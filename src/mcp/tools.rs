@@ -1,6 +1,7 @@
 use super::{Reply, State};
 use crate::{
     Action, Channel, Device, Fx, Session,
+    dsp::readout_db as db,
     model::{ORDER, Stage},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -91,9 +92,6 @@ tools! {
     Resolution "set_broadcast_resolution" false "Select a resolution and frame rate listed for the active NVIDIA camera." {device_id:String,width:u32,height:u32,frame_rate:f64},
 }
 
-fn db(p: f32) -> Option<f32> {
-    (p > 0.).then(|| crate::dsp::db(p))
-}
 fn status(s: &State) -> Value {
     let inputs:Vec<_>=s.session.inputs.iter().enumerate().map(|(i,ch)|{
         let m=s.meters.inputs.get(i).cloned().unwrap_or_default();

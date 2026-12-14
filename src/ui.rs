@@ -3,6 +3,7 @@ mod compare;
 pub(super) use compare::{Comparison, TAB as COMPARE, poll as poll_comparison};
 mod credits;
 mod desk;
+mod meters;
 pub(super) use desk::Desk;
 pub(super) const TUNE: usize = 6;
 pub(super) const PROFILES: usize = 7;
@@ -18,7 +19,7 @@ mod route_status;
 mod self_test;
 mod source_edit;
 use crate::{
-    dsp::{StageLevel, db},
+    dsp::{LEVEL_READOUT_MIN, StageLevel, db},
     model::{Channel, Device, Fx, Param, Stage},
 };
 pub(super) use profiles::Profiles;
@@ -502,7 +503,6 @@ fn meter_range(p: f32, w: f32, range: f32) -> El {
             .fill(c(if p > 0.93 { RED } else { GREEN })),
     )
 }
-const LEVEL_READOUT_MIN: f32 = 0.00001;
 
 fn readout(p: f32) -> String {
     if p < LEVEL_READOUT_MIN {
@@ -1285,7 +1285,7 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         "Standby"
     } else if kind == Fx::Gate {
         if m.gate_open { "Open" } else { "Closed" }
-    } else if level.before < 0.00001 {
+    } else if level.before < LEVEL_READOUT_MIN {
         "No signal"
     } else {
         "Enabled"
@@ -1723,7 +1723,7 @@ fn signal_view(s: &State) -> El {
         let kind = stage.kind;
         let level = m.levels[kind as usize];
         let compact = |p: f32| {
-            if p < 0.00001 {
+            if p < LEVEL_READOUT_MIN {
                 "−∞".to_owned()
             } else {
                 format!("{:.1}", db(p))
@@ -1996,7 +1996,6 @@ fn routing(s: &State) -> El {
         let bus_id = bus.device.id.clone();
         let mute_id = bus_id.clone();
         let status = route_status::output(s, i);
-        let p = status.meter_peak();
         let mut card = col()
             .key(format!("busCard{}", bus.device.id))
             .gap(12.)
@@ -2014,11 +2013,14 @@ fn routing(s: &State) -> El {
         }
         card = card
             .child(
-                bar().child(meter(p, 176.)).child(space()).child(
-                    status
-                        .badge()
-                        .key(format!("routingOutputStatus{}", bus.device.id)),
-                ),
+                bar()
+                    .child(meters::output(s, i, status, 176.))
+                    .child(space())
+                    .child(
+                        status
+                            .badge()
+                            .key(format!("routingOutputStatus{}", bus.device.id)),
+                    ),
             )
             .child(
                 bar()
@@ -2586,15 +2588,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         foot = foot.child(cap("MAIN OUT"));
         if let Some(i) = main {
             let status = route_status::output(s, i);
-            let p = status.meter_peak();
             foot = foot
                 .child(body(&s.session.outputs[i].device.name).max_lines(1))
-                .child(meter(p, 155.))
+                .child(meters::output(s, i, status, 155.))
                 .child(status.badge().key("mainOutStatus"));
         } else {
             foot = foot
                 .child(body("No output").key("mainOutStatus"))
-                .child(meter(0., 155.));
+                .child(meters::stereo(Default::default(), 155., false));
         }
         foot = foot
             .child(space())

@@ -109,7 +109,7 @@ impl OutputStatus {
                     connected_mic: is_mic,
                 };
             }
-            return if peak >= 0.00001 {
+            return if peak >= LEVEL_READOUT_MIN {
                 Self::Signal(peak)
             } else {
                 Self::Quiet
@@ -178,13 +178,6 @@ impl OutputStatus {
             Self::Standby => "Standby".into(),
             Self::Quiet => "Live · Quiet".into(),
             Self::Signal(p) => readout(p),
-        }
-    }
-
-    pub(super) fn meter_peak(self) -> f32 {
-        match self {
-            Self::Signal(p) => p,
-            _ => 0.,
         }
     }
 

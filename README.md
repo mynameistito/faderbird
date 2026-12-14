@@ -98,6 +98,8 @@ Start in **Mixer**. Choose an output on the right to see which channels feed it.
 3. Set the send level before turning it on. Try −18 dB for music, then adjust it while speaking. Click a number to type an exact value. The short fader mark is 0 dB.
 4. Enable the music send to **VoxArc Mic** when you want people to hear it. If you can already hear the player, leave its headphone send off.
 
+The L/R bars below each channel show the processed input before mute and solo. The output bars show the actual destination mix after gain and limiting. The scale runs from −60 to 0 dBFS. Green changes to yellow at −20 dBFS and red at −9 dBFS. White markers hold each side’s peak for one second. Red warns that headroom is low. A muted mic can still move its input bars.
+
 **Input gain**, **Mute** and **Solo** affect every destination. Each send switch and level affects only the selected destination. If a soloed app closes, **Solo** stays on to prevent unexpected microphone audio. Choose **Clear solo** when you’re ready.
 
 In **Mixer**, choose **Remove** on a channel or output, check the name and affected sends, then confirm. Offline devices work the same way. You can also remove inputs from **Tune** and outputs from **Routing**. Stop the mix first if it’s the last input or output. To keep the tuning and change microphones instead, choose **Edit → Replace source** in standby.
