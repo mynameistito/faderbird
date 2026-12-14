@@ -275,7 +275,7 @@ Only connect trusted clients. They can start the mix, unmute inputs and send aud
 
 ## Control VoxArc over MCP
 
-Open **Settings → MCP** in VoxArc. The server starts on `http://127.0.0.1:47381/mcp`. Enter a port from 1024 through 65535 and choose **Apply port**. If the port is busy, the existing listener stays active. **Stop server** turns off mixer control until you start the server again. Changing ports or stopping MCP leaves audio running.
+Open **Settings → MCP** in VoxArc. The server starts on `http://127.0.0.1:47381/mcp`. Enter a port from 1024 through 65535 and choose **Apply port**. If the port is busy, the existing listener stays active. **Stop server** stops the listener immediately. If VoxArc cannot save that choice, it warns that the server may start again when the app reopens. Use **Retry saving stop** or `voxarc ui press retrySavingStop` after the file is writable. Changing ports or stopping MCP leaves audio running.
 
 - **Local stdio clients** can launch `%LOCALAPPDATA%\Programs\VoxArc\VoxArc.exe` with the single argument `--mcp-stdio`. Expand the path for clients that require an absolute filename. This mode serves tool discovery without opening a second window. Each call reads the current port and key. Leave the desktop app running.
 - **Streamable HTTP clients** can use **Copy URL** and **Copy key**. Use the key as a bearer token in the Authorization header. Update these clients after changing the port or choosing **Replace key**. The server accepts native clients only, rejects requests with an Origin header and uses stateless JSON responses. It does not open an event stream.

@@ -170,6 +170,7 @@ impl Listener {
 
 pub struct Control {
     pub cli_installed: bool,
+    pub stop_pending: bool,
     opening_cli: bool,
     config: Config,
     handle: Option<AppHandle<State>>,
@@ -186,6 +187,7 @@ impl Default for Control {
     fn default() -> Self {
         Self {
             cli_installed: false,
+            stop_pending: false,
             opening_cli: false,
             config: Config {
                 port: DEFAULT_PORT,
@@ -275,6 +277,7 @@ impl Control {
             // Stop even on a read-only filesystem. Keep the last saved config
             // until the write succeeds so another stop retries the save.
             self.listener = None;
+            self.stop_pending = self.config.enabled;
         }
         let mut next = self.config.clone();
         next.enabled = enabled;
@@ -316,6 +319,7 @@ impl Control {
             active.key.send_replace(next.token()?);
         }
         self.config = next;
+        self.stop_pending = false;
         self.port = TextEdit::new(self.config.port.to_string());
         Ok(())
     }

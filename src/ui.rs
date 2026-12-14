@@ -2529,6 +2529,11 @@ fn mcp_settings(s: &State) -> El {
     let mut header = bar().child(title("Local MCP server")).child(space());
     if live {
         header = header.child(button("Stop server", false, |s| s.mcp.apply(false, false)))
+    } else if server.stop_pending {
+        header = header.child(
+            button("Retry saving stop", false, |s| s.mcp.apply(false, false))
+                .key("retrySavingStop"),
+        );
     }
     let info=scroll("mcp-clients").gap(14.)
         .child(bar().child(cap("COMMAND LINE")).child(space()).child(mono(if server.cli_installed{"INSTALLED"}else{"OPTIONAL"},if server.cli_installed{GREEN}else{MUTED})))

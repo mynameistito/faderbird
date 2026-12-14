@@ -963,11 +963,13 @@ fn authenticated_http_and_rebind() -> Result<()> {
     let warning = server.configure(false, false, &unwritable).unwrap_err();
     assert!(warning.to_string().contains("server stopped"));
     assert!(warning.to_string().contains("may restart"));
+    assert!(server.stop_pending);
     assert!(!server.running());
     assert!(request(&server.url()).send_json(&list).is_err());
     assert!(serde_json::from_slice::<Config>(&fs::read(&path)?)?.enabled);
 
     server.configure(false, false, &path)?;
+    assert!(!server.stop_pending);
     assert!(!server.running());
     let saved: Config = serde_json::from_slice(&fs::read(&path)?)?;
     assert!(!saved.enabled);
