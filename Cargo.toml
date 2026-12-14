@@ -27,7 +27,6 @@ subtle = "2"
 schemars = "1"
 sonora = "0.3.0"
 ebur128 = "0.1.11"
-image = { version = "0.25", default-features = false, features = ["png"] }
 [target.'cfg(not(windows))'.dependencies]
 cpal = "0.17.3"
 
@@ -39,6 +38,7 @@ futures-util = { version = "0.3", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]

@@ -517,8 +517,8 @@ fn readout(p: f32) -> String {
 fn logo() -> El {
     thread_local! {
         static MARK: rune::Pixels = {
-            let rgba = image::load_from_memory(include_bytes!("../assets/voxarc.png")).expect("VoxArc mark").into_rgba8();
-            rune::Pixels::from_rgba(rgba.width(),rgba.height(),rgba.into_raw())
+            let rgba = include_bytes!(concat!(env!("OUT_DIR"), "/voxarc-mark.rgba"));
+            rune::Pixels::from_rgba(160, 160, rgba.to_vec())
         };
     }
     let mark = MARK.with(|p| el().size(40., 40.).pixels(p));
@@ -2539,6 +2539,22 @@ fn mcp_settings(s: &State) -> El {
         )
 }
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    if s.loading {
+        let status = if s.error.is_empty() {
+            fine("Loading your mix…")
+        } else {
+            label(&s.error, 14., 500., RED)
+        };
+        return col()
+            .key("loadingMix")
+            .w_full()
+            .h_full()
+            .fill(c(BG))
+            .center()
+            .gap(14.)
+            .child(logo())
+            .child(status);
+    }
     let main = match s.tab {
         0 => desk::view(s, cx.window_size().0),
         1 => routing(s),
