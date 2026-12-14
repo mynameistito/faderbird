@@ -604,8 +604,8 @@ pub(crate) struct MediaPeak {
 
 #[derive(Default, Clone)]
 pub struct Meters {
-    // Compare reports with the same topology that caused the worker to
-    // open these devices. Only the setup snapshot is shared across reports.
+    // Share the session that produced the report, including live route edits.
+    // The worker never has to copy the full session for a meter update.
     setup: Arc<Session>,
     pub controls: Vec<std::sync::Arc<[(u32, String, f32)]>>,
     pub inputs: Vec<InputMeter>,
@@ -669,6 +669,42 @@ impl Meters {
             bus[i] = None;
         }
     }
+    // Each microphone can drive the detector. A change to any of this bus's
+    // sends can therefore change the measured contribution of every media send.
+    pub(crate) fn media_mix_changed(&self, next: &Session, j: usize) -> bool {
+        let prev = &self.setup;
+        if prev.outputs.get(j) != next.outputs.get(j) || prev.inputs.len() != next.inputs.len() {
+            return true;
+        }
+        let solo = |s: &Session| s.inputs.iter().any(|ch| ch.solo);
+        solo(prev) != solo(next)
+            || prev.inputs.iter().zip(&next.inputs).any(|(a, b)| {
+                if !a.sends[j] || !b.sends[j] {
+                    return a.sends[j] != b.sends[j];
+                }
+                a.send_gain[j] != b.send_gain[j]
+                    || a.mute != b.mute
+                    || a.solo != b.solo
+                    || a.gain != b.gain
+                    || a.pan != b.pan
+                    || a.mono != b.mono
+                    || a.delay != b.delay
+                    || a.key != b.key
+                    || a.talk != b.talk
+                    || a.source != b.source
+                    || a.fallback != b.fallback
+            })
+    }
+    fn edit_output(&mut self, j: usize, next: &Session, ceiling: &mut Ceiling) {
+        let bus = &next.outputs[j];
+        let reset = bus.mute || bus.duck_db == 0.;
+        if reset {
+            ceiling.ducking = Ducking::default();
+        }
+        if reset || self.media_mix_changed(next, j) {
+            self.clear_media(j);
+        }
+    }
     fn clear_media(&mut self, j: usize) {
         let count = self.inputs.len();
         self.media[j * count..(j + 1) * count].fill(None);
@@ -694,7 +730,7 @@ impl Meters {
 }
 // A feed can attach after a playback-only mix was started. Keep it paired
 // with the exact routing edit that adds the virtual output.
-pub(crate) type Update = (Session, Option<Arc<Feed>>, u64);
+pub(crate) type Update = (Arc<Session>, Option<Arc<Feed>>, u64);
 pub struct Engine {
     taps: Sender<compare::LiveTap>,
     pub update: Sender<Update>,
@@ -716,7 +752,7 @@ pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
         .name("VoxArc mixer".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            if let Err(e) = run(session, rx, &tx, feed, requests) {
+            if let Err(e) = run(Arc::new(session), rx, &tx, feed, requests) {
                 let _ = tx.send(Err(e));
             }
         })
@@ -759,7 +795,7 @@ fn preview_transitions(a: &Session, b: &Session) -> impl Iterator<Item = usize> 
 }
 
 fn run(
-    mut s: Session,
+    mut s: Arc<Session>,
     rx: Receiver<Update>,
     tx: &SyncSender<Result<Meters>>,
     mut feed: Option<Arc<Feed>>,
@@ -811,15 +847,10 @@ fn run(
                             continue 'setup;
                         }
                         observe_capture_gates(&mut inputs, &next, reference_ready);
-                        // A mute or disable can be followed by a second edit
-                        // before we render another block. Still clear the hold.
-                        for (j, (ceiling, bus)) in
-                            ceilings.iter_mut().zip(&next.outputs).enumerate()
-                        {
-                            if bus.mute || bus.duck_db == 0. {
-                                ceiling.ducking = Ducking::default();
-                                stats.clear_media(j);
-                            }
+                        // Invalidate old peaks on each edit, even when an off/on
+                        // pair arrives before the next block is rendered.
+                        for (j, ceiling) in ceilings.iter_mut().enumerate() {
+                            stats.edit_output(j, &next, ceiling);
                         }
                         // Apply every queued transition before rendering. A → B → Keep
                         // must discard A even if no block ran between B and Keep.
@@ -833,9 +864,7 @@ fn run(
                         for (input, ch) in inputs.iter_mut().zip(&next.inputs) {
                             input.fx.prepare_speech(ch);
                         }
-                        if s.audition != next.audition {
-                            stats.setup = Arc::new(next.clone());
-                        }
+                        stats.setup = next.clone();
                         s = next;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
@@ -858,7 +887,6 @@ fn run(
                     ceilings.push(Ceiling::default());
                 }
                 if stats.outputs.len() != sinks.len() {
-                    stats.setup = Arc::new(s.clone());
                     stats.outputs.resize(sinks.len(), 0.);
                     stats
                         .stereo_outputs
@@ -1068,6 +1096,43 @@ mod tests {
             }
         }
         Ok(())
+    }
+    #[test]
+    fn live_send_edits_drop_the_affected_media_peaks_without_resetting_the_hold() {
+        let mut session = Session::default();
+        for id in ["out", "phones"] {
+            session.add_bus(Device {
+                id: id.into(),
+                name: id.into(),
+            });
+            session.outputs.last_mut().unwrap().duck_db = 24.;
+        }
+        let mut media = Channel::new(
+            Device {
+                id: "loopback:music".into(),
+                name: "Music".into(),
+            },
+            2,
+        );
+        media.sends.fill(true);
+        session.inputs.push(media);
+        let mut meters = Meters::for_session(&session);
+        meters.media.fill(Some(MediaPeak {
+            stereo: 0.1,
+            mono: 0.1,
+        }));
+        let mut ceilings = [Ceiling::default(), Ceiling::default()];
+        ceilings[0].ducking.hold_frames = 120;
+        for enabled in [false, true] {
+            session.inputs[0].sends[0] = enabled;
+            for (j, ceiling) in ceilings.iter_mut().enumerate() {
+                meters.edit_output(j, &session, ceiling);
+            }
+            meters.setup = Arc::new(session.clone());
+        }
+        assert!(meters.media_peak(0, 0).is_none());
+        assert_eq!(meters.media_peak(0, 1).unwrap().mono, 0.1);
+        assert_eq!(ceilings[0].ducking.hold_frames, 120);
     }
     #[test]
     fn output_modes_preserve_routes_and_reuse_streams() {

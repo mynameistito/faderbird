@@ -611,6 +611,88 @@ fn send_batch_guards_the_final_playback_graph_and_pending_broadcast_device() -> 
 }
 
 #[test]
+fn ducked_routes_wait_for_their_own_mix_after_live_edits() -> Result<()> {
+    let mut s = State::test_state();
+    for id in ["speakers", "phones"] {
+        s.session.add_bus(Device {
+            id: id.into(),
+            name: id.into(),
+        });
+        s.session.outputs.last_mut().unwrap().duck_db = 24.;
+    }
+    for id in ["loopback:player", "mic"] {
+        let mut ch = Channel::new(
+            Device {
+                id: id.into(),
+                name: id.into(),
+            },
+            2,
+        );
+        ch.sends.fill(true);
+        s.session.inputs.push(ch);
+    }
+    let reports = live_reports(&mut s);
+    let measure = |s: &State| {
+        let mut m = crate::audio::Meters::for_session(&s.session);
+        m.frames = crate::dsp::N as u64;
+        m.edit = s.live_edit;
+        m.inputs[0].audible = true;
+        m.inputs[0].peak = 0.2;
+        for j in 0..2 {
+            m.loudness[j].duck_reduction_db = 6.;
+            m.media[2 * j] = Some(crate::audio::MediaPeak {
+                stereo: 0.1,
+                mono: 0.1,
+            });
+        }
+        m
+    };
+    s.meters = measure(&s);
+    let report = |s: &mut State| call_tool(s, "check_signal", json!({"input":"loopback:player"}));
+    assert_eq!(report(&mut s)?["routes"][0]["status"], "Signal");
+    let stale = s.meters.clone();
+    call_tool(
+        &mut s,
+        "set_send",
+        json!({"input":"loopback:player","output":"speakers","enabled":false}),
+    )?;
+    call_tool(
+        &mut s,
+        "set_send",
+        json!({"input":"loopback:player","output":"speakers","enabled":true}),
+    )?;
+    reports.send(Ok(stale))?;
+    for (tool, patch) in [
+        ("", json!({})),
+        (
+            "set_send",
+            json!({"input":"loopback:player","output":"speakers","gain_db":-6}),
+        ),
+        (
+            "set_send",
+            json!({"input":"mic","output":"speakers","gain_db":-12}),
+        ),
+        ("set_output", json!({"output":"speakers","mode":"mono"})),
+        ("set_output", json!({"output":"speakers","duck_db":6})),
+        ("set_output", json!({"output":"speakers","gain_db":-2})),
+    ] {
+        if !tool.is_empty() {
+            call_tool(&mut s, tool, patch)?;
+        }
+        let paths = &report(&mut s)?["routes"];
+        assert_eq!(paths[0]["status"], "Updating meters");
+        assert_eq!(paths[0]["signal_present"], false);
+        assert!(paths[0]["contribution_peak_db"].is_null());
+        assert_eq!(paths[1]["status"], "Signal");
+        assert_eq!(paths[1]["duck_reduction_db"], 6.);
+        reports.send(Ok(measure(&s)))?;
+        assert_eq!(report(&mut s)?["routes"][0]["status"], "Signal");
+    }
+    s.save = None;
+    Ok(())
+}
+
+#[test]
 fn output_ducking_patches_are_atomic_and_signalreports_follow_the_active_source() -> Result<()> {
     let tool = tools::catalog()
         .iter()
@@ -676,6 +758,7 @@ fn output_ducking_patches_are_atomic_and_signalreports_follow_the_active_source(
     expected.outputs[0].duck_db = 24.;
     assert!(rx.try_recv()? == expected);
 
+    s.meters.edit = s.live_edit;
     s.meters.loudness[0].duck_reduction_db = 9.5;
     let reduced = |db: f32| {
         let peak = crate::dsp::amp(db - 9.5);

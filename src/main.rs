@@ -93,7 +93,7 @@ struct State {
     // A mic keeps its revision if rows move or it is removed and re-added.
     capture_revisions: HashMap<String, u64>,
     live_edit: u64,
-    duck_resets: Vec<u64>,
+    duck_edits: Vec<u64>,
     tab: usize,
     desk: ui::Desk,
     guide: ui::Guide,
@@ -229,7 +229,7 @@ impl State {
             meters: Meters::default(),
             capture_revisions: HashMap::new(),
             live_edit: 0,
-            duck_resets: Vec::new(),
+            duck_edits: Vec::new(),
             tab: 0,
             desk: ui::Desk::default(),
             guide: ui::Guide::default(),
@@ -824,17 +824,21 @@ impl State {
             let _ = sink.send(next.clone());
         }
         if let Some(engine) = &self.engine {
-            // A quick mute/unmute or off/on can straddle a queued meter report.
-            // Wait for the worker to acknowledge the reset on this output only.
+            // An edit can undo a pending change before its meter report arrives.
+            // Keep waiting for the newest edit on that output even if the final
+            // controls match the old report again.
             self.live_edit += 1;
-            self.duck_resets.resize(next.outputs.len(), 0);
-            for (reset, bus) in self.duck_resets.iter_mut().zip(&next.outputs) {
-                if bus.mute || bus.duck_db == 0. {
-                    *reset = self.live_edit;
+            self.duck_edits.resize(next.outputs.len(), 0);
+            for (j, edit) in self.duck_edits.iter_mut().enumerate() {
+                if next.outputs[j].duck_db == 0.
+                    || self.meters.edit < *edit
+                    || self.meters.media_mix_changed(&next, j)
+                {
+                    *edit = self.live_edit;
                 }
             }
             let _ = engine.update.send((
-                next,
+                next.into(),
                 self.mic.as_ref().map(|m| m.feed.clone()),
                 self.live_edit,
             ));
@@ -843,7 +847,7 @@ impl State {
     fn retire_engine(&mut self) {
         if let Some(engine) = self.engine.take() {
             self.live_edit = 0;
-            self.duck_resets.clear();
+            self.duck_edits.clear();
             self.desk.discard_pending_sends();
             self.retiring = Some(engine.retire());
         }

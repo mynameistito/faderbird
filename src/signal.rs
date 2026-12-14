@@ -150,9 +150,9 @@ fn ducking_current(s: &State, j: usize) -> bool {
         && s.meters.frames > 0
         && s.meters.matches(&s.session)
         && s.meters.output_error(j).is_none()
-        && s.duck_resets
+        && s.duck_edits
             .get(j)
-            .is_none_or(|reset| s.meters.edit >= *reset)
+            .is_none_or(|edit| s.meters.edit >= *edit)
 }
 
 pub fn duck_reduction_db(s: &State, j: usize) -> f32 {
