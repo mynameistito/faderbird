@@ -4,10 +4,16 @@ $ErrorActionPreference = 'Stop'
 try {
     $request = ([Console]::ReadLine() | ConvertFrom-Json).args
     Add-Type -AssemblyName UIAutomationClient
-    $windows = @(Get-Process -Name VoxArc -ErrorAction SilentlyContinue |
-        Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq 'VoxArc' })
+    # The tray and console can own other windows, including the handle
+    # reported by Process.MainWindowHandle. Match the desktop by title and PID.
+    $desktop = [System.Windows.Automation.AutomationElement]::RootElement
+    $named = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, 'VoxArc')
+    $owners = @(Get-Process -Name VoxArc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    $windows = @($desktop.FindAll([System.Windows.Automation.TreeScope]::Children, $named) |
+        Where-Object { $_.Current.ProcessId -in $owners })
     if ($windows.Count -ne 1) { throw 'Open one VoxArc desktop window first.' }
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($windows[0].MainWindowHandle)
+    $root = $windows[0]
     $nodes = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
         [System.Windows.Automation.Condition]::TrueCondition)
     if ($request[0] -eq 'list') {
