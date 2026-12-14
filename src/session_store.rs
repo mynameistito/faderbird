@@ -453,6 +453,49 @@ mod tests {
     }
 
     #[test]
+    fn invalid_mixer_settings_block_writes_until_repaired() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        for (field, invalid, valid) in [
+            ("/inputs/0/gain", -37, -36),
+            ("/inputs/0/gain", 25, 24),
+            ("/inputs/0/pan", -2, -1),
+            ("/inputs/0/pan", 2, 1),
+            ("/inputs/0/delay", -1, 0),
+            ("/inputs/0/delay", 1001, 1000),
+            ("/inputs/0/key", 1, 0),
+            ("/inputs/0/key", 0x75, 0x76),
+            ("/inputs/0/key", 0x7a, 0x79),
+            ("/outputs/1/gain", -49, -48),
+            ("/outputs/1/gain", 13, 12),
+        ] {
+            let mut data = json!(sample_session());
+            *data.pointer_mut(field).unwrap() = json!(invalid);
+            let bytes = serde_json::to_vec(&data)?;
+            let profile: Session = serde_json::from_slice(&bytes)?;
+            assert!(profile.validate_snapshot().is_err(), "{field} = {invalid}");
+            fs::write(&path, &bytes)?;
+            let (mut store, outcome) = SessionStore::open(path.clone());
+            assert!(
+                matches!(outcome, LoadOutcome::Failed(_)),
+                "{field} = {invalid}"
+            );
+            assert!(store.is_blocked());
+            assert!(store.save(&Session::default()).is_err());
+            assert_eq!(fs::read(&path)?, bytes);
+
+            *data.pointer_mut(field).unwrap() = json!(valid);
+            fs::write(&path, serde_json::to_vec(&data)?)?;
+            let LoadOutcome::Loaded(repaired) = store.retry_load() else {
+                panic!("failed to reload {field} = {valid}");
+            };
+            assert!(!store.is_blocked());
+            repaired.validate_snapshot()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_file_is_distinguished_from_malformed_and_invalid_schema() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("session.json");
@@ -559,7 +602,7 @@ mod tests {
                 "stages": base.inputs[0].stages,
                 "sends": [true],
                 "plugin": "test.vst3",
-                "key": 0,
+                "key": 0x79,
                 "talk": true
             }],
             "outputs": [
@@ -577,6 +620,11 @@ mod tests {
             other => panic!("expected Loaded, got {other:?}"),
         };
         assert_eq!(loaded.outputs[0].device, Device::virtual_mic());
+        assert_eq!(loaded.outputs[0].gain, -2.);
+        assert_eq!(loaded.inputs[0].gain, -3.);
+        assert_eq!(loaded.inputs[0].pan, 0.25);
+        assert_eq!(loaded.inputs[0].delay, 12.);
+        assert_eq!(loaded.inputs[0].key, 0x79);
         assert_eq!(loaded.inputs[0].sends, [true, false]);
         assert_eq!(loaded.inputs[0].send_gain, [0.0, 0.0]);
         assert!(!loaded.broadcast_mix);

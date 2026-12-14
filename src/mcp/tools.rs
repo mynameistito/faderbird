@@ -122,7 +122,7 @@ fn status(s: &State) -> Value {
             "capture_review":crate::signal::capture_review(s, i),
             "why_silent":crate::signal::main_diagnosis(s, i, &mic),"first_quiet_effect":crate::signal::first_quiet_effect(s, i),
             "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,"capture_error":m.capture_error.as_deref(),
-            "key":if ch.key==0 {"Off".into()}else{format!("F{}",ch.key-111)},"hold_to_talk":ch.talk,
+            "key":ch.push_key_name().unwrap_or("Invalid"),"hold_to_talk":ch.talk,
             "plugin_meter_dry":m.plugin_meter_dry,
             "processed_stereo":crate::signal::stereo(m.stereo),"replacement_candidate":s.mic_replacement(ch),"gate_open":m.gate_open,"peak_db":db(m.peak),"sends":sends})
     }).collect();
@@ -759,5 +759,26 @@ pub(super) fn finish(s: &mut State) {
         } else {
             Ok(status(s))
         });
+    }
+}
+
+#[test]
+fn status_reports_only_supported_push_keys() {
+    let mut state = State::test_state();
+    state
+        .session
+        .inputs
+        .push(Channel::new(Device::default(), 0));
+    for (key, name) in [
+        (0, "Off"),
+        (1, "Invalid"),
+        (0x76, "F7"),
+        (0x77, "F8"),
+        (0x78, "F9"),
+        (0x79, "F10"),
+        (255, "Invalid"),
+    ] {
+        state.session.inputs[0].key = key;
+        assert_eq!(status(&state)["inputs"][0]["key"], name);
     }
 }

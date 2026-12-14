@@ -258,6 +258,16 @@ impl Channel {
     pub fn audible(&self, solo: bool, pressed: bool) -> bool {
         !self.mute && (!solo || self.solo) && (self.key == 0 || self.talk == pressed)
     }
+    pub fn push_key_name(&self) -> Option<&'static str> {
+        match self.key {
+            0 => Some("Off"),
+            0x76 => Some("F7"),
+            0x77 => Some("F8"),
+            0x78 => Some("F9"),
+            0x79 => Some("F10"),
+            _ => None,
+        }
+    }
     pub fn disable_plugin(&mut self) -> bool {
         let mut disabled = false;
         for stage in &mut self.stages {
@@ -485,7 +495,40 @@ impl Session {
         let mut marks = vec![0; self.outputs.len()];
         (0..marks.len()).any(|i| visit(self, i, &mut marks))
     }
+    fn validate_mixer_settings(&self) -> Result<()> {
+        for bus in &self.outputs {
+            ensure!(
+                bus.gain.is_finite() && (-48.0..=12.0).contains(&bus.gain),
+                "Output gain out of range for '{}'.",
+                bus.device.name
+            );
+        }
+        for ch in &self.inputs {
+            ensure!(
+                ch.gain.is_finite() && (-36.0..=24.0).contains(&ch.gain),
+                "Input gain out of range for '{}'.",
+                ch.source.name
+            );
+            ensure!(
+                ch.pan.is_finite() && (-1.0..=1.0).contains(&ch.pan),
+                "Balance out of range for '{}'.",
+                ch.source.name
+            );
+            ensure!(
+                ch.delay.is_finite() && (0.0..=1000.0).contains(&ch.delay),
+                "Sync delay out of range for '{}'.",
+                ch.source.name
+            );
+            ensure!(
+                ch.push_key_name().is_some(),
+                "Invalid push key binding for '{}'.",
+                ch.source.name
+            );
+        }
+        Ok(())
+    }
     pub fn validate_snapshot(&self) -> Result<()> {
+        self.validate_mixer_settings()?;
         let mut seen_outputs = HashSet::with_capacity(self.outputs.len());
         for bus in &self.outputs {
             let id = bus.device.id.as_str();
@@ -497,10 +540,6 @@ impl Session {
             );
             let key = if id == "blood:mic" { "voxarc:mic" } else { id };
             ensure!(seen_outputs.insert(key), "Duplicate output device ID: {id}");
-            ensure!(
-                bus.gain.is_finite() && (-48.0..=12.0).contains(&bus.gain),
-                "Output gain out of range."
-            );
         }
         if let Some(ref_dev) = &self.reference {
             ensure!(
@@ -542,22 +581,6 @@ impl Session {
                     "Invalid fallback microphone."
                 );
             }
-            ensure!(
-                ch.gain.is_finite() && (-36.0..=24.0).contains(&ch.gain),
-                "Input gain out of range."
-            );
-            ensure!(
-                ch.pan.is_finite() && (-1.0..=1.0).contains(&ch.pan),
-                "Balance out of range."
-            );
-            ensure!(
-                ch.delay.is_finite() && (0.0..=1000.0).contains(&ch.delay),
-                "Sync delay out of range."
-            );
-            ensure!(
-                matches!(ch.key, 0 | 0x76..=0x79),
-                "Invalid push key binding."
-            );
             ensure!(
                 ch.sends.len() == self.outputs.len() && ch.send_gain.len() == self.outputs.len(),
                 "Channel sends do not match output count."
@@ -616,11 +639,6 @@ impl Session {
                 ch.stages.len(),
                 ORDER.len()
             );
-            anyhow::ensure!(
-                ch.gain.is_finite() && ch.pan.is_finite() && ch.delay.is_finite(),
-                "Input '{}' has non-finite mixer settings",
-                ch.source.name
-            );
             ch.sends.resize(self.outputs.len(), false);
             ch.send_gain.resize(self.outputs.len(), 0.);
             for gain in &mut ch.send_gain {
@@ -657,11 +675,6 @@ impl Session {
         }
         let mut outputs = std::collections::HashSet::new();
         for bus in &mut self.outputs {
-            anyhow::ensure!(
-                bus.gain.is_finite(),
-                "Output '{}' has non-finite gain",
-                bus.device.name
-            );
             if bus.device.id == "blood:mic" {
                 bus.device = Device::virtual_mic();
             }
@@ -671,7 +684,7 @@ impl Session {
                 bus.device.id
             );
         }
-        Ok(())
+        self.validate_mixer_settings()
     }
 }
 
