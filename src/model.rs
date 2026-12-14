@@ -401,6 +401,25 @@ impl Session {
         }
         Ok(next)
     }
+    /// Mark every destination that can reach a target through playback capture.
+    /// Work backwards so each bus is visited once, even for a cyclic draft.
+    pub(crate) fn routes_to(&self, target: impl Fn(&Device) -> bool) -> Vec<bool> {
+        let mut reaches: Vec<_> = self.outputs.iter().map(|bus| target(&bus.device)).collect();
+        let mut pending: Vec<_> = (0..reaches.len()).filter(|&j| reaches[j]).collect();
+        while let Some(to) = pending.pop() {
+            for ch in &self.inputs {
+                if ch.sends.get(to) == Some(&true)
+                    && let Some(id) = ch.source.playback_id()
+                    && let Some(from) = self.outputs.iter().position(|bus| bus.device.id == id)
+                    && !reaches[from]
+                {
+                    reaches[from] = true;
+                    pending.push(from);
+                }
+            }
+        }
+        reaches
+    }
     // Follow active loopback sends between playback endpoints, including indirect cycles.
     pub fn playback_cycle(&self) -> bool {
         fn visit(s: &Session, index: usize, marks: &mut [u8]) -> bool {

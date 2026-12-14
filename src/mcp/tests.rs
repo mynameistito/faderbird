@@ -369,6 +369,19 @@ fn send_batch_guards_the_final_playback_graph_and_pending_broadcast_device() -> 
         assert!(result.unwrap_err().to_string().contains(problem));
         assert!(s.session == before && s.save.is_none() && updates.try_recv().is_err());
     }
+    let monitor = json!({"input":"nv","output":"phones","expected_enabled":false,"enabled":true});
+    let to_mic = json!({"input":"loopback:speakers","output":"voxarc:mic","expected_enabled":false,"enabled":true});
+    let indirect = json!({"patches":[monitor,send,to_mic]});
+    for pending in [true, false] {
+        if !pending {
+            s.pending_mic = None;
+            s.nv.devices["microphones"][0]["active"] = false.into();
+            s.nv.devices["microphones"][1]["active"] = true.into();
+        }
+        let error = call_tool(&mut s, "set_sends", indirect.clone()).unwrap_err();
+        assert!(error.to_string().contains("Broadcast"));
+        assert!(s.session == before && s.save.is_none() && updates.try_recv().is_err());
+    }
     // Enabling the first patch alone would create a cycle. The second breaks it.
     s.session.inputs[3].sends[1] = true;
     let remove = json!({"input":"loopback:speakers","output":"phones","expected_enabled":true,"enabled":false});

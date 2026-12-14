@@ -113,9 +113,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
     let ch = &s.session.inputs[i];
     let bus = &s.session.outputs[j];
     let meter = s.meters.inputs.get(i).cloned().unwrap_or_default();
-    let paused = s.refreshing()
-        && State::broadcast_input(ch)
-        && (bus.device.is_mixer() || bus.device.cable());
+    let paused =
+        s.refreshing() && State::broadcast_input(ch) && State::virtual_returns(&s.session)[j];
     let blocked = if !ch.sends[j] {
         Some("Send off")
     } else if bus.mute {

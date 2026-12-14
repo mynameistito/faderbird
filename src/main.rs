@@ -340,16 +340,22 @@ impl State {
     fn paused_returns(session: &Session) -> Session {
         // Pause existing returns in the worker only, preserving saved routes.
         let mut safe = session.clone();
-        for ch in &mut safe.inputs {
-            if Self::broadcast_input(ch) {
-                for (bus, send) in safe.outputs.iter().zip(&mut ch.sends) {
-                    if bus.device.cable() || bus.device.is_mixer() {
-                        *send = false;
-                    }
+        let returns = Self::virtual_returns(session);
+        for ch in safe
+            .inputs
+            .iter_mut()
+            .filter(|ch| Self::broadcast_input(ch))
+        {
+            for (&returns, send) in returns.iter().zip(&mut ch.sends) {
+                if returns {
+                    *send = false;
                 }
             }
         }
         safe
+    }
+    fn virtual_returns(session: &Session) -> Vec<bool> {
+        session.routes_to(|device| device.is_mixer() || device.cable())
     }
     fn nvidia(&mut self, action: Action) {
         if self.waiting.is_some() {
@@ -694,13 +700,19 @@ impl State {
         // System Default can silently change to either virtual endpoint even
         // after confirmation. A Broadcast return requires a fixed physical mic.
         let dynamic = name.is_empty() || name.contains("System Default");
+        if !session.inputs.iter().any(Self::broadcast_input) {
+            return false;
+        }
+        let cable = dynamic || name.to_lowercase().contains("cable");
+        let mic = dynamic || name.contains(microphone::NAME);
+        let returns = session.routes_to(|d| (cable && d.cable()) || (mic && d.is_mixer()));
         session.inputs.iter().any(|ch| {
             Self::broadcast_input(ch)
-                && session.outputs.iter().zip(&ch.sends).any(|(b, &send)| {
-                    send && ((b.device.cable()
-                        && (dynamic || name.to_lowercase().contains("cable")))
-                        || (b.device.is_mixer() && (dynamic || name.contains(microphone::NAME))))
-                })
+                && ch
+                    .sends
+                    .iter()
+                    .zip(&returns)
+                    .any(|(&send, &reaches)| send && reaches)
         })
     }
     fn stop_feedback(&mut self) -> bool {
@@ -1253,6 +1265,40 @@ mod tests {
             &Broadcast::default(),
             None
         ));
+    }
+    #[test]
+    fn broadcast_refresh_pauses_only_branches_that_reach_a_virtual_return() {
+        let mut session = Session::default();
+        for id in ["phones", "monitor", "cable"] {
+            session.add_bus(Device {
+                id: id.into(),
+                name: id.into(),
+            });
+        }
+        let mut ch = Channel::new(
+            Device {
+                id: "primary".into(),
+                name: "USB Mic".into(),
+            },
+            3,
+        );
+        ch.fallback = Some(Device {
+            id: "nv".into(),
+            name: "NVIDIA Broadcast".into(),
+        });
+        ch.sends = vec![true, true, false];
+        session.inputs.push(ch);
+        let mut capture = Channel::new(session.outputs[0].device.loopback(), 3);
+        capture.sends[2] = true;
+        session.inputs.push(capture);
+        let mut nv = Broadcast::default();
+        assert!(State::session_feedback(&session, &nv, None));
+        nv.devices = serde_json::json!({"microphones":[{"active":true,"name":"Physical mic"}]});
+        assert!(!State::session_feedback(&session, &nv, None));
+        let safe = State::paused_returns(&session);
+        assert_eq!(safe.inputs[0].sends, [false, true, false]);
+        assert_eq!(safe.inputs[1].sends, session.inputs[1].sends);
+        assert!(session.inputs[0].sends[0]);
     }
     #[test]
     fn broadcast_return_is_never_sent_back_to_the_mix() {
