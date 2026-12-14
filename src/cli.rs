@@ -16,11 +16,24 @@ fn installed() -> Result<PathBuf> {
     .join(format!(".local/bin/voxarc{}", env::consts::EXE_SUFFIX)))
 }
 pub fn available() -> bool {
-    installed().is_ok_and(|p| p.is_file())
+    let Ok(dest) = installed() else { return false };
+    #[cfg(windows)]
+    {
+        let Ok(source) = bundled() else { return false };
+        owned_command(&dest, &source, &receipt()).unwrap_or(false)
+    }
+    #[cfg(unix)]
+    {
+        dest.canonicalize().is_ok_and(|p| {
+            env::current_exe()
+                .and_then(fs::canonicalize)
+                .is_ok_and(|desktop| desktop == p)
+        }) && bundled().is_ok()
+    }
 }
 
 pub fn should_update() -> bool {
-    installed().is_ok_and(|p| p.is_file() || legacy_cli(&p).is_some())
+    available() || installed().is_ok_and(|p| legacy_cli(&p).is_some())
 }
 
 // Only migrate a recognizable copy of our own previous console command.
@@ -44,6 +57,60 @@ pub fn dispatch() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(windows)]
+fn receipt() -> PathBuf {
+    crate::model::Session::path().with_file_name("cli.sha256")
+}
+
+#[cfg(windows)]
+fn owned_command(
+    dest: &std::path::Path,
+    source: &std::path::Path,
+    receipt: &std::path::Path,
+) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    if !dest.symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
+    let bytes = fs::read(dest)?;
+    if fs::read(receipt).is_ok_and(|digest| digest == Sha256::digest(&bytes)[..]) {
+        return Ok(true);
+    }
+    Ok(bytes == fs::read(source)?)
+}
+
+#[cfg(windows)]
+fn install_command(
+    dest: &std::path::Path,
+    source: &std::path::Path,
+    receipt: &std::path::Path,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let bytes = fs::read(source)?;
+    let exists = dest.try_exists()?;
+    ensure!(
+        !exists || owned_command(dest, source, receipt)?,
+        "Another voxarc.exe exists at {}",
+        dest.display()
+    );
+    let mut temp =
+        tempfile::NamedTempFile::new_in(dest.parent().context("Invalid command folder")?)?;
+    temp.write_all(&bytes)?;
+    if !exists {
+        temp.persist_noclobber(dest)?;
+    } else if fs::read(dest)? != bytes {
+        temp.persist(dest)
+            .context("Close other VoxArc CLI sessions before updating")?;
+    }
+    let dir = receipt.parent().context("Invalid receipt folder")?;
+    fs::create_dir_all(dir)?;
+    let mut proof = tempfile::NamedTempFile::new_in(dir)?;
+    proof.write_all(&Sha256::digest(&bytes))?;
+    proof.persist(receipt)?;
+    Ok(())
+}
+
 pub fn install() -> Result<String> {
     #[cfg(windows)]
     let source = bundled()?;
@@ -51,37 +118,7 @@ pub fn install() -> Result<String> {
     let folder = dest.parent().context("Invalid command folder")?;
     fs::create_dir_all(folder)?;
     #[cfg(windows)]
-    {
-        use std::io::Write;
-        let bytes = fs::read(source)?;
-        if dest.try_exists()? {
-            let existing = fs::read(&dest)?;
-            if existing != bytes {
-                // Never replace another application's command.
-                let mark = "VoxArc CLI   •   voxarc <command> [options] [--json]".as_bytes();
-                ensure!(
-                    existing.windows(mark.len()).any(|part| part == mark),
-                    "Another voxarc.exe exists in {}",
-                    folder.display()
-                );
-                let temp = dest.with_extension(format!("{}.tmp", std::process::id()));
-                let mut file = fs::File::create_new(&temp)?;
-                let result = (|| -> Result<()> {
-                    file.write_all(&bytes)?;
-                    drop(file);
-                    fs::rename(&temp, &dest)
-                        .context("Close other VoxArc CLI sessions before updating")?;
-                    Ok(())
-                })();
-                if result.is_err() {
-                    let _ = fs::remove_file(temp);
-                }
-                result?;
-            }
-        } else {
-            fs::File::create_new(&dest)?.write_all(&bytes)?;
-        }
-    }
+    install_command(&dest, &source, &receipt())?;
     #[cfg(unix)]
     {
         bundled()?;
@@ -143,6 +180,31 @@ pub fn open() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn upgrades_only_the_recorded_command_or_an_identical_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("voxarc.exe");
+        let source = dir.path().join("voxarc-cli.exe");
+        let receipt = dir.path().join("cli.sha256");
+        fs::write(&source, b"first")?;
+        fs::write(
+            &dest,
+            "VoxArc CLI   •   voxarc <command> [options] [--json]",
+        )?;
+        assert!(install_command(&dest, &source, &receipt).is_err());
+        fs::copy(&source, &dest)?;
+        install_command(&dest, &source, &receipt)?;
+        fs::write(&source, b"second")?;
+        install_command(&dest, &source, &receipt)?;
+        assert_eq!(fs::read(&dest)?, b"second");
+        fs::write(&dest, b"unrelated")?;
+        assert!(!owned_command(&dest, &source, &receipt)?);
+        assert!(install_command(&dest, &source, &receipt).is_err());
+        assert_eq!(fs::read(&dest)?, b"unrelated");
+        Ok(())
+    }
 
     #[test]
     fn migration_only_recognizes_the_previous_voxarc_command() -> Result<()> {
