@@ -270,6 +270,12 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
     notes
 }
 
+pub fn stereo(m: crate::audio::StereoMeter) -> serde_json::Value {
+    let level = |p: f32| (p > 0.).then(|| db(p));
+    serde_json::json!({"left_db":level(m.level[0]), "right_db":level(m.level[1]),
+        "left_hold_db":level(m.held[0]), "right_hold_db":level(m.held[1])})
+}
+
 pub fn report(s: &State, i: usize) -> serde_json::Value {
     use serde_json::json;
     let ch = &s.session.inputs[i];
@@ -280,10 +286,10 @@ pub fn report(s: &State, i: usize) -> serde_json::Value {
         json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,
         "output_error":s.meters.output_error(j),"send_gain_db":ch.send_gain[j],"output_gain_db":b.gain,"passing":path.passing,
         "status":path.label,"signal_present":path.signal_present,"contribution_peak_db":level(path.contribution),
-        "mix_peak_db":level(s.meters.outputs.get(j).copied().unwrap_or_default()),"mix":s.meters.loudness.get(j)})
+        "mix_stereo":stereo(s.meters.stereo_outputs.get(j).copied().unwrap_or_default()),"mix_peak_db":level(s.meters.outputs.get(j).copied().unwrap_or_default()),"mix":s.meters.loudness.get(j)})
     }).collect();
     json!({"input":ch.source.id,"name":ch.source.name,"running":s.engine.is_some(),"raw_peak_db":level(m.raw),
-        "processed_peak_db":level(m.processed),"post_mute_peak_db":level(m.peak),"audible":m.audible,
+        "processed_stereo":stereo(m.stereo),"processed_peak_db":level(m.processed),"post_mute_peak_db":level(m.peak),"audible":m.audible,
         "echo_reference_error":s.meters.reference_error.as_deref(),"offline":m.offline,"capture_error":m.capture_error.as_deref(),"using_fallback":m.backup,
         "compression_db":reduction(&m,Fx::Compress),"limiting_db":reduction(&m,Fx::Limit),
         "notes":notes(s,i),"routes":paths})

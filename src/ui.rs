@@ -3,6 +3,7 @@ mod compare;
 pub(super) use compare::{Comparison, TAB as COMPARE, poll as poll_comparison};
 mod credits;
 mod desk;
+mod meters;
 pub(super) use desk::Desk;
 pub(super) const TUNE: usize = 6;
 pub(super) const PROFILES: usize = 7;
@@ -2014,11 +2015,14 @@ fn routing(s: &State) -> El {
         }
         card = card
             .child(
-                bar().child(meter(p, 176.)).child(space()).child(
-                    status
-                        .badge()
-                        .key(format!("routingOutputStatus{}", bus.device.id)),
-                ),
+                bar()
+                    .child(meters::output(s, i, p, 176.))
+                    .child(space())
+                    .child(
+                        status
+                            .badge()
+                            .key(format!("routingOutputStatus{}", bus.device.id)),
+                    ),
             )
             .child(
                 bar()
@@ -2589,12 +2593,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             let p = status.meter_peak();
             foot = foot
                 .child(body(&s.session.outputs[i].device.name).max_lines(1))
-                .child(meter(p, 155.))
+                .child(meters::output(s, i, p, 155.))
                 .child(status.badge().key("mainOutStatus"));
         } else {
             foot = foot
                 .child(body("No output").key("mainOutStatus"))
-                .child(meter(0., 155.));
+                .child(meters::stereo(Default::default(), 155., false));
         }
         foot = foot
             .child(space())
