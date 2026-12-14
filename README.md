@@ -141,7 +141,9 @@ Choose **Signal check → Run self-test**. Seven offline checks cover silence, v
 <details>
 <summary>Run the self-test from a terminal or source checkout</summary>
 
-Use the command for your installation. Each check prints `PASS` or `FAIL`. Exit code `0` means all checks passed. Exit code `1` means at least one failed.
+With the CLI installed, run `voxarc self-test` on any platform, or `self-test` in the VoxArc shell. This runs the desktop app’s offline checks even when the window is closed and MCP is off. Each check prints `PASS` or `FAIL`. Exit code `0` means all checks passed. A failed check returns `1`.
+
+You can also run the desktop executable directly.
 
 **Windows PowerShell** (default installation)
 
@@ -342,9 +344,26 @@ voxarc input replace --input OLD_ID --replacement NEW_ID --restore-sends true --
 
 For MCP, pass `restore_sends: true` and the reviewed `get_status` array as `expected_sends`. Order does not matter. A missing list, duplicate ID or changed set of active destinations cancels the replacement. Review the new status before retrying. For an empty list, omit restoration or pass `--expected-sends '[]'` with `--restore-sends true`.
 
-On Windows, `voxarc ui list` reads the open VoxArc window’s accessibility tree as JSON, even with MCP stopped. Use `ui press nav0` to open Mixer, `ui press ID` for buttons and toggles, `ui set ID VALUE` for text fields, sliders and on/off switches, and `ui focus ID` or `ui scroll ID` to navigate. Use a listed selector or `name:LABEL` for an exact unique name. The list includes toggle, selection and numeric state when available. Refresh the list after changing views. Temporary node selectors belong to the current view. A successful press means Windows accepted the action. Check the resulting state before continuing. These local commands include the same confirmations as the desktop, including for recording, updates, and settings. They never send the desktop tree over MCP.
-
 The commands accept exact device IDs or unambiguous parts of a device name for input and output. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarc call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls expect exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
+
+### Local desktop controls
+
+Run `voxarc ui list` to read the open VoxArc window’s accessible controls as JSON. This works with MCP stopped. Use the CLI from the same installation as the window. In `voxarc shell`, omit the leading `voxarc`.
+
+- **Windows** uses UI Automation. Run `voxarc ui open` to restore the tray window or launch VoxArc normally if closed. Wait for the window before listing controls. No other UI command starts the app.
+- **Linux (experimental)** requires an open window in your desktop session with AT-SPI enabled. On Ubuntu, the optional packages are `python3-gi`, `gir1.2-atspi-2.0` and `at-spi2-core`. The helper uses `/usr/bin/python3` in isolated mode. A virtual environment does not supply these bindings.
+- **macOS (experimental)** requires an open VoxArc window. In **System Settings → Privacy & Security**, allow the terminal or other host you trust to use **Accessibility** and **Automation → System Events** when prompted. The helper uses the system’s `osascript`.
+
+| Command | Effect |
+| --- | --- |
+| `voxarc ui press ID` | Press a button or toggle a switch. For example, `voxarc ui press nav0` opens Mixer. |
+| `voxarc ui set ID VALUE` | Set editable text, a number within a slider’s range, or a switch to `on` or `off`. |
+| `voxarc ui focus ID` | Request focus for a control. |
+| `voxarc ui scroll ID` | Scroll the control into view if the platform supports it. |
+
+For `ID`, use the listed `selector` or an exact, unique name such as `"name:Open CLI"`. Refresh the list after changing views. Temporary `node:` selectors belong to the current view. The list includes switch, selection and numeric state when available. Password controls are excluded. Disabled controls and ambiguous matches fail. A successful dispatch means the request was sent. Check the resulting state before continuing.
+
+Listing, pressing and setting never request foreground focus or simulate keystrokes. The desktop still handles confirmations. Recording, driver actions, server keys, settings and updates stay local. Neither the desktop tree nor these UI actions are exposed over MCP.
 
 ### Command reference
 

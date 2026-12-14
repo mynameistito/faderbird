@@ -39,10 +39,24 @@ install -m755 target/release/voxarc target/release/voxarc-cli "$bin/"
 mkdir -p "$docs/assets"
 cp README.md LICENSE THIRD_PARTY.md THIRD-PARTY-NOTICES.txt "$docs/"
 cp assets/voxarc.png "$docs/assets/"
+# Exercise the public entry point and its bundled helper in isolation. Never
+# ask CI for access to an actual desktop or an Automation permission prompt.
+smoke_cli() (
+    export HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config"
+    mkdir -p "$HOME"
+    local version_text help report
+    version_text=$("$1/voxarc" --version)
+    [[ $version_text == "voxarc $version" ]]
+    help=$("$1/voxarc" ui --help)
+    [[ $help == *"press ID"* && $help == *"scroll ID"* ]]
+    report=$("$1/voxarc" self-test)
+    [[ $report == *"VoxArc native audio self-test: PASS"* ]]
+)
 if [[ $(uname -s) == Darwin ]]; then
     codesign --force --sign - "$bin/voxarc-cli"
     codesign --force --sign - "$app"
     codesign --verify --strict --deep "$app"
+    smoke_cli "$bin"
     output="dist/VoxArc-$version-macos-$arch.pkg"
     pkgbuild --root "$stage" --install-location /Applications --identifier io.github.mynameistito.voxarc --version "$version" --ownership recommended "$output"
     pkgutil --payload-files "$output" | sed 's|^\./||' >"$work/payload"
@@ -65,6 +79,7 @@ Priority: optional
 Architecture: $arch
 Maintainer: VoxArc contributors <mynameistito@users.noreply.github.com>
 Depends: $deps
+Suggests: python3-gi, gir1.2-atspi-2.0, at-spi2-core
 Description: Native desktop mixer with per-source processing and local automation
 EOF
     cat LICENSE THIRD-PARTY-NOTICES.txt > "$docs/copyright"
@@ -75,5 +90,5 @@ EOF
     test -x "$work/check/usr/bin/voxarc"
     test -x "$work/check/usr/bin/voxarc-cli"
     cmp THIRD-PARTY-NOTICES.txt "$work/check/usr/share/doc/voxarc/THIRD-PARTY-NOTICES.txt"
-    [[ $("$work/check/usr/bin/voxarc" --version) == "voxarc $version" ]]
+    smoke_cli "$work/check/usr/bin"
 fi

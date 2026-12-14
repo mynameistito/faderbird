@@ -7,7 +7,8 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '..')
 $setup = @(Get-ChildItem -Path 'dist\VoxArc-*-windows-x64-setup.exe' -File)
 if ($setup.Count -ne 1) { throw 'Expected one Windows installer.' }
-$folder = Join-Path $env:RUNNER_TEMP ('VoxArc upgrade ' + [guid]::NewGuid())
+$cliHome = Join-Path $env:RUNNER_TEMP ('VoxArc upgrade ' + [guid]::NewGuid())
+$folder = Join-Path $cliHome 'AppData\Local\Programs\VoxArc'
 function Install-TestVoxArc {
     $parameters = @('/VERYSILENT', '/NORESTART', '/SP-', '/NOICONS', '/SUPPRESSMSGBOXES', ('/DIR="' + $folder + '"'))
     $process = Start-Process -FilePath $setup[0].FullName -ArgumentList $parameters -WindowStyle Hidden -PassThru
@@ -37,7 +38,6 @@ function Test-VoxArcProxy($client, [int]$id) {
 
 Install-TestVoxArc
 # Exercise the public command without touching the runner's real home directory.
-$cliHome = Join-Path $env:RUNNER_TEMP ('VoxArc CLI ' + [guid]::NewGuid())
 $setupCli = [Diagnostics.ProcessStartInfo]::new()
 $setupCli.FileName = Join-Path $folder 'VoxArc.exe'
 $setupCli.Arguments = '--install-cli'
@@ -51,6 +51,26 @@ foreach ($attempt in 1..2) {
     if (!$install.WaitForExit(10000) -or $install.ExitCode -ne 0) { throw 'CLI installation failed.' }
     if ((& $cliPath --version) -ne (& (Join-Path $folder 'voxarc-cli.exe') --version)) {
         throw 'The installed voxarc command does not match the bundled version.'
+    }
+}
+# Exercise the public copy against this staged installation, without opening
+# a desktop window or relying on a running server.
+$probe = [Diagnostics.ProcessStartInfo]::new()
+$probe.FileName = $cliPath
+$probe.UseShellExecute = $false
+$probe.CreateNoWindow = $true
+$probe.RedirectStandardOutput = $true
+$probe.Environment['USERPROFILE'] = $cliHome
+$probe.Environment['LOCALAPPDATA'] = $setupCli.Environment['LOCALAPPDATA']
+foreach ($check in @(
+    @{ arguments = 'ui --help'; expected = 'voxarc ui open' },
+    @{ arguments = 'self-test'; expected = 'VoxArc native audio self-test: PASS' }
+)) {
+    $probe.Arguments = $check.arguments
+    $commandTest = [Diagnostics.Process]::Start($probe)
+    $output = $commandTest.StandardOutput.ReadToEndAsync()
+    if (!$commandTest.WaitForExit(30000) -or $commandTest.ExitCode -ne 0 -or !$output.Result.Contains($check.expected)) {
+        throw "Staged voxarc $($check.arguments) failed."
     }
 }
 Set-Content -LiteralPath $cliPath -Value 'Foreign command' -NoNewline
