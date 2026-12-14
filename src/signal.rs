@@ -220,6 +220,9 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
     }
 }
 
+pub(crate) const DRY_PLUGIN_NOTE: &str =
+    "VST3 receives silence. The insert and downstream meters use the dry signal.";
+
 pub fn notes(s: &State, i: usize) -> Vec<&str> {
     if s.engine.is_some() && !input_meters_fresh(s, i) {
         return vec!["Waiting for updated meter readings."];
@@ -272,6 +275,9 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         notes.push(
             "This offline app still has Solo on. Clear all solos in Mixer to hear blocked inputs.",
         );
+    }
+    if m.plugin_meter_dry {
+        notes.push(DRY_PLUGIN_NOTE);
     }
     if ch.mute {
         notes.push("Input muted. Meters before mute still show processing.")
@@ -395,6 +401,7 @@ pub fn report(s: &State, i: usize) -> Value {
         &mic,
         json!({"input":ch.source.id,"name":ch.source.name,"raw_peak_db":level(m.raw),
         "why_silent":why_silent,"first_quiet_effect":first_quiet_effect(s, i),
+        "plugin_meter_dry":m.plugin_meter_dry,
         "processed_stereo":stereo(m.stereo),"processed_peak_db":level(m.processed),"post_mute_peak_db":level(m.peak),"audible":m.audible,
         "echo_reference_error":s.meters.reference_error.as_deref(),"offline":m.offline,"capture_error":m.capture_error.as_deref(),"using_fallback":m.backup,
         "compression_db":reduction(&m,Fx::Compress),"limiting_db":reduction(&m,Fx::Limit),

@@ -249,6 +249,35 @@ fn send_fixture() -> State {
 }
 
 #[test]
+fn dry_insert_meter_is_identified_on_all_level_reports() -> Result<()> {
+    let mut s = send_fixture();
+    s.engine = Some(crate::audio::test_engine());
+    s.meters = crate::audio::Meters::for_session(&s.session);
+    s.meters.frames = 480;
+    s.selected = 0;
+    s.fx = crate::Fx::Plugin;
+    let (reports, rx) = std::sync::mpsc::channel();
+    s.engine.as_mut().unwrap().report = rx;
+    for dry in [true, false] {
+        for level in &mut s.history {
+            level.after = 0.4;
+        }
+        let mut report = s.meters.clone();
+        report.inputs[0].plugin_meter_dry = dry;
+        reports.send(Ok(report))?;
+        assert!(s.drain_reports());
+        assert!(s.history.iter().all(|level| level.after == 0.));
+        let status = call_tool(&mut s, "get_status", json!({}))?;
+        assert_eq!(status["inputs"][0]["plugin_meter_dry"], dry);
+        for tool in ["check_signal", "get_chain"] {
+            let report = call_tool(&mut s, tool, json!({"input":"mic"}))?;
+            assert_eq!(report["plugin_meter_dry"], dry, "{tool}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn send_batch_updates_once_and_preserves_the_live_session() -> Result<()> {
     let mut s = send_fixture();
     let (tx, updates) = std::sync::mpsc::channel();

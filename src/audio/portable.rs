@@ -221,23 +221,128 @@ impl Port {
         Ok(())
     }
 }
-pub(super) struct Source(Port);
+pub(super) struct Source(Port, CaptureGate);
 impl Source {
     pub(super) fn new(d: &Device) -> Result<Self> {
-        Ok(Self(Port::start(d, true)?))
+        Ok(Self(Port::start(d, true)?, CaptureGate::default()))
     }
-    pub(super) fn packet(&mut self) -> Result<Option<Block>> {
+    pub(super) fn observe_gate(&mut self, open: bool) {
+        if !open {
+            self.1.closed = true;
+        } else if self.1.closed
+            && let Ok(queue) = self.0.frames.try_lock()
+        {
+            // Count the blocked prefix at unmute so callbacks arriving before
+            // playback refills are preserved. An in-flight callback keeps the
+            // gate closed until we can take a consistent snapshot.
+            self.1.begin(true, queue.len());
+        }
+    }
+    pub(super) fn capture(&mut self, open: bool) -> Result<Option<CapturePacket>> {
         self.0.check()?;
         let mut q = self.0.frames.lock().unwrap();
-        if q.len() < N {
-            return Ok(None);
-        }
-        let mut block = SILENCE;
-        for frame in &mut block {
-            *frame = q.pop_front().unwrap();
-        }
-        Ok(Some(block))
+        Ok(capture_packet(&mut q, &mut self.1, open))
     }
+}
+
+fn capture_packet(
+    q: &mut VecDeque<Frame>,
+    gate: &mut CaptureGate,
+    open: bool,
+) -> Option<CapturePacket> {
+    gate.begin(open, q.len());
+    if q.len() < N {
+        return None;
+    }
+    let mut raw = SILENCE;
+    for frame in &mut raw {
+        *frame = q.pop_front().unwrap();
+    }
+    Some(CapturePacket {
+        raw,
+        blocked: gate.consume(N),
+    })
+}
+
+#[cfg(test)]
+fn buffered_source() -> (Source, Queue) {
+    let q = Queue::default();
+    let port = Port {
+        _stream: None,
+        frames: q.clone(),
+        period: Arc::new(AtomicUsize::new(4096)),
+        errors: mpsc::channel().1,
+    };
+    (Source(port, CaptureGate::default()), q)
+}
+
+#[test]
+fn playback_wait_cannot_reopen_an_input_without_an_echo_reference() -> Result<()> {
+    let mut ch = Channel::new(Device::default(), 0);
+    ch.stages
+        .iter_mut()
+        .find(|s| s.kind == Fx::Echo)
+        .unwrap()
+        .on = true;
+    let (mut source, q) = buffered_source();
+    assert!(source.capture(false)?.is_none());
+    source.observe_gate(input_open(&ch, false, false, false));
+    q.lock().unwrap().extend([[0.25; 2]; N]);
+    let recovered = source
+        .capture(input_open(&ch, true, false, false))?
+        .unwrap();
+    assert_eq!(recovered.blocked, N);
+    q.lock().unwrap().extend([[0.5; 2]; N]);
+    assert_eq!(source.capture(true)?.unwrap().blocked, 0);
+    Ok(())
+}
+
+#[test]
+fn gate_closures_between_playback_refills_protect_the_whole_callback() {
+    for reason in ["mute", "solo", "hold"] {
+        let mut channel = Channel::new(Device::default(), 0);
+        let (mut source, q) = buffered_source();
+        channel.mute = reason == "mute";
+        channel.key = if reason == "hold" { 0x76 } else { 0 };
+        channel.talk = false;
+        source.observe_gate(input_open(
+            &channel,
+            true,
+            reason == "solo",
+            reason == "hold",
+        ));
+        // A complete capture callback arrives while playback is still full.
+        q.lock().unwrap().extend([[0.5; 2]; 4096]);
+        channel.mute = false;
+        source.observe_gate(input_open(&channel, true, false, false));
+        q.lock().unwrap().extend([[0.25; 2]; 2 * N]);
+        for _ in 0..4096 / N {
+            let packet = source.capture(true).unwrap().unwrap();
+            assert_eq!(packet.blocked, N, "{reason}");
+        }
+        let packet = source.capture(true).unwrap().unwrap();
+        assert_eq!(packet.blocked, 4096 % N);
+        assert_eq!(packet.raw[packet.blocked], [0.25; 2]);
+        assert_eq!(source.capture(true).unwrap().unwrap().blocked, 0);
+    }
+}
+
+#[test]
+fn callback_reserve_and_partial_block_stay_out_of_the_reopened_mix() {
+    let mut q = VecDeque::from([[0.25; 2]; N + 17]);
+    let mut gate = CaptureGate::default();
+    let muted = capture_packet(&mut q, &mut gate, false).unwrap();
+    assert_eq!(muted.raw, [[0.25; 2]; N]);
+    assert_eq!(muted.blocked, 0);
+    q.extend([[0.5; 2]; 23]);
+    assert!(capture_packet(&mut q, &mut gate, true).is_none());
+    q.extend([[0.75; 2]; 2 * N]);
+    let packet = capture_packet(&mut q, &mut gate, true).unwrap();
+    assert_eq!(packet.blocked, 40);
+    assert_eq!(packet.raw[0], [0.25; 2]);
+    assert_eq!(packet.raw[39], [0.5; 2]);
+    assert_eq!(packet.raw[40], [0.75; 2]);
+    assert_eq!(capture_packet(&mut q, &mut gate, true).unwrap().blocked, 0);
 }
 pub(super) struct Sink(Port, Instant);
 impl Sink {

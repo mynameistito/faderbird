@@ -80,7 +80,7 @@ tools! {
     Preview "preview_preset" false "Audition a preset on the selected input in Tune without saving. Can immediately change live sound." {input:String,name:String},
     FinishPreview "finish_preset_preview" false "Keep or cancel the named preset audition on this input." {input:String,name:String,keep:bool},
     Signal "check_signal" true "Trace one input with per-route Why silent guidance, first quiet effect, stopping, virtual mic readiness and autosave state. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
-    Status "get_status" true "Read running and stopping, virtual mic readiness, autosave, MCP and Broadcast state, device IDs, gains, mute, solo, fallback, offline inputs, active sends, main output Why silent guidance, first quiet effect and stereo levels with one-second peak hold. Input processed_stereo is before mute. Null dB indicates silence." {},
+    Status "get_status" true "Read running and stopping, virtual mic readiness, autosave, MCP and Broadcast state, device IDs, gains, mute, solo, fallback, offline inputs, active sends, main output Why silent guidance, first quiet effect and stereo levels with one-second peak hold. Input processed_stereo is before mute. When plugin_meter_dry is true the insert and downstream meters exclude VST3 processing. Null dB indicates silence." {},
     Devices "list_devices" true "Scan available microphones, playing applications, outputs and installed VST3 plug-ins. Paused players appear separately in paused_applications. Use the returned IDs for changes." {},
     Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves VoxArc Mic connected and silent." {running:bool},
     Connect "connect_microphone" false "Retry attaching VoxArc Mic using the installed driver. Poll get_status for completion." {},
@@ -121,6 +121,7 @@ fn status(s: &State) -> Value {
             "why_silent":crate::signal::main_diagnosis(s, i, &mic),"first_quiet_effect":crate::signal::first_quiet_effect(s, i),
             "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,"capture_error":m.capture_error.as_deref(),
             "key":if ch.key==0 {"Off".into()}else{format!("F{}",ch.key-111)},"hold_to_talk":ch.talk,
+            "plugin_meter_dry":m.plugin_meter_dry,
             "processed_stereo":crate::signal::stereo(m.stereo),"replacement_candidate":s.mic_replacement(ch),"gate_open":m.gate_open,"peak_db":db(m.peak),"sends":sends})
     }).collect();
     let outputs: Vec<_> = s
@@ -198,6 +199,7 @@ fn chain(s: &State, id: &str) -> Result<Value> {
         json!({"id":id,"name":name,"value":ch.controls.get(id).unwrap_or(default)})).collect();
     Ok(
         json!({"input":id,"stages":stages,"plugin":ch.plugin,"controls":controls,
+        "plugin_meter_dry":s.meters.inputs.get(i).is_some_and(|m| m.plugin_meter_dry),
         "preset":s.presets.current(ch),"alternate":s.presets.alternate(ch)}),
     )
 }

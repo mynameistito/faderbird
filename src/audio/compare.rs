@@ -372,7 +372,9 @@ impl Lab {
         engine.taps = tx;
         self.synthetic_endpoint = true;
         engine.worker = thread::spawn(move || {
-            if let Ok(tap) = rx.recv_timeout(IO_GRACE) {
+            // Test setup can spend longer than IO_GRACE rendering the first
+            // frame. Wait for Record or for the test engine to drop its sender.
+            if let Ok(tap) = rx.recv() {
                 let id = tap.id.clone();
                 let mut active = Some(tap);
                 while active.is_some() {

@@ -2,7 +2,7 @@
 mod apps;
 use super::*;
 use crate::microphone::NAME;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 use wasapi::{
     AudioCaptureClient, AudioClient, AudioRenderClient, DeviceEnumerator, DeviceState, Direction,
     Handle, SampleType, SessionState, StreamMode, WaveFormat,
@@ -177,8 +177,19 @@ pub(super) struct Source {
     _client: AudioClient,
     player: Option<apps::Player>,
     capture: AudioCaptureClient,
-    queue: VecDeque<Frame>,
     buf: Vec<u8>,
+    buffer: CaptureBuffer,
+}
+
+// Allow ordinary jitter, but don't replay the reserve after a pause longer
+// than the 80 ms capture buffer. A paused loopback can stay open indefinitely.
+const CAPTURE_GAP: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct CaptureBuffer {
+    queue: VecDeque<Frame>,
+    last_packet: Option<Instant>,
+    gate: CaptureGate,
     primed: bool,
     phase: f32,
 }
@@ -195,35 +206,73 @@ impl Source {
             _client: client,
             player,
             capture,
-            queue: VecDeque::with_capacity(9600),
             buf: vec![0; 9600 * 8],
-            primed: false,
-            phase: 0.,
+            buffer: CaptureBuffer {
+                queue: VecDeque::with_capacity(9600),
+                ..Default::default()
+            },
         })
     }
-    pub(super) fn packet(&mut self) -> Result<Option<Block>> {
+    pub(super) fn observe_gate(&mut self, open: bool) {
+        // WASAPI packets remain on the device until the next poll.
+        self.buffer.gate.closed |= !open;
+    }
+    pub(super) fn capture(&mut self, open: bool) -> Result<Option<CapturePacket>> {
         if let Some(player) = &self.player {
             ensure!(
                 player.running(),
                 "Player closed. Re-add the app to resume capture."
             );
         }
-        while self.capture.get_next_packet_size()?.unwrap_or(0) > 0 {
-            let (n, _) = self.capture.read_from_device(&mut self.buf)?;
-            if n == 0 {
-                break;
+        self.buffer.poll(Instant::now(), open, |queue| {
+            while self.capture.get_next_packet_size()?.unwrap_or(0) > 0 {
+                let (n, _) = self.capture.read_from_device(&mut self.buf)?;
+                if n == 0 {
+                    break;
+                }
+                for f in self.buf[..n as usize * 8].as_chunks::<8>().0 {
+                    queue.push_back([
+                        f32::from_le_bytes(f[..4].try_into()?),
+                        f32::from_le_bytes(f[4..].try_into()?),
+                    ]);
+                }
             }
-            for f in self.buf[..n as usize * 8].as_chunks::<8>().0 {
-                self.queue.push_back([
-                    f32::from_le_bytes(f[..4].try_into()?),
-                    f32::from_le_bytes(f[4..].try_into()?),
-                ]);
-            }
+            Ok(())
+        })
+    }
+}
+
+impl CaptureBuffer {
+    fn poll(
+        &mut self,
+        now: Instant,
+        open: bool,
+        receive: impl FnOnce(&mut VecDeque<Frame>) -> Result<()>,
+    ) -> Result<Option<CapturePacket>> {
+        if self
+            .last_packet
+            .is_some_and(|last| now.duration_since(last) >= CAPTURE_GAP)
+        {
+            self.queue.clear();
+            // Drop the stale prefix, but a closed gate still protects the
+            // device packets that arrive with the next poll.
+            self.gate.remaining = 0;
+            self.phase = 0.;
+            self.primed = false;
+            self.last_packet = None;
         }
         let q = &mut self.queue;
-        if q.len() > N * 5 {
-            q.drain(..q.len() - 2 * N);
+        let before = q.len();
+        receive(q)?;
+        if q.len() > before {
+            self.last_packet = Some(now);
         }
+        if q.len() > N * 5 {
+            let discard = q.len() - 2 * N;
+            q.drain(..discard);
+            self.gate.consume(discard);
+        }
+        self.gate.begin(open, q.len());
         if q.len() < N + 2 || (!self.primed && q.len() < N * 2) {
             self.primed = false;
             return Ok(None);
@@ -232,7 +281,10 @@ impl Source {
         // Independent USB clocks drift. Nudge the read rate to keep about one block in reserve.
         let step = 1. + ((q.len() as f32 - 960.) * 0.000001).clamp(-0.001, 0.001);
         let mut out = SILENCE;
+        let mut blocked = 0;
         for f in &mut out {
+            // A fractional frame depends on both samples at the front.
+            blocked += usize::from(self.gate.remaining != 0);
             for (i, x) in f.iter_mut().enumerate() {
                 *x = q[0][i] + (q[1][i] - q[0][i]) * self.phase
             }
@@ -240,11 +292,124 @@ impl Source {
             while self.phase >= 1. {
                 self.phase -= 1.;
                 q.pop_front();
+                self.gate.consume(1);
             }
         }
-        Ok(Some(out))
+        Ok(Some(CapturePacket { raw: out, blocked }))
     }
 }
+
+#[cfg(test)]
+mod capture_buffer_tests {
+    use super::*;
+
+    const OLD: Frame = [0.25, -0.25];
+    const NEW: Frame = [-0.75, 0.75];
+
+    fn poll(buffer: &mut CaptureBuffer, now: Instant, frame: Frame, n: usize) -> Option<Block> {
+        buffer
+            .poll(now, true, |queue| {
+                queue.extend(std::iter::repeat_n(frame, n));
+                Ok(())
+            })
+            .unwrap()
+            .map(|packet| packet.raw)
+    }
+
+    #[test]
+    fn queued_mute_keeps_raw_samples_but_excludes_them_on_reopen() -> Result<()> {
+        for reserve in [N, N + 37, 2 * N] {
+            let mut buf = CaptureBuffer::default();
+            let mut tick = |open: bool, frames: usize, sample: Frame| {
+                buf.poll(Instant::now(), open, |queue| {
+                    queue.extend(std::iter::repeat_n(sample, frames));
+                    Ok(())
+                })
+            };
+            let muted = tick(false, N + reserve, OLD)?.unwrap();
+            assert_eq!(muted.blocked, 0);
+            assert_eq!(muted.raw, [OLD; N]);
+            let mut fresh = false;
+            for _ in 0..6 {
+                let mut packet = tick(true, N, NEW)?.unwrap();
+                if !fresh && packet.blocked > 0 {
+                    assert!(packet.raw.iter().any(|&f| f != [0.; 2]));
+                }
+                packet.raw[..packet.blocked].fill([0.; 2]);
+                assert!(packet.raw.iter().all(|&f| f == [0.; 2] || f == NEW));
+                fresh |= packet.raw.contains(&NEW);
+            }
+            assert!(fresh);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_gap_during_mute_keeps_the_gate_closed_until_the_first_new_packet() -> Result<()> {
+        let mut buffer = CaptureBuffer::default();
+        let start = Instant::now();
+        let mut tick = |ms: u64, open, value, n| {
+            buffer.poll(start + Duration::from_millis(ms), open, |queue| {
+                queue.extend(std::iter::repeat_n(value, n));
+                Ok(())
+            })
+        };
+        assert!(tick(0, false, OLD, 2 * N)?.is_some());
+        for ms in [10, 30, 60, 90] {
+            assert!(tick(ms, false, OLD, 0)?.is_none());
+        }
+        assert!(tick(100, true, OLD, N)?.is_none());
+        let first = tick(110, true, NEW, N)?.unwrap();
+        assert_eq!(first.raw, [OLD; N]);
+        assert_eq!(first.blocked, N);
+        let second = tick(120, true, NEW, N)?.unwrap();
+        assert_eq!(second.raw, [NEW; N]);
+        assert_eq!(second.blocked, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn short_jitter_preserves_the_reserve_and_clock_correction() {
+        let mut buffer = CaptureBuffer::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(poll(&mut buffer, start, OLD, 9 * N / 4), Some([OLD; N]));
+        assert_eq!(poll(&mut buffer, at(10), OLD, 0), Some([OLD; N]));
+        let phase = buffer.phase;
+        assert!(phase > 0.);
+        assert!(poll(&mut buffer, at(20), OLD, 0).is_none());
+        assert_eq!(buffer.phase, phase);
+        let resumed = poll(&mut buffer, at(30), NEW, 7 * N / 4).unwrap();
+        assert_eq!(resumed[0], OLD);
+        assert_eq!(resumed[N - 1], NEW);
+    }
+
+    #[test]
+    fn a_long_gap_discards_stale_frames_before_repriming() {
+        for idle_polls in [false, true] {
+            let mut buffer = CaptureBuffer::default();
+            let start = Instant::now();
+            assert_eq!(poll(&mut buffer, start, OLD, 9 * N / 4), Some([OLD; N]));
+            if idle_polls {
+                for ms in [10, 20, 60, 90] {
+                    poll(&mut buffer, start + Duration::from_millis(ms), OLD, 0);
+                }
+            }
+            assert!(!buffer.queue.is_empty());
+            assert!(buffer.phase > 0.);
+            let resume = start + CAPTURE_GAP;
+            assert!(poll(&mut buffer, resume, NEW, 3 * N / 2).is_none());
+            assert_eq!(buffer.queue.len(), 3 * N / 2);
+            assert_eq!(buffer.phase, 0.);
+            assert!(!buffer.primed);
+            assert_eq!(
+                poll(&mut buffer, resume + Duration::from_millis(10), NEW, N / 2),
+                Some([NEW; N])
+            );
+        }
+    }
+}
+
 pub(super) struct Sink {
     client: AudioClient,
     render: AudioRenderClient,

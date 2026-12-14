@@ -129,7 +129,38 @@ impl Destination {
         }
     }
 }
+// The capture queue can hold more than one mixer block. Frames already
+// buffered when a gate reopens are still valid for raw meters and Compare.
+#[derive(Default)]
+struct CaptureGate {
+    closed: bool,
+    remaining: usize,
+}
+impl CaptureGate {
+    fn begin(&mut self, open: bool, queued: usize) {
+        if !open {
+            self.remaining = 0;
+        } else if self.closed {
+            // The callback may have filled the reserve since our last tick.
+            self.remaining = queued;
+        }
+        self.closed = !open;
+    }
+    fn consume(&mut self, count: usize) -> usize {
+        let blocked = count.min(self.remaining);
+        self.remaining -= blocked;
+        blocked
+    }
+}
+struct CapturePacket {
+    raw: Block,
+    blocked: usize,
+}
+
 impl Source {
+    fn packet(&mut self) -> Result<Option<Block>> {
+        Ok(self.capture(true)?.map(|packet| packet.raw))
+    }
     fn read(&mut self) -> Result<Block> {
         Ok(self.packet()?.unwrap_or(SILENCE))
     }
@@ -230,13 +261,19 @@ impl Input {
         tap: &mut Option<compare::LiveTap>,
     ) -> Result<bool> {
         let before = self.capture.path;
+        let pressed = backend::pressed(c.key);
+        let open = input_open(c, reference.is_some(), solo, pressed);
         let mut received = false;
+        let mut blocked = 0;
         self.block = self
             .capture
             .read(c, Instant::now(), InputStream::open, |stream| {
-                let packet = stream.source.packet()?;
+                let packet = stream.source.capture(open)?;
                 received = packet.is_some();
-                Ok(packet)
+                Ok(packet.map(|p| {
+                    blocked = p.blocked;
+                    p.raw
+                }))
             });
         // Do not mistake the mixer's clock padding for a microphone packet.
         compare::LiveTap::offer(
@@ -252,23 +289,50 @@ impl Input {
             self.fx.reset_capture(c);
         }
         self.raw = peak(&self.block);
-        let blocked = reference.is_none() && c.active(Fx::Echo);
-        if blocked {
-            // Never feed mic samples recorded without an echo reference
-            // into a delay line that could replay them after reconnection.
-            self.block = SILENCE;
-        }
-        self.fx
-            .run(c, &mut self.block, reference.unwrap_or(&SILENCE))?;
-        self.processed = stereo_peak(&self.block);
-        let pressed = backend::pressed(c.key);
-        let audible = !blocked && c.audible(solo, pressed);
-        if !audible {
-            self.block = SILENCE
-        }
+        self.block[..blocked].fill([0.; 2]);
+        let (processed, audible) =
+            process_input(&mut self.fx, c, &mut self.block, reference, solo, pressed)?;
+        self.processed = processed;
         Ok(audible)
     }
 }
+
+fn observe_capture_gates(inputs: &mut [Input], session: &Session, reference_ready: bool) {
+    let solo = session.inputs.iter().any(|ch| ch.solo);
+    for (input, ch) in inputs.iter_mut().zip(&session.inputs) {
+        let open = input_open(ch, reference_ready, solo, backend::pressed(ch.key));
+        for stream in input.capture.streams_mut() {
+            stream.source.observe_gate(open);
+        }
+    }
+}
+
+fn input_open(c: &Channel, reference_ready: bool, solo: bool, pressed: bool) -> bool {
+    (reference_ready || !c.active(Fx::Echo)) && c.audible(solo, pressed)
+}
+
+fn process_input(
+    chain: &mut Chain,
+    c: &Channel,
+    block: &mut Block,
+    reference: Option<&Block>,
+    solo: bool,
+    pressed: bool,
+) -> Result<(Frame, bool)> {
+    let blocked = reference.is_none() && c.active(Fx::Echo);
+    if blocked {
+        // Never process mic samples recorded without an echo reference.
+        *block = SILENCE;
+    }
+    let audible = input_open(c, reference.is_some(), solo, pressed);
+    chain.run_for_mix(c, block, reference.unwrap_or(&SILENCE), audible)?;
+    let processed = stereo_peak(block);
+    if !audible {
+        *block = SILENCE;
+    }
+    Ok((processed, audible))
+}
+
 // One envelope per output. A loud left sample must attenuate both channels equally.
 struct Ceiling(f32);
 impl Default for Ceiling {
@@ -358,11 +422,12 @@ pub struct InputMeter {
     pub offline: bool,
     pub(crate) capture_changes: u64,
     pub audible: bool,
+    pub plugin_meter_dry: bool,
     pub levels: StageLevels,
 }
 impl InputMeter {
-    fn reset_preview(&mut self) {
-        // Audition keeps the same capture stream while levels restart.
+    fn reset_levels(&mut self) {
+        // A preview or dry insert can change the meters on the same stream.
         *self = Self {
             offline: self.offline,
             backup: self.backup,
@@ -521,6 +586,9 @@ fn run(
             .iter()
             .map(|ch| Input::new(ch).with_context(|| ch.source.name.clone()))
             .collect::<Result<Vec<_>>>()?;
+        // Only a successful reference read can reopen Echo capture.
+        let mut reference_ready = false;
+        observe_capture_gates(&mut inputs, &s, reference_ready);
         let mut master = 0;
         let mut sinks = Vec::new();
         let mut meters = Vec::new();
@@ -538,6 +606,7 @@ fn run(
                             s = next;
                             continue 'setup;
                         }
+                        observe_capture_gates(&mut inputs, &next, reference_ready);
                         // Apply every queued transition before rendering. A → B → Keep
                         // must discard A even if no block ran between B and Keep.
                         for i in preview_transitions(&s, &next) {
@@ -545,7 +614,10 @@ fn run(
                                 .fx
                                 .update_preview(&s.inputs[i], &next.inputs[i])
                                 .with_context(|| next.inputs[i].source.name.clone())?;
-                            stats.inputs[i].reset_preview();
+                            stats.inputs[i].reset_levels();
+                        }
+                        for (input, ch) in inputs.iter_mut().zip(&next.inputs) {
+                            input.fx.prepare_speech(ch);
                         }
                         if s.audition != next.audition {
                             stats.setup = Arc::new(next.clone());
@@ -593,6 +665,7 @@ fn run(
                 }
                 Destination::Playback(sink) => {
                     if sink.wait()? {
+                        observe_capture_gates(&mut inputs, &s, reference_ready);
                         continue;
                     }
                     sink.period()
@@ -613,6 +686,7 @@ fn run(
             if let Ok(request) = requests.try_recv() {
                 tap = Some(request);
             }
+            reference_ready = far.is_some();
             if tap
                 .as_ref()
                 .is_some_and(|t| !s.inputs.iter().any(|c| c.source.id == t.id))
@@ -628,6 +702,10 @@ fn run(
                 m.capture_error = input.capture.error().cloned();
                 if m.offline {
                     continue;
+                }
+                if m.plugin_meter_dry != input.fx.plugin_meter_dry() {
+                    m.reset_levels();
+                    m.plugin_meter_dry = input.fx.plugin_meter_dry();
                 }
                 m.audible = audible;
                 m.raw = input.raw.max(m.raw * 0.94);
@@ -712,7 +790,7 @@ mod tests {
             input.set_path(path);
             let identity = (input.offline, input.backup, input.capture_changes);
             input.peak = 0.5;
-            input.reset_preview();
+            input.reset_levels();
             assert_eq!(
                 (input.offline, input.backup, input.capture_changes),
                 identity

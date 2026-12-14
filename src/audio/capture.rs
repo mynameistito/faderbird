@@ -132,6 +132,13 @@ impl<S> Capture<S> {
         }
     }
 
+    pub fn streams_mut(&mut self) -> impl Iterator<Item = &mut S> {
+        self.primary
+            .stream
+            .iter_mut()
+            .chain(&mut self.backup.stream)
+    }
+
     pub fn error(&self) -> Option<&Arc<str>> {
         // Both slots set their own deadline to failure time + RETRY.
         [&self.primary, &self.backup]

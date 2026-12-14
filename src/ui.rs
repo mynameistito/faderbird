@@ -1324,6 +1324,9 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         )
         .h(18.),
     );
+    if m.plugin_meter_dry {
+        form = form.child(fine(crate::signal::DRY_PLUGIN_NOTE).wrap());
+    }
     let show_curve = kind == Fx::Eq && !s.eq_levels;
     let mut levels = if show_curve {
         bar()
@@ -2834,6 +2837,32 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn tune_and_signal_check_label_the_dry_insert_meter() {
+        run_ui(|| {
+            for tab in [TUNE, 4] {
+                let mut s = State::test_state();
+                s.tab = tab;
+                s.fx = Fx::Plugin;
+                s.session.inputs.push(channel("mic"));
+                s.engine = Some(crate::audio::test_engine());
+                s.meters = crate::audio::Meters::for_session(&s.session);
+                s.meters.frames = 480;
+                s.meters.inputs[0].plugin_meter_dry = true;
+                let mut rt = runtime(s);
+                let dry = |rt: &rune::Runtime<State>| {
+                    rt.elements()
+                        .iter()
+                        .any(|e| e.text.as_deref() == Some(crate::signal::DRY_PLUGIN_NOTE))
+                };
+                assert!(dry(&rt), "tab {tab}");
+                rt.update(|s, _| s.meters.inputs[0].plugin_meter_dry = false);
+                rt.frame(0.02);
+                assert!(!dry(&rt));
+            }
+        });
     }
 
     #[test]
