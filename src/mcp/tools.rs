@@ -62,8 +62,15 @@ fn schema<T: JsonSchema>() -> Value {
     schema.into()
 }
 tools! {
+    Profiles "list_profiles" true "List saved mixes. Supply a name to review devices, sends, and missing hardware against the latest scan." {name:Option<String>},
+    SaveProfile "save_profile" false "Save the current mix. App channels are excluded. Set replace=true to overwrite." {name:String,replace:Option<bool>},
+    RecallProfile "recall_profile" false "Replace the current mix in standby, including session-only apps. Review with list_profiles first." {name:String,confirm:bool},
+    DeleteProfile "delete_profile" false "Delete a named mix profile with confirm=true." {name:String,confirm:bool},
+    ReplaceInput "replace_input" false "Replace a microphone or app in standby by exact device ID from list_devices. Keeps tuning and mute. Sends default off. Explicitly set restore_sends=true to retain enabled sends." {input:String,replacement:String,restore_sends:Option<bool>},
+    Preview "preview_preset" false "Audition a preset on the selected input in Tune without saving. Can immediately change live sound." {input:String,name:String},
+    FinishPreview "finish_preset_preview" false "Keep or cancel the named preset audition on this input." {input:String,name:String,keep:bool},
     Signal "check_signal" true "Trace one input from raw capture through effects, mute, sends and output mixes. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
-    Status "get_status" true "Read mix, virtual mic, MCP and Broadcast connection state, device IDs, gains, mute, solo, fallback, offline inputs, routes and live peaks. Null dB indicates silence." {},
+    Status "get_status" true "Read mix, virtual mic, MCP and Broadcast connection state, device IDs, gains, mute, solo, fallback, offline inputs, routes and stereo levels with one-second peak hold. Input processed_stereo is before mute. Null dB indicates silence." {},
     Devices "list_devices" true "Scan available microphones, playing applications, outputs and installed VST3 plug-ins. Paused players appear separately in paused_applications. Use the returned IDs for changes." {},
     Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves VoxArc Mic connected and silent." {running:bool},
     Connect "connect_microphone" false "Retry attaching VoxArc Mic using the installed driver. Poll get_status for completion." {},
@@ -73,7 +80,7 @@ tools! {
     AddOutput "add_output" false "Add a playback destination or voxarc:mic with all sends off." {output:String},
     RemoveOutput "remove_output" false "Remove a mix destination and its sends. Stop the mix before removing the last one." {output:String},
     Output "set_output" false "Set output gain (-48..12 dB) or mute by destination ID." {output:String,gain_db:Option<f32>,mute:Option<bool>},
-    Send "set_send" false "Route one source to one destination or remove that send. Use voxarc:mic for the virtual mic. Optional send gain -60..12 dB. Avoid sending a call app back to itself." {input:String,output:String,enabled:bool,gain_db:Option<f32>},
+    Send "set_send" false "Route one source to one destination or remove that send. Use voxarc:mic for the virtual mic. Set enabled or gain (-60..12 dB) independently. Avoid sending a call app back to itself." {input:String,output:String,enabled:Option<bool>,gain_db:Option<f32>},
     Reference "set_echo_reference" false "Set the playback device used for echo cancellation. Use 'none' to clear after disabling Echo." {output:String},
     Presets "list_presets" true "List built-in and saved sounds. Pass an input ID to see current and alternate tunings for that source." {input:Option<String>},
     SavePreset "save_preset" false "Save the portable effects on one input under a local name (1-32 characters). Use replace only to overwrite a saved preset. Excludes device gain, sends, echo and plug-ins." {input:String,name:String,replace:Option<bool>},
@@ -100,7 +107,7 @@ fn status(s: &State) -> Value {
         json!({"send_gain_db":gains,"id":ch.source.id,"name":ch.source.name,"gain_db":ch.gain,"mute":ch.mute,"solo":ch.solo,
             "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,"capture_error":m.capture_error.as_deref(),
             "key":if ch.key==0 {"Off".into()}else{format!("F{}",ch.key-111)},"hold_to_talk":ch.talk,
-            "gate_open":m.gate_open,"peak_db":db(m.peak),"sends":sends})
+            "processed_stereo":crate::signal::stereo(m.stereo),"replacement_candidate":s.mic_replacement(ch),"gate_open":m.gate_open,"peak_db":db(m.peak),"sends":sends})
     }).collect();
     let outputs: Vec<_> = s
         .session
@@ -111,11 +118,11 @@ fn status(s: &State) -> Value {
             json!({
                 "id":o.device.id,"name":o.device.name,"gain_db":o.gain,"mute":o.mute,
                 "offline":s.meters.output_error(i).is_some(),"output_error":s.meters.output_error(i),
-                "loudness":s.meters.loudness.get(i),"peak_db":db(s.meters.outputs.get(i).copied().unwrap_or_default())
+                "stereo":crate::signal::stereo(s.meters.stereo_outputs.get(i).copied().unwrap_or_default()),"loudness":s.meters.loudness.get(i),"peak_db":db(s.meters.outputs.get(i).copied().unwrap_or_default())
             })
         })
         .collect();
-    json!({"running":s.engine.is_some(),"frames":s.meters.frames,"inputs":inputs,"outputs":outputs,
+    json!({"preset_preview":s.active_preset_preview().map(|p| json!({"input":p.source_id,"name":p.preset})), "running":s.engine.is_some(),"frames":s.meters.frames,"inputs":inputs,"outputs":outputs,
         "echo_reference":s.session.reference,"echo_reference_error":s.meters.reference_error.as_deref(),"error":s.error,"microphone":{"connected":s.mic.is_some(),"connecting":s.attaching.is_some(),"error":s.mic_error},
         "broadcast":s.nv.transport,"broadcast_detected":s.nv_detected,"broadcast_mix":s.nv.through_mix(),"mcp_url":s.mcp.url()})
 }
@@ -213,6 +220,67 @@ impl Tool {
         use Outcome::*;
         let data = match self {
             Self::Status(_) => status(s),
+            Self::Profiles(a) => {
+                let names = s.profiles.iter().map(|p| &p.name).collect::<Vec<_>>();
+                let review = a
+                    .name
+                    .as_deref()
+                    .map(|name| {
+                        let p = s.profiles.find(name).context("Unknown profile")?;
+                        Ok::<_, anyhow::Error>(crate::profiles::review(
+                            p,
+                            &s.devices,
+                            s.mic.is_some(),
+                        ))
+                    })
+                    .transpose()?;
+                json!({"profiles":names, "review":review, "error":s.profiles.problem})
+            }
+            Self::SaveProfile(a) => json!(s.save_profile(&a.name, a.replace.unwrap_or(false))?),
+            Self::RecallProfile(a) => {
+                ensure!(a.confirm, "Confirm recall with confirm=true");
+                s.recall_profile(&a.name)?;
+                status(s)
+            }
+            Self::DeleteProfile(a) => {
+                ensure!(a.confirm, "Confirm deletion with confirm=true");
+                s.profiles.remove(&a.name)?;
+                s.profiles_ui.reset_after_recall();
+                json!({"deleted":a.name})
+            }
+            Self::ReplaceInput(a) => {
+                crate::ui::replace_input(
+                    s,
+                    a.input,
+                    &a.replacement,
+                    a.restore_sends.unwrap_or(false),
+                )?;
+                status(s)
+            }
+            Self::Preview(a) => {
+                let index = input_index(&s.session, &a.input)?;
+                s.presets.preview(&s.session.inputs[index], &a.name)?;
+                s.set_tab(crate::ui::TUNE);
+                s.select(index);
+                s.set_inspector(crate::Inspector::Presets);
+                s.start_preset_preview(&a.name);
+                ensure!(s.error.is_empty(), "{}", s.error);
+                status(s)
+            }
+            Self::FinishPreview(a) => {
+                let preset = s.presets.find(&a.name).context("Unknown preset")?;
+                ensure!(
+                    s.active_preset_preview()
+                        .is_some_and(|p| p.source_id == a.input && p.preset == preset.name),
+                    "No matching active preview"
+                );
+                if a.keep {
+                    s.keep_preset_preview();
+                } else {
+                    s.cancel_preset_preview();
+                }
+                status(s)
+            }
             Self::Signal(a) => crate::signal::report(s, input_index(&s.session, &a.input)?),
             Self::Devices(_) => {
                 s.refresh();
@@ -401,7 +469,13 @@ impl Tool {
             Self::Send(a) => {
                 let c = &mut session.inputs[input(&a.input)?];
                 let i = output(&a.output)?;
-                c.sends[i] = a.enabled;
+                ensure!(
+                    a.enabled.is_some() || a.gain_db.is_some(),
+                    "Set enabled or gain_db"
+                );
+                if let Some(enabled) = a.enabled {
+                    c.sends[i] = enabled;
+                }
                 if let Some(db) = a.gain_db {
                     c.send_gain[i] = bounded(db, -60., 12.)?;
                 }

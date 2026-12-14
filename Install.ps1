@@ -2,7 +2,7 @@
 param([switch]$InstallCli, [switch]$ResumeMix)
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot 'target\release\voxarc.exe'
-$cli = Join-Path $PSScriptRoot 'target\release\voxarcctl.exe'
+$cli = Join-Path $PSScriptRoot 'target\release\voxarc-cli.exe'
 if (!(Test-Path -LiteralPath $exe) -or !(Test-Path -LiteralPath $cli)) {
     throw 'Build VoxArc first with cargo build --release --locked.'
 }
@@ -13,7 +13,7 @@ Copy-Item -LiteralPath $exe -Destination $destination -Force
 Copy-Item -LiteralPath $cli -Destination $folder -Force
 if ($InstallCli) {
     $install = Start-Process -FilePath $destination -ArgumentList '--install-cli' -WindowStyle Hidden -Wait -PassThru
-    if ($install.ExitCode -ne 0) { throw 'Unable to install voxarcctl. Check for an existing command in your local bin folder.' }
+    if ($install.ExitCode -ne 0) { throw 'Unable to install voxarc. Check for an existing command in your local bin folder.' }
 }
 foreach ($doc in 'README.md','LICENSE','THIRD_PARTY.md','THIRD-PARTY-NOTICES.txt') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $doc) -Destination $folder -Force

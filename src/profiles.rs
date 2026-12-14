@@ -21,7 +21,7 @@ struct Store {
     profiles: Vec<Profile>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct SaveSummary {
     pub name: String,
     pub replaced: bool,
@@ -29,7 +29,7 @@ pub struct SaveSummary {
     pub bypassed_plugins: usize,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct SourceReview {
     pub name: String,
     pub kind: &'static str,
@@ -44,7 +44,7 @@ pub struct SourceReview {
     pub has_plugin: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct DestinationReview {
     pub name: String,
     pub is_mixer: bool,
@@ -54,13 +54,13 @@ pub struct DestinationReview {
     pub send_count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct ReferenceReview {
     pub name: String,
     pub available: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Review {
     pub sources: Vec<SourceReview>,
     pub destinations: Vec<DestinationReview>,

@@ -30,6 +30,7 @@ use rune::{
 pub(super) use self_test::SelfTest;
 use serde_json::{Value, json};
 pub(super) use source_edit::SourceEdit;
+pub(crate) use source_edit::replace_input;
 
 const BG: u32 = 0x101115;
 const PANEL: u32 = 0x191a20;
@@ -2505,8 +2506,8 @@ fn mcp_settings(s: &State) -> El {
         .child(bar().child(cap("COMMAND LINE")).child(space()).child(mono(if server.cli_installed{"INSTALLED"}else{"OPTIONAL"},if server.cli_installed{GREEN}else{MUTED})))
         .child(bar().child(button(if live{"Open CLI"}else{"Start server + CLI"},true,|s|s.mcp.open_cli()).key("openCli"))
             .child(button(if server.cli_installed{"Reinstall CLI"}else{"Install CLI"},false,|s|s.mcp.install_cli()).key("installCli")))
-        .child(fine(if server.cli_installed{"Run voxarcctl in a terminal or open a connected prompt here."}else{"Install voxarcctl for your account or open a connected prompt here."}).wrap())
-        .child(mono("voxarcctl chain --input C1U",GREEN))
+        .child(fine(if server.cli_installed{"Run voxarc in a terminal or open a connected prompt here."}else{"Install voxarc for your account or open a connected prompt here."}).wrap())
+        .child(mono("voxarc chain --input C1U",GREEN))
         .child(line())
         .child(cap("STDIO"))
         .child(body("Launch VoxArc with the argument --mcp-stdio.").wrap())

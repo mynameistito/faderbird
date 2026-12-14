@@ -46,6 +46,7 @@ cpal = {version="0.17.3",optional=true}
 windows = { version = "0.62", features = ["Win32_Media_Audio_Endpoints", "Win32_System_Com"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_Security",
     "Win32_Security_Cryptography",
