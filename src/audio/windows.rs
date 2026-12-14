@@ -2,7 +2,7 @@
 mod apps;
 use super::*;
 use crate::microphone::NAME;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 use wasapi::{
     AudioCaptureClient, AudioClient, AudioRenderClient, DeviceEnumerator, DeviceState, Direction,
     Handle, SampleType, SessionState, StreamMode, WaveFormat,
@@ -177,8 +177,18 @@ pub(super) struct Source {
     _client: AudioClient,
     player: Option<apps::Player>,
     capture: AudioCaptureClient,
-    queue: VecDeque<Frame>,
     buf: Vec<u8>,
+    buffer: CaptureBuffer,
+}
+
+// Allow ordinary jitter, but don't replay the reserve after a pause longer
+// than the 80 ms capture buffer. A paused loopback can stay open indefinitely.
+const CAPTURE_GAP: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct CaptureBuffer {
+    queue: VecDeque<Frame>,
+    last_packet: Option<Instant>,
     primed: bool,
     phase: f32,
 }
@@ -195,10 +205,11 @@ impl Source {
             _client: client,
             player,
             capture,
-            queue: VecDeque::with_capacity(9600),
             buf: vec![0; 9600 * 8],
-            primed: false,
-            phase: 0.,
+            buffer: CaptureBuffer {
+                queue: VecDeque::with_capacity(9600),
+                ..Default::default()
+            },
         })
     }
     pub(super) fn packet(&mut self) -> Result<Option<Block>> {
@@ -208,19 +219,45 @@ impl Source {
                 "Player closed. Re-add the app to resume capture."
             );
         }
-        while self.capture.get_next_packet_size()?.unwrap_or(0) > 0 {
-            let (n, _) = self.capture.read_from_device(&mut self.buf)?;
-            if n == 0 {
-                break;
+        self.buffer.poll(Instant::now(), |queue| {
+            while self.capture.get_next_packet_size()?.unwrap_or(0) > 0 {
+                let (n, _) = self.capture.read_from_device(&mut self.buf)?;
+                if n == 0 {
+                    break;
+                }
+                for f in self.buf[..n as usize * 8].as_chunks::<8>().0 {
+                    queue.push_back([
+                        f32::from_le_bytes(f[..4].try_into()?),
+                        f32::from_le_bytes(f[4..].try_into()?),
+                    ]);
+                }
             }
-            for f in self.buf[..n as usize * 8].as_chunks::<8>().0 {
-                self.queue.push_back([
-                    f32::from_le_bytes(f[..4].try_into()?),
-                    f32::from_le_bytes(f[4..].try_into()?),
-                ]);
-            }
+            Ok(())
+        })
+    }
+}
+
+impl CaptureBuffer {
+    fn poll(
+        &mut self,
+        now: Instant,
+        receive: impl FnOnce(&mut VecDeque<Frame>) -> Result<()>,
+    ) -> Result<Option<Block>> {
+        if self
+            .last_packet
+            .is_some_and(|last| now.duration_since(last) >= CAPTURE_GAP)
+        {
+            self.queue.clear();
+            self.phase = 0.;
+            self.primed = false;
+            self.last_packet = None;
         }
         let q = &mut self.queue;
+        let before = q.len();
+        receive(q)?;
+        if q.len() > before {
+            self.last_packet = Some(now);
+        }
         if q.len() > N * 5 {
             q.drain(..q.len() - 2 * N);
         }
@@ -245,6 +282,65 @@ impl Source {
         Ok(Some(out))
     }
 }
+
+#[cfg(test)]
+mod capture_buffer_tests {
+    use super::*;
+
+    const OLD: Frame = [0.25, -0.25];
+    const NEW: Frame = [-0.75, 0.75];
+
+    fn poll(buffer: &mut CaptureBuffer, now: Instant, frame: Frame, n: usize) -> Option<Block> {
+        buffer
+            .poll(now, |queue| {
+                queue.extend(std::iter::repeat_n(frame, n));
+                Ok(())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn short_jitter_preserves_the_reserve_and_clock_correction() {
+        let mut buffer = CaptureBuffer::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(poll(&mut buffer, start, OLD, 9 * N / 4), Some([OLD; N]));
+        assert_eq!(poll(&mut buffer, at(10), OLD, 0), Some([OLD; N]));
+        let phase = buffer.phase;
+        assert!(phase > 0.);
+        assert!(poll(&mut buffer, at(20), OLD, 0).is_none());
+        assert_eq!(buffer.phase, phase);
+        let resumed = poll(&mut buffer, at(30), NEW, 7 * N / 4).unwrap();
+        assert_eq!(resumed[0], OLD);
+        assert_eq!(resumed[N - 1], NEW);
+    }
+
+    #[test]
+    fn a_long_gap_discards_stale_frames_before_repriming() {
+        for idle_polls in [false, true] {
+            let mut buffer = CaptureBuffer::default();
+            let start = Instant::now();
+            assert_eq!(poll(&mut buffer, start, OLD, 9 * N / 4), Some([OLD; N]));
+            if idle_polls {
+                for ms in [10, 20, 60, 90] {
+                    poll(&mut buffer, start + Duration::from_millis(ms), OLD, 0);
+                }
+            }
+            assert!(!buffer.queue.is_empty());
+            assert!(buffer.phase > 0.);
+            let resume = start + CAPTURE_GAP;
+            assert!(poll(&mut buffer, resume, NEW, 3 * N / 2).is_none());
+            assert_eq!(buffer.queue.len(), 3 * N / 2);
+            assert_eq!(buffer.phase, 0.);
+            assert!(!buffer.primed);
+            assert_eq!(
+                poll(&mut buffer, resume + Duration::from_millis(10), NEW, N / 2),
+                Some([NEW; N])
+            );
+        }
+    }
+}
+
 pub(super) struct Sink {
     client: AudioClient,
     render: AudioRenderClient,
