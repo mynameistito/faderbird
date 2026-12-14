@@ -501,6 +501,22 @@ fn diagnose(s: &State, i: usize, j: usize) -> Diagnosis {
                 },
             )),
         },
+        "Check mic ID" => Diagnosis {
+            kind: DiagnosisKind::InputOffline,
+            status: "Check mic ID",
+            color: AMBER,
+            summary: format!(
+                "{in_name} has a different device ID. In Standby, open + Mic and review the replacement."
+            ),
+            action: Some((
+                "Open Mixer".into(),
+                FixAction::Mixer {
+                    output_id: Some(out_id),
+                    input_id: Some(in_id),
+                    open_app_picker: false,
+                },
+            )),
+        },
         "Reconnecting" => {
             let detail = s.meters.inputs[i]
                 .capture_error
@@ -2292,6 +2308,14 @@ mod tests {
                 assert_eq!(diagnose(&rt.state, 0, 1).kind, DiagnosisKind::InputOffline);
                 tap(&mut rt, "signalFixAction");
                 assert_eq!(rt.state.tab, 1);
+
+                let mut candidate = rt.state.session.inputs[0].source.clone();
+                candidate.id = "replacement".into();
+                rt.update(|s, _| s.devices.inputs = vec![candidate]);
+                let hint = diagnose(&rt.state, 0, 1);
+                assert_eq!(hint.kind, DiagnosisKind::InputOffline);
+                assert_eq!(hint.status, "Check mic ID");
+                assert!(matches!(hint.action, Some((_, FixAction::Mixer { .. }))));
 
                 // 13. Echo offline -> Routing.
                 rt.update(|s, _| {

@@ -170,7 +170,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         notes.push(
             "Playback source unavailable. VoxArc will reconnect when the same device returns.",
         )
-    } else if (m.offline || m.backup || s.engine.is_none()) && s.mic_replacement(ch).is_some() {
+    } else if !m.backup && (m.offline || s.engine.is_none()) && s.mic_replacement(ch).is_some() {
         notes.push("A microphone with the same name has a different device ID. In Standby, open + Mic and review the replacement.")
     } else if m.offline {
         notes.push("Microphone unavailable. VoxArc will retry the saved device ID.")

@@ -284,7 +284,7 @@ fn picker_panel(s: &State, kind: Picker) -> El {
                 )
                 .wrap(),
             );
-            if s.engine.is_some() {
+            if !source_edit::is_standby(s) {
                 list = list.child(
                     fine("Stop the mix to review this mic. + adds a separate channel.").wrap(),
                 );

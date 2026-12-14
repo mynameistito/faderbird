@@ -86,7 +86,7 @@ fn is_missing_source(s: &State, ch: &Channel) -> bool {
     }
 }
 
-fn is_standby(s: &State) -> bool {
+pub(super) fn is_standby(s: &State) -> bool {
     s.engine.is_none()
         && s.retiring
             .as_ref()
@@ -713,7 +713,10 @@ pub(super) fn replace_section(s: &State, ch: &Channel) -> Option<El> {
                 .wrap(),
             );
         if kind == SourceKind::Mic && proposed.name == ch.source.name {
-            card = card.child(fine("Same name, different device ID. Verify this microphone before restoring sends.").wrap());
+            card = card
+                .child(fine(format!("Current ID: {}", ch.source.id)).wrap())
+                .child(fine(format!("Proposed ID: {}", proposed.id)).wrap())
+                .child(fine("Verify the proposed microphone before restoring sends.").wrap());
         }
         if ch.fallback.as_ref().is_some_and(|fb| fb.id == proposed.id) {
             card = card.child(
