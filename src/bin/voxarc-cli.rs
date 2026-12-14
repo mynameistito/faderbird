@@ -98,6 +98,10 @@ impl Client {
         Ok(r["structuredContent"].take())
     }
     fn resolve(&mut self, name: &str, args: &mut Value) -> Result<()> {
+        // Mode patches must reach the server with the exact destination ID.
+        if name == "set_output" && args.get("mode").is_some() {
+            return Ok(());
+        }
         for (field, list) in [("input", "inputs"), ("output", "outputs")] {
             let Some(query) = args[field].as_str() else {
                 continue;
@@ -436,8 +440,9 @@ fn write_signal(out: &mut impl Write, result: &Value) -> io::Result<()> {
     for route in result["routes"].as_array().into_iter().flatten() {
         writeln!(
             out,
-            "{}   {}   input est. {} dB   mix {} LUFS (3s)   {} dBTP",
+            "{}   {}   {}   input est. {} dB   mix {} LUFS (3s)   {} dBTP",
             route["name"].as_str().unwrap_or_default(),
+            route["mode"].as_str().unwrap_or_default(),
             route["status"].as_str().unwrap_or_else(|| {
                 if route["send"] == false {
                     "send off"
@@ -497,8 +502,10 @@ fn write_status(out: &mut impl Write, s: &Value) -> io::Result<()> {
             } else {
                 ""
             };
-            let sends = if list == "inputs" {
+            let details = if list == "inputs" {
                 format!("{availability}  -> {}", ch["sends"])
+            } else if let Some(mode) = ch["mode"].as_str() {
+                format!("{availability}  {mode}")
             } else {
                 availability.to_owned()
             };
@@ -510,7 +517,7 @@ fn write_status(out: &mut impl Write, s: &Value) -> io::Result<()> {
                 state,
                 number(&ch["gain_db"]),
                 level,
-                sends
+                details
             )?;
             if list == "inputs" {
                 write_backup(out, ch)?;
@@ -683,7 +690,15 @@ fn flags(schema: &Value, words: &[String]) -> Result<Value> {
             || prop["type"]
                 .as_array()
                 .is_some_and(|ty| ty.iter().any(|v| v == "string"));
-        let value = if let Some(options) = prop["enum"].as_array() {
+        let value = if key == "mode" {
+            ensure!(
+                prop["enum"]
+                    .as_array()
+                    .is_some_and(|modes| modes.iter().any(|mode| mode == raw)),
+                "Expected --mode stereo, mono or swap"
+            );
+            json!(raw)
+        } else if let Some(options) = prop["enum"].as_array() {
             options
                 .iter()
                 .find(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(raw)))
@@ -716,6 +731,7 @@ const HELP: &str = r#"VoxArc CLI   •   voxarc <command> [options] [--json]
   voxarc preset swap --input C1U
   voxarc effect set --input C1U --effect Expand --param Release=137.5
   voxarc input set --input C1U --gain-db -6
+  voxarc output set --output DEVICE_ID --mode mono
   voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
   voxarc send apply '{"patches":[{"input":"INPUT_ID","output":"voxarc:mic","expected_enabled":false,"enabled":true}]}'
   voxarc volume set --output Headphones --percent 40
@@ -729,7 +745,8 @@ Use --help after a command for its exact schema. Use --json for scripts.
 Use --param 'Low gain=-1.5' for spaced names. Repeat --param as needed.
 Replacement disables sends by default. To restore, review status --json first.
 Repeat --expected-send for every active destination ID on the old input.
-Use an ID or unique name for input and output. Raw calls and send apply require exact IDs.
+Use an ID or unique name for input and output. Raw calls, send apply and output mode changes
+require exact IDs from status --json. Modes are stereo, mono and swap.
 Use a single dash in place of a JSON object to read it from stdin.
 Use shell for a connected session. Type exit to leave.
 
@@ -1182,6 +1199,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn output_modes_use_the_output_patch_schema() -> Result<()> {
+        assert_eq!(alias("set_output"), "output set");
+        let schema = json!({"properties":{
+            "output":{"type":"string"}, "mode":{"type":"string","enum":["stereo","mono","swap"]},
+            "gain_db":{}, "mute":{}
+        }});
+        for mode in ["stereo", "mono", "swap"] {
+            let words = shlex::split(&format!(
+                "--output voxarc:mic --mode {mode} --gain-db -3 --mute false"
+            ))
+            .unwrap();
+            assert_eq!(
+                flags(&schema, &words)?,
+                json!({"output":"voxarc:mic","mode":mode,"gain_db":-3,"mute":false})
+            );
+        }
+        for args in ["--mode reverse", "--mode null", "--mode mono --mode swap"] {
+            assert!(flags(&schema, &shlex::split(args).unwrap()).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn exact_effect_args() -> Result<()> {
         let schema = json!({"properties":{"input":{"type":"string"},"effect":{"enum":["Expand"]},"parameters":{},"enabled":{}}});

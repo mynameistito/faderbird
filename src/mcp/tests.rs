@@ -740,6 +740,98 @@ fn mixer_commands_are_atomic() {
     assert!(call("get_status", json!({})).unwrap()["inputs"][0]["mute"] == true);
 }
 
+#[test]
+fn output_modes_are_exact_atomic_patches() -> Result<()> {
+    let schema = &tools::catalog()
+        .iter()
+        .find(|t| t["name"] == "set_output")
+        .unwrap()["inputSchema"];
+    assert_eq!(schema["required"], json!(["output"]));
+    assert_eq!(
+        schema["properties"]["mode"]["enum"],
+        json!(["stereo", "mono", "swap"])
+    );
+
+    let mut s = State::test_state();
+    s.session.add_bus(Device::virtual_mic());
+    for id in ["usb-A", "usb-B"] {
+        s.session.add_bus(Device {
+            id: id.into(),
+            name: "Headphones".into(),
+        });
+    }
+    let mut ch = Channel::new(Device::default(), 3);
+    ch.sends[2] = true;
+    ch.send_gain[2] = -4.;
+    s.session.inputs.push(ch);
+    let (updates, live) = std::sync::mpsc::channel();
+    s.live_sink = Some(updates);
+    let mut call = |name: &str, args: Value| {
+        let (tx, rx) = oneshot::channel();
+        tools::Tool::parse(name, args)?.dispatch(&mut s, tx);
+        s.save = None;
+        rx.blocking_recv()?
+    };
+    let before = call("get_status", json!({}))?;
+    assert_eq!(before["outputs"][2]["mode"], "stereo");
+    for invalid in [
+        json!("reverse"),
+        json!("Mono"),
+        json!(false),
+        json!(null),
+        json!({"mono":null}),
+    ] {
+        assert!(
+            call(
+                "set_output",
+                json!({
+                    "output":"usb-B","mode":invalid,"mute":true,"gain_db":-6
+                })
+            )
+            .is_err()
+        );
+    }
+    for id in ["Headphones", "usb", "usb-b", "blood:mic"] {
+        assert!(call("set_output", json!({"output":id,"mode":"mono","mute":true})).is_err());
+    }
+    assert!(
+        call(
+            "set_output",
+            json!({"output":"usb-B","mode":"swap","gain_db":13})
+        )
+        .is_err()
+    );
+    assert_eq!(call("get_status", json!({}))?, before);
+    assert!(live.try_recv().is_err());
+
+    let patched = call(
+        "set_output",
+        json!({
+            "output":"usb-B","mode":"mono","mute":true,"gain_db":-6
+        }),
+    )?;
+    assert_eq!(patched["outputs"][2]["mode"], "mono");
+    assert_eq!(patched["outputs"][2]["mute"], true);
+    assert_eq!(patched["outputs"][2]["gain_db"], -6.);
+    assert_eq!(patched["outputs"][0], before["outputs"][0]);
+    assert_eq!(patched["outputs"][1], before["outputs"][1]);
+    assert_eq!(patched["inputs"], before["inputs"]);
+    let update = live.try_recv()?;
+    assert_eq!(update.outputs[2].mode, crate::model::OutputMode::Mono);
+    assert_eq!(update.inputs[0].sends, [true, false, true]);
+    assert_eq!(update.inputs[0].send_gain, [0., 0., -4.]);
+    let unmuted = call("set_output", json!({"output":"usb-B","mute":false}))?;
+    assert_eq!(unmuted["outputs"][2]["mode"], "mono");
+    for mode in ["swap", "stereo"] {
+        call("set_output", json!({"output":"usb-B","mode":mode}))?;
+        let status = call("get_status", json!({}))?;
+        assert_eq!(status["outputs"][2]["mode"], mode);
+        assert_eq!(status["outputs"][2]["gain_db"], -6.);
+        assert_eq!(status["outputs"][2]["mute"], false);
+    }
+    Ok(())
+}
+
 fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
@@ -1042,12 +1134,13 @@ fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow
     assert!(status["inputs"][0]["active_source"].is_null());
     assert!(status["inputs"][0]["processed_stereo"]["left_db"].is_null());
     assert_eq!(status["inputs"][0]["replacement_candidate"]["id"], "new");
+    call("set_output", json!({"output":"voxarc:mic","mode":"swap"}))?;
     call("save_profile", json!({"name":"Desk"}))?;
     assert!(call("save_profile", json!({"name":"Desk"})).is_err());
-    assert_eq!(
-        call("list_profiles", json!({"name":"Desk"}))?["review"]["missing_sources"],
-        1
-    );
+    call("set_output", json!({"output":"voxarc:mic","mode":"stereo"}))?;
+    let review = call("list_profiles", json!({"name":"Desk"}))?;
+    assert_eq!(review["review"]["missing_sources"], 1);
+    assert_eq!(review["review"]["destinations"][0]["mode"], "swap");
     assert!(call("replace_input", json!({"input":"old","replacement":"gone"})).is_err());
     let replaced = call("replace_input", json!({"input":"old","replacement":"new"}))?;
     assert_eq!(replaced["inputs"][0]["mute"], true);
@@ -1071,6 +1164,7 @@ fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow
     )?;
     assert!(call("recall_profile", json!({"name":"Desk","confirm":false})).is_err());
     let recalled = call("recall_profile", json!({"name":"Desk","confirm":true}))?;
+    assert_eq!(recalled["outputs"][0]["mode"], "swap");
     let restored = call(
         "replace_input",
         json!({"input":"old","replacement":"new","restore_sends":true,

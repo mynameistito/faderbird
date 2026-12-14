@@ -2,7 +2,7 @@ use super::{Reply, State};
 use crate::{
     Action, Channel, Device, Fx, Session,
     dsp::readout_db as db,
-    model::{ORDER, SendPatch, Stage},
+    model::{ORDER, OutputMode, SendPatch, Stage},
 };
 use anyhow::{Context, Result, bail, ensure};
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -26,13 +26,19 @@ enum Key {
     F10,
 }
 
+// Omission keeps the current setting. An explicit null is not a mode.
+fn output_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<OutputMode>, D::Error> {
+    let name = String::deserialize(d)?;
+    OutputMode::deserialize(serde::de::value::StringDeserializer::new(name)).map(Some)
+}
+
 // Generate discovery and argument decoding from the same definitions.
 macro_rules! tools {
-    ($($id:ident $name:literal $read:literal $description:literal {$($field:ident:$ty:ty),*}),* $(,)?)=>{
+    ($($id:ident $name:literal $read:literal $description:literal {$($(#[$attr:meta])* $field:ident:$ty:ty),*}),* $(,)?)=>{
         $(
             #[derive(Deserialize,JsonSchema)]
             #[serde(deny_unknown_fields)]
-            pub(super) struct $id { $($field:$ty),* }
+            pub(super) struct $id { $($(#[$attr])* $field:$ty),* }
         )*
         pub(super) enum Tool { $($id($id)),* }
         impl Tool {
@@ -72,15 +78,15 @@ fn schema<T: JsonSchema>() -> Value {
     schema.into()
 }
 tools! {
-    Profiles "list_profiles" true "List saved mixes. Supply a name to review devices, sends, and missing hardware against the latest scan." {name:Option<String>},
+    Profiles "list_profiles" true "List saved mixes. Supply a name to review devices, sends, output modes and missing hardware against the latest scan." {name:Option<String>},
     SaveProfile "save_profile" false "Save the current mix. App channels are excluded. Set replace=true to overwrite." {name:String,replace:Option<bool>},
     RecallProfile "recall_profile" false "Replace the current mix in standby, including session-only apps. Review with list_profiles first." {name:String,confirm:bool},
     DeleteProfile "delete_profile" false "Delete a named mix profile with confirm=true." {name:String,confirm:bool},
     ReplaceInput "replace_input" false "Replace a microphone or app in standby by exact device ID from list_devices. Keeps tuning and mute. Sends default off. To restore, set restore_sends=true and pass this input's reviewed get_status sends array as expected_sends. Any change to the active destination IDs cancels replacement." {input:String,replacement:String,restore_sends:Option<bool>,expected_sends:Option<Vec<String>>},
     Preview "preview_preset" false "Audition a preset on the selected input in Tune without saving. Can immediately change live sound." {input:String,name:String},
     FinishPreview "finish_preset_preview" false "Keep or cancel the named preset audition on this input." {input:String,name:String,keep:bool},
-    Signal "check_signal" true "Trace one input with per-route Why silent guidance, first quiet effect, stopping, virtual mic readiness and autosave state. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
-    Status "get_status" true "Read running and stopping, virtual mic readiness, autosave, MCP and Broadcast state, device IDs, gains, mute, solo, fallback, offline inputs, active sends, main output Why silent guidance, first quiet effect and stereo levels with one-second peak hold. Input processed_stereo is before mute. When plugin_meter_dry is true the insert and downstream meters exclude VST3 processing. Null dB indicates silence." {},
+    Signal "check_signal" true "Trace one input with per-route Why silent guidance, first quiet effect, stopping, virtual mic readiness and autosave state. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send gain, channel mode and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
+    Status "get_status" true "Read running and stopping, virtual mic readiness, autosave, MCP and Broadcast state, device IDs, gains, mute, solo, fallback, offline inputs, active sends, output modes, main output Why silent guidance, first quiet effect and stereo levels with one-second peak hold. Input processed_stereo is before mute. When plugin_meter_dry is true the insert and downstream meters exclude VST3 processing. Null dB indicates silence." {},
     Devices "list_devices" true "Scan available microphones, playing applications, outputs and installed VST3 plug-ins. Paused players appear separately in paused_applications. Use the returned IDs for changes." {},
     Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves VoxArc Mic connected and silent." {running:bool},
     Connect "connect_microphone" false "Retry attaching VoxArc Mic using the installed driver. Poll get_status for completion." {},
@@ -89,7 +95,12 @@ tools! {
     Input "set_input" false "Patch an input by ID. Gain -36..24 dB, pan -1..1, delay 0..1000 ms. Use fallback_id 'none' to clear. hold_to_talk false means hold to mute." {input:String,gain_db:Option<f32>,mute:Option<bool>,solo:Option<bool>,mono:Option<bool>,pan:Option<f32>,delay_ms:Option<f32>,fallback_id:Option<String>,key:Option<Key>,hold_to_talk:Option<bool>},
     AddOutput "add_output" false "Add a playback destination or voxarc:mic with all sends off." {output:String},
     RemoveOutput "remove_output" false "Remove a mix destination and its sends. Stop the mix before removing the last one." {output:String},
-    Output "set_output" false "Set output gain (-48..12 dB) or mute by destination ID." {output:String,gain_db:Option<f32>,mute:Option<bool>},
+    Output "set_output" false "Patch gain (-48..12 dB), mute or mode by exact output ID. stereo preserves channels, mono averages both sides and swap exchanges left and right." {
+        output:String,gain_db:Option<f32>,mute:Option<bool>,
+        #[serde(default, deserialize_with = "output_mode")]
+        #[schemars(with = "OutputMode")]
+        mode:Option<OutputMode>
+    },
     Send "set_send" false "Route one source to one destination or remove that send. Use voxarc:mic for the virtual mic. Set enabled or gain (-60..12 dB) independently. Avoid sending a call app back to itself." {input:String,output:String,enabled:Option<bool>,gain_db:Option<f32>},
     Sends "set_sends" false "Apply send switches together. Use exact input and output IDs from get_status. Set expected_enabled to whether inputs[].sends contains the output ID, and enabled to the desired state. To enable a send with a backup mic, copy capture_review into expected_capture. A changed capture, stale switch, duplicate, missing or unsafe route rejects the entire batch. Can transmit live audio. Gains, mute and solo stay unchanged." {patches:Vec<SendPatch>},
     Reference "set_echo_reference" false "Set the playback device used for echo cancellation. Use 'none' to clear after disabling Echo." {output:String},
@@ -133,7 +144,7 @@ fn status(s: &State) -> Value {
         .enumerate()
         .map(|(i, o)| {
             json!({
-                "id":o.device.id,"name":o.device.name,"gain_db":o.gain,"mute":o.mute,
+                "id":o.device.id,"name":o.device.name,"gain_db":o.gain,"mute":o.mute,"mode":o.mode,
                 "offline":s.meters.output_error(i).is_some(),"output_error":s.meters.output_error(i),
                 "stereo":crate::signal::stereo(s.meters.stereo_outputs.get(i).copied().unwrap_or_default()),"loudness":s.meters.loudness.get(i),"peak_db":db(s.meters.outputs.get(i).copied().unwrap_or_default())
             })
@@ -514,6 +525,13 @@ impl Tool {
             }
             Self::Output(a) => {
                 let bus = &mut session.outputs[output(&a.output)?];
+                if let Some(mode) = a.mode {
+                    ensure!(
+                        bus.device.id == a.output,
+                        "Use the exact output ID from get_status."
+                    );
+                    bus.mode = mode;
+                }
                 if let Some(g) = a.gain_db {
                     bus.gain = bounded(g, -48., 12.)?
                 }

@@ -7,7 +7,7 @@
 use super::{Ceiling, process_input};
 use crate::{
     dsp::{Block, Chain, N, SILENCE, amp, db, peak},
-    model::{Channel, Device, Fx, Session},
+    model::{Channel, Device, Fx, OutputMode, Session},
     signal::Analyzer,
 };
 use anyhow::{Result, ensure};
@@ -105,6 +105,7 @@ fn run_with_tap(mut tap: impl FnMut(&'static str, &mut Block)) -> Report {
             check_mute(&mut tap),
             check_solo(&mut tap),
             check_bus_mixing(&mut tap),
+            check_output_modes(&mut tap),
             check_limiters(&mut tap),
         ],
         limitation: LIMITATION,
@@ -152,8 +153,8 @@ fn process_channel(
     solo: bool,
     mut block: Block,
 ) -> Result<(Block, f32, bool)> {
-    let ([left, right], audible) =
-        process_input(chain, ch, &mut block, Some(&SILENCE), solo, false)?;
+    let (peaks, audible) = process_input(chain, ch, &mut block, Some(&SILENCE), solo, false)?;
+    let [left, right] = peaks.stereo;
     Ok((block, left.max(right), audible))
 }
 
@@ -661,6 +662,43 @@ fn check_bus_mixing(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResu
     run().unwrap_or_else(|e| failed(ID, NAME, e))
 }
 
+fn check_output_modes(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult {
+    let mut session = Session::default();
+    session.add_bus(test_device("self-test:main", "Main"));
+    session.add_bus(test_device("self-test:monitor", "Monitor"));
+    let mut source = bypassed_channel("self-test:stereo", "Stereo", 2);
+    source.sends.fill(true);
+    session.inputs.push(source);
+
+    let mut input = [[0.75, -0.25]; N];
+    input[0] = [1.5, -1.5];
+    input[1] = [1.5, 0.];
+    let mut expected = [[0.25; 2]; N];
+    expected[0] = [0.; 2];
+    expected[1] = [0.75; 2];
+    session.outputs[1].mode = OutputMode::Mono;
+    let mut monitor = mix_bus(&mut Ceiling::default(), &session, 1, &[input]);
+    tap("output_mono", &mut monitor);
+
+    let asymmetric = [[0.75, -0.25]; N];
+    session.outputs[1].mode = OutputMode::Swap;
+    let mut swapped = mix_bus(&mut Ceiling::default(), &session, 1, &[asymmetric]);
+    tap("output_swap", &mut swapped);
+    let main = mix_bus(&mut Ceiling::default(), &session, 0, &[asymmetric]);
+    CheckResult {
+        id: "output_modes",
+        name: "Output modes",
+        passed: monitor == expected && swapped == [[-0.25, 0.75]; N] && main == asymmetric,
+        detail: format!(
+            "stereo {:?}, mono {:?}, swapped {:?}, opposite phase {}",
+            main[2],
+            monitor[2],
+            swapped[2],
+            format_db(monitor[0][0].abs())
+        ),
+    }
+}
+
 fn check_limiters(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult {
     const ID: &str = "limiter_ceiling";
     const NAME: &str = "Channel & bus limiter";
@@ -743,7 +781,7 @@ mod tests {
             let (meter, audible) =
                 process_input(&mut live, &ch, &mut block, Some(&SILENCE), false, false)?;
             assert!(!audible && block == SILENCE);
-            assert_eq!(meter, expected);
+            assert_eq!(meter.stereo, expected);
             assert_eq!(rendered[N - 1], [expected[0], -expected[1]]);
         }
         // Increasing the delay must not recover old audio even after wraparound.
@@ -790,7 +828,7 @@ mod tests {
                 let (processed, audible) =
                     process_input(&mut chain, &ch, &mut block, Some(&SILENCE), false, false)?;
                 assert_eq!(audible, !muted);
-                assert_eq!(processed, [0.; 2]);
+                assert_eq!(processed.stereo, [0.; 2]);
                 assert!(block == SILENCE);
             }
             ch.mute = false;
@@ -862,11 +900,11 @@ mod tests {
             "expected all checks to pass:\n{}",
             first.format_text()
         );
-        assert_eq!(first.checks.len(), 7);
+        assert_eq!(first.checks.len(), 8);
         assert_eq!(first.failed_count(), 0);
         assert!(first.limitation.contains("physical microphones"));
         let text = first.format_text();
-        assert!(text.contains("PASS (7/7 checks passed)"));
+        assert!(text.contains("PASS (8/8 checks passed)"));
         assert!(text.contains("Limitation:"));
     }
 
@@ -919,6 +957,8 @@ mod tests {
                     *sample *= 0.5;
                 }
             }),
+            ("output_mono", "output_modes", |b| b[0] = [0.75; 2]),
+            ("output_swap", "output_modes", |b| b[0].swap(0, 1)),
             ("limit_channel", "limiter_ceiling", |b| *b = [[1.2; 2]; N]),
             ("limit_bus", "limiter_ceiling", |b| *b = [[1.2, 0.3]; N]),
             ("limit_bus", "limiter_ceiling", |b| *b = [[0.985, 0.985]; N]),

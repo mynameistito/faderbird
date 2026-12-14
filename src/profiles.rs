@@ -1,7 +1,7 @@
 //! Named full-mix profiles stored atomically alongside `session.json`.
 use crate::{
     audio::Devices,
-    model::{Channel, Device, Session},
+    model::{Channel, Device, OutputMode, Session},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,7 @@ pub struct DestinationReview {
     pub available: bool,
     pub gain: f32,
     pub mute: bool,
+    pub mode: OutputMode,
     pub send_count: usize,
 }
 
@@ -211,6 +212,7 @@ pub fn review(profile: &Profile, devices: &Devices, mic_connected: bool) -> Revi
             available,
             gain: bus.gain,
             mute: bus.mute,
+            mode: bus.mode,
             send_count,
         });
     }
@@ -483,13 +485,30 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_preserves_mix_and_excludes_ephemeral_state() -> Result<()> {
+    fn legacy_profile_outputs_recall_in_stereo() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profiles.json");
+        fs::write(&path, br#"{"version":1,"profiles":[{"name":"Desk","session":{
+            "inputs":[],"outputs":[{"device":{"id":"headphones","name":"Headphones"},"gain":-3,"mute":true}]
+        }}]}"#)?;
+        let library = Library::open(path);
+        let recalled = library.prepare_recall("Desk")?;
+        assert_eq!(recalled.outputs[0].mode, OutputMode::Stereo);
+        assert_eq!(recalled.outputs[0].gain, -3.);
+        assert!(recalled.outputs[0].mute);
+        Ok(())
+    }
+
+    #[test]
+    fn roundtrip_preserves_output_modes_and_excludes_ephemeral_state() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("profiles.json");
         let mut library = Library::open(path.clone());
         assert!(library.is_empty());
 
-        let session = sample_session();
+        let mut session = sample_session();
+        session.outputs[0].mode = OutputMode::Swap;
+        session.outputs[1].mode = OutputMode::Mono;
         let summary = library.save(&session, "  Streaming  ", false)?;
         assert_eq!(summary.name, "Streaming");
         assert!(!summary.replaced);
@@ -513,6 +532,8 @@ mod tests {
         let recalled = reopened.prepare_recall("STREAMING")?;
         assert!(!recalled.broadcast_mix);
         assert_eq!(recalled.outputs.len(), 2);
+        assert_eq!(recalled.outputs[0].mode, OutputMode::Swap);
+        assert_eq!(recalled.outputs[1].mode, OutputMode::Mono);
         assert_eq!(recalled.outputs[0].gain, -3.5);
         assert_eq!(recalled.outputs[1].gain, -6.0);
         assert!(recalled.outputs[1].mute);

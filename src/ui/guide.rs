@@ -272,6 +272,7 @@ enum DiagnosisKind {
     InputQuiet,
     GateClosed,
     ChainQuiet,
+    MonoQuiet,
     LowSend,
     Passing,
 }
@@ -701,6 +702,22 @@ fn diagnose_route(
                 }
             }
         }
+        crate::signal::MONO_QUIET => Diagnosis {
+            kind: DiagnosisKind::MonoQuiet,
+            status: crate::signal::MONO_QUIET,
+            color: AMBER,
+            summary: format!(
+                "Averaging left and right puts {in_name} below −80 dBFS on {out_name}. Opposite signals can cancel. Try Stereo in the Mixer."
+            ),
+            action: Some((
+                "Check output mode".into(),
+                FixAction::Mixer {
+                    output_id: Some(out_id),
+                    input_id: Some(in_id),
+                    open_app_picker: false,
+                },
+            )),
+        },
         "Low send" => Diagnosis {
             kind: DiagnosisKind::LowSend,
             status: "Low send",

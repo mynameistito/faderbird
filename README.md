@@ -102,7 +102,9 @@ Choose **Review changes** to see pending routes across all output pages. **Apply
 3. Set the send level before turning it on. Try −18 dB for music, then adjust it while speaking. Click a number to type an exact value. The short fader mark is 0 dB.
 4. Enable the music send to **VoxArc Mic** when you want people to hear it. If you can already hear the player, leave its headphone send off.
 
-The L/R bars below each channel show the processed input before mute and solo. The output bars show the actual destination mix after gain and limiting. The scale runs from −60 to 0 dBFS. Green changes to yellow at −20 dBFS and red at −9 dBFS. White markers hold each side’s peak for one second. Red warns that headroom is low. A muted mic can still move its input bars.
+Under **Selected output**, choose **Stereo** to keep left and right, **Mono** to send the average of left and right to both channels, or **Swap L/R** to reverse the channels. A sound panned fully to one side plays about 6 dB lower in mono. You can monitor in mono while keeping VoxArc Mic in stereo. New outputs and older sessions and profiles default to Stereo.
+
+The L/R bars below each channel show the processed input before mute and solo. The output bars show the destination mix after channel mode, gain and limiting. The scale runs from −60 to 0 dBFS. Green changes to yellow at −20 dBFS and red at −9 dBFS. White markers hold each side’s peak for one second. Red warns that headroom is low. A muted mic can still move its input bars.
 
 **Input gain**, **Mute** and **Solo** affect every destination. Each send switch and level affects only the selected destination. If a soloed app closes, **Solo** stays on to prevent unexpected microphone audio. Choose **Clear solo** when you’re ready.
 
@@ -119,7 +121,7 @@ The take stays in memory. Use **Discard take** to clear it and stay in Compare. 
 
 ### Save a mix or switch setups
 
-Choose **Mixer → Profiles**, name your mix and select **Save**. For example, keep separate mixes for calls and streaming. A profile includes input processing, hotkeys, fallback microphones, outputs, sends and levels. Applications are session-only. A/B comparisons and Broadcast settings stay outside the profile, and VST3 inserts load bypassed.
+Choose **Mixer → Profiles**, name your mix and select **Save**. For example, keep separate mixes for calls and streaming. A profile includes input processing, hotkeys, fallback microphones, outputs, sends and levels. Review each output’s channel mode before recall. Applications are session-only. A/B comparisons and Broadcast settings stay outside the profile, and VST3 inserts load bypassed.
 
 Stop the mix and select a profile to review its sources and destinations. **Refresh devices** checks for missing hardware. **Recall in Standby** replaces the current mix, including any app channels. Save a profile first if you want to return to the current setup. Missing devices keep their IDs. Check your sends before starting again.
 
@@ -140,7 +142,7 @@ Open **Signal check**, choose your input and select a destination in the **Why s
 
 ### Native audio self-test
 
-Choose **Signal check → Run self-test**. Seven offline checks cover silence, voice processing, send levels, mutes, solo, summing and limiting. They use synthetic audio and never open a microphone or transmit a signal. Check real devices, drivers, plug-ins and the receiving app separately.
+Choose **Signal check → Run self-test**. Eight offline checks cover silence, voice processing, send levels, mutes, solo, summing, output modes and limiting. They use synthetic audio and never open a microphone or transmit a signal. Check real devices, drivers, plug-ins and the receiving app separately.
 
 <details>
 <summary>Run the self-test from a terminal or source checkout</summary>
@@ -178,7 +180,7 @@ cargo run --locked --bin voxarc -- --self-test
 <details>
 <summary>Read signal levels, loudness and true peaks</summary>
 
-Each destination shows **This input · estimated** separately from **Full mix**. The first meter estimates the selected input’s peak after send and output gain, before summing and limiting. A loud app can keep the full mix moving while your microphone is silent. **Input quiet**, **Gate closed**, **Chain quiet** and **Low send** show where to look. This measures signal level, so even background noise can register.
+Each destination shows **This input · estimated** separately from **Full mix**. The first meter estimates the selected input’s peak after send gain, output mode and output gain, before summing and limiting. A loud app can keep the full mix moving while your microphone is silent. **Input quiet**, **Gate closed**, **Chain quiet** and **Low send** show where to look. **Mono quiet** means the channel average fell below the signal threshold. Opposite-phase signals can cancel each other. Try **Stereo** on that output to compare. This measures signal level, so even background noise can register.
 
 In `check_signal`, `passing` means the path is open. `signal_present` means this input’s estimated peak is at least −80 dBFS on that path. Read `status` for the reason and `contribution_peak_db` for the level. Verify the receiving device and input meter separately in Discord or your recording app.
 
@@ -307,6 +309,8 @@ voxarc preset swap --input C1U
 voxarc effect set --input C1U --effect Expand --param Release=145
 voxarc input set --input C1U --mute true
 voxarc input set --input C1U --mute false
+voxarc output set --output voxarc:mic --mode mono
+voxarc output set --output voxarc:mic --mode stereo
 voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
 voxarc send set --input C1U --output voxarc:mic --gain-db -6
 voxarc chain --input G321
@@ -341,6 +345,8 @@ For an input with a backup mic, review both IDs and the current capture state be
 
 MCP `set_sends` accepts the same JSON object. A missing ID, duplicate cell, stale switch or feedback loop rejects the whole batch. Read status again before retrying. A successful call returns the updated status and keeps all send levels, mute and solo settings.
 
+For a mode change, use the exact `outputs[].id` from `voxarc status --json` or `get_status`. Choose `--mode stereo`, `--mode mono` or `--mode swap`. The equivalent MCP call is `set_output` with `{"output":"<output ID>","mode":"swap"}`. You can include `gain_db` and `mute` in the same call. An invalid mode leaves all three settings unchanged. Read `outputs[].mode` in status or `routes[].mode` in `check_signal`.
+
 | CLI | MCP |
 | --- | --- |
 | `profile list [--name Desk]` | `list_profiles` |
@@ -349,6 +355,7 @@ MCP `set_sends` accepts the same JSON object. A missing ID, duplicate cell, stal
 | `profile delete --name Desk --confirm true` | `delete_profile` |
 | `input replace --input OLD_ID --replacement NEW_ID [--restore-sends true --expected-send ID …]` | `replace_input` |
 | `send apply '{...}'` or `send apply -` | `set_sends` |
+| `output set --output OUTPUT_ID --mode mono` | `set_output` |
 | `preset preview --input C1U --name "Clear speech"` | `preview_preset` |
 | `preset finish --input C1U --name "Clear speech" --keep false` | `finish_preset_preview` |
 
@@ -362,7 +369,7 @@ voxarc input replace --input OLD_ID --replacement NEW_ID --restore-sends true --
 
 For MCP, pass `restore_sends: true` and the reviewed `get_status` array as `expected_sends`. Order does not matter. A missing list, duplicate ID or changed set of active destinations cancels the replacement. Review the new status before retrying. For an empty list, omit restoration or pass `--expected-sends '[]'` with `--restore-sends true`.
 
-The `--input` and `--output` flags accept exact device IDs or unambiguous parts of a device name. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarc call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls and `send apply` require exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
+The `--input` and `--output` flags accept exact device IDs or unambiguous parts of a device name. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarc call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls, `send apply` and output mode changes require exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
 
 ### Local desktop controls
 
