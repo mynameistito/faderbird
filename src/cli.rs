@@ -80,34 +80,105 @@ fn owned_command(
 }
 
 #[cfg(windows)]
+fn stage_command(dest: &std::path::Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(dest.parent().context("Invalid command folder")?)?;
+    temp.write_all(bytes)?;
+    Ok(temp)
+}
+
+// Retire only the image we actually verified. A path check followed by
+// replace-on-rename could overwrite a different program installed in between.
+#[cfg(windows)]
+fn retire_command(
+    dest: &std::path::Path,
+    receipt: &std::path::Path,
+) -> Result<tempfile::NamedTempFile> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::Read,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let mut file = fs::File::options()
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dest)
+        .context("Close other VoxArc CLI sessions before updating")?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "Expected a regular file at {}",
+        dest.display()
+    );
+    let mut old = Vec::new();
+    file.read_to_end(&mut old)?;
+    ensure!(
+        fs::read(receipt).is_ok_and(|digest| digest == Sha256::digest(&old)[..]),
+        "Another voxarc.exe exists at {}",
+        dest.display()
+    );
+    let backup = stage_command(dest, &old)?;
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the exclusive file handle and the disposition structure both
+    // remain live for this synchronous call. Only this handle is marked.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(backup)
+}
+
+#[cfg(windows)]
 fn install_command(
     dest: &std::path::Path,
     source: &std::path::Path,
     receipt: &std::path::Path,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
-    use std::io::Write;
     let bytes = fs::read(source)?;
-    let exists = dest.try_exists()?;
-    ensure!(
-        !exists || owned_command(dest, source, receipt)?,
-        "Another voxarc.exe exists at {}",
-        dest.display()
-    );
-    let mut temp =
-        tempfile::NamedTempFile::new_in(dest.parent().context("Invalid command folder")?)?;
-    temp.write_all(&bytes)?;
-    if !exists {
-        temp.persist_noclobber(dest)?;
-    } else if fs::read(dest)? != bytes {
-        temp.persist(dest)
-            .context("Close other VoxArc CLI sessions before updating")?;
-    }
     let dir = receipt.parent().context("Invalid receipt folder")?;
     fs::create_dir_all(dir)?;
-    let mut proof = tempfile::NamedTempFile::new_in(dir)?;
-    proof.write_all(&Sha256::digest(&bytes))?;
+    let proof = stage_command(receipt, &Sha256::digest(&bytes))?;
+    let temp = stage_command(dest, &bytes)?;
+    if !dest.try_exists()? {
+        temp.persist_noclobber(dest)?;
+    } else if !dest.symlink_metadata()?.is_file() || fs::read(dest)? != bytes {
+        let backup = retire_command(dest, receipt)?;
+        publish_upgrade(dest, temp, backup)?;
+    }
     proof.persist(receipt)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn publish_upgrade(
+    dest: &std::path::Path,
+    temp: tempfile::NamedTempFile,
+    backup: tempfile::NamedTempFile,
+) -> Result<()> {
+    if let Err(err) = temp.persist_noclobber(dest) {
+        // Never clobber a concurrent install, even during rollback.
+        if let Err(restore) = backup.persist_noclobber(dest) {
+            let (_, path) = restore.file.keep()?;
+            anyhow::bail!(
+                "Could not update voxarc.exe: {err}. Previous command saved at {}",
+                path.display()
+            );
+        }
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -180,6 +251,31 @@ pub fn open() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn another_command_can_claim_the_name_during_an_upgrade() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("voxarc.exe");
+        let source = dir.path().join("voxarc-cli.exe");
+        let receipt = dir.path().join("cli.sha256");
+        fs::write(&source, b"first")?;
+        install_command(&dest, &source, &receipt)?;
+        let staged = stage_command(&dest, b"upgrade")?;
+        // Swapped after staging but before retiring the old file.
+        fs::write(&dest, b"desktop")?;
+        assert!(retire_command(&dest, &receipt).is_err());
+        assert_eq!(fs::read(&dest)?, b"desktop");
+        // Claimed between retirement and publication.
+        fs::write(&dest, b"first")?;
+        let backup = retire_command(&dest, &receipt)?;
+        fs::write(&dest, b"desktop")?;
+        let saved = backup.path().to_owned();
+        assert!(publish_upgrade(&dest, staged, backup).is_err());
+        assert_eq!(fs::read(saved)?, b"first");
+        assert_eq!(fs::read(&dest)?, b"desktop");
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]

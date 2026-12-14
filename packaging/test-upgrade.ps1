@@ -44,6 +44,7 @@ $setupCli.Arguments = '--install-cli'
 $setupCli.UseShellExecute = $false
 $setupCli.CreateNoWindow = $true
 $setupCli.Environment['USERPROFILE'] = $cliHome
+$setupCli.Environment['LOCALAPPDATA'] = Join-Path $cliHome 'AppData\Local'
 $cliPath = Join-Path $cliHome '.local/bin/voxarc.exe'
 foreach ($attempt in 1..2) {
     $install = [Diagnostics.Process]::Start($setupCli)
@@ -83,7 +84,10 @@ try {
     try {
         Test-VoxArcProxy $proxy 1
         Set-Content -LiteralPath (Join-Path $folder 'README.md') -Value 'Previous installation'
+        $legacyCli = Join-Path $folder 'voxarcctl.exe'
+        Copy-Item -LiteralPath (Join-Path $folder 'voxarc-cli.exe') -Destination $legacyCli
         Install-TestVoxArc
+        if (Test-Path -LiteralPath $legacyCli) { throw 'Upgrade left the old bundled CLI installed.' }
         if ($run.GetValue('VoxArc') -cne $command) { throw 'Upgrade lost the sign-in opt-in.' }
         if ($proxy.HasExited) { throw 'Upgrading interrupted the stdio proxy.' }
         Test-VoxArcProxy $proxy 2
