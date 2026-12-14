@@ -2,7 +2,9 @@ use anyhow::{Context, Result, ensure};
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn bundled() -> Result<PathBuf> {
-    let path = env::current_exe()?.with_file_name(format!("voxarc-cli{}", env::consts::EXE_SUFFIX));
+    let path = env::current_exe()?
+        .canonicalize()?
+        .with_file_name(format!("voxarc-cli{}", env::consts::EXE_SUFFIX));
     ensure!(path.is_file(), "Reinstall VoxArc with the bundled CLI");
     Ok(path)
 }
@@ -14,6 +16,10 @@ fn installed() -> Result<PathBuf> {
     .join(format!(".local/bin/voxarc{}", env::consts::EXE_SUFFIX)))
 }
 pub fn available() -> bool {
+    installed().is_ok_and(|p| p.is_file())
+}
+
+pub fn should_update() -> bool {
     installed().is_ok_and(|p| p.is_file() || legacy_cli(&p).is_some())
 }
 
@@ -79,7 +85,7 @@ pub fn install() -> Result<String> {
     #[cfg(unix)]
     {
         bundled()?;
-        let desktop = env::current_exe()?;
+        let desktop = env::current_exe()?.canonicalize()?;
         if !dest.try_exists()? {
             std::os::unix::fs::symlink(desktop, &dest)?;
         } else {
@@ -89,9 +95,7 @@ pub fn install() -> Result<String> {
             );
         }
     }
-    if let Some(previous) = legacy_cli(&dest) {
-        fs::remove_file(previous).context("Close the old VoxArc CLI and reinstall the command")?;
-    }
+    // A help string can suggest an upgrade, but cannot prove ownership of a user file.
     let on_path = env::var_os("PATH").is_some_and(|path| {
         env::split_paths(&path).any(|p| p.as_os_str().eq_ignore_ascii_case(folder.as_os_str()))
     });

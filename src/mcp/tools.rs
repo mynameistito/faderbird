@@ -80,7 +80,7 @@ tools! {
     AddOutput "add_output" false "Add a playback destination or voxarc:mic with all sends off." {output:String},
     RemoveOutput "remove_output" false "Remove a mix destination and its sends. Stop the mix before removing the last one." {output:String},
     Output "set_output" false "Set output gain (-48..12 dB) or mute by destination ID." {output:String,gain_db:Option<f32>,mute:Option<bool>},
-    Send "set_send" false "Route one source to one destination or remove that send. Use voxarc:mic for the virtual mic. Optional send gain -60..12 dB. Avoid sending a call app back to itself." {input:String,output:String,enabled:bool,gain_db:Option<f32>},
+    Send "set_send" false "Route one source to one destination or remove that send. Use voxarc:mic for the virtual mic. Set enabled or gain (-60..12 dB) independently. Avoid sending a call app back to itself." {input:String,output:String,enabled:Option<bool>,gain_db:Option<f32>},
     Reference "set_echo_reference" false "Set the playback device used for echo cancellation. Use 'none' to clear after disabling Echo." {output:String},
     Presets "list_presets" true "List built-in and saved sounds. Pass an input ID to see current and alternate tunings for that source." {input:Option<String>},
     SavePreset "save_preset" false "Save the portable effects on one input under a local name (1-32 characters). Use replace only to overwrite a saved preset. Excludes device gain, sends, echo and plug-ins." {input:String,name:String,replace:Option<bool>},
@@ -268,9 +268,10 @@ impl Tool {
                 status(s)
             }
             Self::FinishPreview(a) => {
+                let preset = s.presets.find(&a.name).context("Unknown preset")?;
                 ensure!(
                     s.active_preset_preview()
-                        .is_some_and(|p| p.source_id == a.input && p.preset == a.name),
+                        .is_some_and(|p| p.source_id == a.input && p.preset == preset.name),
                     "No matching active preview"
                 );
                 if a.keep {
@@ -468,7 +469,13 @@ impl Tool {
             Self::Send(a) => {
                 let c = &mut session.inputs[input(&a.input)?];
                 let i = output(&a.output)?;
-                c.sends[i] = a.enabled;
+                ensure!(
+                    a.enabled.is_some() || a.gain_db.is_some(),
+                    "Set enabled or gain_db"
+                );
+                if let Some(enabled) = a.enabled {
+                    c.sends[i] = enabled;
+                }
                 if let Some(db) = a.gain_db {
                     c.send_gain[i] = bounded(db, -60., 12.)?;
                 }

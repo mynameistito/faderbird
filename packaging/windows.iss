@@ -51,7 +51,7 @@ const
   ReadRegSz = $02 or $10000000; // RRF_RT_REG_SZ or RRF_NOEXPAND
 
 var
-  OldDesktop, OldCli: String;
+  OldDesktop, OldCli, OldLegacyCli: String;
   Installed: Boolean;
 
 function ReplaceImage(const Source, Dest: String; Flags: Cardinal): Boolean;
@@ -158,6 +158,7 @@ begin
     try
       Stage('VoxArc.exe', OldDesktop);
       Stage('voxarc-cli.exe', OldCli);
+      Stage('voxarcctl.exe', OldLegacyCli);
     except
       SuppressibleMsgBox(GetExceptionMessage, mbError, MB_OK, IDOK);
       Abort;
@@ -182,11 +183,13 @@ procedure DeinitializeSetup;
 begin
   Finish('VoxArc.exe', OldDesktop);
   Finish('voxarc-cli.exe', OldCli);
+  Finish('voxarcctl.exe', OldLegacyCli);
   // A previous rollback might have been unable to restore a locked path.
   // Keep those copies through every failed attempt.
   if Installed then begin
     CleanBackups(ExpandConstant('{app}\VoxArc.exe'));
     CleanBackups(ExpandConstant('{app}\voxarc-cli.exe'));
+    CleanBackups(ExpandConstant('{app}\voxarcctl.exe'));
   end;
 end;
 

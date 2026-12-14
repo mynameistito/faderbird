@@ -302,6 +302,7 @@ voxarc effect set --input C1U --effect Expand --param Release=145
 voxarc input set --input C1U --mute true
 voxarc input set --input C1U --mute false
 voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
+voxarc send set --input C1U --output voxarc:mic --gain-db -6
 voxarc chain --input G321
 voxarc devices --json
 voxarc volume set --output Headphones --percent 40
@@ -326,7 +327,7 @@ Use `status --json` for left and right dBFS readings and held peaks under `input
 
 Run `devices` before reviewing hardware or replacing a source. Use the exact replacement ID. Replacement and profile recall require standby. Replacement keeps mute and tuning and disables sends by default. Audition changes live sound and opens Tune. Leaving the preview cancels it.
 
-On Windows, `voxarc ui list` reads the open VoxArc window’s accessibility tree as JSON, even with MCP stopped. Use `ui press nav0` to open Mixer, `ui press ID` for buttons and toggles, `ui set ID VALUE` for text fields and sliders, and `ui focus ID` or `ui scroll ID` to navigate. Use a listed selector or `name:LABEL` for an exact unique name. Refresh the list after changing views. Temporary node selectors belong to the current view. A successful press means Windows accepted the action. Check the resulting state before continuing. These local commands include the same confirmations as the desktop, including for recording, updates, and settings. They never send the desktop tree over MCP.
+On Windows, `voxarc ui list` reads the open VoxArc window’s accessibility tree as JSON, even with MCP stopped. Use `ui press nav0` to open Mixer, `ui press ID` for buttons and toggles, `ui set ID VALUE` for text fields, sliders and on/off switches, and `ui focus ID` or `ui scroll ID` to navigate. Use a listed selector or `name:LABEL` for an exact unique name. The list includes toggle, selection and numeric state when available. Refresh the list after changing views. Temporary node selectors belong to the current view. A successful press means Windows accepted the action. Check the resulting state before continuing. These local commands include the same confirmations as the desktop, including for recording, updates, and settings. They never send the desktop tree over MCP.
 
 The commands accept exact device IDs or unambiguous parts of a device name for input and output. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarc call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls expect exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
 

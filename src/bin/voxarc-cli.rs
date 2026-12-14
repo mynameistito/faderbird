@@ -107,7 +107,12 @@ impl Client {
             {
                 let d = self.call("list_devices", json!({}))?;
                 let keys: &[&str] = if field == "input" {
-                    &["microphones", "applications", "loopbacks"]
+                    &[
+                        "microphones",
+                        "applications",
+                        "paused_applications",
+                        "loopbacks",
+                    ]
                 } else {
                     &["playback"]
                 };

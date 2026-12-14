@@ -43,6 +43,14 @@ fn mixer_commands_are_atomic() {
     )
     .unwrap();
     assert_eq!(routed["inputs"][0]["sends"], json!([]));
+    assert!(call("set_send", json!({"input":"mic","output":"voxarc:mic"})).is_err());
+    let adjusted = call(
+        "set_send",
+        json!({"input":"mic","output":"voxarc:mic","gain_db":-6}),
+    )
+    .unwrap();
+    assert_eq!(adjusted["inputs"][0]["sends"], json!([]));
+    assert_eq!(adjusted["inputs"][0]["send_gain_db"]["voxarc:mic"], -6.);
     let report = call("check_signal", json!({"input":"mic"})).unwrap();
     assert_eq!(report["routes"][0]["send"], false);
     assert_eq!(report["routes"][0]["passing"], false);
@@ -393,7 +401,7 @@ fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow
     assert_eq!(replaced["inputs"][0]["sends"], json!([]));
     let preview = call(
         "preview_preset",
-        json!({"input":"new","name":"Clear speech"}),
+        json!({"input":"new","name":"clear speech"}),
     )?;
     assert_eq!(preview["preset_preview"]["input"], "new");
     assert!(
@@ -405,7 +413,7 @@ fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow
     );
     call(
         "finish_preset_preview",
-        json!({"input":"new","name":"Clear speech","keep":false}),
+        json!({"input":"new","name":"clear speech","keep":false}),
     )?;
     assert!(call("recall_profile", json!({"name":"Desk","confirm":false})).is_err());
     call("recall_profile", json!({"name":"Desk","confirm":true}))?;

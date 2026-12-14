@@ -23,8 +23,19 @@ try {
             $patterns = @($node.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName.Replace('PatternIdentifiers.Pattern', '') })
             if (!$info.AutomationId -and !$info.Name -and !$patterns.Count) { continue }
             $selector = if ($info.AutomationId) { $info.AutomationId } else { 'node:' + ($node.GetRuntimeId() -join '.') }
-            [ordered]@{ selector=$selector; id=$info.AutomationId; name=$info.Name; type=$info.ControlType.ProgrammaticName;
+            $row = [ordered]@{ selector=$selector; id=$info.AutomationId; name=$info.Name; type=$info.ControlType.ProgrammaticName;
                 enabled=$info.IsEnabled; patterns=$patterns }
+            $pattern = $null
+            if ($node.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+                $row.toggle = $pattern.Current.ToggleState.ToString()
+            }
+            if ($node.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+                $row.selected = $pattern.Current.IsSelected
+            }
+            if ($node.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$pattern)) {
+                $row.value = $pattern.Current.Value
+            }
+            $row
         }
         [Console]::WriteLine((ConvertTo-Json -InputObject @($rows) -Depth 4 -Compress))
         exit 0
@@ -48,7 +59,11 @@ try {
             else { throw 'Control cannot be pressed.' }
         }
         'set' {
-            if ($node.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$pattern)) {
+            if ($node.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+                if ($request[2] -notin 'on','off') { throw 'Expected on or off.' }
+                if ($pattern.Current.ToggleState.ToString() -eq 'Indeterminate') { throw 'Indeterminate switch.' }
+                if ($pattern.Current.ToggleState.ToString() -ne $request[2]) { $pattern.Toggle() }
+            } elseif ($node.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$pattern)) {
                 $value = [double]::Parse($request[2], [Globalization.CultureInfo]::InvariantCulture)
                 if ([double]::IsNaN($value) -or $value -lt $pattern.Current.Minimum -or $value -gt $pattern.Current.Maximum) { throw 'Value outside slider range.' }
                 $pattern.SetValue($value)
