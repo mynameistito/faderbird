@@ -2,27 +2,52 @@
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 try {
-    $request = ([Console]::ReadLine() | ConvertFrom-Json).args
-    Add-Type -AssemblyName UIAutomationClient
+    $request = [Console]::ReadLine() | ConvertFrom-Json
     # The tray and console can own other windows, including the handle
     # reported by Process.MainWindowHandle. Match the desktop by title and PID.
+    # Open CLI uses a canonical path. Get-Process may report the same
+    # executable with or without the extended drive or UNC prefix.
+    function Get-VoxArcImagePath([string]$image) {
+        $path = [IO.Path]::GetFullPath($image)
+        if ($path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+            return '\\' + $path.Substring(8)
+        }
+        if ($path -match '^\\\\\?\\[A-Za-z]:\\') { return $path.Substring(4) }
+        return $path
+    }
+    $exe = Get-VoxArcImagePath $request.exe
+    $owners = @(Get-Process -Name VoxArc -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and (Get-VoxArcImagePath $_.Path) -eq $exe } | Select-Object -ExpandProperty Id)
+    $missing = 'Expected one visible VoxArc window. Run voxarc ui open first.'
+    if (!$owners.Count) { throw $missing }
+    Add-Type -AssemblyName UIAutomationClient
     $desktop = [System.Windows.Automation.AutomationElement]::RootElement
     $named = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty, 'VoxArc')
-    $owners = @(Get-Process -Name VoxArc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     $windows = @($desktop.FindAll([System.Windows.Automation.TreeScope]::Children, $named) |
-        Where-Object { $_.Current.ProcessId -in $owners })
-    if ($windows.Count -ne 1) { throw 'Open one VoxArc desktop window first.' }
+        Where-Object { $_.Current.ProcessId -in $owners -and !$_.Current.IsOffscreen })
+    if ($windows.Count -ne 1) { throw $missing }
     $root = $windows[0]
-    $nodes = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-        [System.Windows.Automation.Condition]::TrueCondition)
-    if ($request[0] -eq 'list') {
+    $ownerId = $root.Current.ProcessId
+    # A password field may itself contain accessible children. Prune the
+    # whole subtree before reading labels or matching selectors.
+    function Get-VoxArcControl($parent) {
+        foreach ($node in $parent.FindAll([System.Windows.Automation.TreeScope]::Children,
+                [System.Windows.Automation.Condition]::TrueCondition)) {
+            if ($node.Current.ProcessId -ne $ownerId -or $node.Current.IsPassword) { continue }
+            $node
+            Get-VoxArcControl $node
+        }
+    }
+    $nodes = @(Get-VoxArcControl $root)
+    if ($request.op -eq 'list') {
         $rows = foreach ($node in $nodes) {
             $info = $node.Current
-            if ($info.IsPassword) { continue }
             $patterns = @($node.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName.Replace('PatternIdentifiers.Pattern', '') })
             if (!$info.AutomationId -and !$info.Name -and !$patterns.Count) { continue }
-            $selector = if ($info.AutomationId) { $info.AutomationId } else { 'node:' + ($node.GetRuntimeId() -join '.') }
+            $selector = if ($info.AutomationId -and $info.AutomationId -cnotmatch '^(name|node):') {
+                $info.AutomationId
+            } else { 'node:' + ($node.GetRuntimeId() -join '.') }
             $row = [ordered]@{ selector=$selector; id=$info.AutomationId; name=$info.Name; type=$info.ControlType.ProgrammaticName;
                 enabled=$info.IsEnabled; patterns=$patterns }
             $pattern = $null
@@ -40,18 +65,17 @@ try {
         [Console]::WriteLine((ConvertTo-Json -InputObject @($rows) -Depth 4 -Compress))
         exit 0
     }
-    $key = $request[1]
-    if (!$key) { throw 'Missing control ID.' }
+    $key = $request.key
     $targets = @($nodes | Where-Object {
-        if ($key.StartsWith('name:')) { $_.Current.Name -ceq $key.Substring(5) }
-        elseif ($key.StartsWith('node:')) { ($_.GetRuntimeId() -join '.') -ceq $key.Substring(5) }
+        if ($request.by -eq 'name') { $_.Current.Name -ceq $key }
+        elseif ($request.by -eq 'node') { ($_.GetRuntimeId() -join '.') -ceq $key }
         else { $_.Current.AutomationId -ceq $key }
     })
     if ($targets.Count -ne 1) { throw 'Expected one matching control. Run voxarc ui list.' }
     $node = $targets[0]
     if (!$node.Current.IsEnabled -or $node.Current.IsPassword) { throw 'Control unavailable.' }
     $pattern = $null
-    switch ($request[0]) {
+    switch ($request.op) {
         'press' {
             if ($node.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke() }
             elseif ($node.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) { $pattern.Toggle() }
@@ -60,15 +84,15 @@ try {
         }
         'set' {
             if ($node.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
-                if ($request[2] -notin 'on','off') { throw 'Expected on or off.' }
+                if ($request.value -notin 'on','off') { throw 'Expected on or off.' }
                 if ($pattern.Current.ToggleState.ToString() -eq 'Indeterminate') { throw 'Indeterminate switch.' }
-                if ($pattern.Current.ToggleState.ToString() -ne $request[2]) { $pattern.Toggle() }
+                if ($pattern.Current.ToggleState.ToString() -ne $request.value) { $pattern.Toggle() }
             } elseif ($node.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$pattern)) {
-                $value = [double]::Parse($request[2], [Globalization.CultureInfo]::InvariantCulture)
-                if ([double]::IsNaN($value) -or $value -lt $pattern.Current.Minimum -or $value -gt $pattern.Current.Maximum) { throw 'Value outside slider range.' }
+                $value = [double]::Parse($request.value, [Globalization.CultureInfo]::InvariantCulture)
+                if ([double]::IsNaN($value) -or [double]::IsInfinity($value) -or $value -lt $pattern.Current.Minimum -or $value -gt $pattern.Current.Maximum) { throw 'Value outside slider range.' }
                 $pattern.SetValue($value)
             } else {
-                $node.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($request[2])
+                $node.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($request.value)
             }
         }
         'focus' { $node.SetFocus() }

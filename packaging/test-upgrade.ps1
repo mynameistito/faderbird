@@ -7,7 +7,8 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '..')
 $setup = @(Get-ChildItem -Path 'dist\VoxArc-*-windows-x64-setup.exe' -File)
 if ($setup.Count -ne 1) { throw 'Expected one Windows installer.' }
-$folder = Join-Path $env:RUNNER_TEMP ('VoxArc upgrade ' + [guid]::NewGuid())
+$cliHome = Join-Path $env:RUNNER_TEMP ('VoxArc upgrade ' + [guid]::NewGuid())
+$folder = Join-Path $cliHome 'AppData\Local\Programs\VoxArc'
 function Install-TestVoxArc {
     $parameters = @('/VERYSILENT', '/NORESTART', '/SP-', '/NOICONS', '/SUPPRESSMSGBOXES', ('/DIR="' + $folder + '"'))
     $process = Start-Process -FilePath $setup[0].FullName -ArgumentList $parameters -WindowStyle Hidden -PassThru
@@ -23,7 +24,7 @@ function Install-TestVoxArc {
     }
 }
 
-function Test-VoxArcProxy($client, [int]$id) {
+function Test-VoxArcProxy($client, [int]$id, [hashtable]$commands) {
     $request = @{jsonrpc='2.0'; id=$id; method='tools/list'} | ConvertTo-Json -Compress
     $client.StandardInput.WriteLine($request)
     $client.StandardInput.Flush()
@@ -33,24 +34,80 @@ function Test-VoxArcProxy($client, [int]$id) {
     if ($message.id -ne $id -or 'get_status' -notin $message.result.tools.name) {
         throw 'The stdio proxy lost its tool list.'
     }
+    # Compare against the desktop's actual catalog, including after upgrade.
+    $tools = @($message.result.tools.name)
+    if ($tools.Count -ne $commands.Count -or
+        (Compare-Object -ReferenceObject $tools -DifferenceObject @($commands.Values) -CaseSensitive)) {
+        throw 'The installed CLI must expose one command for every MCP tool.'
+    }
 }
 
 Install-TestVoxArc
 # Exercise the public command without touching the runner's real home directory.
-$cliHome = Join-Path $env:RUNNER_TEMP ('VoxArc CLI ' + [guid]::NewGuid())
 $setupCli = [Diagnostics.ProcessStartInfo]::new()
 $setupCli.FileName = Join-Path $folder 'VoxArc.exe'
 $setupCli.Arguments = '--install-cli'
 $setupCli.UseShellExecute = $false
 $setupCli.CreateNoWindow = $true
 $setupCli.Environment['USERPROFILE'] = $cliHome
-$setupCli.Environment['LOCALAPPDATA'] = Join-Path $cliHome 'AppData\Local'
 $cliPath = Join-Path $cliHome '.local/bin/voxarc.exe'
+# Emulate launching this copy from outside the standard installation. Its
+# bundled CLI must still use the sibling desktop, but publishing a shared
+# command that would start a different desktop must fail before any write.
+$setupCli.Environment['LOCALAPPDATA'] = Join-Path $cliHome 'Other Local'
+$other = [Diagnostics.Process]::Start($setupCli)
+if (!$other.WaitForExit(10000) -or $other.ExitCode -eq 0 -or (Test-Path -LiteralPath $cliPath)) {
+    throw 'A nonstandard installation published a command for another desktop.'
+}
+$sibling = [Diagnostics.ProcessStartInfo]::new()
+$sibling.FileName = Join-Path $folder 'voxarc-cli.exe'
+$sibling.Arguments = 'self-test'
+$sibling.UseShellExecute = $false
+$sibling.CreateNoWindow = $true
+$sibling.RedirectStandardOutput = $true
+$sibling.Environment['USERPROFILE'] = $cliHome
+$sibling.Environment['LOCALAPPDATA'] = $setupCli.Environment['LOCALAPPDATA']
+$localTest = [Diagnostics.Process]::Start($sibling)
+$report = $localTest.StandardOutput.ReadToEndAsync()
+if (!$localTest.WaitForExit(30000) -or $localTest.ExitCode -ne 0 -or !$report.Result.Contains('VoxArc native audio self-test: PASS')) {
+    throw 'The bundled command did not use its sibling desktop.'
+}
+$setupCli.Environment['LOCALAPPDATA'] = Join-Path $cliHome 'AppData\Local'
 foreach ($attempt in 1..2) {
     $install = [Diagnostics.Process]::Start($setupCli)
     if (!$install.WaitForExit(10000) -or $install.ExitCode -ne 0) { throw 'CLI installation failed.' }
     if ((& $cliPath --version) -ne (& (Join-Path $folder 'voxarc-cli.exe') --version)) {
         throw 'The installed voxarc command does not match the bundled version.'
+    }
+}
+# Exercise the public copy against this staged installation, without opening
+# a desktop window or relying on a running server.
+$probe = [Diagnostics.ProcessStartInfo]::new()
+$probe.FileName = $cliPath
+$probe.UseShellExecute = $false
+$probe.CreateNoWindow = $true
+$probe.RedirectStandardOutput = $true
+$probe.Environment['USERPROFILE'] = $cliHome
+$probe.Environment['LOCALAPPDATA'] = $setupCli.Environment['LOCALAPPDATA']
+foreach ($check in @(
+    @{ arguments = 'ui --help'; expected = 'voxarc ui open' },
+    @{ arguments = 'tools --json'; expected = 'get_status' },
+    @{ arguments = 'self-test'; expected = 'VoxArc native audio self-test: PASS' }
+)) {
+    $probe.Arguments = $check.arguments
+    $commandTest = [Diagnostics.Process]::Start($probe)
+    $output = $commandTest.StandardOutput.ReadToEndAsync()
+    if (!$commandTest.WaitForExit(30000) -or $commandTest.ExitCode -ne 0 -or !$output.Result.Contains($check.expected)) {
+        throw "Staged voxarc $($check.arguments) failed."
+    }
+    if ($check.arguments -eq 'tools --json') {
+        $commands = @{}
+        foreach ($entry in ($output.Result | ConvertFrom-Json)) {
+            if (!$entry.command -or $entry.command -eq $entry.tool -or $commands.ContainsKey($entry.command)) {
+                throw "Missing or duplicate voxarc command for $($entry.tool)."
+            }
+            $commands.Add($entry.command, $entry.tool)
+        }
     }
 }
 Set-Content -LiteralPath $cliPath -Value 'Foreign command' -NoNewline
@@ -82,7 +139,7 @@ try {
     $run.SetValue('VoxArc', $command)
     $proxy = [Diagnostics.Process]::Start($info)
     try {
-        Test-VoxArcProxy $proxy 1
+        Test-VoxArcProxy $proxy 1 $commands
         Set-Content -LiteralPath (Join-Path $folder 'README.md') -Value 'Previous installation'
         $legacyCli = Join-Path $folder 'voxarcctl.exe'
         Copy-Item -LiteralPath (Join-Path $folder 'voxarc-cli.exe') -Destination $legacyCli
@@ -90,7 +147,7 @@ try {
         if (Test-Path -LiteralPath $legacyCli) { throw 'Upgrade left the old bundled CLI installed.' }
         if ($run.GetValue('VoxArc') -cne $command) { throw 'Upgrade lost the sign-in opt-in.' }
         if ($proxy.HasExited) { throw 'Upgrading interrupted the stdio proxy.' }
-        Test-VoxArcProxy $proxy 2
+        Test-VoxArcProxy $proxy 2 $commands
         $version = & (Join-Path $folder 'voxarc-cli.exe') --version
         if ($LASTEXITCODE -or $version -ne (& .\target\release\voxarc-cli.exe --version)) {
             throw 'The upgraded CLI cannot report its version.'

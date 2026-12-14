@@ -106,14 +106,12 @@ fn sidebar(s: &State, selected_name: Option<&str>) -> El {
         .filter(|ch| ch.source.app().is_some())
         .count();
 
-    let field = rune::text_input(&s.profiles_ui.name, rune::tok::type_::BODY)
+    let field = single_line_input(&s.profiles_ui.name, rune::tok::type_::BODY, 8.)
         .key("profileName")
         .label("Profile name")
-        .single_line()
         .placeholder("Name this mix", c(MUTED))
         .grow(1.)
         .h(34.)
-        .padding(8.)
         .radius(7.)
         .fill(c(BG))
         .border(1., c(LINE))
@@ -618,8 +616,8 @@ pub(super) fn view(s: &State) -> El {
         .as_deref()
         .and_then(|name| s.profiles.find(name));
     let right = match selected {
-        Some(profile) => review_panel(s, profile),
-        None => overview_panel(),
+        Some(profile) => review_panel(s, profile).key("profileReviewPanel"),
+        None => overview_panel().key("profilesOverview"),
     };
     row()
         .grow(1.)

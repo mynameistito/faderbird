@@ -4,8 +4,30 @@ use serde_json::{Value, json};
 use std::{
     env,
     io::{self, BufRead, BufReader, Write},
+    path::PathBuf,
     process::{Child, ChildStdout, Command, Stdio},
 };
+
+fn desktop_exe() -> Result<PathBuf> {
+    let cli = env::current_exe()?;
+    #[cfg(windows)]
+    {
+        let name = cli.file_name().context("Missing VoxArc command name")?;
+        if name.eq_ignore_ascii_case("voxarc-cli.exe") {
+            return Ok(cli.with_file_name("VoxArc.exe"));
+        }
+        ensure!(
+            name.eq_ignore_ascii_case("voxarc.exe"),
+            "Run the installed voxarc command or the bundled voxarc-cli.exe"
+        );
+        Ok(
+            PathBuf::from(env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
+                .join(r"Programs\VoxArc\VoxArc.exe"),
+        )
+    }
+    #[cfg(unix)]
+    Ok(cli.with_file_name("voxarc"))
+}
 
 struct Client {
     child: Child,
@@ -21,24 +43,7 @@ impl Drop for Client {
 }
 impl Client {
     fn open() -> Result<Self> {
-        #[cfg(windows)]
-        let installed = std::path::PathBuf::from(
-            env::var_os("LOCALAPPDATA").context("Local app data unavailable")?,
-        )
-        .join("Programs/VoxArc/VoxArc.exe");
-        #[cfg(windows)]
-        let exe = if cfg!(debug_assertions)
-            && env::current_exe()?
-                .file_stem()
-                .is_some_and(|n| n == "voxarc-cli")
-        {
-            env::current_exe()?.with_file_name("voxarc.exe")
-        } else {
-            installed
-        };
-        #[cfg(unix)]
-        let exe = env::current_exe()?.with_file_name("voxarc");
-        let mut child = Command::new(exe)
+        let mut child = Command::new(desktop_exe()?)
             .arg("--mcp-stdio")
             .stdout(Stdio::piped())
             .stdin(Stdio::piped())
@@ -135,10 +140,6 @@ impl Client {
         Ok(())
     }
     fn execute(&mut self, mut words: Vec<String>, interactive: bool) -> Result<()> {
-        #[cfg(windows)]
-        if words.first().is_some_and(|word| word == "ui") {
-            return desktop(&words[1..]);
-        }
         let json_mode = words.iter().any(|w| w == "--json");
         words.retain(|w| w != "--json");
         let cmd = words.first().map(String::as_str).unwrap_or("help");
@@ -686,7 +687,10 @@ fn flags(schema: &Value, words: &[String]) -> Result<Value> {
 const HELP: &str = r#"VoxArc CLI   •   voxarc <command> [options] [--json]
 
   voxarc status
-  voxarc ui list                    (Windows desktop controls)
+  voxarc self-test                  (offline audio checks)
+  voxarc ui list                    (local desktop controls)
+  voxarc ui open                    (Windows only)
+  voxarc ui --help
   voxarc profile list
   voxarc input replace --input C1U --replacement DEVICE_ID
   voxarc input replace --input OLD_ID --replacement NEW_ID --restore-sends true --expected-send voxarc:mic
@@ -715,24 +719,85 @@ Use a single dash in place of a JSON object to read it from stdin.
 Use shell for a connected session. Type exit to leave.
 
 Commands                 MCP tool"#;
-#[cfg(windows)]
-fn desktop(args: &[String]) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const USAGE: &str = "voxarc ui list | press ID | set ID VALUE | focus ID | scroll ID. Use name:LABEL for an exact, unique accessible name.";
-    if args.is_empty() || args == ["--help"] {
-        println!("{USAGE}");
-        return Ok(());
-    }
+
+const UI_HELP: &str = "voxarc ui list | press ID | set ID VALUE | focus ID | scroll ID
+Use a listed selector or name:LABEL for an exact, unique accessible name.
+Open one VoxArc window first. Only voxarc ui open (Windows) starts or restores it.
+Linux requires AT-SPI and Python gi. macOS requires Accessibility and Automation permission.";
+const TEST_HELP: &str =
+    "voxarc self-test   Run the offline audio checks without opening devices or MCP.";
+
+fn self_test() -> Result<()> {
+    // Pipe the report explicitly, including for the Windows GUI subsystem build.
+    let result = Command::new(desktop_exe()?)
+        .arg("--self-test")
+        .output()
+        .context("Install the VoxArc desktop app first")?;
+    io::stdout().write_all(&result.stdout)?;
+    io::stderr().write_all(&result.stderr)?;
     ensure!(
-        matches!(args, [op] if op == "list")
-            || matches!(args, [op, _] if matches!(op.as_str(), "press" | "focus" | "scroll"))
-            || matches!(args, [op, _, _] if op == "set"),
-        "{USAGE}"
+        result.status.success(),
+        "VoxArc self-test failed ({})",
+        result.status
     );
-    let shell = std::path::PathBuf::from(env::var_os("SystemRoot").context("Missing SystemRoot")?)
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_desktop() -> Result<()> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null};
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW},
+    };
+
+    // A normal launch goes through tray::claim_desktop. Even with Stdio::null,
+    // Command can pass the caller's original inheritable pipes to a long-lived
+    // desktop, preventing scripts from seeing EOF. Disable all inheritance.
+    let exe = desktop_exe()?;
+    ensure!(
+        exe.is_absolute(),
+        "Expected an absolute VoxArc installation path"
+    );
+    let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut argv: Vec<_> = "VoxArc.exe\0".encode_utf16().collect();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: The executable and writable argv[0] are NUL terminated. Both
+    // structs live through the call. Only a successful launch owns handles.
+    unsafe {
+        if CreateProcessW(
+            path.as_ptr(),
+            argv.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &startup,
+            &mut process,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error()).context("Install the VoxArc desktop app first");
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    println!("{}", json!({"dispatched":true}));
+    Ok(())
+}
+
+#[cfg(windows)]
+fn accessibility_command() -> Result<Command> {
+    use std::os::windows::process::CommandExt;
+    let shell = PathBuf::from(env::var_os("SystemRoot").context("Missing SystemRoot")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    // A fixed script receives JSON on stdin. Labels and field values are never code.
-    let mut child = Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .env_remove("PSModulePath")
         .creation_flags(0x08000000)
         .args([
@@ -740,40 +805,134 @@ fn desktop(args: &[String]) -> Result<()> {
             "-NonInteractive",
             "-Command",
             include_str!("desktop.ps1"),
-        ])
+        ]);
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn accessibility_command() -> Result<Command> {
+    let mut command = Command::new("/usr/bin/python3");
+    command.args(["-I", "-X", "utf8", "-c", include_str!("desktop.py")]);
+    Ok(command)
+}
+
+#[cfg(target_os = "macos")]
+fn accessibility_command() -> Result<Command> {
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args(["-l", "JavaScript", "-e", include_str!("desktop.js")]);
+    Ok(command)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn accessibility_command() -> Result<Command> {
+    bail!("Desktop accessibility is unavailable on this platform")
+}
+
+fn desktop_request(args: &[String]) -> Result<Value> {
+    let op = args.first().context(UI_HELP)?.as_str();
+    let count = match op {
+        "list" => 1,
+        "press" | "focus" | "scroll" => 2,
+        "set" => 3,
+        _ => bail!(UI_HELP),
+    };
+    // An option-looking label or text field value is still data.
+    ensure!(
+        args.len() == count || (args.len() == count + 1 && args[count] == "--json"),
+        UI_HELP
+    );
+    if op == "list" {
+        return Ok(json!({"op":op}));
+    }
+    let (by, key) = match args[1].split_once(':') {
+        Some((by @ ("name" | "node"), key)) => (by, key),
+        _ => ("id", args[1].as_str()),
+    };
+    ensure!(
+        !key.is_empty(),
+        "Missing control ID or name. Run voxarc ui list."
+    );
+    Ok(json!({"op":op, "by":by, "key":key, "value":if op == "set" {args.get(2)} else {None}}))
+}
+
+fn desktop(args: &[String]) -> Result<()> {
+    if args.is_empty() || matches!(args, [arg] if matches!(arg.as_str(), "--help" | "-h" | "help"))
+    {
+        println!("{UI_HELP}");
+        return Ok(());
+    }
+    if args == ["open"] || args == ["open", "--json"] {
+        #[cfg(windows)]
+        return open_desktop();
+        #[cfg(not(windows))]
+        bail!("voxarc ui open is available only on Windows. Open VoxArc from your desktop.");
+    }
+    let mut request = desktop_request(args)?;
+    request["exe"] = json!(desktop_exe()?);
+    // The fixed interpreter script reads only data from stdin, never shell source.
+    let mut command = accessibility_command()?;
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
-    writeln!(
+        .spawn()
+        .with_context(|| {
+            format!(
+                "Cannot start the accessibility helper {:?}",
+                command.get_program()
+            )
+        })?;
+    let written = writeln!(
         child.stdin.take().context("Missing desktop pipe")?,
-        "{}",
-        json!({"args":args})
-    )?;
+        "{request}"
+    );
     let result = child.wait_with_output()?;
     ensure!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr).trim()
     );
+    written?;
     io::stdout().write_all(&result.stdout)?;
     Ok(())
 }
 
-fn run() -> Result<()> {
-    let words = env::args().skip(1).collect::<Vec<_>>();
-    #[cfg(windows)]
-    if words.first().is_some_and(|word| word == "ui") {
-        return desktop(&words[1..]);
+// One dispatch path for the public command and the connected shell. Local
+// operations must never start a proxy or become tools/call arguments.
+fn dispatch(words: Vec<String>, client: Option<&mut Client>) -> Result<()> {
+    let args = match words.as_slice() {
+        [flag, rest @ ..] if flag == "--json" => rest,
+        args => args,
+    };
+    if let [cmd, tail @ ..] = args {
+        if cmd == "ui" || (cmd == "help" && tail == ["ui"]) {
+            return desktop(if cmd == "ui" { tail } else { &[] });
+        }
+        if cmd == "self-test" || (cmd == "help" && tail == ["self-test"]) {
+            if cmd == "help" || tail == ["--help"] || tail == ["-h"] {
+                println!("{TEST_HELP}");
+                return Ok(());
+            }
+            ensure!(tail.is_empty(), TEST_HELP);
+            return self_test();
+        }
     }
     if words == ["--version"] {
         println!("voxarc {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let mut client = Client::open()?;
-    if words != ["shell"] {
-        return client.execute(words, false);
+    match client {
+        Some(client) => client.execute(words, true),
+        None => Client::open()?.execute(words, false),
     }
+}
+
+fn run() -> Result<()> {
+    let words = env::args().skip(1).collect::<Vec<_>>();
+    if words != ["shell"] {
+        return dispatch(words, None);
+    }
+    let mut client = Client::open()?;
     println!(
         "VoxArc CLI  •  {} tools  •  help, status, chain --input C1U, exit",
         client.tools.len()
@@ -796,7 +955,7 @@ fn run() -> Result<()> {
         if args == ["exit"] || args == ["quit"] {
             break;
         }
-        if let Err(e) = client.execute(args, true) {
+        if let Err(e) = dispatch(args, Some(&mut client)) {
             eprintln!("Error  {e:#}")
         }
     }
@@ -815,6 +974,115 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_selectors_and_values_remain_data() -> Result<()> {
+        let literal = "--json\n\"$(exit 7);' \\ \u{1f3a4}";
+        for (selector, by, key) in [
+            ("gain:3", "id", "gain:3"),
+            ("name:Desk: mic", "name", "Desk: mic"),
+            ("node:42.3:AXButton:OK", "node", "42.3:AXButton:OK"),
+        ] {
+            let request = desktop_request(&["set".into(), selector.into(), literal.into()])?;
+            assert_eq!(
+                request,
+                json!({"op":"set","by":by,"key":key,"value":literal})
+            );
+            let encoded = request.to_string();
+            assert_eq!(encoded.lines().count(), 1);
+            assert_eq!(serde_json::from_str::<Value>(&encoded)?, request);
+        }
+        let from_shell = shlex::split("set 'name:Desk mic' --json").unwrap();
+        assert_eq!(desktop_request(&from_shell)?["value"], "--json");
+        assert_eq!(
+            desktop_request(&shlex::split("set edit ''").unwrap())?["value"],
+            ""
+        );
+        for operation in ["press", "focus", "scroll"] {
+            let request = desktop_request(&[operation.into(), "nav0".into(), "--json".into()])?;
+            assert_eq!(request["op"], operation);
+            assert_eq!(request["key"], "nav0");
+            assert!(request["value"].is_null());
+        }
+        assert_eq!(desktop_request(&["list".into()])?, json!({"op":"list"}));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_desktop_requests_fail_before_launch() {
+        for invalid in [
+            "",
+            "unknown",
+            "list extra",
+            "open",
+            "open extra",
+            "press",
+            "press name:",
+            "focus node:",
+            "scroll ''",
+            "press id extra",
+            "set name:One",
+            "set id on extra",
+        ] {
+            assert!(
+                desktop_request(&shlex::split(invalid).unwrap()).is_err(),
+                "{invalid}"
+            );
+        }
+        for invalid in [
+            "self-test --mcp-stdio",
+            "ui open extra",
+            "ui set id",
+            "--json ui press",
+        ] {
+            let error = dispatch(shlex::split(invalid).unwrap(), None).unwrap_err();
+            assert!(error.to_string().starts_with("voxarc "), "{invalid}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atspi_fixture() -> Result<()> {
+        // No imports of gi or contact with a session bus.
+        let script = concat!(
+            "__name__ = 'fixture'\n",
+            include_str!("desktop.py"),
+            "\n",
+            include_str!("desktop.test.py")
+        );
+        let output = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", script])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_events_fixture() -> Result<()> {
+        // Keep the real run() local to the fixture so osascript never sends an Apple event.
+        let script = concat!(
+            "function fixture() {\n",
+            include_str!("desktop.js"),
+            "\n",
+            include_str!("desktop.test.js"),
+            "\n}\nfixture()"
+        );
+        let output = Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", script])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
     #[test]
     fn status_and_check_render_readiness_and_keep_json_intact() -> Result<()> {
         let render = |name, data: &Value, json_mode| -> Result<String> {

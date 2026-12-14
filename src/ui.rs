@@ -53,6 +53,20 @@ fn label(s: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
         .font(TextStyle::new(size, weight))
         .color(c(color))
 }
+fn single_line_input(edit: &rune::TextEdit, style: TextStyle, inset: f32) -> El {
+    let input = rune::text_input(edit, style).single_line().padding(inset);
+    // Rune otherwise omits the last text run when the field is cleared.
+    // AT-SPI needs a caret to keep EditableText available even at length zero.
+    if edit.text.is_empty() && edit.preedit().is_none() && !edit.is_secure() {
+        input.text_geometry([rune::TextGeometryLine {
+            range: 0..0,
+            rect: [inset, inset, 0., style.line_px()],
+            carets: vec![inset],
+        }])
+    } else {
+        input
+    }
+}
 fn body(s: impl Into<String>) -> El {
     label(s, 14., 500., WHITE)
 }
@@ -354,8 +368,7 @@ fn fader(
             }
         };
         let enter = submit.clone();
-        let input = rune::text_input(&draft.field, number_style)
-            .single_line()
+        let input = single_line_input(&draft.field, number_style, 0.)
             .key("numberField")
             .label(name)
             .size(digits, 18.)
@@ -2447,17 +2460,15 @@ fn broadcast(s: &State) -> El {
 fn mcp_settings(s: &State) -> El {
     let server = &s.mcp;
     let live = server.running();
-    let port = rune::text_input(&server.port, rune::tok::type_::BODY)
+    let port = single_line_input(&server.port, rune::tok::type_::BODY, 8.)
         .key("mcpPort")
         .label("Local MCP port")
-        .single_line()
         .color(c(WHITE))
         .fill(c(BG))
         .border(1., c(LINE))
         .radius(7.)
         .h(36.)
         .w(120.)
-        .padding(8.)
         .on_edit(|s: &mut State| &mut s.mcp.port)
         .on_submit(|s: &mut State, _| s.mcp.apply(true, false));
     let mut connection = scroll("mcp-connection")
@@ -2714,6 +2725,42 @@ mod tests {
     use super::*;
     use crate::audio::Volume;
     use crate::model::ORDER;
+
+    #[test]
+    fn blank_fields_keep_an_accessible_caret_after_clearing() {
+        let mut rt = rune::Runtime::new(
+            rune::TextEdit::default(),
+            |edit, _| {
+                single_line_input(edit, rune::tok::type_::BODY, 8.)
+                    .label("Profile name")
+                    .placeholder("Name this mix", c(MUTED))
+                    .size(160., 34.)
+                    .on_edit(|edit: &mut rune::TextEdit| edit)
+            },
+            (320., 100.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        for value in ["", "A mix", ""] {
+            rt.update(|edit, _| *edit = rune::TextEdit::new(value));
+            rt.frame(0.02);
+            let tree = rt.accessibility_tree();
+            let (_, field) = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Profile name"))
+                .unwrap();
+            assert_eq!(field.value(), Some(value));
+            let caret = field
+                .text_selection()
+                .expect("missing text selection")
+                .focus;
+            assert!(field.children().contains(&caret.node));
+            assert_eq!(caret.character_index, value.len());
+        }
+    }
 
     #[test]
     fn renamed_mic_cannot_be_added_twice() {
