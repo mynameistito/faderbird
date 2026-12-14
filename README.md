@@ -102,7 +102,7 @@ Choose **Review changes** to see pending routes across all output pages. **Apply
 3. Set the send level before turning it on. Try −18 dB for music, then adjust it while speaking. Click a number to type an exact value. The short fader mark is 0 dB.
 4. Enable the music send to **VoxArc Mic** when you want people to hear it. If you can already hear the player, leave its headphone send off.
 
-Under **Selected output**, choose **Stereo** to keep left and right, **Mono** to hear both sides in one ear, or **Swap L/R** to reverse the channels. Mono sends the average of left and right to both ears. A sound panned fully to one side plays about 6 dB lower in mono. You can monitor in mono while keeping VoxArc Mic in stereo. New outputs and older sessions and profiles default to Stereo.
+Under **Selected output**, choose **Stereo** to keep left and right, **Mono** to send the average of left and right to both channels, or **Swap L/R** to reverse the channels. A sound panned fully to one side plays about 6 dB lower in mono. You can monitor in mono while keeping VoxArc Mic in stereo. New outputs and older sessions and profiles default to Stereo.
 
 The L/R bars below each channel show the processed input before mute and solo. The output bars show the destination mix after channel mode, gain and limiting. The scale runs from −60 to 0 dBFS. Green changes to yellow at −20 dBFS and red at −9 dBFS. White markers hold each side’s peak for one second. Red warns that headroom is low. A muted mic can still move its input bars.
 
