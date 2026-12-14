@@ -241,9 +241,9 @@ impl Tool {
     }
     fn run(self, s: &mut State) -> Result<Outcome> {
         use Outcome::*;
-        if matches!(self, Self::Status(_) | Self::Signal(_) | Self::Chain(_)) {
-            s.drain_reports();
-        }
+        // Edits return live state too. Consume queued capture transitions
+        // before the command can change the topology those reports refer to.
+        s.drain_reports();
         let data = match self {
             Self::Status(_) => status(s),
             Self::Sends(a) => {

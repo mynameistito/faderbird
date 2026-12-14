@@ -18,7 +18,7 @@ fn live_reports(s: &mut State) -> std::sync::mpsc::Sender<Result<crate::audio::M
 }
 
 #[test]
-fn pending_capture_reports_precede_status_and_signal_requests() -> Result<()> {
+fn pending_capture_reports_precede_diagnostic_and_edit_responses() -> Result<()> {
     let mut s = diagnostic_state();
     s.session.inputs[0].fallback = Some(Device {
         id: "backup".into(),
@@ -29,13 +29,23 @@ fn pending_capture_reports_precede_status_and_signal_requests() -> Result<()> {
     primary.frames = 480;
     let mut backup = primary.clone();
     backup.inputs[0].backup = true;
-    for name in ["get_status", "check_signal"] {
+    for (name, args) in [
+        ("get_status", json!({})),
+        ("check_signal", json!({"input":"mic"})),
+        ("set_output", json!({"output":"phones", "gain_db":-6})),
+        ("set_input", json!({"input":"mic", "mute":true})),
+        (
+            "set_send",
+            json!({"input":"mic", "output":"phones", "enabled":false}),
+        ),
+    ] {
         s.meters = primary.clone();
         reports.send(Ok(backup.clone()))?;
-        let result = if name == "get_status" {
-            call_tool(&mut s, name, json!({}))?["inputs"][0].clone()
+        let response = call_tool(&mut s, name, args)?;
+        let result = if name == "check_signal" {
+            &response
         } else {
-            call_tool(&mut s, name, json!({"input":"mic"}))?
+            &response["inputs"][0]
         };
         assert_eq!(result["active_source"]["id"], "backup", "{name}");
         assert_eq!(result["using_fallback"], true, "{name}");
