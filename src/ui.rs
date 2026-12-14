@@ -3,6 +3,7 @@ mod compare;
 pub(super) use compare::{Comparison, TAB as COMPARE, poll as poll_comparison};
 mod credits;
 mod desk;
+mod matrix;
 mod meters;
 pub(super) use desk::Desk;
 pub(super) const TUNE: usize = 6;

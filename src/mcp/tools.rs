@@ -2,7 +2,7 @@ use super::{Reply, State};
 use crate::{
     Action, Channel, Device, Fx, Session,
     dsp::readout_db as db,
-    model::{ORDER, Stage},
+    model::{ORDER, SendPatch, Stage},
 };
 use anyhow::{Context, Result, bail, ensure};
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -81,6 +81,7 @@ tools! {
     RemoveOutput "remove_output" false "Remove a mix destination and its sends. Stop the mix before removing the last one." {output:String},
     Output "set_output" false "Set output gain (-48..12 dB) or mute by destination ID." {output:String,gain_db:Option<f32>,mute:Option<bool>},
     Send "set_send" false "Route one source to one destination or remove that send. Use voxarc:mic for the virtual mic. Set enabled or gain (-60..12 dB) independently. Avoid sending a call app back to itself." {input:String,output:String,enabled:Option<bool>,gain_db:Option<f32>},
+    Sends "set_sends" false "Apply send switches together. Use exact input and output IDs from get_status. Set expected_enabled to whether inputs[].sends contains the output ID, and enabled to the desired state. A stale, duplicate, missing or unsafe route rejects the entire batch. Can transmit live audio. Gains, mute and solo stay unchanged." {patches:Vec<SendPatch>},
     Reference "set_echo_reference" false "Set the playback device used for echo cancellation. Use 'none' to clear after disabling Echo." {output:String},
     Presets "list_presets" true "List built-in and saved sounds. Pass an input ID to see current and alternate tunings for that source." {input:Option<String>},
     SavePreset "save_preset" false "Save the portable effects on one input under a local name (1-32 characters). Use replace only to overwrite a saved preset. Excludes device gain, sends, echo and plug-ins." {input:String,name:String,replace:Option<bool>},
@@ -226,6 +227,10 @@ impl Tool {
         use Outcome::*;
         let data = match self {
             Self::Status(_) => status(s),
+            Self::Sends(a) => {
+                s.apply_sends(&a.patches)?;
+                status(s)
+            }
             Self::Profiles(a) => {
                 let names = s.profiles.iter().map(|p| &p.name).collect::<Vec<_>>();
                 let review = a
@@ -369,22 +374,7 @@ impl Tool {
                     _ => None,
                 };
                 self.edit(&mut next, s)?;
-                ensure!(
-                    s.engine.is_none() || (!next.inputs.is_empty() && !next.outputs.is_empty()),
-                    "Stop the mix before removing its last input or output"
-                );
-                ensure!(
-                    next.reference.is_some() || !next.inputs.iter().any(|ch| ch.active(Fx::Echo)),
-                    "Choose an echo reference before enabling Echo"
-                );
-                ensure!(
-                    !next.playback_cycle(),
-                    "Playback would feed back into itself"
-                );
-                ensure!(
-                    !s.feedback(&next) || (s.refreshing() && edited.is_some()),
-                    "This would route NVIDIA Broadcast back into itself"
-                );
+                s.validate_mix_edit(&next, edited.is_some())?;
                 if s.session != next {
                     let selected = s
                         .session

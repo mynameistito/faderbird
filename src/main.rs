@@ -456,6 +456,7 @@ impl State {
     #[cfg(windows)]
     fn on_tray_hide(&mut self) {
         // Leave only the committed mix running while the window is hidden.
+        self.desk.discard_pending_sends();
         self.cancel_preset_preview();
         if self.tab == ui::COMPARE {
             self.set_tab(ui::TUNE);
@@ -633,6 +634,36 @@ impl State {
         self.session.inputs[self.selected].stages[index].on ^= true;
         self.changed()
     }
+    fn validate_mix_edit(&self, next: &Session, editing_chain: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.engine.is_none() || (!next.inputs.is_empty() && !next.outputs.is_empty()),
+            "Stop the mix before removing its last input or output"
+        );
+        anyhow::ensure!(
+            next.reference.is_some() || !next.inputs.iter().any(|ch| ch.active(Fx::Echo)),
+            "Choose an echo reference before enabling Echo"
+        );
+        anyhow::ensure!(
+            !next.playback_cycle(),
+            "Playback would feed back into itself"
+        );
+        anyhow::ensure!(
+            !self.feedback(next) || (self.refreshing() && editing_chain),
+            "This would route NVIDIA Broadcast back into itself"
+        );
+        Ok(())
+    }
+    fn apply_sends(&mut self, patches: &[model::SendPatch]) -> anyhow::Result<()> {
+        let next = self.session.with_sends(patches)?;
+        // A reroute can remove a return and enable another in either order.
+        // Only the complete graph may reach the worker or the session store.
+        self.validate_mix_edit(&next, false)?;
+        if next != self.session {
+            self.session = next;
+            self.changed();
+        }
+        Ok(())
+    }
     fn feedback(&self, session: &Session) -> bool {
         Self::guarded_feedback(session, &self.nv, self.pending_mic.as_deref())
     }
@@ -731,6 +762,7 @@ impl State {
         }
     }
     fn changed(&mut self) {
+        self.desk.discard_pending_sends();
         self.number = None;
         self.guide.clear_verified();
         self.schedule_save();
@@ -770,6 +802,7 @@ impl State {
     }
     fn retire_engine(&mut self) {
         if let Some(engine) = self.engine.take() {
+            self.desk.discard_pending_sends();
             self.retiring = Some(engine.retire());
         }
     }
@@ -840,6 +873,7 @@ impl State {
                 return;
             }
             let initial = self.start_session();
+            self.desk.discard_pending_sends();
             self.engine = Some(audio::start(
                 initial,
                 self.mic.as_ref().map(|m| m.feed.clone()),

@@ -1,4 +1,4 @@
-//! Mix one destination at a time, keeping the same columns on every input.
+//! Mix one destination at a time or review sends across the whole mix.
 use super::*;
 
 const SIDE: f32 = 260.;
@@ -17,6 +17,7 @@ enum Picker {
 #[derive(Default)]
 pub(crate) struct Desk {
     destination: Option<String>,
+    pub(super) matrix: Option<matrix::Matrix>,
     picker: Option<Picker>,
     show_paused: bool,
     pub(super) routing_paused: bool,
@@ -26,9 +27,16 @@ pub(crate) struct Desk {
 
 impl Desk {
     pub(crate) fn close_picker(&mut self) {
+        self.matrix = None;
         self.picker = None;
         self.show_paused = false;
         self.routing_paused = false;
+    }
+
+    pub(crate) fn discard_pending_sends(&mut self) {
+        if let Some(matrix) = &mut self.matrix {
+            matrix.discard();
+        }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -651,11 +659,15 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
 }
 
 pub(super) fn view(s: &State, width: f32) -> El {
+    if let Some(matrix) = &s.desk.matrix {
+        return matrix.view(s, width);
+    }
     let bus = s.desk.selected(&s.session);
     let mut actions = bar()
         .child(title("Channels"))
         .child(mono(s.session.inputs.len().to_string(), MUTED))
         .child(space())
+        .child(button("Matrix", false, matrix::open).key("deskMatrix"))
         .child(
             button("Profiles", false, |s| {
                 s.source_edit.clear();

@@ -222,6 +222,162 @@ fn reports_expose_autosave_health_without_local_errors_or_confirmations() -> Res
     Ok(())
 }
 
+fn send_fixture() -> State {
+    let mut s = State::test_state();
+    s.session.add_bus(Device::virtual_mic());
+    s.session.add_bus(Device {
+        id: "phones".into(),
+        name: "Headphones".into(),
+    });
+    s.session.outputs[1].mute = true;
+    for id in ["mic", "pid:42:1234"] {
+        let mut ch = Channel::new(
+            Device {
+                id: id.into(),
+                name: "Audio".into(),
+            },
+            2,
+        );
+        ch.solo = id == "mic";
+        ch.mute = !ch.solo;
+        ch.gain = -3.;
+        ch.send_gain = vec![-5.5, -12.25];
+        s.session.inputs.push(ch);
+    }
+    s
+}
+
+#[test]
+fn send_batch_updates_once_and_preserves_the_live_session() -> Result<()> {
+    let mut s = send_fixture();
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+    let before = call_tool(&mut s, "get_status", json!({}))?;
+    assert_eq!(before["inputs"][0]["sends"], json!(["voxarc:mic"]));
+    assert_eq!(before["inputs"][1]["sends"], json!([]));
+    let mut expected = s.session.clone();
+    expected.inputs[0].sends[0] = false;
+    expected.inputs[1].sends[1] = true;
+    let batch = json!({"patches":[
+        {"input":"mic","output":"voxarc:mic","expected_enabled":true,"enabled":false},
+        {"input":"pid:42:1234","output":"phones","expected_enabled":false,"enabled":true}
+    ]});
+    let after = call_tool(&mut s, "set_sends", batch.clone())?;
+    assert_eq!(after["inputs"][0]["sends"], json!([]));
+    assert_eq!(after["inputs"][1]["sends"], json!(["phones"]));
+    assert_eq!(after["inputs"][1]["send_gain_db"]["phones"], -12.25);
+    assert!(s.session == expected);
+    assert!(updates.try_recv()? == expected);
+    assert!(s.save.take().is_some());
+    assert!(
+        call_tool(&mut s, "set_sends", batch)
+            .unwrap_err()
+            .to_string()
+            .contains("changed")
+    );
+    assert!(s.session == expected && s.save.is_none());
+    assert!(updates.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn send_batch_rejects_invalid_or_stale_cells_without_committing_a_valid_prefix() {
+    let mut s = send_fixture();
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+    let before = s.session.clone();
+    let valid = json!({"input":"mic","output":"phones","expected_enabled":false,"enabled":true});
+    for invalid in [
+        valid.clone(),
+        json!({"input":"mic","output":"phones","expected_enabled":true,"enabled":false}),
+        json!({"input":"mic","output":"voxarc:mic","expected_enabled":false,"enabled":true}),
+        json!({"input":"removed","output":"phones","expected_enabled":false,"enabled":true}),
+        json!({"input":"mic","output":"gone","expected_enabled":false,"enabled":true}),
+        json!({"input":"mic","output":"blood:mic","expected_enabled":true,"enabled":false}),
+        json!({"input":"Audio","output":"phones","expected_enabled":false,"enabled":true}),
+        json!({"input":"","output":"phones","expected_enabled":false,"enabled":true}),
+        json!({"input":"mic","output":"voxarc:mic","enabled":false}),
+        json!({"input":"mic","output":"voxarc:mic","expected_enabled":true,"enabled":false,"gain_db":0}),
+    ] {
+        let args = json!({"patches":[valid,invalid]});
+        assert!(call_tool(&mut s, "set_sends", args).is_err(), "{invalid}");
+        assert!(s.session == before && s.save.is_none());
+    }
+    assert!(call_tool(&mut s, "set_sends", json!({"patches":[]})).is_err());
+    s.session.inputs[0].sends.pop();
+    assert!(call_tool(&mut s, "set_sends", json!({"patches":[valid]})).is_err());
+    assert!(s.save.is_none() && updates.try_recv().is_err());
+}
+
+#[test]
+fn send_batch_follows_exact_ids_after_reordering() -> Result<()> {
+    let mut s = send_fixture();
+    let batch = json!({"patches":[
+        {"input":"mic","output":"voxarc:mic","expected_enabled":true,"enabled":false},
+        {"input":"pid:42:1234","output":"phones","expected_enabled":false,"enabled":true}
+    ]});
+    s.session.inputs.swap(0, 1);
+    s.session.outputs.swap(0, 1);
+    for ch in &mut s.session.inputs {
+        ch.sends.swap(0, 1);
+        ch.send_gain.swap(0, 1);
+    }
+    let status = call_tool(&mut s, "set_sends", batch)?;
+    assert_eq!(status["inputs"][0]["id"], "pid:42:1234");
+    assert_eq!(status["inputs"][0]["sends"], json!(["phones"]));
+    assert_eq!(status["inputs"][0]["send_gain_db"]["phones"], -12.25);
+    assert_eq!(status["inputs"][1]["sends"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn send_batch_guards_the_final_playback_graph_and_pending_broadcast_device() -> Result<()> {
+    let mut s = send_fixture();
+    s.session.add_bus(Device {
+        id: "speakers".into(),
+        name: "Speakers".into(),
+    });
+    for bus in &s.session.outputs[1..] {
+        s.session
+            .inputs
+            .push(Channel::new(bus.device.loopback(), 3));
+    }
+    let mut nv = Channel::new(
+        Device {
+            id: "nv".into(),
+            name: "NVIDIA Broadcast".into(),
+        },
+        3,
+    );
+    nv.sends.fill(false);
+    nv.mute = true;
+    s.session.inputs.push(nv);
+    s.nv.devices = json!({"microphones":[
+        {"id":"physical","name":"USB mic","active":true},
+        {"id":"mix","name":"VoxArc Mic","active":false}
+    ]});
+    s.pending_mic = Some("mix".into());
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+    let before = s.session.clone();
+    let send = json!({"input":"loopback:phones","output":"speakers","expected_enabled":false,"enabled":true});
+    let reverse = json!({"input":"loopback:speakers","output":"phones","expected_enabled":false,"enabled":true});
+    let feedback =
+        json!({"input":"nv","output":"voxarc:mic","expected_enabled":false,"enabled":true});
+    for (route, problem) in [(&reverse, "Playback"), (&feedback, "Broadcast")] {
+        let result = call_tool(&mut s, "set_sends", json!({"patches":[send,route]}));
+        assert!(result.unwrap_err().to_string().contains(problem));
+        assert!(s.session == before && s.save.is_none() && updates.try_recv().is_err());
+    }
+    // Enabling the first patch alone would create a cycle. The second breaks it.
+    s.session.inputs[3].sends[1] = true;
+    let remove = json!({"input":"loopback:speakers","output":"phones","expected_enabled":true,"enabled":false});
+    call_tool(&mut s, "set_sends", json!({"patches":[send,remove]}))?;
+    assert!(s.session.inputs[2].sends[2] && !s.session.inputs[3].sends[1]);
+    assert!(updates.try_recv()? == s.session && updates.try_recv().is_err());
+    Ok(())
+}
+
 #[test]
 fn mixer_commands_are_atomic() {
     let mut state = State::test_state();
@@ -509,7 +665,19 @@ fn authenticated_http_and_rebind() -> Result<()> {
         .body_mut()
         .read_json()?;
     assert_eq!(body["id"], "client");
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 35);
+    let catalog = body["result"]["tools"].as_array().unwrap();
+    assert_eq!(catalog.len(), 36);
+    let sends = catalog
+        .iter()
+        .find(|tool| tool["name"] == "set_sends")
+        .unwrap();
+    assert_eq!(sends["annotations"]["readOnlyHint"], false);
+    let patch = &sends["inputSchema"]["properties"]["patches"]["items"];
+    assert_eq!(patch["additionalProperties"], false);
+    assert_eq!(
+        patch["required"],
+        json!(["input", "output", "expected_enabled", "enabled"])
+    );
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     server.port = TextEdit::new(occupied.local_addr()?.port().to_string());
     assert!(server.configure(true, false, &path).is_err());

@@ -1,6 +1,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub enum Fx {
@@ -285,6 +288,15 @@ pub struct Bus {
     pub gain: f32,
     pub mute: bool,
 }
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SendPatch {
+    pub input: String,
+    pub output: String,
+    pub expected_enabled: bool,
+    pub enabled: bool,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Session {
     pub inputs: Vec<Channel>,
@@ -343,6 +355,51 @@ impl Session {
             ch.sends.remove(i);
             ch.send_gain.remove(i);
         }
+    }
+    /// Resolve against the current session, including session-only apps. Never
+    /// substitute friendly names or legacy aliases for a reviewed device ID.
+    pub(crate) fn with_sends(&self, patches: &[SendPatch]) -> Result<Self> {
+        ensure!(!patches.is_empty(), "Provide at least one send patch.");
+        let mut inputs = HashMap::new();
+        let mut outputs = HashMap::new();
+        for (i, ch) in self.inputs.iter().enumerate() {
+            ensure!(
+                inputs.insert(&ch.source.id, i).is_none(),
+                "Duplicate input device ID."
+            );
+            ensure!(
+                ch.sends.len() == self.outputs.len() && ch.send_gain.len() == self.outputs.len(),
+                "Channel sends do not match output count."
+            );
+        }
+        for (j, bus) in self.outputs.iter().enumerate() {
+            ensure!(
+                outputs.insert(&bus.device.id, j).is_none(),
+                "Duplicate output device ID."
+            );
+        }
+        let mut seen = HashSet::new();
+        let mut next = self.clone();
+        for (index, patch) in patches.iter().enumerate() {
+            let number = index + 1;
+            ensure!(
+                !patch.input.trim().is_empty() && !patch.output.trim().is_empty(),
+                "Send patch {number} requires exact input and output IDs."
+            );
+            let Some(&i) = inputs.get(&patch.input) else {
+                anyhow::bail!("Unknown input ID in send patch {number}. Check get_status.");
+            };
+            let Some(&j) = outputs.get(&patch.output) else {
+                anyhow::bail!("Unknown output ID in send patch {number}. Check get_status.");
+            };
+            ensure!(seen.insert((i, j)), "Duplicate send in patch {number}.");
+            ensure!(
+                self.inputs[i].sends[j] == patch.expected_enabled,
+                "Send in patch {number} changed since review. Check get_status."
+            );
+            next.inputs[i].sends[j] = patch.enabled;
+        }
+        Ok(next)
     }
     // Follow active loopback sends between playback endpoints, including indirect cycles.
     pub fn playback_cycle(&self) -> bool {
