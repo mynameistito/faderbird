@@ -1058,6 +1058,18 @@ impl Drop for State {
             .flush_on_exit(&mut self.save, &self.session);
     }
 }
+
+#[cfg(windows)]
+fn attach_terminal() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: The documented parent selector takes no pointers. This only
+    // joins an existing console. Windows preserves redirected standard I/O
+    // supplied with STARTF_USESTDHANDLES.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
     #[cfg(unix)]
     if let Err(error) = cli::dispatch() {
@@ -1065,6 +1077,8 @@ fn main() {
         std::process::exit(1);
     }
     if std::env::args().nth(1).as_deref() == Some("--install-cli") {
+        #[cfg(windows)]
+        attach_terminal();
         match cli::install() {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
@@ -1081,6 +1095,8 @@ fn main() {
         return;
     }
     if std::env::args().any(|a| a == "--self-test") {
+        #[cfg(windows)]
+        attach_terminal();
         std::process::exit(audio::self_test::run_cli());
     }
     #[cfg(windows)]
