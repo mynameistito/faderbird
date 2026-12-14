@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Supersede only older checks of the same PR. Pushes may be publishing a release.
+concurrency:
+  group: desktop-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   preflight:
     name: Preflight
@@ -20,10 +25,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Check versions, formatting and license inventory
@@ -51,41 +56,44 @@ jobs:
           fi
       - name: Lint workflows
         run: |
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-          "$(go env GOPATH)/bin/actionlint"
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
   build:
-    name: Test and package ${{ matrix.os }}
+    name: Package ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, macos-15, ubuntu-24.04]
-    env:
+    env: &cargo-env
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - &python
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - name: Linux audio and desktop dependencies
+      - &linux-deps
+        name: Linux audio and desktop dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libfontconfig1-dev libdbus-1-dev libssl-dev pkg-config dpkg-dev
-      - name: Install the stable Rust toolchain
+      - &rust
+        name: Install the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
-      - name: Lint and test the default audio backend
-        env:
-          RUSTUP_TOOLCHAIN: stable
-        run: python tools/preflight.py --test default
+          shared-key: package
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +stable build --release --locked
       - name: Run release self-test
         run: python -c "import pathlib, subprocess, sys; subprocess.run([pathlib.Path('target', 'release', 'faderbird' + ('.exe' if sys.platform == 'win32' else '')).resolve(strict=True), '--self-test'], check=True, timeout=30)"
@@ -107,58 +115,51 @@ jobs:
         run: bash packaging/unix.sh
       - name: Validate native installer
         run: python tools/preflight.py --package "${{ runner.os }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Faderbird-${{ runner.os }}
           path: dist/Faderbird-*
           if-no-files-found: error
-  windows-portable:
-    name: Lint and test Windows portable audio
-    runs-on: windows-2025
+          compression-level: 0
+  test:
+    name: Lint and test ${{ matrix.os }} (${{ matrix.backend }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 75
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+        backend: [default]
+        include:
+          - os: windows-2025
+            backend: portable
+    env: *cargo-env
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
+      - *python
+      - *linux-deps
+      - *rust
+      - uses: Swatinem/rust-cache@v2
         with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Install the stable Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
-      - name: Cache portable test dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          cache-targets: false
-          cache-directories: target/CACHEDIR.TAG target/debug
-      # Use the build job's key only when the portable cache restored no target directory.
-      - name: Seed an empty portable cache from the Windows build cache
-        if: hashFiles('target/CACHEDIR.TAG') == ''
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: build
-          save-if: false
-          cache-on-failure: true
-      - name: Lint and test the portable audio backend
+          shared-key: test-${{ matrix.backend }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Lint and test audio backend
         env:
           RUSTUP_TOOLCHAIN: stable
-        run: python tools/preflight.py --test portable
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: python tools/preflight.py --test "${{ matrix.backend }}"
   release:
-    needs: [preflight, build, windows-portable]
+    needs: [preflight, build, test]
     if: needs.preflight.outputs.tag != ''
     concurrency: publish-${{ needs.preflight.outputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: Faderbird-*
           path: dist
