@@ -55,27 +55,18 @@ fn begin_review(s: &mut State) {
     s.desk.matrix = Some(matrix);
 }
 
-impl Desk {
-    pub(crate) fn observe_send_review(
-        &mut self,
-        session: &crate::model::Session,
-        meters: &crate::audio::Meters,
-    ) {
-        let Some(matrix) = self.matrix.as_mut().filter(|matrix| matrix.reviewing) else {
+impl State {
+    pub(crate) fn observe_send_review(&mut self) {
+        let Some(matrix) = self.desk.matrix.as_ref().filter(|m| m.reviewing) else {
             return;
         };
         let changed = matrix.patches.iter().any(|patch| {
-            let Some(review) = &patch.expected_capture else {
-                return false;
-            };
             patch.enabled
-                && session
-                    .inputs
-                    .iter()
-                    .position(|ch| ch.source.id == patch.input)
-                    .is_none_or(|i| crate::signal::live_capture(meters, i) != review.state)
+                && patch.expected_capture
+                    != input_index(self, &patch.input)
+                        .and_then(|i| crate::signal::capture_review(self, i))
         });
-        if changed {
+        if changed && let Some(matrix) = &mut self.desk.matrix {
             matrix.reviewing = false;
             matrix.notice = Some((
                 "Microphone capture changed. Review the pending sends again.".into(),
@@ -590,7 +581,7 @@ mod tests {
         let (reports, rx) = mpsc::channel();
         let mut backup = rt.state.meters.clone();
         backup.inputs[0].backup = true;
-        reports.send(Ok(backup)).unwrap();
+        reports.send(Ok(backup.clone())).unwrap();
         reports.send(Ok(rt.state.meters.clone())).unwrap();
         rt.update(move |s, tx| {
             s.engine.as_mut().unwrap().report = rx;
@@ -604,7 +595,7 @@ mod tests {
         assert!(contains(&rt, "Using primary"));
 
         // Change between the last render and the press. Apply must check again.
-        rt.update(|s, _| s.meters.inputs[0].backup = true);
+        reports.send(Ok(backup)).unwrap();
         rt.click("matrixApply");
         assert!(
             rt.state.session == before && rt.state.save.is_none() && updates.try_recv().is_err()

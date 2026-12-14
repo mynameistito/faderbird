@@ -314,6 +314,7 @@ pub(crate) enum CaptureState {
 pub(crate) struct CaptureReview {
     pub fallback_id: String,
     pub state: CaptureState,
+    pub revision: u64,
 }
 
 #[derive(Clone, Deserialize, schemars::JsonSchema)]

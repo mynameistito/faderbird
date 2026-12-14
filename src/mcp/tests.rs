@@ -372,6 +372,10 @@ fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<
         id: "backup".into(),
         name: "Second mic".into(),
     });
+    let mut other = s.session.inputs[0].clone();
+    other.source.id = "other".into();
+    other.fallback.as_mut().unwrap().id = "other-backup".into();
+    s.session.inputs.push(other);
     s.engine = Some(crate::audio::test_engine());
     s.meters = crate::audio::Meters::for_session(&s.session);
     s.meters.frames = 480;
@@ -380,25 +384,50 @@ fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<
     let before = s.session.clone();
     let status = call_tool(&mut s, "get_status", json!({}))?;
     let primary = &status["inputs"][0]["capture_review"];
-    assert_eq!(*primary, json!({"fallback_id":"backup","state":"primary"}));
+    assert_eq!(
+        *primary,
+        json!({"fallback_id":"backup","state":"primary","revision":0})
+    );
     let mut batch = json!({"patches":[
         {"input":"mic","output":"voxarc:mic","expected_enabled":true,"enabled":false},
         {"input":"mic","output":"phones","expected_enabled":false,"enabled":true}
     ]});
     assert!(call_tool(&mut s, "set_sends", batch.clone()).is_err());
-    s.meters.inputs[0].backup = true;
+    let (reports, rx) = std::sync::mpsc::channel();
+    s.engine.as_mut().unwrap().report = rx;
+    let mut backup = s.meters.clone();
+    backup.inputs[0].backup = true;
+    // MCP can run before the next UI poll. Even a complete round trip
+    // through the fallback invalidates the original approval.
+    reports.send(Ok(backup.clone()))?;
+    reports.send(Ok(s.meters.clone()))?;
+    batch["patches"][1]["expected_capture"] = primary.clone();
+    assert!(call_tool(&mut s, "set_sends", batch.clone()).is_err());
+    assert!(s.session == before && updates.try_recv().is_err() && s.save.is_none());
+    let recovered = call_tool(&mut s, "get_status", json!({}))?;
+    let recovered = &recovered["inputs"][0]["capture_review"];
+    assert_eq!(recovered["state"], "primary");
+    assert_ne!(recovered, primary);
+
+    reports.send(Ok(backup))?;
     for invalid in [
-        primary.clone(),
-        json!({"fallback_id":"old","state":"backup"}),
-        json!(["backup", "backup"]),
+        recovered.clone(),
+        json!({"fallback_id":"old","state":"backup","revision":3}),
+        json!(["backup", "backup", 3]),
     ] {
         batch["patches"][1]["expected_capture"] = invalid;
         assert!(call_tool(&mut s, "set_sends", batch.clone()).is_err());
         assert!(s.session == before && updates.try_recv().is_err() && s.save.is_none());
     }
     let current = call_tool(&mut s, "get_status", json!({}))?;
+    assert_eq!(current["inputs"][0]["capture_review"]["state"], "backup");
     batch["patches"][1]["expected_capture"] = current["inputs"][0]["capture_review"].clone();
+    // A switch on another mic must not invalidate this review.
+    let mut unrelated = s.meters.clone();
+    unrelated.inputs[2].backup = true;
+    reports.send(Ok(unrelated))?;
     call_tool(&mut s, "set_sends", batch)?;
+    assert!(s.meters.inputs[2].backup);
     assert_eq!(s.session.inputs[0].sends, [false, true]);
     assert!(updates.try_recv()? == s.session && updates.try_recv().is_err());
     Ok(())

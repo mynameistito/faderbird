@@ -98,6 +98,7 @@ pub(crate) fn capture_review(s: &State, i: usize) -> Option<CaptureReview> {
     Some(CaptureReview {
         fallback_id: fallback.id.clone(),
         state,
+        revision: s.capture_revisions.get(i).copied().unwrap_or_default(),
     })
 }
 

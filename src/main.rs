@@ -89,6 +89,7 @@ struct State {
     installing: bool,
     start_when_ready: bool,
     meters: Meters,
+    capture_revisions: Vec<u64>,
     tab: usize,
     desk: ui::Desk,
     guide: ui::Guide,
@@ -222,6 +223,7 @@ impl State {
             installing: false,
             start_when_ready: false,
             meters: Meters::default(),
+            capture_revisions: Vec::new(),
             tab: 0,
             desk: ui::Desk::default(),
             guide: ui::Guide::default(),
@@ -660,6 +662,13 @@ impl State {
         Ok(())
     }
     fn apply_sends(&mut self, patches: &[model::SendPatch]) -> anyhow::Result<()> {
+        // Both a click and an MCP call can precede the next UI poll.
+        if patches
+            .iter()
+            .any(|p| p.enabled && p.expected_capture.is_some())
+        {
+            self.drain_reports();
+        }
         let next = self
             .session
             .with_sends(patches, |i| signal::capture_review(self, i))?;
@@ -926,6 +935,70 @@ impl State {
             None => self.error.clear(),
         }
     }
+    fn drain_reports(&mut self) -> bool {
+        let mut draw = false;
+        let mut observed = false;
+        if let Some(e) = &self.engine {
+            let mut stopped = false;
+            loop {
+                match e.report.try_recv() {
+                    Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
+                    Ok(Ok(stats)) => {
+                        draw = true;
+                        if self.meters.capture_identity(self.selected)
+                            != stats.capture_identity(self.selected)
+                        {
+                            self.history.fill(Default::default());
+                        }
+                        // A fallback and recovery can both happen between draws.
+                        // Preserve every transition for pending UI and MCP approvals.
+                        self.capture_revisions.resize(self.session.inputs.len(), 0);
+                        for (i, revision) in self.capture_revisions.iter_mut().enumerate() {
+                            if self.session.inputs[i].fallback.is_some()
+                                && self.meters.capture_identity(i) != stats.capture_identity(i)
+                            {
+                                *revision = revision.wrapping_add(1);
+                            }
+                        }
+                        self.meters = stats;
+                        observed = true;
+                        self.history.rotate_left(1);
+                        self.history[79] = self
+                            .meters
+                            .inputs
+                            .get(self.selected)
+                            .map(|m| m.levels[self.fx as usize])
+                            .unwrap_or_default()
+                    }
+                    Ok(Err(e)) => {
+                        self.error = format!("{e:#}");
+                        stopped = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.error = "Audio worker stopped".into();
+                        stopped = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if stopped {
+                self.retire_engine();
+                self.refresh_devices();
+                self.meters = Meters::default();
+                self.history.fill(dsp::StageLevel::default());
+                self.guide.clear_verified();
+                observed = false;
+                draw = true
+            }
+        }
+        if observed {
+            ui::observe_guide(self);
+            self.observe_send_review();
+        }
+        draw
+    }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
         if self.loading {
             return false;
@@ -1017,62 +1090,7 @@ impl State {
             }
             draw = true;
         }
-        let mut observed = false;
-        if let Some(e) = &self.engine {
-            let mut stopped = false;
-            loop {
-                match e.report.try_recv() {
-                    Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
-                    Ok(Ok(stats)) => {
-                        draw = true;
-                        let source = |stats: &Meters| {
-                            stats
-                                .inputs
-                                .get(self.selected)
-                                .map(|m| (m.offline, m.backup))
-                        };
-                        if source(&self.meters) != source(&stats) {
-                            self.history.fill(Default::default());
-                        }
-                        // A short fallback can begin and end in one UI poll.
-                        // Invalidate the review on the first changed report.
-                        self.desk.observe_send_review(&self.session, &stats);
-                        self.meters = stats;
-                        observed = true;
-                        self.history.rotate_left(1);
-                        self.history[79] = self
-                            .meters
-                            .inputs
-                            .get(self.selected)
-                            .map(|m| m.levels[self.fx as usize])
-                            .unwrap_or_default()
-                    }
-                    Ok(Err(e)) => {
-                        self.error = format!("{e:#}");
-                        stopped = true;
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.error = "Audio worker stopped".into();
-                        stopped = true;
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                }
-            }
-            if stopped {
-                self.retire_engine();
-                self.refresh_devices();
-                self.meters = Meters::default();
-                self.history.fill(dsp::StageLevel::default());
-                self.guide.clear_verified();
-                observed = false;
-                draw = true
-            }
-        }
-        if observed {
-            ui::observe_guide(self);
-        }
+        draw |= self.drain_reports();
         mcp::finish(self);
         #[cfg(windows)]
         if let Some(tray) = &self.desktop.tray {

@@ -337,7 +337,7 @@ voxarc status --json
 '{"patches":[{"input":"CALL_APP_ID","output":"voxarc:mic","expected_enabled":true,"enabled":false},{"input":"CALL_APP_ID","output":"HEADPHONES_ID","expected_enabled":false,"enabled":true}]}' | voxarc send apply - --json
 ```
 
-For an input with a backup mic, review both IDs and the current capture state before enabling a send. Copy the input’s `capture_review` object from status into the patch as `expected_capture`. If the active mic or the backup ID changes, review again. You can still turn off sends for a closed app.
+For an input with a backup mic, review both IDs and the current capture state before enabling a send. Copy the input’s `capture_review` object, including its revision, from status into the patch as `expected_capture`. If the backup ID changes or the mic switches, even briefly, review again. You can still turn off sends for a closed app.
 
 MCP `set_sends` accepts the same JSON object. A missing ID, duplicate cell, stale switch or feedback loop rejects the whole batch. Read status again before retrying. A successful call returns the updated status and keeps all send levels, mute and solo settings.
 
