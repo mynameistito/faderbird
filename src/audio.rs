@@ -795,6 +795,9 @@ fn media_mix_changed(prev: &Session, next: &Session, j: usize) -> bool {
                 || a.talk != b.talk
                 || a.source != b.source
                 || a.fallback != b.fallback
+                || a.plugin != b.plugin
+                || a.controls != b.controls
+                || a.stages != b.stages
         })
 }
 
@@ -1167,6 +1170,50 @@ mod tests {
         assert!(meters.media_peak(0, 0).is_none());
         assert_eq!(meters.media_peak(0, 1).unwrap().mono, 0.1);
         assert_eq!(ceilings[0].ducking.hold_frames, 120);
+    }
+    #[test]
+    fn effect_edits_invalidate_the_duck_meter_only_where_the_source_is_sent() {
+        let mut session = Session::default();
+        for id in ["speakers", "phones"] {
+            session.add_bus(Device {
+                id: id.into(),
+                name: id.into(),
+            });
+            session.outputs.last_mut().unwrap().duck_db = 12.;
+        }
+        let mut mic = Channel::new(Device::default(), 2);
+        mic.sends = vec![true, false];
+        session.inputs.push(mic);
+        let mut engine = test_engine_for(&session);
+        let mut meters = Meters::for_session(&session);
+        let mut ceiling = Ceiling::default();
+        for edit in 0..3 {
+            let ch = &mut session.inputs[0];
+            let stage = ch
+                .stages
+                .iter_mut()
+                .find(|stage| stage.kind == Fx::Gate)
+                .unwrap();
+            match edit {
+                0 => stage.on = !stage.on,
+                1 => stage.values[0] += 1.,
+                _ => {
+                    ch.controls.insert(7, 0.75);
+                }
+            }
+            engine.publish(session.clone(), None);
+            assert!(!engine.media_current(&meters, 0), "edit {edit}");
+            assert!(engine.media_current(&meters, 1));
+            meters.media[0] = Some(MediaPeak {
+                stereo: 0.2,
+                mono: 0.1,
+            });
+            meters.edit_output(0, &session, &mut ceiling);
+            assert!(meters.media_peak(0, 0).is_none());
+            meters.setup = engine.submitted.clone();
+            meters.edit = engine.edit;
+            assert!(engine.media_current(&meters, 0));
+        }
     }
     #[test]
     fn output_modes_preserve_routes_and_reuse_streams() {
