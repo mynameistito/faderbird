@@ -957,15 +957,22 @@ fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow
     s.meters = crate::audio::Meters::for_session(&s.session);
     s.meters.inputs[0].stereo.level = [1., 0.];
     s.meters.stereo_outputs[0].held = [0., 1.];
+    s.engine = Some(crate::audio::test_engine());
+    s.meters.frames = 480;
+    let status = call_tool(&mut s, "get_status", json!({}))?;
+    assert_eq!(status["inputs"][0]["processed_stereo"]["left_db"], 0.);
+    assert!(status["inputs"][0]["processed_stereo"]["right_db"].is_null());
+    assert_eq!(status["outputs"][0]["stereo"]["right_hold_db"], 0.);
+    assert_eq!(status["inputs"][0]["active_source"]["id"], "old");
+    s.engine = None;
     let mut call = |name: &str, args: Value| {
         let result = call_tool(&mut s, name, args);
         s.save = None;
         result
     };
     let status = call("get_status", json!({}))?;
-    assert_eq!(status["inputs"][0]["processed_stereo"]["left_db"], 0.);
-    assert!(status["inputs"][0]["processed_stereo"]["right_db"].is_null());
-    assert_eq!(status["outputs"][0]["stereo"]["right_hold_db"], 0.);
+    assert!(status["inputs"][0]["active_source"].is_null());
+    assert!(status["inputs"][0]["processed_stereo"]["left_db"].is_null());
     assert_eq!(status["inputs"][0]["replacement_candidate"]["id"], "new");
     call("save_profile", json!({"name":"Desk"}))?;
     assert!(call("save_profile", json!({"name":"Desk"})).is_err());

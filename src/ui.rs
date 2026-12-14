@@ -1651,6 +1651,7 @@ fn signal_view(s: &State) -> El {
             .gap(14.)
             .child(
                 panel()
+                    .key("emptySignalCheck")
                     .w(320.)
                     .center()
                     .child(title("Add an input to check its signal").wrap()).child(button("First call", false, guide::open).key("signalFirstCall"))
@@ -1662,10 +1663,12 @@ fn signal_view(s: &State) -> El {
                         button("Open Mixer", true, |s| navigate(s,0)).key("emptyOpenMixer"),
                     ),
             )
-            .child(self_test::panel(s, false));
+            .child(self_test::panel(s, false).key("emptySelfTest"));
     };
     if s.self_test.open() {
-        return self_test::panel(s, true);
+        return col()
+            .grow(1.)
+            .child(self_test::panel(s, true).key("selfTestReport"));
     }
     let mut sources = scroll("check-inputs");
     for (i, input) in s.session.inputs.iter().enumerate() {
@@ -1903,6 +1906,7 @@ fn signal_view(s: &State) -> El {
         }));
     col().grow(1.).gap(10.).child(self_test::strip(s)).child(
         row()
+            .key("signalTrace")
             .grow(1.)
             .gap(14.)
             .child(left)
