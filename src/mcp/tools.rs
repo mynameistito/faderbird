@@ -55,7 +55,7 @@ macro_rules! tools {
                 }
                 Ok(match name {
                     $($name=>Self::$id(serde_json::from_value(args)?),)*
-                    _=>bail!("Unknown VoxArc tool")
+                    _=>bail!("Unknown Faderbird tool")
                 })
             }
             fn name(&self)->&'static str { match self {$(Self::$id(_)=>$name),*} }
@@ -88,8 +88,8 @@ tools! {
     Signal "check_signal" true "Trace one input with per-route Why silent guidance, first quiet effect, stopping, virtual mic readiness and autosave state. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send gain, media ducking, channel mode and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
     Status "get_status" true "Read running and stopping, virtual mic readiness, autosave, MCP and Broadcast state, device IDs, gains, mute, solo, fallback, offline inputs, active sends, output modes, main output Why silent guidance, first quiet effect and stereo levels with one-second peak hold. Outputs include configured duck_db and live duck_reduction_db. Input processed_stereo is before mute. When plugin_meter_dry is true the insert and downstream meters exclude VST3 processing. Null dB indicates silence." {},
     Devices "list_devices" true "Scan available microphones, playing applications, outputs and installed VST3 plug-ins. Paused players appear separately in paused_applications. Use the returned IDs for changes." {},
-    Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves VoxArc Mic connected and silent." {running:bool},
-    Connect "connect_microphone" false "Retry attaching VoxArc Mic using the installed driver. Poll get_status for completion." {},
+    Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves Faderbird Mic connected and silent." {running:bool},
+    Connect "connect_microphone" false "Retry attaching Faderbird Mic using the installed driver. Poll get_status for completion." {},
     AddInput "add_input" false "Add a microphone, application or speaker loopback by device ID. Starts with all sends off. Application routes last for this session only." {input:String},
     RemoveInput "remove_input" false "Remove a mixer input and its processing chain by source ID." {input:String},
     Input "set_input" false "Patch an input by ID. Gain -36..24 dB, pan -1..1, delay 0..1000 ms. Use fallback_id 'none' to clear. hold_to_talk false means hold to mute." {input:String,gain_db:Option<f32>,mute:Option<bool>,solo:Option<bool>,mono:Option<bool>,pan:Option<f32>,delay_ms:Option<f32>,fallback_id:Option<String>,key:Option<Key>,hold_to_talk:Option<bool>},
@@ -114,7 +114,7 @@ tools! {
     Move "move_effect" false "Move a stage to an absolute position in this input's chain (1 through 17)." {input:String,effect:Fx,position:usize},
     Plugin "set_plugin" false "Select a trusted VST3 path returned by list_devices or 'none' to clear. Selecting bypasses it until set_effect enables Plugin. Automation uses discovered control IDs and normalized 0..1 values." {input:String,path:Option<String>,controls:Option<BTreeMap<u32,f32>>},
     Broadcast "get_broadcast" true "Refresh NVIDIA Broadcast devices and effect settings using the current connection." {},
-    Through "route_broadcast_mix" false "Use VoxArc Mic as NVIDIA Broadcast input over local HTTP. Select Microphone (NVIDIA Broadcast) in the receiving app. Never send the return to VoxArc Mic." {},
+    Through "route_broadcast_mix" false "Use Faderbird Mic as NVIDIA Broadcast input over local HTTP. Select Microphone (NVIDIA Broadcast) in the receiving app. Never send the return to Faderbird Mic." {},
     Volume "set_playback_volume" false "Change Windows master volume (0..100 percent) or mute for a playback endpoint, affecting all apps." {output:String,percent:Option<f32>,mute:Option<bool>},
     NvDevice "set_broadcast_device" false "Change NVIDIA Broadcast's active device by kind and ID from get_broadcast." {kind:Kind,device_id:String},
     NvEffect "set_broadcast_effect" false "Change an NVIDIA effect by ID and resolve conflicting effects. Use parameters from get_broadcast. File paths are not accepted." {effect:String,enabled:bool,parameters:Option<BTreeMap<String,Value>>},

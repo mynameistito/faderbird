@@ -26,7 +26,7 @@ enum Terms {
 }
 
 static APP: LazyLock<Entry> = LazyLock::new(|| Entry {
-    name: "VoxArc",
+    name: "Faderbird",
     version: env!("CARGO_PKG_VERSION"),
     license: "MIT",
     source: env!("CARGO_PKG_REPOSITORY"),
@@ -328,7 +328,7 @@ fn updates(s: &State) -> El {
         Screen::Available(offer) => {
             content = content
                 .child(label(
-                    format!("VoxArc {} is available", offer.version),
+                    format!("Faderbird {} is available", offer.version),
                     18.,
                     650.,
                     GREEN,
@@ -357,7 +357,7 @@ fn updates(s: &State) -> El {
             );
         }
         Screen::Ready(package) => {
-            let ready = format!("VoxArc {} is ready", package.offer.version);
+            let ready = format!("Faderbird {} is ready", package.offer.version);
             let signature = "The checksum matches the GitHub release. These builds do not have publisher certificates.";
             content = content
                 .child(label(ready, 18., 650., GREEN))
@@ -366,14 +366,14 @@ fn updates(s: &State) -> El {
                 .child(fine(signature).wrap())
                 .child(line());
             let text = if cfg!(windows) {
-                "VoxArc will close, install the update and restart in standby. Your saved devices, effects and presets stay in place. Add app audio again after restarting."
+                "Faderbird will close, install the update and restart in standby. Your saved devices, effects and presets stay in place. Add app audio again after restarting."
             } else {
-                "Finish the upgrade in your system installer. Quit VoxArc before applying the update, then open the updated app."
+                "Finish the upgrade in your system installer. Quit Faderbird before applying the update, then open the updated app."
             };
             if s.engine.is_some() {
                 content = content.child(
                     label(
-                        "Your mix is live. Closing VoxArc interrupts audio.",
+                        "Your mix is live. Closing Faderbird interrupts audio.",
                         14.,
                         650.,
                         0xf0c574,
@@ -406,7 +406,7 @@ fn updates(s: &State) -> El {
         Screen::Started(path) => {
             #[cfg(target_os = "linux")]
             {
-                content = content.child(body("If a package installer opened, finish there. Otherwise paste this command into a terminal, close VoxArc and run the command.").wrap());
+                content = content.child(body("If a package installer opened, finish there. Otherwise paste this command into a terminal, close Faderbird and run the command.").wrap());
                 if let Some(command) = crate::updates::apt_command(path) {
                     let copy = if s.updates.clipboard.is_some() {
                         "Copied · Copy again"
@@ -484,14 +484,14 @@ pub(super) fn view(s: &State) -> El {
         .child(line())
         .child(body("Built with Rust and Rune."))
         .child(fine("Select a license to read the included notices. Links marked ↗ open a website or download source files.").wrap())
-        .child(button("VoxArc license", false, |s| {
+        .child(button("Faderbird license", false, |s| {
             s.updates.visible = false;
             s.credits.reading = Some(&APP);
-        }).key("voxarcLicense"))
-        .child(link("VoxArc on GitHub", APP.source))
-        .child(link("Setup guide", "https://github.com/mynameistito/voxarc#readme"))
+        }).key("faderbirdLicense"))
+        .child(link("Faderbird on GitHub", APP.source))
+        .child(link("Setup guide", "https://github.com/mynameistito/faderbird#readme"))
         .child(space())
-        .child(fine("© 2026 My Name is Tito and VoxArc contributors").wrap());
+        .child(fine("© 2026 My Name is Tito and Faderbird contributors").wrap());
     let right = if s.updates.visible {
         updates(s)
     } else {

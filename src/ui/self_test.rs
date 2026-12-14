@@ -105,7 +105,7 @@ pub(super) fn panel(s: &State, closable: bool) -> El {
     } else {
         content = content
             .child(
-                body("Run a deterministic in-memory check of VoxArc's audio engine.")
+                body("Run a deterministic in-memory check of Faderbird's audio engine.")
                     .wrap()
                     .mt(4.),
             )

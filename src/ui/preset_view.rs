@@ -245,7 +245,7 @@ mod tests {
     impl TempFile {
         fn new(prefix: &str) -> Self {
             Self(std::env::temp_dir().join(format!(
-                "voxarc-{prefix}-{:016x}.json",
+                "faderbird-{prefix}-{:016x}.json",
                 getrandom::u64().unwrap()
             )))
         }

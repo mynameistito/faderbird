@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=VoxArc
+Name=Faderbird
 Comment=Mix audio sources and process your voice
-Exec=voxarc
-Icon=voxarc
+Exec=faderbird
+Icon=faderbird
 Categories=AudioVideo;Audio;Mixer;
 Terminal=false

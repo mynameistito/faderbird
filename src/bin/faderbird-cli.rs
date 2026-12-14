@@ -1,4 +1,4 @@
-//! Console client. VoxArc's stdio bridge owns authentication and port discovery.
+//! Console client. Faderbird's stdio bridge owns authentication and port discovery.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -12,21 +12,21 @@ fn desktop_exe() -> Result<PathBuf> {
     let cli = env::current_exe()?;
     #[cfg(windows)]
     {
-        let name = cli.file_name().context("Missing VoxArc command name")?;
-        if name.eq_ignore_ascii_case("voxarc-cli.exe") {
-            return Ok(cli.with_file_name("VoxArc.exe"));
+        let name = cli.file_name().context("Missing Faderbird command name")?;
+        if name.eq_ignore_ascii_case("faderbird-cli.exe") {
+            return Ok(cli.with_file_name("Faderbird.exe"));
         }
         ensure!(
-            name.eq_ignore_ascii_case("voxarc.exe"),
-            "Run the installed voxarc command or the bundled voxarc-cli.exe"
+            name.eq_ignore_ascii_case("faderbird.exe"),
+            "Run the installed faderbird command or the bundled faderbird-cli.exe"
         );
         Ok(
             PathBuf::from(env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
-                .join(r"Programs\VoxArc\VoxArc.exe"),
+                .join(r"Programs\Faderbird\Faderbird.exe"),
         )
     }
     #[cfg(unix)]
-    Ok(cli.with_file_name("voxarc"))
+    Ok(cli.with_file_name("faderbird"))
 }
 
 struct Client {
@@ -48,7 +48,7 @@ impl Client {
             .stdout(Stdio::piped())
             .stdin(Stdio::piped())
             .spawn()
-            .context("Install the VoxArc desktop app first")?;
+            .context("Install the Faderbird desktop app first")?;
         let reader = BufReader::new(child.stdout.take().context("Missing MCP pipe")?);
         let mut client = Self {
             child,
@@ -56,7 +56,7 @@ impl Client {
             id: 0,
             tools: Vec::new(),
         };
-        client.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"voxarc","version":env!("CARGO_PKG_VERSION")}}))?;
+        client.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"faderbird","version":env!("CARGO_PKG_VERSION")}}))?;
         client.rpc("notifications/initialized", json!({}))?;
         client.tools =
             serde_json::from_value(client.rpc("tools/list", json!({}))?["tools"].take())?;
@@ -78,7 +78,7 @@ impl Client {
         let mut line = String::new();
         ensure!(
             self.reader.read_line(&mut line)? > 0,
-            "VoxArc proxy stopped"
+            "Faderbird proxy stopped"
         );
         let mut reply: Value = serde_json::from_str(&line)?;
         ensure!(reply["id"] == self.id, "Unexpected response ID");
@@ -234,7 +234,7 @@ impl Client {
         if name == "replace_input" && args["restore_sends"] == true {
             ensure!(
                 tool["inputSchema"]["properties"]["expected_sends"].is_object(),
-                "Update VoxArc before restoring sends. This server cannot check reviewed destinations."
+                "Update Faderbird before restoring sends. This server cannot check reviewed destinations."
             );
         }
         if !raw && name != "set_sends" {
@@ -361,7 +361,7 @@ fn write_report(out: &mut impl Write, name: &str, s: &Value, json_mode: bool) ->
     } else {
         "Standby"
     };
-    write!(out, "VoxArc  |  {state}")?;
+    write!(out, "Faderbird  |  {state}")?;
     if let Some(url) = s["mcp_url"].as_str() {
         write!(out, "  |  {url}")?;
     }
@@ -373,7 +373,7 @@ fn write_report(out: &mut impl Write, name: &str, s: &Value, json_mode: bool) ->
         } else {
             ""
         };
-        writeln!(out, "  VoxArc Mic  {}{usage}", state.replace('_', " "))?;
+        writeln!(out, "  Faderbird Mic  {}{usage}", state.replace('_', " "))?;
     }
     if let Some(state) = s["autosave"]["state"].as_str() {
         write!(out, "  Autosave  {state}")?;
@@ -727,34 +727,34 @@ fn flags(schema: &Value, words: &[String]) -> Result<Value> {
     }
     Ok(args)
 }
-const HELP: &str = r#"VoxArc CLI   •   voxarc <command> [options] [--json]
+const HELP: &str = r#"Faderbird CLI   •   faderbird <command> [options] [--json]
 
-  voxarc status
-  voxarc self-test                  (offline audio checks)
-  voxarc ui list                    (local desktop controls)
-  voxarc ui open                    (Windows only)
-  voxarc ui --help
-  voxarc profile list
-  voxarc input replace --input C1U --replacement DEVICE_ID
-  voxarc input replace --input OLD_ID --replacement NEW_ID --restore-sends true --expected-send voxarc:mic
-  voxarc check --input C1U
-  voxarc chain --input C1U
-  voxarc preset list --input C1U
-  voxarc preset save --input C1U --name "Desk mic"
-  voxarc preset apply --input C1U --name "Clear speech"
-  voxarc preset swap --input C1U
-  voxarc effect set --input C1U --effect Expand --param Release=137.5
-  voxarc input set --input C1U --gain-db -6
-  voxarc output set --output DEVICE_ID --mode mono
-  voxarc output set --output voxarc:mic --duck-db 12
-  voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
-  voxarc send apply '{"patches":[{"input":"INPUT_ID","output":"voxarc:mic","expected_enabled":false,"enabled":true}]}'
-  voxarc volume set --output Headphones --percent 40
-  voxarc broadcast mix
-  voxarc broadcast effect --effect noise_removal --enabled true --param strength=0.65
-  voxarc cli search "microphone gain"
-  voxarc schema effect set
-  voxarc call get_status '{}'
+  faderbird status
+  faderbird self-test                  (offline audio checks)
+  faderbird ui list                    (local desktop controls)
+  faderbird ui open                    (Windows only)
+  faderbird ui --help
+  faderbird profile list
+  faderbird input replace --input C1U --replacement DEVICE_ID
+  faderbird input replace --input OLD_ID --replacement NEW_ID --restore-sends true --expected-send voxarc:mic
+  faderbird check --input C1U
+  faderbird chain --input C1U
+  faderbird preset list --input C1U
+  faderbird preset save --input C1U --name "Desk mic"
+  faderbird preset apply --input C1U --name "Clear speech"
+  faderbird preset swap --input C1U
+  faderbird effect set --input C1U --effect Expand --param Release=137.5
+  faderbird input set --input C1U --gain-db -6
+  faderbird output set --output DEVICE_ID --mode mono
+  faderbird output set --output voxarc:mic --duck-db 12
+  faderbird send set --input C1U --output voxarc:mic --enabled true --gain-db -3
+  faderbird send apply '{"patches":[{"input":"INPUT_ID","output":"voxarc:mic","expected_enabled":false,"enabled":true}]}'
+  faderbird volume set --output Headphones --percent 40
+  faderbird broadcast mix
+  faderbird broadcast effect --effect noise_removal --enabled true --param strength=0.65
+  faderbird cli search "microphone gain"
+  faderbird schema effect set
+  faderbird call get_status '{}'
 
 Use --help after a command for its exact schema. Use --json for scripts.
 Use --param 'Low gain=-1.5' for spaced names. Repeat --param as needed.
@@ -767,24 +767,24 @@ Use shell for a connected session. Type exit to leave.
 
 Commands                 MCP tool"#;
 
-const UI_HELP: &str = "voxarc ui list | press ID | set ID VALUE | focus ID | scroll ID
+const UI_HELP: &str = "faderbird ui list | press ID | set ID VALUE | focus ID | scroll ID
 Use a listed selector or name:LABEL for an exact, unique accessible name.
-Open one VoxArc window first. Only voxarc ui open (Windows) starts or restores it.
+Open one Faderbird window first. Only faderbird ui open (Windows) starts or restores it.
 Linux requires AT-SPI and Python gi. macOS requires Accessibility and Automation permission.";
 const TEST_HELP: &str =
-    "voxarc self-test   Run the offline audio checks without opening devices or MCP.";
+    "faderbird self-test   Run the offline audio checks without opening devices or MCP.";
 
 fn self_test() -> Result<()> {
     // Pipe the report explicitly, including for the Windows GUI subsystem build.
     let result = Command::new(desktop_exe()?)
         .arg("--self-test")
         .output()
-        .context("Install the VoxArc desktop app first")?;
+        .context("Install the Faderbird desktop app first")?;
     io::stdout().write_all(&result.stdout)?;
     io::stderr().write_all(&result.stderr)?;
     ensure!(
         result.status.success(),
-        "VoxArc self-test failed ({})",
+        "Faderbird self-test failed ({})",
         result.status
     );
     Ok(())
@@ -804,10 +804,10 @@ fn open_desktop() -> Result<()> {
     let exe = desktop_exe()?;
     ensure!(
         exe.is_absolute(),
-        "Expected an absolute VoxArc installation path"
+        "Expected an absolute Faderbird installation path"
     );
     let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
-    let mut argv: Vec<_> = "VoxArc.exe\0".encode_utf16().collect();
+    let mut argv: Vec<_> = "Faderbird.exe\0".encode_utf16().collect();
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -829,7 +829,8 @@ fn open_desktop() -> Result<()> {
             &mut process,
         ) == 0
         {
-            return Err(io::Error::last_os_error()).context("Install the VoxArc desktop app first");
+            return Err(io::Error::last_os_error())
+                .context("Install the Faderbird desktop app first");
         }
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
@@ -897,7 +898,7 @@ fn desktop_request(args: &[String]) -> Result<Value> {
     };
     ensure!(
         !key.is_empty(),
-        "Missing control ID or name. Run voxarc ui list."
+        "Missing control ID or name. Run faderbird ui list."
     );
     Ok(json!({"op":op, "by":by, "key":key, "value":if op == "set" {args.get(2)} else {None}}))
 }
@@ -912,7 +913,7 @@ fn desktop(args: &[String]) -> Result<()> {
         #[cfg(windows)]
         return open_desktop();
         #[cfg(not(windows))]
-        bail!("voxarc ui open is available only on Windows. Open VoxArc from your desktop.");
+        bail!("faderbird ui open is available only on Windows. Open Faderbird from your desktop.");
     }
     let mut request = desktop_request(args)?;
     request["exe"] = json!(desktop_exe()?);
@@ -965,7 +966,7 @@ fn dispatch(words: Vec<String>, client: Option<&mut Client>) -> Result<()> {
         }
     }
     if words == ["--version"] {
-        println!("voxarc {}", env!("CARGO_PKG_VERSION"));
+        println!("faderbird {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     match client {
@@ -981,7 +982,7 @@ fn run() -> Result<()> {
     }
     let mut client = Client::open()?;
     println!(
-        "VoxArc CLI  •  {} tools  •  help, status, chain --input C1U, exit",
+        "Faderbird CLI  •  {} tools  •  help, status, chain --input C1U, exit",
         client.tools.len()
     );
     if let Err(e) = client.execute(vec!["status".into()], true) {
@@ -989,7 +990,7 @@ fn run() -> Result<()> {
     }
     let mut input = io::stdin().lock().lines();
     loop {
-        print!("\nvoxarc> ");
+        print!("\nfaderbird> ");
         io::stdout().flush()?;
         let Some(line) = input.next() else { break };
         let Some(args) = shlex::split(&line?) else {
@@ -1012,7 +1013,7 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("voxarc  {e:#}");
+            eprintln!("faderbird  {e:#}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -1083,7 +1084,7 @@ mod tests {
             "--json ui press",
         ] {
             let error = dispatch(shlex::split(invalid).unwrap(), None).unwrap_err();
-            assert!(error.to_string().starts_with("voxarc "), "{invalid}");
+            assert!(error.to_string().starts_with("faderbird "), "{invalid}");
         }
     }
 
@@ -1145,7 +1146,7 @@ mod tests {
             });
             let text = render(name, &data, false)?;
             assert!(text.contains("Stopping") && !text.contains("Standby"));
-            assert!(text.contains("VoxArc Mic  offline"));
+            assert!(text.contains("Faderbird Mic  offline"));
             assert!(text.contains("Autosave  retrying  Changes are unsaved."));
             data["stopping"] = json!(false);
             data["microphone"]["state"] = json!("setup_needed");

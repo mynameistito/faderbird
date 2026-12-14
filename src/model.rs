@@ -387,6 +387,14 @@ pub struct Session {
     pub audition: Option<usize>,
 }
 impl Session {
+    pub(crate) fn refresh_virtual_mic(&mut self) {
+        for bus in &mut self.outputs {
+            if bus.device.is_mixer() || bus.device.id == "blood:mic" {
+                bus.device = Device::virtual_mic();
+            }
+        }
+    }
+
     pub fn main_output(&self) -> Option<usize> {
         self.outputs
             .iter()
@@ -647,6 +655,7 @@ impl Session {
         );
         Ok(())
     }
+    // Keep the original data directory so upgrades reuse sessions, profiles and MCP settings.
     pub fn path() -> PathBuf {
         #[cfg(not(windows))]
         {
@@ -711,11 +720,9 @@ impl Session {
                 }
             }
         }
+        self.refresh_virtual_mic();
         let mut outputs = std::collections::HashSet::new();
-        for bus in &mut self.outputs {
-            if bus.device.id == "blood:mic" {
-                bus.device = Device::virtual_mic();
-            }
+        for bus in &self.outputs {
             anyhow::ensure!(
                 outputs.insert(&bus.device.id),
                 "Duplicate output device ID: {}",
@@ -774,6 +781,19 @@ mod tests {
             let bytes = serde_json::to_vec(&session).unwrap();
             assert!(crate::session_store::parse_session(&bytes).is_err(), "{id}");
         }
+    }
+
+    #[test]
+    fn voxarc_session_keeps_the_virtual_route_and_refreshes_its_label() -> Result<()> {
+        let saved = br#"{"inputs":[],"outputs":[{"device":{"id":"voxarc:mic","name":"VoxArc Mic"},"gain":-2.5,"mute":true,"duck_db":6}]}"#;
+        let session = crate::session_store::parse_session(saved)?;
+        let bus = &session.outputs[0];
+        assert_eq!(bus.device.id, "voxarc:mic");
+        assert_eq!(bus.device.name, "Faderbird Mic");
+        assert_eq!(bus.gain, -2.5);
+        assert!(bus.mute);
+        assert_eq!(bus.duck_db, 6.);
+        Ok(())
     }
 
     #[test]

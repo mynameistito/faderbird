@@ -232,7 +232,7 @@ fn picker_panel(s: &State, kind: Picker) -> El {
         Picker::App => (
             "Add an app",
             &s.devices.apps,
-            "Start playback or show paused apps. App channels last until VoxArc closes.",
+            "Start playback or show paused apps. App channels last until Faderbird closes.",
         ),
         Picker::Mic => (
             "Add a mic",
@@ -346,7 +346,7 @@ fn pick_output(s: &mut State, id: &str, tx: &mut rune::Tx) {
         let mic = Device::virtual_mic();
         let device = if id == mic.id {
             if !route_status::VirtualMicFacts::from_state(s).supported {
-                s.error = "VoxArc Mic is available on Windows.".into();
+                s.error = "Faderbird Mic is available on Windows.".into();
                 return;
             }
             if let Err(e) = s.check_mic_output() {
@@ -406,8 +406,8 @@ fn output_picker(s: &State) -> El {
     }
     side = side.child(list).child(line());
     if mic.supported && !mic.connected {
-        side =
-            side.child(button("VoxArc Mic setup in Routing", false, routing).key("deskMicSetup"));
+        side = side
+            .child(button("Faderbird Mic setup in Routing", false, routing).key("deskMicSetup"));
     }
     side.child(fine("New outputs start with all sends off.").wrap())
 }
@@ -773,7 +773,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
             .child(
                 bar()
                     .child(
-                        fine("New to VoxArc? Walk through setting up your first call.")
+                        fine("New to Faderbird? Walk through setting up your first call.")
                             .grow(1.)
                             .wrap(),
                     )

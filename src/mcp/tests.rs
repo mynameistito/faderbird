@@ -573,7 +573,7 @@ fn send_batch_guards_the_final_playback_graph_and_pending_broadcast_device() -> 
     s.session.inputs.push(nv);
     s.nv.devices = json!({"microphones":[
         {"id":"physical","name":"USB mic","active":true},
-        {"id":"mix","name":"VoxArc Mic","active":false}
+        {"id":"mix","name":"Faderbird Mic","active":false}
     ]});
     s.pending_mic = Some("mix".into());
     let (tx, updates) = std::sync::mpsc::channel();

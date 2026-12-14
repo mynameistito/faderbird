@@ -321,7 +321,7 @@ impl Chain {
         Ok(())
     }
     pub fn reset_capture(&mut self, c: &Channel) {
-        // Reset VoxArc's delay lines and envelopes without reloading a VST
+        // Reset Faderbird's delay lines and envelopes without reloading a VST
         // binary or losing the plug-in's live parameter state on a mic swap.
         *self = Self::fresh(c, self.insert.take());
     }
@@ -703,14 +703,14 @@ mod tests {
         assert!((b[10][0] - 0.2).abs() < 0.0001);
     }
     #[test]
-    #[ignore = "set VOXARC_TEST_VST3 to a trusted stereo VST3 effect"]
+    #[ignore = "set FADERBIRD_TEST_VST3 to a trusted stereo VST3 effect"]
     fn external_insert() {
         #[cfg(windows)]
         wasapi::initialize_mta().ok().unwrap();
         let mut c = channel(Plugin);
         c.plugin = Some(
             std::fs::canonicalize(
-                std::env::var_os("VOXARC_TEST_VST3").expect("Set VOXARC_TEST_VST3"),
+                std::env::var_os("FADERBIRD_TEST_VST3").expect("Set FADERBIRD_TEST_VST3"),
             )
             .unwrap(),
         );

@@ -14,7 +14,7 @@ def children(parent):
     for index in range(parent.get_child_count()):
         child = parent.get_child_at_index(index)
         if child is None:
-            raise TreeChanged("The accessibility tree changed. Run voxarc ui list again.")
+            raise TreeChanged("The accessibility tree changed. Run faderbird ui list again.")
         yield child
 
 
@@ -32,11 +32,11 @@ def window(exe):
         except (OSError, GLib.Error):
             continue
         for root in children(app):
-            if (root.get_process_id() == pid and root.get_name() == "VoxArc"
+            if (root.get_process_id() == pid and root.get_name() == "Faderbird"
                     and root.get_role() in (Atspi.Role.FRAME, Atspi.Role.WINDOW)):
                 matches.append((pid, root))
     if len(matches) != 1:
-        raise RuntimeError("Open one matching VoxArc window and enable AT-SPI in this desktop session.")
+        raise RuntimeError("Open one matching Faderbird window and enable AT-SPI in this desktop session.")
     return matches[0]
 
 
@@ -130,12 +130,12 @@ def read_view(request, pid, root):
         return [describe(node, keys) for node, keys in nodes]
     matches = [(node, keys) for node, keys in nodes if keys[request["by"]] == request["key"]]
     if not matches:
-        raise TreeChanged("No matching control. Run voxarc ui list.")
+        raise TreeChanged("No matching control. Run faderbird ui list.")
     if len(matches) != 1:
-        raise RuntimeError("Expected one matching control. Run voxarc ui list.")
+        raise RuntimeError("Expected one matching control. Run faderbird ui list.")
     node, keys = matches[0]
     if node.get_process_id() != pid or node.get_role() == Atspi.Role.PASSWORD_TEXT:
-        raise RuntimeError("Control changed. Run voxarc ui list.")
+        raise RuntimeError("Control changed. Run faderbird ui list.")
     return node, describe(node, keys)
 
 
@@ -154,7 +154,7 @@ def desktop(request):
             time.sleep(0.1 * (attempt + 1))
             current_pid, current = window(request["exe"])
             if current_pid != pid or current.path != root.path:
-                raise RuntimeError("VoxArc window changed. Run voxarc ui list.") from None
+                raise RuntimeError("Faderbird window changed. Run faderbird ui list.") from None
             root = current
             root.clear_cache()
     if request["op"] == "list":
@@ -172,7 +172,7 @@ if __name__ == "__main__":
         gi.require_version("Atspi", "2.0")
         from gi.repository import Atspi, GLib
     except (ImportError, ValueError):
-        sys.exit("VoxArc UI needs AT-SPI. Install python3-gi, gir1.2-atspi-2.0 and at-spi2-core.")
+        sys.exit("Faderbird UI needs AT-SPI. Install python3-gi, gir1.2-atspi-2.0 and at-spi2-core.")
     try:
         # Calling get_desktop without a bus can abort inside libatspi.
         if Atspi.init() not in (0, 1):
@@ -181,4 +181,4 @@ if __name__ == "__main__":
     except RuntimeError as error:
         sys.exit(str(error))
     except (GLib.Error, AttributeError, OSError) as error:
-        sys.exit(f"Check AT-SPI access in your desktop session and refresh voxarc ui list. {error}")
+        sys.exit(f"Check AT-SPI access in your desktop session and refresh faderbird ui list. {error}")

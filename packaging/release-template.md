@@ -1,4 +1,4 @@
-# VoxArc {version}
+# Faderbird {version}
 
 > [!IMPORTANT]
 > These installers have no publisher certificate. The Mac app is ad hoc signed and the PKG is unnotarized. SmartScreen or Gatekeeper may block installation. The Windows virtual microphone still uses a prototype USB identity. This release has automated audio and packaging tests, but live hardware and call apps have not been verified for {version}. A full distribution license review is still pending.
@@ -11,22 +11,22 @@
 
 End your call before upgrading.
 
-- **0.4.1 and later** — Open **Settings → About → Check for updates**.
-- **0.2.0 through 0.4.0** — Open **About → Check for updates**.
-- **0.1.0 or any manual upgrade** — Download the installer for your system below, quit VoxArc and any CLI bridges, then run the installer. On Windows, use **Quit VoxArc** in **Settings → General** if closing the window sends it to the tray.
+**Moving from VoxArc** — Download the Faderbird installer manually. VoxArc’s updater looks for the old filenames. Disable launch at sign-in, quit VoxArc and its CLI bridges, then uninstall the old app before installing Faderbird. Keep your settings folder. Faderbird reads the same sessions, profiles and MCP settings. Install the new `faderbird` command in Settings, update scripts and MCP launch paths, and select **Faderbird Mic** again in your call app. The routing ID remains `voxarc:mic`.
+
+**Already using Faderbird** — Open **Settings → About → Check for updates** or quit the app and run the latest installer.
 
 The app opens in standby. Check your routes, add app audio again and enable any VST3 inserts you want to use. Profiles exclude app channels, A/B comparisons and NVIDIA Broadcast settings.
 
-If a saved session is unreadable or contains duplicate device IDs, VoxArc pauses autosave. Stop the mix and wait for standby. Repair the file and choose **Retry load**, or use **Back up & replace** to preserve the original before saving the current mix.
+If a saved session is unreadable or contains duplicate device IDs, Faderbird pauses autosave. Stop the mix and wait for standby. Repair the file and choose **Retry load**, or use **Back up & replace** to preserve the original before saving the current mix.
 
 ## Choose a download
 
 Compare the installer’s SHA-256 hash with the matching entry in `SHA256SUMS`.
 
-- **Windows x64** — run `VoxArc-{version}-windows-x64-setup.exe`. The optional USBip driver installs separately in Routing. Finish calls and USB transfers first. Windows may change its default microphone.
-- **macOS on Apple silicon** — open `VoxArc-{version}-macos-arm64.pkg` and allow microphone access.
-- **Ubuntu 24.04 amd64** — run `sudo apt install ./VoxArc-{version}-linux-amd64.deb`.
+- **Windows x64** — run `Faderbird-{version}-windows-x64-setup.exe`. The optional USBip driver installs separately in Routing. Finish calls and USB transfers first. Windows may change its default microphone.
+- **macOS on Apple silicon** — open `Faderbird-{version}-macos-arm64.pkg` and allow microphone access.
+- **Ubuntu 24.04 amd64** — run `sudo apt install ./Faderbird-{version}-linux-amd64.deb`.
 
-Audio on macOS and Linux is experimental. Choose a 48 kHz device and a playback destination. VoxArc Mic, app and speaker capture, global push keys, system volume and NVIDIA Broadcast integration require Windows.
+Audio on macOS and Linux is experimental. Choose a 48 kHz device and a playback destination. Faderbird Mic, app and speaker capture, global push keys, system volume and NVIDIA Broadcast integration require Windows.
 
-[Setup guide](https://github.com/mynameistito/voxarc#readme) · [Changes since {previous}](https://github.com/mynameistito/voxarc/compare/v{previous}...v{version}) · [Third-party credits](https://github.com/mynameistito/voxarc/blob/v{version}/THIRD_PARTY.md)
+[Setup guide](https://github.com/mynameistito/faderbird#readme) · [Changes since {previous}](https://github.com/mynameistito/faderbird/compare/v{previous}...v{version}) · [Third-party credits](https://github.com/mynameistito/faderbird/blob/v{version}/THIRD_PARTY.md)

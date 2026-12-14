@@ -305,7 +305,7 @@ fn no_output() -> Diagnosis {
         kind: DiagnosisKind::NoOutput,
         status: "No output",
         color: AMBER,
-        summary: "No output destination is configured yet. Add VoxArc Mic or a playback output in Routing.".into(),
+        summary: "No output destination is configured yet. Add Faderbird Mic or a playback output in Routing.".into(),
         action: Some(("Open Routing".into(), FixAction::Routing)),
     }
 }
@@ -470,7 +470,7 @@ fn diagnose_route(
                 kind: DiagnosisKind::Refreshing,
                 status: "Refreshing",
                 color: AMBER,
-                summary: "Broadcast return routes pause briefly while VoxArc confirms NVIDIA Broadcast's microphone.".into(),
+                summary: "Broadcast return routes pause briefly while Faderbird confirms NVIDIA Broadcast's microphone.".into(),
                 action: Some((
                     if s.nv_detected {
                         "Open NVIDIA Broadcast"
@@ -1100,9 +1100,9 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
 
     if cfg!(windows) {
         content = content
-            .child(cap("VOXARC MIC (WINDOWS VIRTUAL MICROPHONE)"))
+            .child(cap("FADERBIRD MIC (WINDOWS VIRTUAL MICROPHONE)"))
             .child(
-                fine("Use VoxArc Mic to send your processed voice straight into Discord, Zoom, Teams or OBS, or pick a portable playback/cable output below.")
+                fine("Use Faderbird Mic to send your processed voice straight into Discord, Zoom, Teams or OBS, or pick a portable playback/cable output below.")
                     .wrap(),
             );
         let has_virtual_bus = s.session.outputs.iter().any(|b| b.device.is_mixer());
@@ -1120,14 +1120,14 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
                             .child(space())
                             .child(body(&mic.endpoint)),
                     )
-                    .child(fine("VoxArc Mic is ready for your call app.").wrap()),
+                    .child(fine("Faderbird Mic is ready for your call app.").wrap()),
             );
         } else if s.attaching.is_some() {
             content = content.child(
                 fine(if s.installing {
-                    "Setting up VoxArc Mic… Approve Windows setup when prompted."
+                    "Setting up Faderbird Mic… Approve Windows setup when prompted."
                 } else {
-                    "Connecting VoxArc Mic…"
+                    "Connecting Faderbird Mic…"
                 })
                 .wrap(),
             );
@@ -1141,19 +1141,21 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
                     button("Install driver and connect", true, State::install_driver)
                         .key("guideInstallDriver"),
                 );
-            if !s.mic_error.is_empty() && !s.mic_error.contains("Install the VoxArc Mic driver") {
+            if !s.mic_error.is_empty() && !s.mic_error.contains("Install the Faderbird Mic driver")
+            {
                 content = content.child(label(&s.mic_error, 12., 500., RED).wrap());
             }
         } else {
             if !s.mic_error.is_empty() {
                 content = content.child(label(&s.mic_error, 12., 500., AMBER).wrap());
             }
-            content = content
-                .child(button("Connect VoxArc Mic", false, State::attach).key("guideConnectMic"));
+            content = content.child(
+                button("Connect Faderbird Mic", false, State::attach).key("guideConnectMic"),
+            );
         }
         if !has_virtual_bus {
             content = content.child(
-                button("+ Add VoxArc Mic output", false, |s| {
+                button("+ Add Faderbird Mic output", false, |s| {
                     if let Err(e) = s.check_mic_output() {
                         s.error = e.to_string();
                         return;
@@ -1174,7 +1176,7 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
         content = content.child(line());
     } else {
         content = content.child(
-            fine("VoxArc Mic is Windows-only. Choose a portable playback or virtual cable output for your call app.")
+            fine("Faderbird Mic is Windows-only. Choose a portable playback or virtual cable output for your call app.")
                 .wrap(),
         );
     }
@@ -1221,7 +1223,7 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
         {
             content = content.child(
                 label(
-                    "Note: VoxArc Mic is also in your outputs while offline. Connect it or remove it in Routing before starting the mix.",
+                    "Note: Faderbird Mic is also in your outputs while offline. Connect it or remove it in Routing before starting the mix.",
                     12.,
                     500.,
                     AMBER,
@@ -1321,7 +1323,7 @@ fn step_review_routing(s: &State, input: Option<usize>, output: Option<usize>) -
     let mut content = col()
         .gap(12.)
         .child(
-            fine("VoxArc never unmutes or turns on sends automatically. Confirm each setting below before going live.")
+            fine("Faderbird never unmutes or turns on sends automatically. Confirm each setting below before going live.")
                 .wrap(),
         )
         .child(
@@ -1507,7 +1509,7 @@ fn step_start_mix(s: &State, input: Option<usize>, output: Option<usize>) -> El 
     let mut content = col()
         .gap(12.)
         .child(
-            fine("VoxArc starts audio only when you explicitly click Start mix in the top-right corner.")
+            fine("Faderbird starts audio only when you explicitly click Start mix in the top-right corner.")
                 .wrap(),
         )
         .child(
@@ -1538,7 +1540,7 @@ fn step_start_mix(s: &State, input: Option<usize>, output: Option<usize>) -> El 
                     fine(if live {
                         "The mix is running. Continue to Step 5 to speak and verify both input and route contribution."
                     } else if needs_mic {
-                        "Connect VoxArc Mic in Step 2 (or remove it in Routing) before clicking Start mix."
+                        "Connect Faderbird Mic in Step 2 (or remove it in Routing) before clicking Start mix."
                     } else if has_loop {
                         "A feedback loop was detected. Remove the return send in Routing before starting."
                     } else {
@@ -1747,24 +1749,24 @@ fn step_select_call_app(s: &State, input: Option<usize>, output: Option<usize>) 
         Some(d) if d.is_mixer() && s.nv.through_mix() => (
             "SELECT IN YOUR CALL APP",
             "Microphone (NVIDIA Broadcast)",
-            "VoxArc Mic feeds NVIDIA Broadcast. Select its microphone in the call app.",
+            "Faderbird Mic feeds NVIDIA Broadcast. Select its microphone in the call app.",
         ),
         Some(d) if d.is_mixer() => (
             "SELECT IN YOUR CALL APP",
             s.mic
                 .as_ref()
-                .map_or("Microphone (VoxArc Mic)", |m| m.endpoint.as_str()),
-            "Choose this microphone in the call app. Keep VoxArc open and the mix running.",
+                .map_or("Microphone (Faderbird Mic)", |m| m.endpoint.as_str()),
+            "Choose this microphone in the call app. Keep Faderbird open and the mix running.",
         ),
         Some(d) if d.cable() => (
             "VIRTUAL CABLE",
             d.name.as_str(),
-            "VoxArc sends to this playback endpoint. Choose the cable’s matching recording endpoint as the microphone in your call app.",
+            "Faderbird sends to this playback endpoint. Choose the cable’s matching recording endpoint as the microphone in your call app.",
         ),
         Some(d) => (
             "PLAYBACK OUTPUT",
             d.name.as_str(),
-            "Headphones and speakers are for listening only. For a virtual output, select its matching recording device as the microphone in your call app. Otherwise, return to Output setup and choose a virtual cable or VoxArc Mic on Windows.",
+            "Headphones and speakers are for listening only. For a virtual output, select its matching recording device as the microphone in your call app. Otherwise, return to Output setup and choose a virtual cable or Faderbird Mic on Windows.",
         ),
         None => (
             "NO OUTPUT",
@@ -2331,7 +2333,7 @@ mod tests {
                 tap(&mut rt, "signalFixAction");
                 assert_eq!(rt.state.tab, 1);
 
-                // Add VoxArc Mic + Headphones and an app input.
+                // Add Faderbird Mic + Headphones and an app input.
                 rt.update(|s, _| {
                     s.session.add_bus(Device::virtual_mic());
                     s.session.add_bus(Device {
@@ -2376,7 +2378,7 @@ mod tests {
                 assert_eq!(rt.state.desk.selected(&rt.state.session), Some(1));
                 assert!(rt.state.session.outputs[1].mute);
 
-                // 4. Standby with VoxArc Mic not connected -> Setup needed -> Routing.
+                // 4. Standby with Faderbird Mic not connected -> Setup needed -> Routing.
                 rt.update(|s, _| {
                     s.session.outputs[1].mute = false;
                     s.session.inputs[0].sends[0] = true;

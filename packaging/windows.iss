@@ -3,26 +3,27 @@
 #endif
 #define DesktopMutex "VoxArcDesktop-21C53983-176E-47E0-BCF7-AD463E2CC011"
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
-#define RunValue "VoxArc"
-#define DesktopHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarc.exe")
-#define CliHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarc-cli.exe")
+#define RunValue "Faderbird"
+#define DesktopHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\faderbird.exe")
+#define CliHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\faderbird-cli.exe")
 [Setup]
 AppId={{21C53983-176E-47E0-BCF7-AD463E2CC011}
-AppName=VoxArc
+AppName=Faderbird
 AppVersion={#Version}
 AppPublisher=My Name is Tito
-AppPublisherURL=https://github.com/mynameistito/voxarc
-DefaultDirName={localappdata}\Programs\VoxArc
+AppPublisherURL=https://github.com/mynameistito/faderbird
+DefaultDirName={localappdata}\Programs\Faderbird
+UsePreviousAppDir=yes
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
-SetupIconFile=..\assets\voxarc.ico
-UninstallDisplayIcon={app}\VoxArc.exe
+SetupIconFile=..\assets\faderbird.ico
+UninstallDisplayIcon={app}\Faderbird.exe
 OutputDir=..\dist
-OutputBaseFilename=VoxArc-{#Version}-windows-x64-setup
+OutputBaseFilename=Faderbird-{#Version}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 ; Leave background stdio clients connected during a desktop upgrade.
@@ -32,18 +33,18 @@ SetupMutex=VoxArcSetup-21C53983-176E-47E0-BCF7-AD463E2CC011
 RestartApplications=no
 VersionInfoVersion={#Version}.0
 [Files]
-Source: "..\target\release\voxarc.exe"; DestDir: "{app}"; DestName: "VoxArc.exe"; Flags: ignoreversion
-Source: "..\target\release\voxarc-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\faderbird.exe"; DestDir: "{app}"; DestName: "Faderbird.exe"; Flags: ignoreversion
+Source: "..\target\release\faderbird-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\voxarc.png"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "..\assets\faderbird.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 [Icons]
-Name: "{userprograms}\VoxArc"; Filename: "{app}\VoxArc.exe"; WorkingDir: "{app}"
+Name: "{userprograms}\Faderbird"; Filename: "{app}\Faderbird.exe"; WorkingDir: "{app}"
 [Run]
-Filename: "{app}\VoxArc.exe"; Parameters: "--setup"; Description: "Launch VoxArc"; Flags: postinstall nowait skipifsilent; Check: Verified
-Filename: "{app}\VoxArc.exe"; Parameters: "--updated"; Flags: nowait; Check: FromDesktop and Verified
+Filename: "{app}\Faderbird.exe"; Parameters: "--setup"; Description: "Launch Faderbird"; Flags: postinstall nowait skipifsilent; Check: Verified
+Filename: "{app}\Faderbird.exe"; Parameters: "--updated"; Flags: nowait; Check: FromDesktop and Verified
 
 [Code]
 const
@@ -66,8 +67,8 @@ begin
   // Silent Run entries can be evaluated before ssPostInstall.
   try
     Result :=
-      (CompareText(GetSHA256OfFile(ExpandConstant('{app}\VoxArc.exe')), '{#DesktopHash}') = 0) and
-      (CompareText(GetSHA256OfFile(ExpandConstant('{app}\voxarc-cli.exe')), '{#CliHash}') = 0);
+      (CompareText(GetSHA256OfFile(ExpandConstant('{app}\Faderbird.exe')), '{#DesktopHash}') = 0) and
+      (CompareText(GetSHA256OfFile(ExpandConstant('{app}\faderbird-cli.exe')), '{#CliHash}') = 0);
   except
     Log(GetExceptionMessage);
     Result := False;
@@ -76,7 +77,7 @@ end;
 
 function FromDesktop: Boolean;
 begin
-  Result := WizardSilent and (ExpandConstant('{param:VOXARCUPDATE|0}') = '1');
+  Result := WizardSilent and (ExpandConstant('{param:FADERBIRDUPDATE|0}') = '1');
 end;
 
 function InitializeSetup: Boolean;
@@ -99,7 +100,7 @@ var
   Found: TFindRec;
   Prefix, Candidate, Hash: String;
 begin
-  Prefix := ExtractFileName(Path) + '.voxarc-old-';
+  Prefix := ExtractFileName(Path) + '.faderbird-old-';
   if FindFirst(ExtractFilePath(Path) + Prefix + '*', Found) then
   try
     repeat
@@ -127,7 +128,7 @@ var
 begin
   Path := ExpandConstant('{app}\') + Name;
   if not FileExists(Path) then exit;
-  Prefix := Path + '.voxarc-old-' + GetSHA256OfFile(Path) + '-';
+  Prefix := Path + '.faderbird-old-' + GetSHA256OfFile(Path) + '-';
   for Slot := 0 to 15 do begin
     Candidate := Prefix + IntToStr(Slot);
     if not FileExists(Candidate) and RenameFile(Path, Candidate) then begin
@@ -135,7 +136,7 @@ begin
       exit;
     end;
   end;
-  RaiseException('Close VoxArc and its CLI sessions, then retry the upgrade.');
+  RaiseException('Close Faderbird and its CLI sessions, then retry the upgrade.');
 end;
 
 procedure Finish(const Name, Backup: String);
@@ -156,8 +157,8 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then begin
     try
-      Stage('VoxArc.exe', OldDesktop);
-      Stage('voxarc-cli.exe', OldCli);
+      Stage('Faderbird.exe', OldDesktop);
+      Stage('faderbird-cli.exe', OldCli);
       Stage('voxarcctl.exe', OldLegacyCli);
     except
       SuppressibleMsgBox(GetExceptionMessage, mbError, MB_OK, IDOK);
@@ -168,7 +169,7 @@ begin
     // Never launch a partial installation or discard a usable previous image.
     Installed := Verified;
     if not Installed then
-      SuppressibleMsgBox('VoxArc setup could not verify both programs. ' +
+      SuppressibleMsgBox('Faderbird setup could not verify both programs. ' +
           'Close setup to restore any previous version, then try again.',
           mbError, MB_OK, IDOK);
   end;
@@ -181,14 +182,14 @@ end;
 
 procedure DeinitializeSetup;
 begin
-  Finish('VoxArc.exe', OldDesktop);
-  Finish('voxarc-cli.exe', OldCli);
+  Finish('Faderbird.exe', OldDesktop);
+  Finish('faderbird-cli.exe', OldCli);
   Finish('voxarcctl.exe', OldLegacyCli);
   // A previous rollback might have been unable to restore a locked path.
   // Keep those copies through every failed attempt.
   if Installed then begin
-    CleanBackups(ExpandConstant('{app}\VoxArc.exe'));
-    CleanBackups(ExpandConstant('{app}\voxarc-cli.exe'));
+    CleanBackups(ExpandConstant('{app}\Faderbird.exe'));
+    CleanBackups(ExpandConstant('{app}\faderbird-cli.exe'));
     CleanBackups(ExpandConstant('{app}\voxarcctl.exe'));
   end;
 end;
@@ -235,12 +236,12 @@ var
   Size: Cardinal;
 begin
   if CurUninstallStep <> usUninstall then exit;
-  Expected := ResolvedPath(ExpandConstant('{app}\VoxArc.exe'));
+  Expected := ResolvedPath(ExpandConstant('{app}\Faderbird.exe'));
   if Expected = '' then begin
     // The user may have removed the executable before running uninstall.
     Expected := ResolvedPath(ExpandConstant('{app}'));
     if Expected = '' then Expected := ExpandConstant('{app}');
-    Expected := AddBackslash(Expected) + 'VoxArc.exe';
+    Expected := AddBackslash(Expected) + 'Faderbird.exe';
   end;
   // Read only a plain string so an expandable command cannot match by accident.
   Expected := '"' + Expected + '" --login' + #0;
@@ -249,5 +250,5 @@ begin
   if (ReadRegistryValue(NativeHkcu, '{#RunKey}', '{#RunValue}', ReadRegSz, 0, Command, Size) = 0) and
       (Size = Length(Expected) * 2) and (CompareText(Command, Expected) = 0) then
     if not RegDeleteValue(HKCU, '{#RunKey}', '{#RunValue}') then
-      Log('Could not remove the VoxArc sign-in entry.');
+      Log('Could not remove the Faderbird sign-in entry.');
 end;

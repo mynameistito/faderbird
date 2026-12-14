@@ -19,6 +19,7 @@ permissions:
 
 concurrency:
   # An automatic refresh must never evict a pending manual override.
+  # Share locks with any pre-rename runs still preparing a release.
   group: voxarc-release-${{ (inputs.version || (inputs.bump && inputs.bump != 'keep')) && 'manual' || 'refresh' }}
   cancel-in-progress: false
 

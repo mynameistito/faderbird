@@ -118,7 +118,7 @@ impl Destination {
             }
             #[cfg(windows)]
             Ok(Self::Virtual(
-                feed.context("Wait for VoxArc Mic or retry in Routing")?
+                feed.context("Wait for Faderbird Mic or retry in Routing")?
                     .writer(),
             ))
         } else {
@@ -754,7 +754,7 @@ pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
     let submitted = Arc::new(session);
     let initial = submitted.clone();
     let worker = thread::Builder::new()
-        .name("VoxArc mixer".into())
+        .name("Faderbird mixer".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             if let Err(e) = run(initial, rx, &tx, feed, requests) {

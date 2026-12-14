@@ -11,8 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REPO: &str = "repos/mynameistito/voxarc/releases";
-const LOGIN: &str = "For private releases, sign in to GitHub CLI with access to the VoxArc repository and try again.";
+const REPO: &str = "repos/mynameistito/faderbird/releases";
+const LOGIN: &str = "For private releases, sign in to GitHub CLI with access to the Faderbird repository and try again.";
 
 pub(super) fn latest() -> Result<super::Release> {
     let mut file = tempfile::tempfile()?;
@@ -43,7 +43,7 @@ fn fetch(file: &mut File, id: Option<u64>, limit: u64) -> Result<()> {
         .https_only(true)
         .timeout_global(Some(timeout))
         .timeout_connect(Some(Duration::from_secs(8)))
-        .user_agent(concat!("VoxArc/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Faderbird/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
     // Only use fixed API routes. Release notes and asset URLs are untrusted.

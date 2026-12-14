@@ -46,12 +46,12 @@ class DesktopRelease(unittest.TestCase):
             lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf8"))
             render(root, old, new, "A fix (#7)")
             for package in lock["package"]:
-                if package["name"] == "voxarc":
+                if package["name"] == "faderbird":
                     package["version"] = new
             self.assertEqual(tomllib.loads((root / "Cargo.lock").read_text(encoding="utf8")), lock)
             notes = (root / "RELEASE.md").read_text(encoding="utf8")
             for suffix in ["windows-x64-setup.exe", "macos-arm64.pkg", "linux-amd64.deb"]:
-                self.assertIn(f"VoxArc-{new}-{suffix}", notes)
+                self.assertIn(f"Faderbird-{new}-{suffix}", notes)
             self.assertIn("A fix (#7)", notes)
             self.assertIn(f"compare/v{old}...v{new}", notes)
             path = root / "Cargo.toml"

@@ -311,14 +311,14 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         })
     } else if ch.source.playback_id().is_some() && (m.offline || m.backup) {
         notes.push(
-            "Playback source unavailable. VoxArc will reconnect when the same device returns.",
+            "Playback source unavailable. Faderbird will reconnect when the same device returns.",
         )
     } else if !m.backup && (m.offline || s.engine.is_none()) && s.mic_replacement(ch).is_some() {
         notes.push("A microphone with the same name has a different device ID. In Standby, open + Mic and review the replacement.")
     } else if m.offline {
-        notes.push("Microphone unavailable. VoxArc will retry the saved device ID.")
+        notes.push("Microphone unavailable. Faderbird will retry the saved device ID.")
     } else if m.backup {
-        notes.push("Backup mic active. VoxArc will switch back when the primary returns.")
+        notes.push("Backup mic active. Faderbird will switch back when the primary returns.")
     }
     let reference_error = s
         .meters

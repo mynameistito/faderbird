@@ -1,6 +1,6 @@
 // Local macOS accessibility client, run by osascript -l JavaScript.
 // Resolve the native executable before asking System Events for any windows.
-function voxarcWindows(exe) {
+function faderbirdWindows(exe) {
     const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
     const events = Application("System Events");
     const path = ObjC.unwrap($(exe).stringByResolvingSymlinksInPath);
@@ -13,7 +13,7 @@ function voxarcWindows(exe) {
         for (const process of events.processes.whose({unixId: pid})()) {
             if (process.unixId() !== pid) continue;
             for (const root of process.windows()) {
-                if (root.name() === "VoxArc") matches.push({pid, process, root});
+                if (root.name() === "Faderbird") matches.push({pid, process, root});
             }
         }
     }
@@ -101,7 +101,7 @@ function perform(item, request) {
 
 function desktop(request, windows) {
     if (windows.length !== 1) {
-        throw new Error("Open one matching VoxArc window and check Accessibility and Automation permissions.");
+        throw new Error("Open one matching Faderbird window and check Accessibility and Automation permissions.");
     }
     const {pid, process, root} = windows[0];
     const matches = [];
@@ -116,12 +116,12 @@ function desktop(request, windows) {
     }
     walk(root, String(pid));
     if (request.op === "list") return matches;
-    if (matches.length !== 1) throw new Error("Expected one matching control. Run voxarc ui list.");
+    if (matches.length !== 1) throw new Error("Expected one matching control. Run faderbird ui list.");
     const match = matches[0];
     const current = control(match.node, match.path);
-    if (!current || process.unixId() !== pid || root.name() !== "VoxArc"
+    if (!current || process.unixId() !== pid || root.name() !== "Faderbird"
             || current.keys.id !== match.keys.id || current.keys.node !== match.keys.node) {
-        throw new Error("Control changed. Run voxarc ui list.");
+        throw new Error("Control changed. Run faderbird ui list.");
     }
     perform(current, request);
     return {dispatched: true};
@@ -132,7 +132,7 @@ function run() {
     const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
     const request = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
     try {
-        return JSON.stringify(desktop(request, voxarcWindows(request.exe)));
+        return JSON.stringify(desktop(request, faderbirdWindows(request.exe)));
     } catch (error) {
         if (error.errorNumber == null) throw error;
         throw new Error("Check Privacy & Security permissions for Accessibility and Automation → System Events. " + error);

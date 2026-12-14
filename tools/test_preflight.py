@@ -48,11 +48,11 @@ class ReleaseGate(unittest.TestCase):
             root = Path(folder)
             (root / "Cargo.toml").write_text('[package]\nversion = "0.12.0"\n', encoding="utf8")
             notes = root / "RELEASE.md"
-            notes.write_text("# VoxArc 0.12.0\n", encoding="utf8")
+            notes.write_text("# Faderbird 0.12.0\n", encoding="utf8")
             self.assertEqual(version_info(root, "v0.12.0"), "0.12.0")
             with self.assertRaisesRegex(ValueError, "tag"):
                 version_info(root, "v0.2.0")
-            notes.write_text("# VoxArc 0.1.0\n", encoding="utf8")
+            notes.write_text("# Faderbird 0.1.0\n", encoding="utf8")
             with self.assertRaisesRegex(ValueError, "RELEASE.md"):
                 version_info(root)
 
@@ -66,7 +66,7 @@ class ReleaseGate(unittest.TestCase):
             }
             for platform, (suffix, signature) in PACKAGES.items():
                 with self.subTest(platform=platform):
-                    path = root / f"VoxArc-1.2.3-{suffix}"
+                    path = root / f"Faderbird-1.2.3-{suffix}"
                     with self.assertRaises(FileNotFoundError):
                         package_path(root, "1.2.3", platform)
                     for data in (b"", b"<html>Not found</html>", signature, signature + b"x", signature + bytes(128)):

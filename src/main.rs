@@ -297,13 +297,13 @@ impl State {
     fn broadcast_mix(&self) -> anyhow::Result<Action> {
         anyhow::ensure!(
             self.mic.is_some() && self.session.outputs.iter().any(|b| b.device.is_mixer()),
-            "Connect VoxArc Mic and add it in Routing first."
+            "Connect Faderbird Mic and add it in Routing first."
         );
         let id = self
             .nv
             .mix_device()
             .and_then(|d| d["id"].as_str())
-            .ok_or_else(|| anyhow::anyhow!("Refresh Broadcast to find VoxArc Mic."))?;
+            .ok_or_else(|| anyhow::anyhow!("Refresh Broadcast to find Faderbird Mic."))?;
         Ok(Action::Device("microphone".into(), id.into()))
     }
     fn set_volume(
@@ -842,7 +842,7 @@ impl State {
     fn check_mic_output(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.engine.is_none() || self.mic.is_some(),
-            "Connect VoxArc Mic before adding it to a live mix."
+            "Connect Faderbird Mic before adding it to a live mix."
         );
         Ok(())
     }
@@ -888,9 +888,9 @@ impl State {
             if self.session.outputs.iter().any(|b| b.device.is_mixer()) && self.mic.is_none() {
                 self.set_tab(1);
                 self.error = if self.attaching.is_some() {
-                    "VoxArc Mic is connecting. Try again in a moment."
+                    "Faderbird Mic is connecting. Try again in a moment."
                 } else {
-                    "VoxArc Mic is offline. Open Routing to reconnect."
+                    "Faderbird Mic is offline. Open Routing to reconnect."
                 }
                 .into();
                 return;
@@ -1154,7 +1154,7 @@ fn attach_terminal() {
 fn main() {
     #[cfg(unix)]
     if let Err(error) = cli::dispatch() {
-        eprintln!("voxarc  {error:#}");
+        eprintln!("faderbird  {error:#}");
         std::process::exit(1);
     }
     if std::env::args().nth(1).as_deref() == Some("--install-cli") {
@@ -1198,7 +1198,7 @@ fn main() {
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     #[cfg(not(windows))]
-    let _ = rune::set_app_icon(include_bytes!("../assets/voxarc.png").as_slice());
+    let _ = rune::set_app_icon(include_bytes!("../assets/faderbird.png").as_slice());
     let app = rune::App::new(AppSpec {
         min_size: Some((1070., 650.)),
         poll: Some(State::poll),
@@ -1223,7 +1223,7 @@ fn main() {
                 }
             }),
         ],
-        ..AppSpec::new("VoxArc", (1220., 810.), State::init, ui::view)
+        ..AppSpec::new("Faderbird", (1220., 810.), State::init, ui::view)
     });
     let handle = app.handle();
     #[cfg(windows)]
@@ -1340,7 +1340,7 @@ mod tests {
         let mut session = Session::default();
         session.add_bus(Device::virtual_mic());
         let nv = Broadcast {
-            devices: serde_json::json!({"microphones":[{"id":"mix","name":"Microphone (VoxArc Mic)","active":true},{"id":"mic","name":"Microphone (C-1U)","active":false}]}),
+            devices: serde_json::json!({"microphones":[{"id":"mix","name":"Microphone (Faderbird Mic)","active":true},{"id":"mic","name":"Microphone (C-1U)","active":false}]}),
             ..Default::default()
         };
         let mut input = Channel::new(

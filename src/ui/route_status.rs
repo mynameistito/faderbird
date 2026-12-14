@@ -81,19 +81,19 @@ impl<'a> MicrophoneStatus<'a> {
         }
         let guidance = match self.state {
             VirtualMicState::Unsupported => {
-                "VoxArc Mic requires Windows. Choose a playback output in Routing."
+                "Faderbird Mic requires Windows. Choose a playback output in Routing."
             }
             VirtualMicState::SetupNeeded => {
-                "Set up VoxArc Mic or remove it in Routing before starting the mix."
+                "Set up Faderbird Mic or remove it in Routing before starting the mix."
             }
             VirtualMicState::Installing => {
-                "Wait for VoxArc Mic setup to finish before starting the mix."
+                "Wait for Faderbird Mic setup to finish before starting the mix."
             }
             VirtualMicState::Connecting => {
-                "Wait for VoxArc Mic to connect before starting the mix."
+                "Wait for Faderbird Mic to connect before starting the mix."
             }
             VirtualMicState::Offline => {
-                "VoxArc Mic is offline. Reconnect it or remove it in Routing before starting the mix."
+                "Faderbird Mic is offline. Reconnect it or remove it in Routing before starting the mix."
             }
             VirtualMicState::Connected => return None,
         };
@@ -347,10 +347,10 @@ fn header_from(
     }
     if has_virtual_mic {
         let (cta, cta_label) = match vmic {
-            VirtualMicState::SetupNeeded => ("Set up mic", "Set up VoxArc Mic"),
-            VirtualMicState::Installing => (vmic.label(), "Setting up VoxArc Mic"),
-            VirtualMicState::Connecting => (vmic.label(), "Connecting VoxArc Mic"),
-            VirtualMicState::Offline => ("Connect mic", "Connect VoxArc Mic"),
+            VirtualMicState::SetupNeeded => ("Set up mic", "Set up Faderbird Mic"),
+            VirtualMicState::Installing => (vmic.label(), "Setting up Faderbird Mic"),
+            VirtualMicState::Connecting => (vmic.label(), "Connecting Faderbird Mic"),
+            VirtualMicState::Offline => ("Connect mic", "Connect Faderbird Mic"),
             VirtualMicState::Unsupported => ("Choose output", "Choose an output in Routing"),
             VirtualMicState::Connected => {
                 let (dot, status, status_color) = match main_status {
@@ -793,7 +793,7 @@ mod tests {
                 tap(&mut rt, "headerAction");
                 assert_eq!(rt.state.tab, 1);
 
-                // 2. Windows with Speakers + VoxArc Mic: Setup needed.
+                // 2. Windows with Speakers + Faderbird Mic: Setup needed.
                 rt.update(|s, _| {
                     s.tab = 0;
                     s.session.add_bus(Device {

@@ -21,7 +21,7 @@ const RATE: u64 = 48_000;
 const SLOTS: usize = 16;
 const LEAD: u64 = 2;
 const BUS: &str = "1-1";
-pub const NAME: &str = "VoxArc Mic";
+pub const NAME: &str = "Faderbird Mic";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const SETUP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/usbip-setup.bin"));
 pub fn installed() -> bool {
@@ -29,7 +29,7 @@ pub fn installed() -> bool {
 }
 pub fn setup(verify_only: bool) -> Result<()> {
     let folder = std::env::temp_dir().join(format!(
-        "VoxArc-{}-{}",
+        "Faderbird-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -174,7 +174,7 @@ impl Microphone {
         wasapi::initialize_mta().ok()?;
         ensure!(
             endpoint()?.is_none(),
-            "VoxArc Mic already exists. Close the other VoxArc window and retry."
+            "Faderbird Mic already exists. Close the other Faderbird window and retry."
         );
         let feed = Arc::new(Feed::new());
         let server = Server::start(0, feed.clock.clone())?;
@@ -189,9 +189,9 @@ impl Microphone {
             vendor_id: 0x1209,
             product_id: 0x0001,
             bcd_device: 0x0101,
-            manufacturer: "VoxArc".into(),
+            manufacturer: "Faderbird".into(),
             product: NAME.into(),
-            serial: "VoxArcMic01".into(),
+            serial: "FaderbirdMic01".into(),
             sample_rate: RATE as u32,
             playback_channels: 0,
             capture_channels: 2,
@@ -203,7 +203,7 @@ impl Microphone {
     }
     fn attach_server(feed: Arc<Feed>, server: Server) -> Result<Self> {
         controller::attach(server.port())
-            .context("Could not connect VoxArc Mic to the USB/IP controller")?;
+            .context("Could not connect Faderbird Mic to the USB/IP controller")?;
         let mut mic = Self {
             feed,
             server,
@@ -217,7 +217,7 @@ impl Microphone {
             thread::sleep(Duration::from_millis(150))
         }
         Err(anyhow!(
-            "Windows did not activate VoxArc Mic. Check USBip and retry in Routing."
+            "Windows did not activate Faderbird Mic. Check USBip and retry in Routing."
         ))
     }
 }
@@ -300,8 +300,8 @@ mod tests {
         let feed = Arc::new(Feed::new());
         let server = Server::start(0, feed.clock.clone()).unwrap();
         let mut cfg = Microphone::device(feed.clone()).unwrap().config().clone();
-        cfg.serial = "VoxArcAudioProbe02".into();
-        cfg.product = "VoxArc Audio Probe".into();
+        cfg.serial = "FaderbirdAudioProbe02".into();
+        cfg.product = "Faderbird Audio Probe".into();
         cfg.product_id = 0x0002;
         let device = Uac2Device::new(cfg, feed.clone()).unwrap();
         server.add(BUS, Arc::new(device));
@@ -313,7 +313,7 @@ mod tests {
                 let list = devices.get_device_collection(Direction::Capture).unwrap();
                 (&list).into_iter().flatten().find(|d| {
                     d.get_friendlyname()
-                        .is_ok_and(|s| s.contains("VoxArc Audio Probe"))
+                        .is_ok_and(|s| s.contains("Faderbird Audio Probe"))
                 })
             })
             .expect("probe did not enumerate");
@@ -377,7 +377,7 @@ mod tests {
                 let list = devices.get_device_collection(Direction::Capture).unwrap();
                 !(&list).into_iter().flatten().any(|dev| {
                     dev.get_friendlyname()
-                        .is_ok_and(|s| s.contains("VoxArc Audio Probe"))
+                        .is_ok_and(|s| s.contains("Faderbird Audio Probe"))
                 })
             }),
             "one-shot microphone remained attached"
@@ -420,7 +420,7 @@ mod tests {
                     .collect::<Vec<_>>()
             )
             .unwrap(),
-            "VoxArc Mic"
+            "Faderbird Mic"
         );
         let mut writer = feed.writer();
         let timing = IsoTiming {

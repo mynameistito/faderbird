@@ -1,49 +1,53 @@
-<img src="assets/voxarc.png" alt="" width="80">
+<img src="assets/faderbird.png" alt="" width="80">
 
-# VoxArc
+# Faderbird
+
+**One mix for you. Another for your audience.**
+
+Faderbird is the new name for VoxArc.
 
 Mix your microphone, music and desktop audio for calls or streams. Send a different mix to your headphones so you can hear the call without sending it back to everyone else.
 
-[Download VoxArc](https://github.com/mynameistito/voxarc/releases/latest) · [Release notes](https://github.com/mynameistito/voxarc/releases) · [First call](#first-call) · [Troubleshooting](#find-a-silent-or-distorted-signal) · [Developer guide](#development-and-delivery)
+[Download Faderbird](https://github.com/mynameistito/faderbird/releases/latest) · [Release notes](https://github.com/mynameistito/faderbird/releases) · [First call](#first-call) · [Troubleshooting](#find-a-silent-or-distorted-signal) · [Developer guide](#development-and-delivery)
 
-VoxArc starts in standby and does not record audio to disk. The native desktop app uses Rust and [Rune](https://github.com/anomalyco/rune). It processes 48 kHz stereo audio in 10 ms blocks.
+Faderbird starts in standby and does not record audio to disk. The native desktop app uses Rust and [Rune](https://github.com/anomalyco/rune). It processes 48 kHz stereo audio in 10 ms blocks.
 
 ## Install
 
-Get the installer for your system and `SHA256SUMS` from the [latest release](https://github.com/mynameistito/voxarc/releases/latest). Compare the installer’s SHA-256 hash with its entry in the manifest before running it.
+Get the installer for your system and `SHA256SUMS` from the [latest release](https://github.com/mynameistito/faderbird/releases/latest). Compare the installer’s SHA-256 hash with its entry in the manifest before running it.
 
 | System | Package | Getting started |
 | --- | --- | --- |
-| Windows x64 | Setup EXE | Open VoxArc from Start. Set up the optional virtual mic in Routing. |
-| macOS on Apple silicon | PKG | Open VoxArc from Applications and allow microphone access. |
-| Ubuntu 24.04 amd64 | DEB | In the download folder, run `sudo apt install ./VoxArc-*-linux-amd64.deb` with only the desired version present. |
+| Windows x64 | Setup EXE | Open Faderbird from Start. Set up the optional virtual mic in Routing. |
+| macOS on Apple silicon | PKG | Open Faderbird from Applications and allow microphone access. |
+| Ubuntu 24.04 amd64 | DEB | In the download folder, run `sudo apt install ./Faderbird-*-linux-amd64.deb` with only the desired version present. |
 
 **Before installing** — The installers lack publisher certificates. SmartScreen or Gatekeeper may block them. The Mac app is ad hoc signed and its installer is unnotarized. Use `Get-FileHash` on Windows, `shasum -a 256` on macOS or `sha256sum` on Linux to check the download.
 
 **Already installed?** End your call before upgrading.
 
-- **0.4.1 and later** — Open **Settings → About → Check for updates**.
-- **0.2.0 through 0.4.0** — Open **About → Check for updates**.
-- **0.1.0 or any manual upgrade** — Download the [latest installer](https://github.com/mynameistito/voxarc/releases/latest), quit VoxArc and any CLI bridges, then run the installer.
+**Moving from VoxArc** — Download the Faderbird installer manually. VoxArc’s updater looks for the old filenames. Disable launch at sign-in, quit VoxArc and its CLI bridges, then uninstall the old app before installing Faderbird. Keep your settings folder. Faderbird reads the same sessions, profiles and MCP settings. Install the new `faderbird` command in Settings, update scripts and MCP launch paths, and select **Faderbird Mic** again in your call app. The routing ID remains `voxarc:mic`.
 
-### Keep VoxArc running on Windows
+**Already using Faderbird** — Open **Settings → About → Check for updates** or quit the app and run the latest installer.
 
-By default, closing the window keeps your mix running in the system tray. If VoxArc can’t register a tray icon, closing the window quits VoxArc and stops the mix. Click the VoxArc icon near the clock to reopen it. If the icon is hidden, check the overflow menu. To stop audio and exit completely, right-click the icon and choose **Quit** or use **Settings → General → Quit VoxArc**. Quit before running a manual installer.
+### Keep Faderbird running on Windows
 
-In **Settings → General**, turn off **Close to system tray** if you prefer the window’s close button to quit. **Start VoxArc when I sign in** is optional and off by default. It opens the app in standby for your Windows account. You still choose when to start the mix.
+By default, closing the window keeps your mix running in the system tray. If Faderbird can’t register a tray icon, closing the window quits Faderbird and stops the mix. Click the Faderbird icon near the clock to reopen it. If the icon is hidden, check the overflow menu. To stop audio and exit completely, right-click the icon and choose **Quit** or use **Settings → General → Quit Faderbird**. Quit before running a manual installer.
+
+In **Settings → General**, turn off **Close to system tray** if you prefer the window’s close button to quit. **Start Faderbird when I sign in** is optional and off by default. It opens the app in standby for your Windows account. You still choose when to start the mix.
 
 <details>
 <summary>Upgrade, verification and recovery</summary>
 
 ### Update an existing installation
 
-VoxArc checks for updates only when you ask. Public releases download directly over HTTPS. You can also open **Releases on GitHub** to download an installer manually.
+Faderbird checks for updates only when you ask. Public releases download directly over HTTPS. You can also open **Releases on GitHub** to download an installer manually.
 
-1. Select **Download and verify**. You can keep mixing during the download. VoxArc checks the exact package name, size, format and GitHub SHA-256, then checks the staged file again before opening it. This verifies the download against the release. It does not provide a publisher signature.
-2. On Windows, end your call before choosing **Install and restart**. Setup updates the per-user installation, and VoxArc reopens in standby. Existing CLI and stdio sessions can keep using the previous program image. Reopen them to load the new tool catalog. On macOS and Linux, select **Open installer**, close VoxArc and complete the installation with your system package manager. On Linux, if the installer does not open, paste the provided APT command into a terminal before closing VoxArc and run it after closing.
+1. Select **Download and verify**. You can keep mixing during the download. Faderbird checks the exact package name, size, format and GitHub SHA-256, then checks the staged file again before opening it. This verifies the download against the release. It does not provide a publisher signature.
+2. On Windows, end your call before choosing **Install and restart**. Setup updates the per-user installation, and Faderbird reopens in standby. Existing CLI and stdio sessions can keep using the previous program image. Reopen them to load the new tool catalog. On macOS and Linux, select **Open installer**, close Faderbird and complete the installation with your system package manager. On Linux, if the installer does not open, paste the provided APT command into a terminal before closing Faderbird and run it after closing.
 3. Check your saved microphones, effects and sends before starting the mix again. App channels are session-only. Add them again in **Mixer**. VST3 inserts load bypassed until you enable them.
 
-After handoff, VoxArc keeps the installer for the operating system. Manual checks remove staged installers older than seven days. If a check or verification fails, choose **Check again**. If setup was interrupted, reopen VoxArc from Start or Applications. You can rerun the matching [installer](https://github.com/mynameistito/voxarc/releases/latest) over the existing installation. Quit VoxArc first, including any copy running in the Windows system tray. Your mix and presets live separately from the program files.
+After handoff, Faderbird keeps the installer for the operating system. Manual checks remove staged installers older than seven days. If a check or verification fails, choose **Check again**. If setup was interrupted, reopen Faderbird from Start or Applications. You can rerun the matching [installer](https://github.com/mynameistito/faderbird/releases/latest) over the existing installation. Quit Faderbird first, including any copy running in the Windows system tray. Your mix and presets live separately from the program files.
 
 </details>
 
@@ -57,10 +61,10 @@ After handoff, VoxArc keeps the installer for the operating system. Manual check
 | Rune desktop, per-input effects, monitoring, output buses and send levels | WASAPI | Experimental CPAL backend |
 | MCP over local HTTP and CLI | Yes | Experimental |
 | App capture, speaker loopback, master device volume, echo reference, global push keys | Yes | Use system tools |
-| VoxArc Mic | USBip and USB Audio Class 2 | Route to an installed virtual playback device |
+| Faderbird Mic | USBip and USB Audio Class 2 | Route to an installed virtual playback device |
 | NVIDIA Broadcast | Optional local HTTP gateway | Unavailable |
 
-The portable backend targets Core Audio and ALSA devices supporting 48 kHz float or 16-bit audio. Choose a microphone and a playback destination in **Routing**, then enable a send. On macOS, allow microphone access for the host launching VoxArc. Only Windows has received local hardware testing.
+The portable backend targets Core Audio and ALSA devices supporting 48 kHz float or 16-bit audio. Choose a microphone and a playback destination in **Routing**, then enable a send. On macOS, allow microphone access for the host launching Faderbird. Only Windows has received local hardware testing.
 
 </details>
 
@@ -69,15 +73,15 @@ The portable backend targets Core Audio and ALSA devices supporting 48 kHz float
 On Windows, open **Mixer → First call**. The guide lets you skip steps and keeps any changes you make. You control when audio goes live.
 
 > [!WARNING]
-> Finish calls and USB transfers before installing the [Windows driver](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1). Setup briefly restarts USB hubs and can change your default microphone. The vendor recommends a restore point. If Windows requests a restart, reopen VoxArc afterwards. The virtual mic uses a prototype USB identity.
+> Finish calls and USB transfers before installing the [Windows driver](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1). Setup briefly restarts USB hubs and can change your default microphone. The vendor recommends a restore point. If Windows requests a restart, reopen Faderbird afterwards. The virtual mic uses a prototype USB identity.
 
 1. **Choose a mic.** Pick the microphone you want to use. If you use NVIDIA Broadcast, choose either the raw mic or its processed feed to avoid doubling your voice.
-2. **Connect the output.** Choose **VoxArc Mic**. If prompted, open **Routing → Install driver and connect** and wait for **Connected**.
-3. **Send your voice.** In Mixer, select **VoxArc Mic** under **Outputs**, unmute the mic and enable **Send to VoxArc Mic**. Leave sends to VoxArc Mic off for the call app and any speaker capture that includes the call.
+2. **Connect the output.** Choose **Faderbird Mic**. If prompted, open **Routing → Install driver and connect** and wait for **Connected**.
+3. **Send your voice.** In Mixer, select **Faderbird Mic** under **Outputs**, unmute the mic and enable **Send to Faderbird Mic**. Leave sends to Faderbird Mic off for the call app and any speaker capture that includes the call.
 4. **Start and verify.** Choose **Start mix** and speak. Check both the mic meter and the destination in **Signal check**.
-5. **Choose the call input.** In your call app, select **Microphone (VoxArc Mic)** and run its microphone test. Keep playback on your headphones and leave VoxArc open.
+5. **Choose the call input.** In your call app, select **Microphone (Faderbird Mic)** and run its microphone test. Keep playback on your headphones and leave Faderbird open.
 
-**Stop mix** keeps the virtual mic connected and silent. Closing VoxArc disconnects it.
+**Stop mix** keeps the virtual mic connected and silent. Closing Faderbird disconnects it.
 
 **On macOS or Linux**
 
@@ -100,9 +104,9 @@ Choose **Review changes** to see pending routes across all output pages. **Apply
 1. In **Mixer**, select the destination you want to change. Choose **+ Add** in **Outputs** to add a destination. Its sends start off.
 2. On Windows, start playback and choose **+ App**. Select the player, or use **Show paused**. Choose **Refresh** if it started after you opened the list.
 3. Set the send level before turning it on. Try −18 dB for music, then adjust it while speaking. Click a number to type an exact value. The short fader mark is 0 dB.
-4. Enable the music send to **VoxArc Mic** when you want people to hear it. If you can already hear the player, leave its headphone send off.
+4. Enable the music send to **Faderbird Mic** when you want people to hear it. If you can already hear the player, leave its headphone send off.
 
-Under **Selected output**, choose **Stereo** to keep left and right, **Mono** to send the average of left and right to both channels, or **Swap L/R** to reverse the channels. A sound panned fully to one side plays about 6 dB lower in mono. You can monitor in mono while keeping VoxArc Mic in stereo. New outputs and older sessions and profiles default to Stereo.
+Under **Selected output**, choose **Stereo** to keep left and right, **Mono** to send the average of left and right to both channels, or **Swap L/R** to reverse the channels. A sound panned fully to one side plays about 6 dB lower in mono. You can monitor in mono while keeping Faderbird Mic in stereo. New outputs and older sessions and profiles default to Stereo.
 
 The L/R bars below each channel show the processed input before mute and solo. The output bars show the destination mix after channel mode, gain and limiting. The scale runs from −60 to 0 dBFS. Green changes to yellow at −20 dBFS and red at −9 dBFS. White markers hold each side’s peak for one second. Red warns that headroom is low. A muted mic can still move its input bars.
 
@@ -112,7 +116,7 @@ In **Mixer**, choose **Remove** on a channel or output, check the name and affec
 
 ### Lower music while you speak
 
-In **Mixer**, select the output that carries your voice and music. Set **Duck media** to the amount you want the music to drop. Try **12 dB** on VoxArc Mic and leave your headphone mix at **0 dB**. Each output accepts 0–24 dB. Zero turns ducking off and is the default, including for older sessions and profiles.
+In **Mixer**, select the output that carries your voice and music. Set **Duck media** to the amount you want the music to drop. Try **12 dB** on Faderbird Mic and leave your headphone mix at **0 dB**. Each output accepts 0–24 dB. Zero turns ducking off and is the default, including for older sessions and profiles.
 
 An audible microphone send must exceed −36 dBFS after effects and send gain. A stereo output checks either side. A mono output checks the channel average. A muted, silent, offline, solo-blocked or unrouted mic cannot trigger ducking. A fallback microphone counts as a mic. Any sound above the threshold can trigger it, including background noise.
 
@@ -122,7 +126,7 @@ Only app and speaker playback sends on that output get quieter. **Live reduction
 
 1. Choose **Tune** on your microphone and open **Compare** above the signal chain. Confirm the microphone shown next to **Record from**. To change it, go back to **Tune** and select another mic. You can record while live or in standby. Live recording uses the selected mic before effects and stops if it disconnects or switches to a fallback.
 2. Select **Record take** and speak for up to ten seconds. Recording uses the selected microphone even if you muted its channel. Stop early with **Stop recording**.
-3. Choose headphones under **Listen on**. The picker only lists recognized headphones and headsets. Check the destination before playing. Live playback is blocked if VoxArc captures that output for speaker audio or active echo cancellation. Other apps recording system audio may hear playback. If your device is unidentified, you can still compare the graphs. Use **Play Before** and **Play After** to compare the same performance.
+3. Choose headphones under **Listen on**. The picker only lists recognized headphones and headsets. Check the destination before playing. Live playback is blocked if Faderbird captures that output for speaker audio or active echo cancellation. Other apps recording system audio may hear playback. If your device is unidentified, you can still compare the graphs. Use **Play Before** and **Play After** to compare the same performance.
 4. Choose **Whole chain** for raw versus processed audio, or select an enabled effect to hear its input and output. Both graphs share the same time and level scales. The comparison skips echo cancellation and VST3 inserts. Changing the tuning refreshes the same take. Whole-chain playback includes any sync delay after the recording ends.
 
 The take stays in memory. Use **Discard take** to clear it and stay in Compare. Leaving Compare or choosing **Record again** also clears it. The comparison never enables a send or starts the live mix.
@@ -133,7 +137,7 @@ Choose **Mixer → Profiles**, name your mix and select **Save**. For example, k
 
 Stop the mix and select a profile to review its sources and destinations. **Refresh devices** checks for missing hardware. **Recall in Standby** replaces the current mix, including any app channels. Save a profile first if you want to return to the current setup. Missing devices keep their IDs. Check your sends before starting again.
 
-If VoxArc cannot load your saved session, autosave pauses. Repair the file, stop the mix, wait for standby and select **Retry load**. To keep the current mix instead, choose **Back up & replace** and confirm. VoxArc preserves the unreadable file beside the session before replacing it.
+If Faderbird cannot load your saved session, autosave pauses. Repair the file, stop the mix, wait for standby and select **Retry load**. To keep the current mix instead, choose **Back up & replace** and confirm. Faderbird preserves the unreadable file beside the session before replacing it.
 
 ## Find a silent or distorted signal
 
@@ -144,7 +148,7 @@ Open **Signal check**, choose your input and select a destination in the **Why s
 | No input level | Check the device, microphone permission and connection. For a new device ID, use **Tune → Edit → Replace source** in standby. |
 | Input moves but the send is quiet | Check mute, solo, push keys, gate threshold and the selected send’s switch and level. |
 | Music reaches the call but your voice does not | Compare **This input · estimated** with **Full mix**. Other sources can move the full mix meter. |
-| VoxArc shows signal but the call is silent | Select the matching recording device in the call app and run its mic test. |
+| Faderbird shows signal but the call is silent | Select the matching recording device in the call app and run its mic test. |
 | Echo or doubling | Turn off sends to the call mix from every source carrying the call’s playback, including **Speaker audio**. Avoid capturing the same sound twice. |
 | Distortion | Reduce output gain if true peaks approach 0 dBTP. |
 
@@ -155,32 +159,32 @@ Choose **Signal check → Run self-test**. Nine offline checks cover silence, vo
 <details>
 <summary>Run the self-test from a terminal or source checkout</summary>
 
-With the CLI installed, run `voxarc self-test` on any platform, or `self-test` in the VoxArc shell. This runs the desktop app’s offline checks even when the window is closed and MCP is off. Each check prints `PASS` or `FAIL`. Exit code `0` means all checks passed. A failed check returns `1`.
+With the CLI installed, run `faderbird self-test` on any platform, or `self-test` in the Faderbird shell. This runs the desktop app’s offline checks even when the window is closed and MCP is off. Each check prints `PASS` or `FAIL`. Exit code `0` means all checks passed. A failed check returns `1`.
 
 You can also run the desktop executable directly.
 
 **Windows PowerShell** (default installation)
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\VoxArc\VoxArc.exe" --self-test | Out-Host
+& "$env:LOCALAPPDATA\Programs\Faderbird\Faderbird.exe" --self-test | Out-Host
 ```
 
 **macOS**
 
 ```sh
-/Applications/VoxArc.app/Contents/MacOS/voxarc --self-test
+/Applications/Faderbird.app/Contents/MacOS/faderbird --self-test
 ```
 
 **Ubuntu**
 
 ```sh
-/usr/bin/voxarc --self-test
+/usr/bin/faderbird --self-test
 ```
 
 **From a source checkout**
 
 ```powershell
-cargo run --locked --bin voxarc -- --self-test
+cargo run --locked --bin faderbird -- --self-test
 ```
 
 </details>
@@ -192,7 +196,7 @@ Each destination shows **This input · estimated** separately from **Full mix**.
 
 In `check_signal`, `passing` means the path is open. `signal_present` means this input’s estimated peak is at least −80 dBFS on that path. Read `status` for the reason and `contribution_peak_db` for the level. Verify the receiving device and input meter separately in Discord or your recording app.
 
-Full mix readings include every source sent to that mix. Momentary loudness covers 400 ms and short-term loudness covers 3 seconds. Allow a few seconds for the meters to fill. A true peak near or above 0 dBTP can indicate inter-sample clipping even when the sample limiter is working. Reduce the output gain if needed. Run `voxarc check --input C1U` or call `check_signal` with the exact device ID to inspect the same path without recording audio.
+Full mix readings include every source sent to that mix. Momentary loudness covers 400 ms and short-term loudness covers 3 seconds. Allow a few seconds for the meters to fill. A true peak near or above 0 dBTP can indicate inter-sample clipping even when the sample limiter is working. Reduce the output gain if needed. Run `faderbird check --input C1U` or call `check_signal` with the exact device ID to inspect the same path without recording audio.
 
 </details>
 
@@ -201,13 +205,13 @@ Full mix readings include every source sent to that mix. Momentary loudness cove
 
 ### When a microphone disconnects
 
-VoxArc keeps the mix running and retries the saved microphone ID once per second. While it is unavailable, the channel shows **Retrying** and contributes silence. If you configured a **Fallback mic** in **Tune → Edit**, the backup takes over and VoxArc switches back when the original starts delivering audio frames again. The mute, solo, effects and sends belong to the channel and survive the switch. A muted device that is still delivering frames stays selected. First Call labels the backup and requires a fresh signal from the primary to verify it. Status and Signal check report the capturing device as `active_source` while controls keep using the channel’s original ID.
+Faderbird keeps the mix running and retries the saved microphone ID once per second. While it is unavailable, the channel shows **Retrying** and contributes silence. If you configured a **Fallback mic** in **Tune → Edit**, the backup takes over and Faderbird switches back when the original starts delivering audio frames again. The mute, solo, effects and sends belong to the channel and survive the switch. A muted device that is still delivering frames stays selected. First Call labels the backup and requires a fresh signal from the primary to verify it. Status and Signal check report the capturing device as `active_source` while controls keep using the channel’s original ID.
 
 To keep a channel when you change USB ports or restart a player, stop the mix and select **Tune → Edit → Replace source**. Refresh the list and choose a microphone or app of the same type. Review the destinations. Send levels are retained, and the switches start off unless you choose **Restore active sends** before confirming.
 
-Use **Signal check** to distinguish a missing mic from a closed gate. Both `get_status` and `check_signal` expose `offline`, `using_fallback` and the latest `capture_error`. Microphones and speaker captures return automatically. Re-add an app if its stream fails. If the mic gets a new ID after changing USB ports, VoxArc waits for the saved ID. If a unique same-name mic appears with a different ID, stop the mix and choose **+ Mic → Review replacement**. Verify the mic and choose whether to restore sends before confirming.
+Use **Signal check** to distinguish a missing mic from a closed gate. Both `get_status` and `check_signal` expose `offline`, `using_fallback` and the latest `capture_error`. Microphones and speaker captures return automatically. Re-add an app if its stream fails. If the mic gets a new ID after changing USB ports, Faderbird waits for the saved ID. If a unique same-name mic appears with a different ID, stop the mix and choose **+ Mic → Review replacement**. Verify the mic and choose whether to restore sends before confirming.
 
-**Monitoring and reconnects.** When VoxArc Mic is connected, you can add it to a running playback mix. New sends stay off until you enable them. VoxArc Mic clocks the mix when present. Otherwise, keep the first playback output connected. If a secondary output disappears, its sends and levels stay saved while VoxArc retries the same device. Other outputs keep playing. If the missing device was also the echo reference, inputs using echo cancellation pause until it returns or you select a different reference. Signal check, CLI status and MCP show the affected devices and report `output_error` and `echo_reference_error`.
+**Monitoring and reconnects.** When Faderbird Mic is connected, you can add it to a running playback mix. New sends stay off until you enable them. Faderbird Mic clocks the mix when present. Otherwise, keep the first playback output connected. If a secondary output disappears, its sends and levels stay saved while Faderbird retries the same device. Other outputs keep playing. If the missing device was also the echo reference, inputs using echo cancellation pause until it returns or you select a different reference. Signal check, CLI status and MCP show the affected devices and report `output_error` and `echo_reference_error`.
 
 </details>
 
@@ -228,8 +232,8 @@ Start with high-pass at 80 Hz, gate at −44 dB, compression at 3 to 1 and a lim
 - For a noisy room, try noise suppression or NVIDIA Noise Removal first. Studio Voice replaces NVIDIA noise and room echo removal. Avoid two simultaneous denoisers.
 - For loudspeakers, choose the actual playback device under **Routing → Echo reference**, then enable echo cancellation on the mic. De-reverb attenuates decaying sound tails. NVIDIA Room Echo Removal is another option. Use **Auto gain** for average speech level or **Normalisation** for a rolling peak target.
 - In **Parametric EQ**, choose **Low**, **Mid** or **High** and edit frequency, gain and Q. The curve previews the combined gain from 20 Hz to 20 kHz. The dot shows the combined response at the selected band’s center, which can differ from that band’s gain when bands overlap. Bypassing EQ leaves the preview visible in gray. Select **Levels** for the live graph. The EQ stage in `get_chain` includes each band center and nine reference frequencies as `response_preview` points with `hz` and `gain_db`. The expander, de-esser, low-pass, pitch shift, overdrive and reverb can be adjusted separately.
-- **Edit** offers mono conversion, balance, up to one second of delay, a backup microphone and hold-to-talk or hold-to-mute on F7–F10. The selected key is checked globally while mixing. The backup is used if the primary cannot open or its capture stream fails. VoxArc retries the primary while using the backup.
-- **VST3 insert** accepts a trusted stereo effect installed under the system Common Files VST3 folder or the current user's Programs/Common/VST3 folder. Select it and enable the insert. While running, automatable controls appear as percentages. Each input has one insert. When mute, solo or a push key blocks the input, the insert receives silence. Tune and Signal check label the dry signal used for the insert and downstream meters. Status, Signal check and the effect chain expose this as `plugin_meter_dry`. Plug-ins run inside VoxArc and can crash it. Inserts start bypassed after relaunch. Native plug-in editor windows are not hosted.
+- **Edit** offers mono conversion, balance, up to one second of delay, a backup microphone and hold-to-talk or hold-to-mute on F7–F10. The selected key is checked globally while mixing. The backup is used if the primary cannot open or its capture stream fails. Faderbird retries the primary while using the backup.
+- **VST3 insert** accepts a trusted stereo effect installed under the system Common Files VST3 folder or the current user's Programs/Common/VST3 folder. Select it and enable the insert. While running, automatable controls appear as percentages. Each input has one insert. When mute, solo or a push key blocks the input, the insert receives silence. Tune and Signal check label the dry signal used for the insert and downstream meters. Status, Signal check and the effect chain expose this as `plugin_meter_dry`. Plug-ins run inside Faderbird and can crash it. Inserts start bypassed after relaunch. Native plug-in editor windows are not hosted.
 
 ### Save and compare voice presets
 
@@ -254,7 +258,7 @@ On Windows, **App audio** lists active playback sessions. Helpers with the same 
 
 Add headphones and enable selected sends for monitoring. Keep speaker monitoring off to prevent acoustic feedback. For a call, leave the call app off the outgoing mic mix. This is mix-minus. App capture copies a running process tree's playback without changing its Windows playback destination. App sources are session-only and start with sends off.
 
-VoxArc serves one capture-only stereo USB Audio Class 2 microphone using [usbip-audio](https://github.com/network-audio/usbip-audio) on the loopback interface. VoxArc connects directly to the signed usbip-win2 0.9.8.1 controller. Windows uses its built-in USB audio class driver. Closing the local connection releases the one-shot attachment without launching usbip.exe during shutdown. No VB-CABLE device is needed. Existing playback devices, including cables, remain optional destinations. USBip is a shared system driver and stays installed when VoxArc closes.
+Faderbird serves one capture-only stereo USB Audio Class 2 microphone using [usbip-audio](https://github.com/network-audio/usbip-audio) on the loopback interface. Faderbird connects directly to the signed usbip-win2 0.9.8.1 controller. Windows uses its built-in USB audio class driver. Closing the local connection releases the one-shot attachment without launching usbip.exe during shutdown. No VB-CABLE device is needed. Existing playback devices, including cables, remain optional destinations. USBip is a shared system driver and stays installed when Faderbird closes.
 
 </details>
 
@@ -263,16 +267,16 @@ VoxArc serves one capture-only stereo USB Audio Class 2 microphone using [usbip-
 
 ## NVIDIA Broadcast
 
-VoxArc detects the Windows installation, audio endpoints or local gateway. The Broadcast tab appears when detected. Use **Routing → Refresh** after installing it. Open NVIDIA Broadcast and enable its local HTTP gateway at `http://127.0.0.1:18100/gateway`. The mixer can run independently when the gateway is unavailable.
+Faderbird detects the Windows installation, audio endpoints or local gateway. The Broadcast tab appears when detected. Use **Routing → Refresh** after installing it. Open NVIDIA Broadcast and enable its local HTTP gateway at `http://127.0.0.1:18100/gateway`. The mixer can run independently when the gateway is unavailable.
 
-1. Mix the physical microphones into VoxArc Mic.
-2. In **Settings → NVIDIA Broadcast → Microphone**, choose **Use VoxArc Mic**. Leave the NVIDIA Broadcast return out of the virtual mic mix. VoxArc remembers an explicit mix choice and restores it after the virtual mic reconnects. Choose a physical mic under **Direct input** to clear that preference.
+1. Mix the physical microphones into Faderbird Mic.
+2. In **Settings → NVIDIA Broadcast → Microphone**, choose **Use Faderbird Mic**. Leave the NVIDIA Broadcast return out of the virtual mic mix. Faderbird remembers an explicit mix choice and restores it after the virtual mic reconnects. Choose a physical mic under **Direct input** to clear that preference.
 3. Adjust Noise removal, Room echo removal or Studio voice in the effects panel. Start around 65% noise removal for speech and avoid stacking denoisers. These effects process the whole mix, including music.
-4. Select **Microphone (NVIDIA Broadcast)** in Discord for the processed output. Select **Microphone (VoxArc Mic)** to hear the VoxArc chain alone.
+4. Select **Microphone (NVIDIA Broadcast)** in Discord for the processed output. Select **Microphone (Faderbird Mic)** to hear the Faderbird chain alone.
 
-To send the Broadcast return to VoxArc Mic or a virtual cable, select a fixed physical microphone in Broadcast first and refresh devices. VoxArc blocks that return while the microphone is unknown or set to System Default.
+To send the Broadcast return to Faderbird Mic or a virtual cable, select a fixed physical microphone in Broadcast first and refresh devices. Faderbird blocks that return while the microphone is unknown or set to System Default.
 
-The connection to NVIDIA uses HTTP only. Refresh after changing devices or effects outside VoxArc. The separate local CLI bridge uses stdio to reach VoxArc's authenticated HTTP server.
+The connection to NVIDIA uses HTTP only. Refresh after changing devices or effects outside Faderbird. The separate local CLI bridge uses stdio to reach Faderbird's authenticated HTTP server.
 
 </details>
 
@@ -283,81 +287,81 @@ Only connect trusted clients. They can start the mix, unmute inputs and send aud
 <details>
 <summary>Connect an MCP client</summary>
 
-## Control VoxArc over MCP
+## Control Faderbird over MCP
 
-Open **Settings → MCP** in VoxArc. The server starts on `http://127.0.0.1:47381/mcp`. Enter a port from 1024 through 65535 and choose **Apply port**. If the port is busy, the existing listener stays active. **Stop server** stops the listener immediately. If VoxArc cannot save that choice, it warns that the server may start again when the app reopens. Use **Retry saving stop** or `voxarc ui press retrySavingStop` after the file is writable. Changing ports or stopping MCP leaves audio running.
+Open **Settings → MCP** in Faderbird. The server starts on `http://127.0.0.1:47381/mcp`. Enter a port from 1024 through 65535 and choose **Apply port**. If the port is busy, the existing listener stays active. **Stop server** stops the listener immediately. If Faderbird cannot save that choice, it warns that the server may start again when the app reopens. Use **Retry saving stop** or `faderbird ui press retrySavingStop` after the file is writable. Changing ports or stopping MCP leaves audio running.
 
-- **Local stdio clients** can launch `%LOCALAPPDATA%\Programs\VoxArc\VoxArc.exe` with the single argument `--mcp-stdio`. Expand the path for clients that require an absolute filename. This mode serves tool discovery without opening a second window. Each call reads the current port and key. Leave the desktop app running.
+- **Local stdio clients** can launch `%LOCALAPPDATA%\Programs\Faderbird\Faderbird.exe` with the single argument `--mcp-stdio`. Expand the path for clients that require an absolute filename. This mode serves tool discovery without opening a second window. Each call reads the current port and key. Leave the desktop app running.
 - **Streamable HTTP clients** can use **Copy URL** and **Copy key**. Use the key as a bearer token in the Authorization header. Update these clients after changing the port or choosing **Replace key**. The server accepts native clients only, rejects requests with an Origin header and uses stateless JSON responses. It does not open an event stream.
 - The server stores the port, enabled state and Windows DPAPI-protected key in `%LOCALAPPDATA%\VoxArc\mcp.json`. Unix builds store settings under `~/.config/voxarc` and restrict the local MCP file to mode 0600. Programs running as your user can use this key. Only give access to trusted clients. They can unmute, start mixing, route application audio, enable scanned plug-ins and change NVIDIA settings. The MCP tab shows call count and the last command. The tools never return audio samples, key material or a driver installer.
 
 </details>
 
 <details>
-<summary>Use voxarc and browse the command reference</summary>
+<summary>Use faderbird and browse the command reference</summary>
 
 ## Use the command line
 
-Go to **Settings → MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow VoxArc to control Terminal when prompted. This prompt understands VoxArc commands only. Omit the leading `voxarc` when using it.
+Go to **Settings → MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow Faderbird to control Terminal when prompted. This prompt understands Faderbird commands only. Omit the leading `faderbird` when using it.
 
-Choose **Install CLI** to add `voxarc.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The public Windows command requires the standard desktop installation in `%LOCALAPPDATA%\Programs\VoxArc`. For a custom install or a development build, use **Open CLI** to run the bundled command beside that desktop. The desktop app and its server must be running to control live audio. The command uses VoxArc's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
+Choose **Install CLI** to add `faderbird.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The public Windows command requires the standard desktop installation in `%LOCALAPPDATA%\Programs\Faderbird`. For a custom install or a development build, use **Open CLI** to run the bundled command beside that desktop. The desktop app and its server must be running to control live audio. The command uses Faderbird's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
 
-In these PowerShell examples, replace `C1U`, `G321` and `Headphones` with names from `voxarc devices`. Run commands individually. Some examples unmute inputs, start audio or change system volume.
+In these PowerShell examples, replace `C1U`, `G321` and `Headphones` with names from `faderbird devices`. Run commands individually. Some examples unmute inputs, start audio or change system volume.
 
 ```powershell
-voxarc status
-voxarc cli search "microphone gain"
-voxarc schema effect set
-voxarc chain --input C1U
-voxarc check --input C1U
-voxarc preset list --input C1U
-voxarc preset save --input C1U --name "Desk mic"
-voxarc preset apply --input C1U --name "Clear speech"
-voxarc preset swap --input C1U
-voxarc effect set --input C1U --effect Expand --param Release=145
-voxarc input set --input C1U --mute true
-voxarc input set --input C1U --mute false
-voxarc output set --output voxarc:mic --mode mono
-voxarc output set --output voxarc:mic --mode stereo
-voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
-voxarc send set --input C1U --output voxarc:mic --gain-db -6
-voxarc output set --output voxarc:mic --duck-db 12
-voxarc status
-voxarc chain --input G321
-voxarc devices --json
-voxarc volume set --output Headphones --percent 40
-voxarc broadcast mix
-voxarc broadcast effect --effect noise_removal --enabled true --param strength=0.65
-voxarc broadcast status --json
-voxarc tools --json | ConvertFrom-Json
-'{"running":true}' | voxarc call set_mix - --json
+faderbird status
+faderbird cli search "microphone gain"
+faderbird schema effect set
+faderbird chain --input C1U
+faderbird check --input C1U
+faderbird preset list --input C1U
+faderbird preset save --input C1U --name "Desk mic"
+faderbird preset apply --input C1U --name "Clear speech"
+faderbird preset swap --input C1U
+faderbird effect set --input C1U --effect Expand --param Release=145
+faderbird input set --input C1U --mute true
+faderbird input set --input C1U --mute false
+faderbird output set --output voxarc:mic --mode mono
+faderbird output set --output voxarc:mic --mode stereo
+faderbird send set --input C1U --output voxarc:mic --enabled true --gain-db -3
+faderbird send set --input C1U --output voxarc:mic --gain-db -6
+faderbird output set --output voxarc:mic --duck-db 12
+faderbird status
+faderbird chain --input G321
+faderbird devices --json
+faderbird volume set --output Headphones --percent 40
+faderbird broadcast mix
+faderbird broadcast effect --effect noise_removal --enabled true --param strength=0.65
+faderbird broadcast status --json
+faderbird tools --json | ConvertFrom-Json
+'{"running":true}' | faderbird call set_mix - --json
 ```
 
 Use `status --json` for left and right dBFS readings and held peaks under `inputs[].processed_stereo` and `outputs[].stereo`. Silence is null. `check_signal` also reports the stereo values for the selected input and each output route. The original peak field for inputs remains post-mute.
 
-`voxarc status` and `voxarc check --input C1U` show mix readiness, VoxArc Mic, autosave and **Why silent?** guidance. Add `--json` for the same fields as `get_status` and `check_signal`.
+`faderbird status` and `faderbird check --input C1U` show mix readiness, Faderbird Mic, autosave and **Why silent?** guidance. Add `--json` for the same fields as `get_status` and `check_signal`.
 
 - Wait for both `running` and `stopping` to be false before a standby-only change. While `stopping` is true the audio worker is still closing devices.
-- `microphone.state` is `unsupported`, `setup_needed`, `installing`, `connecting`, `offline` or `connected`. Check `microphone.configured` to see whether the mix uses VoxArc Mic. A playback-only mix can run without it.
+- `microphone.state` is `unsupported`, `setup_needed`, `installing`, `connecting`, `offline` or `connected`. Check `microphone.configured` to see whether the mix uses Faderbird Mic. A playback-only mix can run without it.
 - `autosave.state` is `idle`, `pending`, `retrying` after a failed write, or `paused` after a failed load. Check `autosave.pending` for queued writes. Recovery details and confirmations stay in the desktop app.
 - `inputs[].why_silent` in status and `why_silent` in check give the main output ID, status, summary and suggested desktop action, if any. Check `routes[].why_silent` for other destinations. `first_quiet_effect` on the input or check result identifies the first enabled stage that drops the signal below −80 dBFS in a quiet chain. It uses the effect ID from `get_chain`, or null when no stage can be identified.
 
-To switch several sends together, read `voxarc status --json` or call `get_status` first. Copy exact IDs from `inputs[].id` and `outputs[].id`. For each input, set `expected_enabled` to `true` if its `sends` array contains that output ID, otherwise `false`. Check `send_gain_db` for the saved level. Set `enabled` to the state you want.
+To switch several sends together, read `faderbird status --json` or call `get_status` first. Copy exact IDs from `inputs[].id` and `outputs[].id`. For each input, set `expected_enabled` to `true` if its `sends` array contains that output ID, otherwise `false`. Check `send_gain_db` for the saved level. Set `enabled` to the state you want.
 
 This PowerShell example takes a call app out of the virtual mic mix and sends it to headphones. Replace both placeholder IDs, check the current switches, and review the routes before running it. **Applying can send live audio immediately.**
 
 ```powershell
-voxarc status --json
-'{"patches":[{"input":"CALL_APP_ID","output":"voxarc:mic","expected_enabled":true,"enabled":false},{"input":"CALL_APP_ID","output":"HEADPHONES_ID","expected_enabled":false,"enabled":true}]}' | voxarc send apply - --json
+faderbird status --json
+'{"patches":[{"input":"CALL_APP_ID","output":"voxarc:mic","expected_enabled":true,"enabled":false},{"input":"CALL_APP_ID","output":"HEADPHONES_ID","expected_enabled":false,"enabled":true}]}' | faderbird send apply - --json
 ```
 
 For an input with a backup mic, review both IDs and the current capture state before enabling a send. Copy the input’s `capture_review` object, including its revision, from status into the patch as `expected_capture`. If the backup ID changes or the mic switches, even briefly, review again. You can still turn off sends for a closed app.
 
 MCP `set_sends` accepts the same JSON object. A missing ID, duplicate cell, stale switch or feedback loop rejects the whole batch. Read status again before retrying. A successful call returns the updated status and keeps all send levels, mute and solo settings.
 
-For a mode change, use the exact `outputs[].id` from `voxarc status --json` or `get_status`. Choose `--mode stereo`, `--mode mono` or `--mode swap`. The equivalent MCP call is `set_output` with `{"output":"<output ID>","mode":"swap"}`. You can include `gain_db` and `mute` in the same call. An invalid mode leaves all settings unchanged. Read `outputs[].mode` in status or `routes[].mode` in `check_signal`.
+For a mode change, use the exact `outputs[].id` from `faderbird status --json` or `get_status`. Choose `--mode stereo`, `--mode mono` or `--mode swap`. The equivalent MCP call is `set_output` with `{"output":"<output ID>","mode":"swap"}`. You can include `gain_db` and `mute` in the same call. An invalid mode leaves all settings unchanged. Read `outputs[].mode` in status or `routes[].mode` in `check_signal`.
 
-Use `voxarc output set --output voxarc:mic --duck-db 0` to disable ducking. In MCP, call `set_output` with `{"output":"voxarc:mic","duck_db":12}` to set a 12 dB drop. In `get_status` and `status --json`, `outputs[].duck_db` is the configured amount and `outputs[].duck_reduction_db` is the live reduction. Both use positive dB values. In `check_signal`, each route’s `duck_reduction_db` applies to the selected input only and is zero for microphones and blocked sends.
+Use `faderbird output set --output voxarc:mic --duck-db 0` to disable ducking. In MCP, call `set_output` with `{"output":"voxarc:mic","duck_db":12}` to set a 12 dB drop. In `get_status` and `status --json`, `outputs[].duck_db` is the configured amount and `outputs[].duck_reduction_db` is the live reduction. Both use positive dB values. In `check_signal`, each route’s `duck_reduction_db` applies to the selected input only and is zero for microphones and blocked sends.
 
 | CLI | MCP |
 | --- | --- |
@@ -374,30 +378,30 @@ Use `voxarc output set --output voxarc:mic --duck-db 0` to disable ducking. In M
 
 Run `devices` before reviewing hardware or replacing a source. Use the exact replacement ID. Replacement and profile recall require standby. Replacement keeps mute and tuning and disables sends by default. Audition changes live sound and opens Tune. Leaving the preview cancels it.
 
-To retain active sends, review the old input’s `sends` array in `voxarc status --json` first. Pass each reviewed destination ID once with `--expected-send`. For example, if the only reviewed sends are VoxArc Mic and your headphones, use the following command with the exact IDs.
+To retain active sends, review the old input’s `sends` array in `faderbird status --json` first. Pass each reviewed destination ID once with `--expected-send`. For example, if the only reviewed sends are Faderbird Mic and your headphones, use the following command with the exact IDs.
 
 ```powershell
-voxarc input replace --input OLD_ID --replacement NEW_ID --restore-sends true --expected-send voxarc:mic --expected-send HEADPHONES_ID
+faderbird input replace --input OLD_ID --replacement NEW_ID --restore-sends true --expected-send voxarc:mic --expected-send HEADPHONES_ID
 ```
 
 For MCP, pass `restore_sends: true` and the reviewed `get_status` array as `expected_sends`. Order does not matter. A missing list, duplicate ID or changed set of active destinations cancels the replacement. Review the new status before retrying. For an empty list, omit restoration or pass `--expected-sends '[]'` with `--restore-sends true`.
 
-The `--input` and `--output` flags accept exact device IDs or unambiguous parts of a device name. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarc call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls, `send apply` and output mode changes require exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
+The `--input` and `--output` flags accept exact device IDs or unambiguous parts of a device name. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `faderbird call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls, `send apply` and output mode changes require exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
 
 ### Local desktop controls
 
-Run `voxarc ui list` to read the open VoxArc window’s accessible controls as JSON. This works with MCP stopped. Use the CLI from the same installation as the window. In `voxarc shell`, omit the leading `voxarc`.
+Run `faderbird ui list` to read the open Faderbird window’s accessible controls as JSON. This works with MCP stopped. Use the CLI from the same installation as the window. In `faderbird shell`, omit the leading `faderbird`.
 
-- **Windows** uses UI Automation. Run `voxarc ui open` to restore the tray window or launch VoxArc normally if closed. Wait for the window before listing controls. No other UI command starts the app.
+- **Windows** uses UI Automation. Run `faderbird ui open` to restore the tray window or launch Faderbird normally if closed. Wait for the window before listing controls. No other UI command starts the app.
 - **Linux (experimental)** requires an open window in your desktop session with AT-SPI enabled. On Ubuntu, the optional packages are `python3-gi`, `gir1.2-atspi-2.0` and `at-spi2-core`. The helper uses `/usr/bin/python3` in isolated mode. A virtual environment does not supply these bindings.
-- **macOS (experimental)** requires an open VoxArc window. In **System Settings → Privacy & Security**, allow the terminal or other host you trust to use **Accessibility** and **Automation → System Events** when prompted. The helper uses the system’s `osascript`.
+- **macOS (experimental)** requires an open Faderbird window. In **System Settings → Privacy & Security**, allow the terminal or other host you trust to use **Accessibility** and **Automation → System Events** when prompted. The helper uses the system’s `osascript`.
 
 | Command | Effect |
 | --- | --- |
-| `voxarc ui press ID` | Press a button or toggle a switch. For example, `voxarc ui press nav0` opens Mixer. |
-| `voxarc ui set ID VALUE` | Set editable text, a number within a slider’s range, or a switch to `on` or `off`. |
-| `voxarc ui focus ID` | Request focus for a control. |
-| `voxarc ui scroll ID` | Scroll the control into view if the platform supports it. |
+| `faderbird ui press ID` | Press a button or toggle a switch. For example, `faderbird ui press nav0` opens Mixer. |
+| `faderbird ui set ID VALUE` | Set editable text, a number within a slider’s range, or a switch to `on` or `off`. |
+| `faderbird ui focus ID` | Request focus for a control. |
+| `faderbird ui scroll ID` | Scroll the control into view if the platform supports it. |
 
 For `ID`, use the listed `selector` or an exact, unique name such as `"name:Open CLI"`. Refresh the list after changing views. Temporary `node:` selectors belong to the current view. The list includes switch, selection and numeric state when available. Password controls are excluded. Disabled controls and ambiguous matches fail. A successful dispatch means the request was sent. Check the resulting state before continuing.
 
@@ -427,7 +431,7 @@ For a silent Discord mic, call `get_status` and find your microphone’s input I
 ## Development and delivery
 
 <details>
-<summary>Build, test and publish VoxArc</summary>
+<summary>Build, test and publish Faderbird</summary>
 
 Use Python 3.11 or newer, stable Rust with rustfmt and Clippy, and the native dependencies below. Run `python tools/preflight.py` before opening a PR. It checks release metadata, the generated notices, formatting, strict Clippy and tests. On Windows it also exercises the portable audio backend. Install [actionlint](https://github.com/rhysd/actionlint) to lint workflows locally. CI runs that check on every change.
 
@@ -456,7 +460,7 @@ Review the version and [release notes](RELEASE.md) in the generated PR. Change t
 
 Run `python tools/notices.py` after changing dependencies and review the resulting notices and About inventory. Before public distribution, test on native hardware, arrange signing, review licenses and replace the prototype USB identity. CI does not install drivers.
 
-On macOS install the Xcode command line tools. On Ubuntu see the development packages in [the build workflow](.github/workflows/build.yml). Use stable Rust and run `cargo build --release --locked`. Run `bash packaging/unix.sh` for a native installer or launch `target/release/voxarc` with `voxarc` alongside it. The Windows build can exercise the CPAL code using `cargo test --locked --features portable`. It still uses Windows for system integration.
+On macOS install the Xcode command line tools. On Ubuntu see the development packages in [the build workflow](.github/workflows/build.yml). Use stable Rust and run `cargo build --release --locked`. Run `bash packaging/unix.sh` for a native installer or launch `target/release/faderbird` with `faderbird-cli` alongside it. The Windows build can exercise the CPAL code using `cargo test --locked --features portable`. It still uses Windows for system integration.
 
 ## Build and verify on Windows
 
@@ -470,18 +474,18 @@ cargo run -- --snap target/mixer.png --tree target/tree.json
 .\Install.ps1
 ```
 
-Quit VoxArc before reinstalling. With Inno Setup 6 installed, run `.\packaging\windows.ps1` to build the per-user EXE under `dist`. On first launch VoxArc adds physical microphones and mutes all but the first. Settings are saved to `%LOCALAPPDATA%\VoxArc\session.json`. To reset, quit VoxArc and rename that file.
+Quit Faderbird before reinstalling. With Inno Setup 6 installed, run `.\packaging\windows.ps1` to build the per-user EXE under `dist`. On first launch Faderbird adds physical microphones and mutes all but the first. Settings are saved to `%LOCALAPPDATA%\VoxArc\session.json`. To reset, quit Faderbird and rename that file.
 
-The separate developer helper `.\Install.ps1` copies the local build and creates a Start menu shortcut. It imports a legacy Blood session and MCP configuration only when the corresponding VoxArc file is absent. It migrates the main cable bus to VoxArc Mic while retaining sends and headphone buses.
+The separate developer helper `.\Install.ps1` copies the local build and creates a Start menu shortcut. It imports a legacy Blood session and MCP configuration only when the corresponding Faderbird file is absent. It migrates the main cable bus to Faderbird Mic while retaining sends and headphone buses.
 
 The release installer excludes the USBip driver. Choosing driver setup in Routing downloads the pinned 0.9.8.1 x64 release on demand. The app checks SHA-256 and Authenticode before launching the installer. Only the driver installer requests elevation. To verify without installing, run `cargo test verify_package -- --ignored`. The USB identity uses a prototype product ID for local use. Obtain a dedicated VID/PID and review third-party licensing before distribution.
 
 The ignored integration tests use real hardware. The hardware test opens mics, a muted cable mix and a muted headphone mix. The round-trip test plays a quiet test signal only to the cable. Run those tests outside a call. The plug-in test expects the vst3 0.3.0 example gain DLL copied to `target/plugin-test/gain.vst3`. The Broadcast test only reads state.
 
-For the VoxArc Mic hardware checks, leave the app open with its mix stopped. Run `cargo test standby_capture -- --ignored` to check for silent frames from the installed device. Run `cargo test windows_tone -- --ignored` outside calls to attach a temporary test microphone, route a quiet tone through the same implementation, and verify the signal via raw WASAPI. Windows can change its default input after attaching a USB device. Check Sound settings after the test. Windows microphone enhancements or call-app suppression may filter sustained tones in normal mode.
+For the Faderbird Mic hardware checks, leave the app open with its mix stopped. Run `cargo test standby_capture -- --ignored` to check for silent frames from the installed device. Run `cargo test windows_tone -- --ignored` outside calls to attach a temporary test microphone, route a quiet tone through the same implementation, and verify the signal via raw WASAPI. Windows can change its default input after attaching a USB device. Check Sound settings after the test. Windows microphone enhancements or call-app suppression may filter sustained tones in normal mode.
 
 </details>
 
 ## License and credits
 
-Open **Settings → About** to search by package, version or license. Select a license to read the bundled notices offline. Links marked ↗ open a project page or download its source. See [third-party credits](THIRD_PARTY.md) and the [complete notices](THIRD-PARTY-NOTICES.txt). VoxArc's own code is [MIT licensed](LICENSE).
+Open **Settings → About** to search by package, version or license. Select a license to read the bundled notices offline. Links marked ↗ open a project page or download its source. See [third-party credits](THIRD_PARTY.md) and the [complete notices](THIRD-PARTY-NOTICES.txt). Faderbird's own code is [MIT licensed](LICENSE).

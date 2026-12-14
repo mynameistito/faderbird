@@ -1,4 +1,4 @@
-# VoxArc 0.6.0
+# Faderbird 0.6.0 (released as VoxArc)
 
 > [!IMPORTANT]
 > These installers have no publisher certificate. The Mac app is ad hoc signed and the PKG is unnotarized. SmartScreen or Gatekeeper may block installation. The Windows virtual microphone still uses a prototype USB identity. This release has automated audio and packaging tests, but live hardware and call apps have not been verified for 0.6.0. A full distribution license review is still pending.
@@ -47,4 +47,4 @@ Compare the installer’s SHA-256 hash with the matching entry in `SHA256SUMS`.
 
 Audio on macOS and Linux is experimental. Choose a 48 kHz device and a playback destination. VoxArc Mic, app and speaker capture, global push keys, system volume and NVIDIA Broadcast integration require Windows.
 
-[Setup guide](https://github.com/mynameistito/voxarc#readme) · [Changes since 0.5.0](https://github.com/mynameistito/voxarc/compare/v0.5.0...v0.6.0) · [Third-party credits](https://github.com/mynameistito/voxarc/blob/v0.6.0/THIRD_PARTY.md)
+[Setup guide](https://github.com/mynameistito/faderbird#readme) · [Changes since 0.5.0](https://github.com/mynameistito/faderbird/compare/v0.5.0...v0.6.0) · [Third-party credits](https://github.com/mynameistito/faderbird/blob/v0.6.0/THIRD_PARTY.md)

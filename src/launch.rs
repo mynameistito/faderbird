@@ -27,7 +27,7 @@ impl Launch {
             && cli::should_update()
             && let Err(e) = cli::install()
         {
-            error = format!("VoxArc updated. Use Reinstall CLI to refresh your command. {e}");
+            error = format!("Faderbird updated. Use Reinstall CLI to refresh your command. {e}");
         }
         let devices = audio::scan().unwrap_or_else(|e| {
             error = e.to_string();
@@ -113,13 +113,13 @@ impl State {
         // never hold up the saved mix, its endpoints or the control server.
         self.refresh_plugins();
         let worker = thread::Builder::new()
-            .name("voxarc-startup".into())
+            .name("faderbird-startup".into())
             .spawn(move || {
                 let launch = std::panic::catch_unwind(Launch::read);
                 let handle = control.clone();
                 control.update(move |s, _| {
                     let Ok(launch) = launch else {
-                        s.error = "Could not load the mixer. Close VoxArc and try again.".into();
+                        s.error = "Could not load the mixer. Close Faderbird and try again.".into();
                         return;
                     };
                     s.apply_launch(launch);
@@ -136,7 +136,7 @@ impl State {
                 });
             });
         if let Err(e) = worker {
-            self.error = format!("Could not start the mixer. Reopen VoxArc. {e}");
+            self.error = format!("Could not start the mixer. Reopen Faderbird. {e}");
         }
     }
 

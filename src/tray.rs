@@ -54,8 +54,9 @@ const ICON_ID: u32 = 1;
 const ICON_MESSAGE: u32 = WM_APP + 0x560;
 const OPEN: i32 = 1;
 const QUIT: i32 = 2;
-const RESTORE_MESSAGE: *const u16 = w!("VoxArc.RestoreWindow.0E0AC65C-3DB8-4C4B-83AE-6EF96CCD3E59");
-const WINDOW_MARKER: *const u16 = w!("VoxArc.MainWindow.0E0AC65C-3DB8-4C4B-83AE-6EF96CCD3E59");
+const RESTORE_MESSAGE: *const u16 =
+    w!("Faderbird.RestoreWindow.0E0AC65C-3DB8-4C4B-83AE-6EF96CCD3E59");
+const WINDOW_MARKER: *const u16 = w!("Faderbird.MainWindow.0E0AC65C-3DB8-4C4B-83AE-6EF96CCD3E59");
 
 thread_local! {
     // The window procedure looks up its owner on the UI thread. No Rust pointer
@@ -84,17 +85,17 @@ pub(crate) fn install<S: 'static>(window: &WindowHandle, app: &AppHandle<S>) -> 
     window
         .with_raw_handle(|raw| {
             let RawWindowHandle::Win32(raw) = raw.as_raw() else {
-                anyhow::bail!("VoxArc's window has no Win32 handle");
+                anyhow::bail!("Faderbird's window has no Win32 handle");
             };
             let hwnd = raw.hwnd.get() as HWND;
             // SAFETY: Rune lends a live HWND for this callback.
             ensure!(
                 unsafe { GetWindowThreadProcessId(hwnd, null_mut()) == GetCurrentThreadId() },
-                "VoxArc's tray must be installed on the window thread"
+                "Faderbird's tray must be installed on the window thread"
             );
             ensure!(
                 !ACTIVE.with(|active| active.borrow().upgrade().is_some()),
-                "VoxArc's tray is already installed on this thread"
+                "Faderbird's tray is already installed on this thread"
             );
 
             // SAFETY: The registered message names are static NUL-terminated strings.
@@ -105,7 +106,7 @@ pub(crate) fn install<S: 'static>(window: &WindowHandle, app: &AppHandle<S>) -> 
                 )
             };
             if taskbar_message == 0 || restore_message == 0 {
-                return Err(Error::last_os_error()).context("Register VoxArc window messages");
+                return Err(Error::last_os_error()).context("Register Faderbird window messages");
             }
 
             let inner = Rc::new(Inner {
@@ -124,13 +125,13 @@ pub(crate) fn install<S: 'static>(window: &WindowHandle, app: &AppHandle<S>) -> 
             unsafe {
                 ensure!(
                     SetWindowSubclass(hwnd, Some(window_proc), 0, 0) != 0,
-                    "Attach the VoxArc tray callback"
+                    "Attach the Faderbird tray callback"
                 );
                 ACTIVE.with(|active| *active.borrow_mut() = Rc::downgrade(&inner));
                 let tray = Tray(inner);
                 // The property value is a presence marker, never dereferenced.
                 if SetPropW(hwnd, WINDOW_MARKER, dangling_mut()) == 0 {
-                    return Err(Error::last_os_error()).context("Mark the VoxArc main window");
+                    return Err(Error::last_os_error()).context("Mark the Faderbird main window");
                 }
                 // Explorer and Start menu launches may run at lower integrity.
                 // The restore message only shows this window and carries no pointers.
@@ -372,9 +373,9 @@ fn icon_action(notification: LPARAM) -> Option<IconAction> {
 fn icon_data(hwnd: HWND, live: bool) -> NOTIFYICONDATAW {
     let mut tip = [0; 128];
     let label = if live {
-        "VoxArc — Live"
+        "Faderbird — Live"
     } else {
-        "VoxArc — Standby"
+        "Faderbird — Standby"
     };
     for (slot, ch) in tip.iter_mut().zip(label.encode_utf16()) {
         *slot = ch;
@@ -412,7 +413,7 @@ fn popup_menu(hwnd: HWND) -> i32 {
             return 0;
         }
         let mut command = 0;
-        if AppendMenuW(menu, MF_STRING, OPEN as usize, w!("Open VoxArc")) != 0
+        if AppendMenuW(menu, MF_STRING, OPEN as usize, w!("Open Faderbird")) != 0
             && AppendMenuW(menu, MF_STRING, QUIT as usize, w!("Quit")) != 0
         {
             SetMenuDefaultItem(menu, OPEN as u32, 0);
@@ -437,14 +438,14 @@ fn popup_menu(hwnd: HWND) -> i32 {
 pub(crate) fn claim_desktop() -> Result<Option<OwnedHandle>> {
     use sha2::{Digest, Sha256};
     // SAFETY: The current process pseudo-handle is valid for the query.
-    let identity =
-        ProcessIdentity::read(unsafe { GetCurrentProcess() }).context("Identify VoxArc desktop")?;
+    let identity = ProcessIdentity::read(unsafe { GetCurrentProcess() })
+        .context("Identify Faderbird desktop")?;
     let mut hash = Sha256::new();
     hash.update(&identity.user_sid);
     for unit in &identity.image {
         hash.update(unit.to_le_bytes());
     }
-    let name: Vec<u16> = format!("Local\\VoxArc.Desktop.{:x}\0", hash.finalize())
+    let name: Vec<u16> = format!("Local\\Faderbird.Desktop.{:x}\0", hash.finalize())
         .encode_utf16()
         .collect();
     for _ in 0..50 {
@@ -458,14 +459,14 @@ pub(crate) fn claim_desktop() -> Result<Option<OwnedHandle>> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     // An unresponsive owner must never lead to a second live mixer.
-    anyhow::bail!("The running VoxArc window did not respond.")
+    anyhow::bail!("The running Faderbird window did not respond.")
 }
 
 pub(crate) fn show_launch_error(error: &anyhow::Error) {
-    let text: Vec<u16> = format!("VoxArc could not open its window. If VoxArc is already running, choose Open VoxArc from its system tray icon or retry at the same administrator level.\n\n{error:#}\0").encode_utf16().collect();
+    let text: Vec<u16> = format!("Faderbird could not open its window. If Faderbird is already running, choose Open Faderbird from its system tray icon or retry at the same administrator level.\n\n{error:#}\0").encode_utf16().collect();
     // SAFETY: Both strings are NUL terminated and live until the dialog returns.
     unsafe {
-        MessageBoxW(null_mut(), text.as_ptr(), w!("VoxArc"), MB_ICONERROR);
+        MessageBoxW(null_mut(), text.as_ptr(), w!("Faderbird"), MB_ICONERROR);
     }
 }
 
@@ -476,7 +477,7 @@ fn claim_name(name: &[u16]) -> Result<Option<OwnedHandle>> {
     unsafe {
         let handle = CreateMutexExW(null(), name.as_ptr(), 0, 0x0010_0000); // SYNCHRONIZE only
         if handle.is_null() {
-            return Err(Error::last_os_error()).context("Claim VoxArc desktop");
+            return Err(Error::last_os_error()).context("Claim Faderbird desktop");
         }
         let existing = GetLastError() == ERROR_ALREADY_EXISTS;
         let handle = OwnedHandle::from_raw_handle(handle);
@@ -617,7 +618,7 @@ mod tests {
 
     #[test]
     fn simultaneous_launches_have_one_owner_until_it_exits() {
-        let name: Vec<u16> = format!("Local\\VoxArc.Test.{}\0", std::process::id())
+        let name: Vec<u16> = format!("Local\\Faderbird.Test.{}\0", std::process::id())
             .encode_utf16()
             .collect();
         let barrier = std::sync::Barrier::new(2);
@@ -651,7 +652,7 @@ mod tests {
 
     #[test]
     fn tooltip_contains_mix_state_and_is_nul_terminated() {
-        for (live, expected) in [(false, "VoxArc — Standby"), (true, "VoxArc — Live")] {
+        for (live, expected) in [(false, "Faderbird — Standby"), (true, "Faderbird — Live")] {
             let tip = icon_data(null_mut(), live).szTip;
             let end = tip.iter().position(|&ch| ch == 0).unwrap();
             assert_eq!(String::from_utf16(&tip[..end]).unwrap(), expected);
