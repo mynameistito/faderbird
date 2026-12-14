@@ -299,6 +299,23 @@ pub struct Bus {
     pub gain: f32,
     pub mute: bool,
 }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CaptureState {
+    Standby,
+    Starting,
+    Offline,
+    Primary,
+    Backup,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CaptureReview {
+    pub fallback_id: String,
+    pub state: CaptureState,
+}
+
 #[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SendPatch {
@@ -306,6 +323,7 @@ pub(crate) struct SendPatch {
     pub output: String,
     pub expected_enabled: bool,
     pub enabled: bool,
+    pub expected_capture: Option<CaptureReview>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -369,7 +387,11 @@ impl Session {
     }
     /// Resolve against the current session, including session-only apps. Never
     /// substitute friendly names or legacy aliases for a reviewed device ID.
-    pub(crate) fn with_sends(&self, patches: &[SendPatch]) -> Result<Self> {
+    pub(crate) fn with_sends(
+        &self,
+        patches: &[SendPatch],
+        capture: impl Fn(usize) -> Option<CaptureReview>,
+    ) -> Result<Self> {
         ensure!(!patches.is_empty(), "Provide at least one send patch.");
         let mut inputs = HashMap::new();
         let mut outputs = HashMap::new();
@@ -408,6 +430,12 @@ impl Session {
                 self.inputs[i].sends[j] == patch.expected_enabled,
                 "Send in patch {number} changed since review. Check get_status."
             );
+            if patch.enabled && !patch.expected_enabled {
+                ensure!(
+                    patch.expected_capture == capture(i),
+                    "Check the primary and backup for send {number}. Review the current capture again."
+                );
+            }
             next.inputs[i].set_send(j, patch.enabled)?;
         }
         Ok(next)

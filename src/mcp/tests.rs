@@ -366,6 +366,45 @@ fn send_batch_follows_exact_ids_after_reordering() -> Result<()> {
 }
 
 #[test]
+fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<()> {
+    let mut s = send_fixture();
+    s.session.inputs[0].fallback = Some(Device {
+        id: "backup".into(),
+        name: "Second mic".into(),
+    });
+    s.engine = Some(crate::audio::test_engine());
+    s.meters = crate::audio::Meters::for_session(&s.session);
+    s.meters.frames = 480;
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+    let before = s.session.clone();
+    let status = call_tool(&mut s, "get_status", json!({}))?;
+    let primary = &status["inputs"][0]["capture_review"];
+    assert_eq!(*primary, json!({"fallback_id":"backup","state":"primary"}));
+    let mut batch = json!({"patches":[
+        {"input":"mic","output":"voxarc:mic","expected_enabled":true,"enabled":false},
+        {"input":"mic","output":"phones","expected_enabled":false,"enabled":true}
+    ]});
+    assert!(call_tool(&mut s, "set_sends", batch.clone()).is_err());
+    s.meters.inputs[0].backup = true;
+    for invalid in [
+        primary.clone(),
+        json!({"fallback_id":"old","state":"backup"}),
+        json!(["backup", "backup"]),
+    ] {
+        batch["patches"][1]["expected_capture"] = invalid;
+        assert!(call_tool(&mut s, "set_sends", batch.clone()).is_err());
+        assert!(s.session == before && updates.try_recv().is_err() && s.save.is_none());
+    }
+    let current = call_tool(&mut s, "get_status", json!({}))?;
+    batch["patches"][1]["expected_capture"] = current["inputs"][0]["capture_review"].clone();
+    call_tool(&mut s, "set_sends", batch)?;
+    assert_eq!(s.session.inputs[0].sends, [false, true]);
+    assert!(updates.try_recv()? == s.session && updates.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
 fn send_batch_guards_the_final_playback_graph_and_pending_broadcast_device() -> Result<()> {
     let mut s = send_fixture();
     s.session.add_bus(Device {

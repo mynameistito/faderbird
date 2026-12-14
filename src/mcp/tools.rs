@@ -41,7 +41,9 @@ macro_rules! tools {
                 // requires the named fields advertised by the tool schema.
                 if name == "set_sends" {
                     ensure!(
-                        args["patches"].as_array().is_some_and(|items| items.iter().all(Value::is_object)),
+                        args["patches"].as_array().is_some_and(|items| items.iter().all(|p| {
+                            p.is_object() && (p["expected_capture"].is_null() || p["expected_capture"].is_object())
+                        })),
                         "Provide an array of send patch objects."
                     );
                 }
@@ -89,7 +91,7 @@ tools! {
     RemoveOutput "remove_output" false "Remove a mix destination and its sends. Stop the mix before removing the last one." {output:String},
     Output "set_output" false "Set output gain (-48..12 dB) or mute by destination ID." {output:String,gain_db:Option<f32>,mute:Option<bool>},
     Send "set_send" false "Route one source to one destination or remove that send. Use voxarc:mic for the virtual mic. Set enabled or gain (-60..12 dB) independently. Avoid sending a call app back to itself." {input:String,output:String,enabled:Option<bool>,gain_db:Option<f32>},
-    Sends "set_sends" false "Apply send switches together. Use exact input and output IDs from get_status. Set expected_enabled to whether inputs[].sends contains the output ID, and enabled to the desired state. A stale, duplicate, missing or unsafe route rejects the entire batch. Can transmit live audio. Gains, mute and solo stay unchanged." {patches:Vec<SendPatch>},
+    Sends "set_sends" false "Apply send switches together. Use exact input and output IDs from get_status. Set expected_enabled to whether inputs[].sends contains the output ID, and enabled to the desired state. To enable a send with a backup mic, copy capture_review into expected_capture. A changed capture, stale switch, duplicate, missing or unsafe route rejects the entire batch. Can transmit live audio. Gains, mute and solo stay unchanged." {patches:Vec<SendPatch>},
     Reference "set_echo_reference" false "Set the playback device used for echo cancellation. Use 'none' to clear after disabling Echo." {output:String},
     Presets "list_presets" true "List built-in and saved sounds. Pass an input ID to see current and alternate tunings for that source." {input:Option<String>},
     SavePreset "save_preset" false "Save the portable effects on one input under a local name (1-32 characters). Use replace only to overwrite a saved preset. Excludes device gain, sends, echo and plug-ins." {input:String,name:String,replace:Option<bool>},
@@ -115,6 +117,7 @@ fn status(s: &State) -> Value {
         let sends = crate::ui::active_send_ids(&s.session.outputs, ch);
         let gains: BTreeMap<_,_>=s.session.outputs.iter().zip(&ch.send_gain).map(|(o,g)|(&o.device.id,g)).collect();
         json!({"send_gain_db":gains,"id":ch.source.id,"name":ch.source.name,"gain_db":ch.gain,"mute":ch.mute,"solo":ch.solo,
+            "capture_review":crate::signal::capture_review(s, i),
             "why_silent":crate::signal::main_diagnosis(s, i, &mic),"first_quiet_effect":crate::signal::first_quiet_effect(s, i),
             "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,"capture_error":m.capture_error.as_deref(),
             "key":if ch.key==0 {"Off".into()}else{format!("F{}",ch.key-111)},"hold_to_talk":ch.talk,

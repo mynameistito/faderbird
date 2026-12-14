@@ -1,8 +1,9 @@
 //! Output loudness and read-only checks shared by the desktop and MCP.
 use crate::{
     Fx, State,
-    audio::InputMeter,
+    audio::{InputMeter, Meters},
     dsp::{Block, db, readout_db as level},
+    model::{CaptureReview, CaptureState},
     ui::{MicrophoneStatus, why_silent_summary},
 };
 use anyhow::Result;
@@ -68,6 +69,36 @@ pub(crate) fn input_meters_fresh(s: &State, i: usize) -> bool {
         && i < s.meters.inputs.len()
         && (s.meters.audition_input() == Some(i))
             == (s.selected == i && s.active_preset_preview().is_some())
+}
+
+pub(crate) fn live_capture(meters: &Meters, i: usize) -> CaptureState {
+    match meters.inputs.get(i) {
+        Some(m) if meters.frames > 0 => {
+            if m.offline {
+                CaptureState::Offline
+            } else if m.backup {
+                CaptureState::Backup
+            } else {
+                CaptureState::Primary
+            }
+        }
+        _ => CaptureState::Starting,
+    }
+}
+
+pub(crate) fn capture_review(s: &State, i: usize) -> Option<CaptureReview> {
+    let fallback = s.session.inputs.get(i)?.fallback.as_ref()?;
+    let state = if s.engine.is_none() {
+        CaptureState::Standby
+    } else if !input_meters_fresh(s, i) {
+        CaptureState::Starting
+    } else {
+        live_capture(&s.meters, i)
+    };
+    Some(CaptureReview {
+        fallback_id: fallback.id.clone(),
+        state,
+    })
 }
 
 pub(crate) fn first_quiet_effect(s: &State, i: usize) -> Option<Fx> {

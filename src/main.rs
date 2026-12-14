@@ -660,7 +660,9 @@ impl State {
         Ok(())
     }
     fn apply_sends(&mut self, patches: &[model::SendPatch]) -> anyhow::Result<()> {
-        let next = self.session.with_sends(patches)?;
+        let next = self
+            .session
+            .with_sends(patches, |i| signal::capture_review(self, i))?;
         // A reroute can remove a return and enable another in either order.
         // Only the complete graph may reach the worker or the session store.
         self.validate_mix_edit(&next, false)?;
@@ -1032,6 +1034,9 @@ impl State {
                         if source(&self.meters) != source(&stats) {
                             self.history.fill(Default::default());
                         }
+                        // A short fallback can begin and end in one UI poll.
+                        // Invalidate the review on the first changed report.
+                        self.desk.observe_send_review(&self.session, &stats);
                         self.meters = stats;
                         observed = true;
                         self.history.rotate_left(1);

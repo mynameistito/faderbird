@@ -1,6 +1,6 @@
 //! Stage send switches without touching the session or the live worker.
 use super::*;
-use crate::model::SendPatch;
+use crate::model::{CaptureState, SendPatch};
 use route_status::AMBER;
 
 const SOURCE: f32 = 222.;
@@ -40,6 +40,48 @@ fn stage(s: &mut State, patch: &SendPatch) {
         matrix.patches.remove(index);
     } else {
         matrix.patches.push(patch.clone());
+    }
+}
+
+fn begin_review(s: &mut State) {
+    let Some(mut matrix) = s.desk.matrix.take() else {
+        return;
+    };
+    for patch in &mut matrix.patches {
+        patch.expected_capture =
+            input_index(s, &patch.input).and_then(|i| crate::signal::capture_review(s, i));
+    }
+    matrix.reviewing = !matrix.patches.is_empty();
+    s.desk.matrix = Some(matrix);
+}
+
+impl Desk {
+    pub(crate) fn observe_send_review(
+        &mut self,
+        session: &crate::model::Session,
+        meters: &crate::audio::Meters,
+    ) {
+        let Some(matrix) = self.matrix.as_mut().filter(|matrix| matrix.reviewing) else {
+            return;
+        };
+        let changed = matrix.patches.iter().any(|patch| {
+            let Some(review) = &patch.expected_capture else {
+                return false;
+            };
+            patch.enabled
+                && session
+                    .inputs
+                    .iter()
+                    .position(|ch| ch.source.id == patch.input)
+                    .is_none_or(|i| crate::signal::live_capture(meters, i) != review.state)
+        });
+        if changed {
+            matrix.reviewing = false;
+            matrix.notice = Some((
+                "Microphone capture changed. Review the pending sends again.".into(),
+                AMBER,
+            ));
+        }
     }
 }
 
@@ -128,6 +170,7 @@ impl Matrix {
             output: output.id.clone(),
             expected_enabled: on,
             enabled: !on,
+            expected_capture: None,
         };
         let pending = self.pending(&input.id, &output.id).is_some();
         let (status, color, fill, border) = if pending {
@@ -281,16 +324,7 @@ impl Matrix {
         if pending > 0 {
             footer = footer
                 .child(mono(format!("{pending} pending"), AMBER).key("matrixPending"))
-                .child(
-                    button("Review changes", true, |s| {
-                        if let Some(matrix) = &mut s.desk.matrix
-                            && !matrix.patches.is_empty()
-                        {
-                            matrix.reviewing = true;
-                        }
-                    })
-                    .key("matrixReview"),
-                );
+                .child(button("Review changes", true, begin_review).key("matrixReview"));
         }
         panel()
             .grow(1.)
@@ -315,12 +349,26 @@ impl Matrix {
             };
             let ch = &s.session.inputs[i];
             let bus = &s.session.outputs[j];
+            let mut input = review_device(&ch.source, i, "Input");
+            if let (Some(backup), Some(review)) = (&ch.fallback, &patch.expected_capture) {
+                let (status, color) = match review.state {
+                    CaptureState::Standby => ("Standby", MUTED),
+                    CaptureState::Starting => ("Waiting for capture", AMBER),
+                    CaptureState::Offline => ("Reconnecting", AMBER),
+                    CaptureState::Primary => ("Using primary", GREEN),
+                    CaptureState::Backup => ("Using backup", AMBER),
+                };
+                input = input
+                    .child(body(format!("Backup · {}", backup.name)).wrap())
+                    .child(mono(&backup.id, MUTED).wrap())
+                    .child(label(status, 13., 600., color));
+            }
             changes = changes.child(
                 bar()
                     .padding(14.)
                     .radius(9.)
                     .fill(c(RAISED))
-                    .child(review_device(&ch.source, i, "Input"))
+                    .child(input)
                     .child(mono("→", MUTED))
                     .child(review_device(&bus.device, j, "Output"))
                     .child(mono(format!("{} dB", ch.send_gain[j]), WHITE).w(98.).wrap())
@@ -514,6 +562,62 @@ mod tests {
     }
 
     #[test]
+    fn review_names_the_backup_and_rejects_a_capture_change_at_apply() {
+        let mut s = fixture();
+        s.session.inputs[0].fallback = Some(Device {
+            id: "second-id".into(),
+            name: "Backup mic".into(),
+        });
+        s.engine = Some(crate::audio::test_engine());
+        s.meters = crate::audio::Meters::for_session(&s.session);
+        s.meters.frames = 480;
+        let before = s.session.clone();
+        let (tx, updates) = mpsc::channel();
+        s.live_sink = Some(tx);
+        let mut rt = mixer(s);
+        rt.click("deskMatrix");
+        rt.click("matrixSendmic0|phones");
+        rt.click("matrixReview");
+        let contains = |rt: &rune::Runtime<State>, text: &str| {
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref().is_some_and(|s| s.contains(text)))
+        };
+        assert!(contains(&rt, "second-id") && contains(&rt, "Backup mic"));
+        assert!(contains(&rt, "Using primary"));
+
+        // A fallback and recovery can both arrive before the next draw.
+        let (reports, rx) = mpsc::channel();
+        let mut backup = rt.state.meters.clone();
+        backup.inputs[0].backup = true;
+        reports.send(Ok(backup)).unwrap();
+        reports.send(Ok(rt.state.meters.clone())).unwrap();
+        rt.update(move |s, tx| {
+            s.engine.as_mut().unwrap().report = rx;
+            s.poll(0., tx);
+        });
+        rt.frame(0.02);
+        assert!(!rt.state.meters.inputs[0].backup);
+        assert!(rt.find("matrixApply").is_none() && rt.find("matrixNotice").is_some());
+        assert!(rt.state.session == before && updates.try_recv().is_err());
+        rt.click("matrixReview");
+        assert!(contains(&rt, "Using primary"));
+
+        // Change between the last render and the press. Apply must check again.
+        rt.update(|s, _| s.meters.inputs[0].backup = true);
+        rt.click("matrixApply");
+        assert!(
+            rt.state.session == before && rt.state.save.is_none() && updates.try_recv().is_err()
+        );
+        assert!(rt.find("matrixApply").is_none() && rt.find("matrixNotice").is_some());
+        rt.click("matrixReview");
+        assert!(contains(&rt, "Using backup"));
+        rt.click("matrixApply");
+        assert!(rt.state.session.inputs[0].sends[1]);
+        assert!(updates.try_recv().unwrap() == rt.state.session);
+    }
+
+    #[test]
     fn an_external_batch_only_invalidates_review_if_it_changes_the_mix() {
         let mut rt = mixer(fixture());
         rt.click("deskMatrix");
@@ -524,6 +628,7 @@ mod tests {
             output: "usb".into(),
             expected_enabled: false,
             enabled: false,
+            expected_capture: None,
         };
         rt.update(|s, _| s.apply_sends(std::slice::from_ref(&external)).unwrap());
         rt.frame(0.02);
