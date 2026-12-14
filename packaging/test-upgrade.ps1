@@ -24,7 +24,7 @@ function Install-TestVoxArc {
     }
 }
 
-function Test-VoxArcProxy($client, [int]$id) {
+function Test-VoxArcProxy($client, [int]$id, [hashtable]$commands) {
     $request = @{jsonrpc='2.0'; id=$id; method='tools/list'} | ConvertTo-Json -Compress
     $client.StandardInput.WriteLine($request)
     $client.StandardInput.Flush()
@@ -33,6 +33,12 @@ function Test-VoxArcProxy($client, [int]$id) {
     $message = $response.Result | ConvertFrom-Json -Depth 50
     if ($message.id -ne $id -or 'get_status' -notin $message.result.tools.name) {
         throw 'The stdio proxy lost its tool list.'
+    }
+    # Compare against the desktop's actual catalog, including after upgrade.
+    $tools = @($message.result.tools.name)
+    if ($tools.Count -ne $commands.Count -or
+        (Compare-Object -ReferenceObject $tools -DifferenceObject @($commands.Values) -CaseSensitive)) {
+        throw 'The installed CLI must expose one command for every MCP tool.'
     }
 }
 
@@ -133,7 +139,7 @@ try {
     $run.SetValue('VoxArc', $command)
     $proxy = [Diagnostics.Process]::Start($info)
     try {
-        Test-VoxArcProxy $proxy 1
+        Test-VoxArcProxy $proxy 1 $commands
         Set-Content -LiteralPath (Join-Path $folder 'README.md') -Value 'Previous installation'
         $legacyCli = Join-Path $folder 'voxarcctl.exe'
         Copy-Item -LiteralPath (Join-Path $folder 'voxarc-cli.exe') -Destination $legacyCli
@@ -141,7 +147,7 @@ try {
         if (Test-Path -LiteralPath $legacyCli) { throw 'Upgrade left the old bundled CLI installed.' }
         if ($run.GetValue('VoxArc') -cne $command) { throw 'Upgrade lost the sign-in opt-in.' }
         if ($proxy.HasExited) { throw 'Upgrading interrupted the stdio proxy.' }
-        Test-VoxArcProxy $proxy 2
+        Test-VoxArcProxy $proxy 2 $commands
         $version = & (Join-Path $folder 'voxarc-cli.exe') --version
         if ($LASTEXITCODE -or $version -ne (& .\target\release\voxarc-cli.exe --version)) {
             throw 'The upgraded CLI cannot report its version.'
