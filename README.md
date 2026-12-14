@@ -315,17 +315,32 @@ voxarc tools --json | ConvertFrom-Json
 
 Use `status --json` for left and right dBFS readings and held peaks under `inputs[].processed_stereo` and `outputs[].stereo`. Silence is null. `check_signal` also reports the stereo values for the selected input and each output route. The original peak field for inputs remains post-mute.
 
+`voxarc status` and `voxarc check --input C1U` show mix readiness, VoxArc Mic, autosave and **Why silent?** guidance. Add `--json` for the same fields as `get_status` and `check_signal`.
+
+- Wait for both `running` and `stopping` to be false before a standby-only change. While `stopping` is true the audio worker is still closing devices.
+- `microphone.state` is `unsupported`, `setup_needed`, `installing`, `connecting`, `offline` or `connected`. Check `microphone.configured` to see whether the mix uses VoxArc Mic. A playback-only mix can run without it.
+- `autosave.state` is `idle`, `pending`, `retrying` after a failed write, or `paused` after a failed load. Check `autosave.pending` for queued writes. Recovery details and confirmations stay in the desktop app.
+- `inputs[].why_silent` in status and `why_silent` in check give the main output ID, status, summary and suggested desktop action, if any. Check `routes[].why_silent` for other destinations. `first_quiet_effect` on the input or check result identifies the first enabled stage that drops the signal below −80 dBFS in a quiet chain. It uses the effect ID from `get_chain`, or null when no stage can be identified.
+
 | CLI | MCP |
 | --- | --- |
 | `profile list [--name Desk]` | `list_profiles` |
 | `profile save --name Desk [--replace true]` | `save_profile` |
 | `profile recall --name Desk --confirm true` | `recall_profile` |
 | `profile delete --name Desk --confirm true` | `delete_profile` |
-| `input replace --input OLD_ID --replacement NEW_ID [--restore-sends true]` | `replace_input` |
+| `input replace --input OLD_ID --replacement NEW_ID [--restore-sends true --expected-send ID …]` | `replace_input` |
 | `preset preview --input C1U --name "Clear speech"` | `preview_preset` |
 | `preset finish --input C1U --name "Clear speech" --keep false` | `finish_preset_preview` |
 
 Run `devices` before reviewing hardware or replacing a source. Use the exact replacement ID. Replacement and profile recall require standby. Replacement keeps mute and tuning and disables sends by default. Audition changes live sound and opens Tune. Leaving the preview cancels it.
+
+To retain active sends, review the old input’s `sends` array in `voxarc status --json` first. Pass each reviewed destination ID once with `--expected-send`. For example, if the only reviewed sends are VoxArc Mic and your headphones, use the following command with the exact IDs.
+
+```powershell
+voxarc input replace --input OLD_ID --replacement NEW_ID --restore-sends true --expected-send voxarc:mic --expected-send HEADPHONES_ID
+```
+
+For MCP, pass `restore_sends: true` and the reviewed `get_status` array as `expected_sends`. Order does not matter. A missing list, duplicate ID or changed set of active destinations cancels the replacement. Review the new status before retrying. For an empty list, omit restoration or pass `--expected-sends '[]'` with `--restore-sends true`.
 
 On Windows, `voxarc ui list` reads the open VoxArc window’s accessibility tree as JSON, even with MCP stopped. Use `ui press nav0` to open Mixer, `ui press ID` for buttons and toggles, `ui set ID VALUE` for text fields, sliders and on/off switches, and `ui focus ID` or `ui scroll ID` to navigate. Use a listed selector or `name:LABEL` for an exact unique name. The list includes toggle, selection and numeric state when available. Refresh the list after changing views. Temporary node selectors belong to the current view. A successful press means Windows accepted the action. Check the resulting state before continuing. These local commands include the same confirmations as the desktop, including for recording, updates, and settings. They never send the desktop tree over MCP.
 

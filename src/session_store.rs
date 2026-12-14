@@ -200,6 +200,26 @@ impl SessionStore {
         self.save_error.as_deref()
     }
 
+    /// Local errors can contain paths and file contents. Only expose recovery guidance.
+    pub(crate) fn autosave_status(&self, pending: bool) -> serde_json::Value {
+        let (state, message) = if self.is_blocked() {
+            (
+                "paused",
+                Some("Session load failed. Review recovery options in VoxArc."),
+            )
+        } else if pending && self.save_error.is_some() {
+            (
+                "retrying",
+                Some("Changes are unsaved. VoxArc will retry automatically."),
+            )
+        } else if pending {
+            ("pending", None)
+        } else {
+            ("idle", None)
+        };
+        serde_json::json!({"state": state, "pending": pending, "message": message})
+    }
+
     pub fn file_name(&self) -> &str {
         self.path
             .as_deref()

@@ -60,7 +60,7 @@ impl SourceEdit {
     }
 }
 
-fn active_send_ids(outputs: &[Bus], ch: &Channel) -> Vec<String> {
+pub(crate) fn active_send_ids(outputs: &[Bus], ch: &Channel) -> Vec<String> {
     outputs
         .iter()
         .zip(&ch.sends)
@@ -459,13 +459,15 @@ pub(crate) fn replace_input(
     target_id: String,
     replacement: &str,
     restore_sends: bool,
+    expected_sends: Option<Vec<String>>,
 ) -> Result<()> {
-    let ch = s
-        .session
-        .inputs
-        .iter()
-        .find(|ch| ch.source.id == target_id)
-        .context("Unknown input")?;
+    let preview_sends = if restore_sends {
+        expected_sends.context(
+            "Restoring sends requires expected_sends. Review this input's sends in get_status first.",
+        )?
+    } else {
+        Vec::new()
+    };
     let candidate = s
         .devices
         .inputs
@@ -477,7 +479,7 @@ pub(crate) fn replace_input(
     let draft = ReplaceDraft {
         target_id,
         candidate: Some(candidate.clone()),
-        preview_sends: active_send_ids(&s.session.outputs, ch),
+        preview_sends,
         restore_sends,
         show_paused: false,
     };
@@ -550,34 +552,22 @@ fn validate_and_apply_replace(s: &mut State, draft: &ReplaceDraft) -> Result<()>
     let validated = s.devices.new_channel(fresh_device, next.outputs.len())?;
 
     let ch = &mut next.inputs[index];
-    let restored_sends = if draft.restore_sends {
-        let current_enabled: Vec<String> = next
-            .outputs
-            .iter()
-            .zip(&ch.sends)
-            .filter(|(_, on)| **on)
-            .map(|(bus, _)| bus.device.id.clone())
-            .collect();
+    if draft.restore_sends {
+        // Output IDs are unique. Require the entire reviewed set in either order.
+        let current = active_send_ids(&next.outputs, ch);
         ensure!(
-            current_enabled
-                .iter()
-                .all(|id| draft.preview_sends.contains(id)),
-            "Send destinations changed. Review them again before replacing."
+            current.len() == draft.preview_sends.len()
+                && current.iter().all(|id| draft.preview_sends.contains(id)),
+            "Send destinations changed. Review the active sends again before replacing."
         );
-        next.outputs
-            .iter()
-            .zip(&ch.sends)
-            .map(|(bus, &on)| on && draft.preview_sends.contains(&bus.device.id))
-            .collect()
     } else {
-        validated.sends
-    };
+        ch.sends = validated.sends;
+    }
 
     ch.source = validated.source;
     if ch.fallback.as_ref().is_some_and(|fb| fb.id == ch.source.id) {
         ch.fallback = None;
     }
-    ch.sends = restored_sends;
     ch.send_gain.resize(next.outputs.len(), 0.);
 
     ensure!(

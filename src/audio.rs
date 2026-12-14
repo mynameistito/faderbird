@@ -388,8 +388,8 @@ impl Meters {
     pub fn output_error(&self, i: usize) -> Option<&str> {
         self.output_errors.get(i).and_then(Option::as_deref)
     }
-    pub fn audition(&self) -> bool {
-        self.setup.audition.is_some()
+    pub fn audition_input(&self) -> Option<usize> {
+        self.setup.audition
     }
     pub fn matches(&self, s: &Session) -> bool {
         topology(&self.setup, s)
@@ -894,6 +894,8 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
         .unwrap()
         .on = true;
     s.session.inputs[0].key = 112;
+    // Echo changes the capture topology. Simulate a report from the new worker.
+    s.meters.setup = Arc::new(s.session.clone());
     s.meters.inputs[0].audible = false;
     let blocked = crate::signal::report(&s, 0);
     assert_eq!(blocked["routes"][0]["status"], "Echo offline");

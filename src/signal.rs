@@ -3,10 +3,12 @@ use crate::{
     Fx, State,
     audio::InputMeter,
     dsp::{Block, db, readout_db as level},
+    ui::{MicrophoneStatus, why_silent_summary},
 };
 use anyhow::Result;
 use ebur128::{EbuR128, Mode};
 use serde::Serialize;
+use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct Loudness {
@@ -57,8 +59,39 @@ impl Analyzer {
 
 // The same -80 dBFS floor as the editor graphs. This is a level indicator,
 // never a voice detector or a claim about a downstream application.
-const FLOOR: f32 = 0.0001;
+pub(crate) const FLOOR: f32 = 0.0001;
 
+pub(crate) fn input_meters_fresh(s: &State, i: usize) -> bool {
+    s.engine.is_some()
+        && s.meters.frames > 0
+        && s.meters.matches(&s.session)
+        && i < s.meters.inputs.len()
+        && (s.meters.audition_input() == Some(i))
+            == (s.selected == i && s.active_preset_preview().is_some())
+}
+
+pub(crate) fn first_quiet_effect(s: &State, i: usize) -> Option<Fx> {
+    if !input_meters_fresh(s, i) || s.meters.audition_input() == Some(i) {
+        return None;
+    }
+    let meter = &s.meters.inputs[i];
+    if meter.offline || !meter.audible || meter.raw < FLOOR || meter.peak >= FLOOR {
+        return None;
+    }
+    s.session.inputs[i].stages.iter().find_map(|stage| {
+        let level = meter.levels[stage.kind as usize];
+        (stage.on && level.before >= FLOOR && level.after < FLOOR).then_some(stage.kind)
+    })
+}
+
+// A gate may close because an earlier effect has already silenced its input.
+fn gate_blocked(s: &State, i: usize, meter: &InputMeter) -> bool {
+    !meter.gate_open
+        && s.session.inputs[i].active(Fx::Gate)
+        && first_quiet_effect(s, i).is_none_or(|fx| fx == Fx::Gate)
+}
+
+#[derive(Clone, Copy)]
 pub struct Route {
     pub label: &'static str,
     pub passing: bool,
@@ -87,6 +120,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         Some("Send off")
     } else if bus.mute {
         Some("Output muted")
+    } else if s.retiring.is_some() {
+        Some("Stopping")
     } else if s.engine.is_none() {
         Some("Standby")
     } else if paused {
@@ -97,6 +132,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         Some("Solo blocked")
     } else if s.meters.frames == 0 || s.meters.inputs.get(i).is_none() {
         Some("Starting")
+    } else if !input_meters_fresh(s, i) || j >= s.meters.outputs.len() {
+        Some("Updating meters")
     } else if s.meters.output_error(j).is_some() {
         Some("Output offline")
     } else if meter.offline && ch.source.app().is_some() {
@@ -132,7 +169,9 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         "Input quiet"
     } else if meter.peak >= FLOOR {
         "Low send"
-    } else if ch.active(Fx::Gate) && !meter.gate_open {
+    } else if s.meters.audition_input() == Some(i) {
+        "Preview quiet"
+    } else if gate_blocked(s, i, &meter) {
         "Gate closed"
     } else {
         "Chain quiet"
@@ -146,10 +185,15 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
 }
 
 pub fn notes(s: &State, i: usize) -> Vec<&str> {
+    if s.engine.is_some() && !input_meters_fresh(s, i) {
+        return vec!["Waiting for updated meter readings."];
+    }
     let ch = &s.session.inputs[i];
     let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
     let mut notes = vec![];
-    if s.engine.is_none() {
+    if s.retiring.is_some() {
+        notes.push("Wait for the mix to finish stopping.")
+    } else if s.engine.is_none() {
         notes.push("Start the mix for live readings.")
     }
     if let Some(error) = s
@@ -230,7 +274,9 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
                 "No raw signal above −80 dBFS. Speak and check the device mute and input level.",
             );
         } else if m.peak < FLOOR {
-            if ch.active(Fx::Gate) && !m.gate_open {
+            if s.meters.audition_input() == Some(i) {
+                notes.push("Finish the preset preview to check the saved chain.");
+            } else if gate_blocked(s, i, &m) {
                 notes.push("Gate closed. Check the threshold while speaking.");
             } else {
                 notes.push("The raw signal is present. Check gain and the first quiet effect in the chain.");
@@ -241,6 +287,9 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         }) {
             notes.push("Check the send and output gain on the quiet route.");
         }
+    }
+    if s.meters.audition_input() == Some(i) {
+        return notes;
     }
     if ch.active(Fx::Agc) && ch.active(Fx::Normalize) {
         notes.push("Auto gain and normalisation are both adjusting level. Try one at a time.")
@@ -275,22 +324,46 @@ pub fn stereo(m: crate::audio::StereoMeter) -> serde_json::Value {
         "left_hold_db":level(m.held[0]), "right_hold_db":level(m.held[1])})
 }
 
-pub fn report(s: &State, i: usize) -> serde_json::Value {
-    use serde_json::json;
+pub(crate) fn with_readiness(s: &State, mic: &MicrophoneStatus<'_>, mut data: Value) -> Value {
+    data["running"] = json!(s.engine.is_some());
+    data["stopping"] = json!(s.retiring.is_some());
+    data["microphone"] = json!(mic);
+    data["autosave"] = s.session_store.autosave_status(s.save.is_some());
+    data
+}
+
+pub(crate) fn main_diagnosis(s: &State, i: usize, mic: &MicrophoneStatus<'_>) -> Value {
+    let target = s.session.main_output().map(|j| (j, route(s, i, j)));
+    why_silent_summary(s, i, target, mic)
+}
+
+pub fn report(s: &State, i: usize) -> Value {
     let ch = &s.session.inputs[i];
+    let mic = MicrophoneStatus::from_state(s);
     let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
     let paths:Vec<_>=s.session.outputs.iter().enumerate().map(|(j,b)|{
         let path = route(s,i,j);
         json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,
+        "why_silent":why_silent_summary(s, i, Some((j, path)), &mic),
         "output_error":s.meters.output_error(j),"send_gain_db":ch.send_gain[j],"output_gain_db":b.gain,"passing":path.passing,
         "status":path.label,"signal_present":path.signal_present,"contribution_peak_db":level(path.contribution),
         "mix_stereo":stereo(s.meters.stereo_outputs.get(j).copied().unwrap_or_default()),"mix_peak_db":level(s.meters.outputs.get(j).copied().unwrap_or_default()),"mix":s.meters.loudness.get(j)})
     }).collect();
-    json!({"input":ch.source.id,"name":ch.source.name,"running":s.engine.is_some(),"raw_peak_db":level(m.raw),
+    let why_silent = s
+        .session
+        .main_output()
+        .map(|j| paths[j]["why_silent"].clone())
+        .unwrap_or_else(|| why_silent_summary(s, i, None, &mic));
+    with_readiness(
+        s,
+        &mic,
+        json!({"input":ch.source.id,"name":ch.source.name,"raw_peak_db":level(m.raw),
+        "why_silent":why_silent,"first_quiet_effect":first_quiet_effect(s, i),
         "processed_stereo":stereo(m.stereo),"processed_peak_db":level(m.processed),"post_mute_peak_db":level(m.peak),"audible":m.audible,
         "echo_reference_error":s.meters.reference_error.as_deref(),"offline":m.offline,"capture_error":m.capture_error.as_deref(),"using_fallback":m.backup,
         "compression_db":reduction(&m,Fx::Compress),"limiting_db":reduction(&m,Fx::Limit),
-        "notes":notes(s,i),"routes":paths})
+        "notes":notes(s,i),"routes":paths}),
+    )
 }
 pub fn reduction(m: &InputMeter, kind: Fx) -> f32 {
     m.levels[kind as usize].reduction_db

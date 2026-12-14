@@ -3,6 +3,225 @@ use crate::{Channel, Device, Fx, ui};
 use serde_json::json;
 use std::time::Duration;
 
+fn call_tool(s: &mut State, name: &str, args: Value) -> Result<Value> {
+    let (tx, rx) = oneshot::channel();
+    tools::Tool::parse(name, args)?.dispatch(s, tx);
+    rx.blocking_recv()?
+}
+
+fn diagnostic_state() -> State {
+    let mut s = State::test_state();
+    let mic = Device {
+        id: "mic".into(),
+        name: "Studio".into(),
+    };
+    s.devices.inputs.push(mic.clone());
+    s.session.add_bus(Device {
+        id: "phones".into(),
+        name: "Headphones".into(),
+    });
+    let mut channel = Channel::new(mic, 1);
+    channel.sends[0] = true;
+    s.session.inputs.push(channel);
+    s
+}
+
+fn reports(s: &mut State) -> Result<Value> {
+    let status = call_tool(s, "get_status", json!({}))?;
+    let signal = call_tool(s, "check_signal", json!({"input":"mic"}))?;
+    for key in ["running", "stopping", "microphone", "autosave"] {
+        assert_eq!(status[key], signal[key], "{key}");
+    }
+    for key in ["why_silent", "first_quiet_effect"] {
+        assert_eq!(status["inputs"][0][key], signal[key], "{key}");
+    }
+    if let Some(j) = s.session.main_output() {
+        assert_eq!(signal["routes"][j]["why_silent"], signal["why_silent"]);
+    }
+    Ok(signal)
+}
+
+#[test]
+fn reports_distinguish_stopping_standby_and_offline_inputs() -> Result<()> {
+    let mut s = diagnostic_state();
+    let (release, wait) = std::sync::mpsc::channel();
+    s.retiring = Some(std::thread::spawn(move || {
+        let _ = wait.recv();
+    }));
+    let closing = reports(&mut s)?;
+    assert_eq!(closing["running"], false);
+    assert_eq!(closing["stopping"], true);
+    assert_eq!(closing["routes"][0]["status"], "Stopping");
+    assert_eq!(closing["why_silent"]["status"], "Stopping");
+    assert!(!closing["notes"].to_string().contains("Start the mix"));
+    release.send(())?;
+    s.retiring.take().unwrap().join().unwrap();
+    let standby = reports(&mut s)?;
+    assert_eq!(standby["running"], false);
+    assert_eq!(standby["stopping"], false);
+    assert_eq!(standby["microphone"]["configured"], false);
+    assert_eq!(standby["why_silent"]["status"], "Standby");
+    s.devices.inputs.clear();
+    let missing = reports(&mut s)?;
+    assert_eq!(missing["why_silent"]["status"], "Standby · Offline");
+    assert!(
+        missing["why_silent"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Reconnect")
+    );
+
+    s.engine = Some(crate::audio::test_engine());
+    s.meters = crate::audio::Meters::for_session(&s.session);
+    s.meters.frames = 480;
+    s.meters.inputs[0].offline = true;
+    let offline = reports(&mut s)?;
+    assert_eq!(offline["running"], true);
+    assert_eq!(offline["why_silent"]["status"], "Input offline");
+    assert!(
+        offline["why_silent"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Reconnect")
+    );
+    assert!(offline["first_quiet_effect"].is_null());
+    Ok(())
+}
+
+#[test]
+fn reports_follow_effect_order_and_avoid_stale_meter_diagnoses() -> Result<()> {
+    let mut s = diagnostic_state();
+    s.session.add_bus(Device {
+        id: "monitor".into(),
+        name: "Monitor".into(),
+    });
+    let ch = &mut s.session.inputs[0];
+    for stage in &mut ch.stages {
+        stage.on = matches!(stage.kind, Fx::Compress | Fx::Eq);
+    }
+    ch.stages.reverse();
+    s.engine = Some(crate::audio::test_engine());
+    s.meters = crate::audio::Meters::for_session(&s.session);
+    s.meters.frames = 480;
+    let meter = &mut s.meters.inputs[0];
+    meter.audible = true;
+    meter.raw = 0.3;
+    for kind in [Fx::Limit, Fx::Eq, Fx::Compress] {
+        meter.levels[kind as usize].before = 0.2;
+    }
+    let quiet = reports(&mut s)?;
+    assert_eq!(quiet["first_quiet_effect"], "Compress");
+    assert_eq!(quiet["why_silent"]["action"], "Tune Compressor");
+    assert_eq!(quiet["why_silent"]["output"], "phones");
+    assert!(
+        quiet["why_silent"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Compressor")
+    );
+    assert_eq!(quiet["routes"][1]["why_silent"]["status"], "Send off");
+    assert_eq!(quiet["routes"][1]["why_silent"]["output"], "monitor");
+    s.session.inputs[0].source.name = "New input".into();
+    let stale = reports(&mut s)?;
+    assert!(stale["first_quiet_effect"].is_null());
+    assert_eq!(stale["why_silent"]["status"], "Updating meters");
+    assert_eq!(stale["routes"][0]["passing"], false);
+    assert_eq!(stale["routes"][0]["status"], "Updating meters");
+    assert!(!stale["notes"].to_string().contains("gain"));
+    s.engine = None;
+    s.session.remove_bus(1);
+    s.session.remove_bus(0);
+    let no_output = reports(&mut s)?;
+    assert_eq!(no_output["why_silent"]["status"], "No output");
+    assert!(no_output["why_silent"]["output"].is_null());
+    Ok(())
+}
+
+#[test]
+fn quiet_diagnoses_follow_the_first_effect_and_only_the_previewed_channel() -> Result<()> {
+    let mut s = diagnostic_state();
+    let mut other = s.session.inputs[0].clone();
+    other.source.id = "other".into();
+    other.stages.sort_by_key(|stage| stage.kind != Fx::Expand);
+    other.stages[0].on = true;
+    s.session.inputs.push(other);
+    s.engine = Some(crate::audio::test_engine());
+    let quiet = |session: &crate::Session| {
+        let mut meters = crate::audio::Meters::for_session(session);
+        meters.frames = 480;
+        for meter in &mut meters.inputs {
+            meter.audible = true;
+            meter.raw = 0.00056;
+        }
+        meters.inputs[1].levels[Fx::Expand as usize].before = 0.00056;
+        meters
+    };
+    s.meters = quiet(&s.session);
+    s.set_tab(ui::TUNE);
+    s.set_inspector(crate::Inspector::Presets);
+    s.start_preset_preview("Busy room");
+    let preview = s.live_session(false);
+    assert_eq!(preview.audition, Some(0));
+    assert!(!preview.inputs[0].active(Fx::Gate));
+    assert_eq!(reports(&mut s)?["why_silent"]["status"], "Updating meters");
+    s.meters = quiet(&preview);
+    let current = reports(&mut s)?;
+    assert_eq!(current["why_silent"]["status"], "Preview quiet");
+    assert!(current["why_silent"]["action"].is_null());
+    assert!(!current["notes"].to_string().contains("Gate closed"));
+    let other = call_tool(&mut s, "check_signal", json!({"input":"other"}))?;
+    assert_eq!(other["first_quiet_effect"], "Expand");
+    assert_eq!(other["why_silent"]["action"], "Tune Expander");
+    assert!(!other["notes"].to_string().contains("Gate closed"));
+    s.cancel_preset_preview();
+    assert_eq!(reports(&mut s)?["why_silent"]["status"], "Updating meters");
+    s.meters = quiet(&s.session);
+    assert_eq!(reports(&mut s)?["why_silent"]["status"], "Gate closed");
+    Ok(())
+}
+
+#[test]
+fn reports_expose_autosave_health_without_local_errors_or_confirmations() -> Result<()> {
+    use crate::session_store::SessionStore;
+    let mut s = diagnostic_state();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("local-only-session");
+    s.session_store = SessionStore::open(path.clone()).0;
+    assert_eq!(reports(&mut s)?["autosave"]["state"], "idle");
+    s.schedule_save();
+    let pending = reports(&mut s)?;
+    assert_eq!(pending["autosave"]["state"], "pending");
+    assert_eq!(pending["autosave"]["pending"], true);
+    std::fs::create_dir(&path)?;
+    s.retry_session_save();
+    assert!(s.session_save_warning().is_some());
+    let retrying = reports(&mut s)?;
+    assert_eq!(retrying["autosave"]["state"], "retrying");
+    assert_eq!(retrying["autosave"]["pending"], true);
+    assert!(!retrying.to_string().contains("local-only-session"));
+    std::fs::remove_dir(&path)?;
+    s.retry_session_save();
+    assert_eq!(reports(&mut s)?["autosave"]["state"], "idle");
+
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir(&path)?;
+    s.session_store = SessionStore::open(path).0;
+    s.session_store.confirm_replace = true;
+    assert!(
+        s.session_store
+            .load_error()
+            .unwrap()
+            .contains("local-only-session")
+    );
+    let paused = reports(&mut s)?;
+    assert_eq!(paused["autosave"]["state"], "paused");
+    assert_eq!(paused["autosave"]["pending"], false);
+    assert!(!paused.to_string().contains("local-only-session"));
+    assert!(!paused.to_string().contains("confirm_replace"));
+    assert!(s.session_store.confirm_replace);
+    Ok(())
+}
+
 #[test]
 fn mixer_commands_are_atomic() {
     let mut state = State::test_state();
@@ -22,10 +241,9 @@ fn mixer_commands_are_atomic() {
         1,
     ));
     let mut call = |name: &str, args: Value| {
-        let (tx, rx) = oneshot::channel();
-        tools::Tool::parse(name, args)?.dispatch(&mut state, tx);
+        let result = call_tool(&mut state, name, args);
         state.save = None;
-        rx.blocking_recv()?
+        result
     };
     assert!(
         call(
@@ -378,10 +596,9 @@ fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow
     s.meters.inputs[0].stereo.level = [1., 0.];
     s.meters.stereo_outputs[0].held = [0., 1.];
     let mut call = |name: &str, args: Value| {
-        let (tx, rx) = oneshot::channel();
-        tools::Tool::parse(name, args)?.dispatch(&mut s, tx);
+        let result = call_tool(&mut s, name, args);
         s.save = None;
-        rx.blocking_recv()?
+        result
     };
     let status = call("get_status", json!({}))?;
     assert_eq!(status["inputs"][0]["processed_stereo"]["left_db"], 0.);
@@ -416,14 +633,69 @@ fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow
         json!({"input":"new","name":"clear speech","keep":false}),
     )?;
     assert!(call("recall_profile", json!({"name":"Desk","confirm":false})).is_err());
-    call("recall_profile", json!({"name":"Desk","confirm":true}))?;
+    let recalled = call("recall_profile", json!({"name":"Desk","confirm":true}))?;
     let restored = call(
         "replace_input",
-        json!({"input":"old","replacement":"new","restore_sends":true}),
+        json!({"input":"old","replacement":"new","restore_sends":true,
+            "expected_sends":recalled["inputs"][0]["sends"]}),
     )?;
     assert_eq!(restored["inputs"][0]["sends"], json!(["voxarc:mic"]));
     assert!(call("delete_profile", json!({"name":"Desk","confirm":false})).is_err());
     call("delete_profile", json!({"name":"Desk","confirm":true}))?;
     assert_eq!(call("list_profiles", json!({}))?["profiles"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn replacement_requires_the_exact_reviewed_active_destinations() -> Result<()> {
+    let mut s = State::test_state();
+    let device = |id: &str| Device {
+        id: id.into(),
+        name: id.into(),
+    };
+    s.session.add_bus(device("phones"));
+    s.session.add_bus(Device::virtual_mic());
+    s.session.add_bus(device("monitor"));
+    let mut ch = Channel::new(device("old"), 3);
+    ch.sends = vec![true, false, false];
+    ch.send_gain = vec![-2., -4., -8.];
+    s.session.inputs.push(ch);
+    s.devices.inputs.push(device("new"));
+
+    let mut args = json!({"input":"old","replacement":"new","restore_sends":true});
+    assert!(
+        call_tool(&mut s, "replace_input", args.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("expected_sends")
+    );
+    let reviewed = call_tool(&mut s, "get_status", json!({}))?;
+    args["expected_sends"] = reviewed["inputs"][0]["sends"].clone();
+    assert_eq!(args["expected_sends"], json!(["phones"]));
+
+    // A new send, a removed send, and a different send with the same count all invalidate consent.
+    for sends in [[true, true, false], [false; 3], [false, true, false]] {
+        s.session.inputs[0].sends = sends.into();
+        let before = s.session.clone();
+        let error = call_tool(&mut s, "replace_input", args.clone()).unwrap_err();
+        assert!(error.to_string().contains("Send destinations changed"));
+        assert!(s.session == before);
+        assert!(s.save.is_none());
+    }
+
+    s.session.inputs[0].sends = vec![true, true, false];
+    args["expected_sends"] = json!(["phones", "phones"]);
+    assert!(call_tool(&mut s, "replace_input", args.clone()).is_err());
+    let reviewed = call_tool(&mut s, "get_status", json!({}))?;
+    args["expected_sends"] = reviewed["inputs"][0]["sends"].clone();
+    args["expected_sends"].as_array_mut().unwrap().reverse();
+    let result = call_tool(&mut s, "replace_input", args)?;
+    assert_eq!(result["inputs"][0]["id"], "new");
+    assert_eq!(
+        result["inputs"][0]["sends"],
+        json!(["phones", "voxarc:mic"])
+    );
+    assert_eq!(s.session.inputs[0].send_gain, [-2., -4., -8.]);
+    assert!(s.engine.is_none());
     Ok(())
 }

@@ -226,67 +226,32 @@ impl Client {
             flags(&tool["inputSchema"], tail)?
         };
         ensure!(args.is_object(), "Expected a JSON object");
+        if name == "replace_input" && args["restore_sends"] == true {
+            ensure!(
+                tool["inputSchema"]["properties"]["expected_sends"].is_object(),
+                "Update VoxArc before restoring sends. This server cannot check reviewed destinations."
+            );
+        }
         if !raw {
             self.resolve(&name, &mut args)?
         }
         let result = self.call(&name, args)?;
-        if !json_mode
-            && matches!(
-                name.as_str(),
-                "get_status"
-                    | "set_input"
-                    | "set_mix"
-                    | "set_output"
-                    | "set_send"
-                    | "add_input"
-                    | "remove_input"
-                    | "add_output"
-                    | "remove_output"
-                    | "set_echo_reference"
-                    | "connect_microphone"
-            )
-        {
-            print_status(&result);
-        } else if !json_mode && name == "check_signal" {
-            let measure = |n: &Value| {
-                n.as_f64()
-                    .map_or_else(|| "—".to_owned(), |x| format!("{x:.1}"))
-            };
-            println!(
-                "{}   raw {} dB   processed {} dB   after mute {} dB",
-                result["name"].as_str().unwrap_or_default(),
-                measure(&result["raw_peak_db"]),
-                measure(&result["processed_peak_db"]),
-                measure(&result["post_mute_peak_db"])
-            );
-            println!(
-                "Reduction   compressor {} dB   limiter {} dB",
-                measure(&result["compression_db"]),
-                measure(&result["limiting_db"])
-            );
-            for route in result["routes"].as_array().into_iter().flatten() {
-                println!(
-                    "{}   {}   input est. {} dB   mix {} LUFS (3s)   {} dBTP",
-                    route["name"].as_str().unwrap_or_default(),
-                    route["status"].as_str().unwrap_or_else(|| {
-                        if route["send"] == false {
-                            "send off"
-                        } else if route["mute"] == true {
-                            "muted"
-                        } else if route["passing"] == true {
-                            "routed"
-                        } else {
-                            "blocked"
-                        }
-                    }),
-                    measure(&route["contribution_peak_db"]),
-                    measure(&route["mix"]["short_term_lufs"]),
-                    measure(&route["mix"]["true_peak_dbtp"])
-                );
-            }
-            for note in result["notes"].as_array().into_iter().flatten() {
-                println!("• {}", note.as_str().unwrap_or_default())
-            }
+        if matches!(
+            name.as_str(),
+            "get_status"
+                | "check_signal"
+                | "set_input"
+                | "set_mix"
+                | "set_output"
+                | "set_send"
+                | "add_input"
+                | "remove_input"
+                | "add_output"
+                | "remove_output"
+                | "set_echo_reference"
+                | "connect_microphone"
+        ) {
+            write_report(&mut io::stdout().lock(), &name, &result, json_mode)?;
         } else if !json_mode && result["presets"].is_array() {
             if let Some(problem) = result["problem"].as_str() {
                 eprintln!("{problem}");
@@ -368,16 +333,122 @@ fn number(v: &Value) -> String {
         .map(|v| (v as f32).to_string())
         .unwrap_or_else(|| "silent".into())
 }
-fn print_status(s: &Value) {
-    println!(
-        "VoxArc  |  {}  |  {}",
-        if s["running"] == true {
-            "Live"
+fn write_report(out: &mut impl Write, name: &str, s: &Value, json_mode: bool) -> io::Result<()> {
+    if json_mode {
+        return writeln!(out, "{s}");
+    }
+    let state = if s["stopping"] == true {
+        "Stopping"
+    } else if s["running"] == true {
+        "Live"
+    } else {
+        "Standby"
+    };
+    write!(out, "VoxArc  |  {state}")?;
+    if let Some(url) = s["mcp_url"].as_str() {
+        write!(out, "  |  {url}")?;
+    }
+    writeln!(out)?;
+    let mic = &s["microphone"];
+    if let Some(state) = mic["state"].as_str() {
+        let usage = if mic["configured"] == false {
+            " (not in mix)"
         } else {
-            "Standby"
-        },
-        s["mcp_url"].as_str().unwrap_or_default()
-    );
+            ""
+        };
+        writeln!(out, "  VoxArc Mic  {}{usage}", state.replace('_', " "))?;
+    }
+    if let Some(state) = s["autosave"]["state"].as_str() {
+        write!(out, "  Autosave  {state}")?;
+        if let Some(message) = s["autosave"]["message"].as_str() {
+            write!(out, "  {message}")?;
+        }
+        writeln!(out)?;
+    }
+    for e in [&s["error"], &mic["error"]] {
+        if let Some(msg) = e.as_str().filter(|v| !v.is_empty()) {
+            writeln!(out, "  {msg}")?;
+        }
+    }
+    if name == "check_signal" {
+        write_signal(out, s)
+    } else {
+        write_status(out, s)
+    }
+}
+
+fn write_diagnosis(out: &mut impl Write, data: &Value) -> io::Result<()> {
+    let diagnosis = &data["why_silent"];
+    if let Some(summary) = diagnosis["summary"].as_str() {
+        let status = diagnosis["status"].as_str().unwrap_or_default();
+        write!(out, "    Why silent?  {status}  {summary}")?;
+        if let Some(action) = diagnosis["action"].as_str() {
+            write!(out, "  [{action}]")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn write_quiet_effect(out: &mut impl Write, data: &Value) -> io::Result<()> {
+    if let Some(effect) = data["first_quiet_effect"].as_str() {
+        writeln!(out, "    First quiet effect  {effect}")?;
+    }
+    Ok(())
+}
+
+fn write_signal(out: &mut impl Write, result: &Value) -> io::Result<()> {
+    let measure = |n: &Value| {
+        n.as_f64()
+            .map_or_else(|| "—".to_owned(), |x| format!("{x:.1}"))
+    };
+    writeln!(
+        out,
+        "{}   raw {} dB   processed {} dB   after mute {} dB",
+        result["name"].as_str().unwrap_or_default(),
+        measure(&result["raw_peak_db"]),
+        measure(&result["processed_peak_db"]),
+        measure(&result["post_mute_peak_db"])
+    )?;
+    writeln!(
+        out,
+        "Reduction   compressor {} dB   limiter {} dB",
+        measure(&result["compression_db"]),
+        measure(&result["limiting_db"])
+    )?;
+    write_quiet_effect(out, result)?;
+    if result["routes"].as_array().is_none_or(Vec::is_empty) {
+        write_diagnosis(out, result)?;
+    }
+    for route in result["routes"].as_array().into_iter().flatten() {
+        writeln!(
+            out,
+            "{}   {}   input est. {} dB   mix {} LUFS (3s)   {} dBTP",
+            route["name"].as_str().unwrap_or_default(),
+            route["status"].as_str().unwrap_or_else(|| {
+                if route["send"] == false {
+                    "send off"
+                } else if route["mute"] == true {
+                    "muted"
+                } else if route["passing"] == true {
+                    "routed"
+                } else {
+                    "blocked"
+                }
+            }),
+            measure(&route["contribution_peak_db"]),
+            measure(&route["mix"]["short_term_lufs"]),
+            measure(&route["mix"]["true_peak_dbtp"])
+        )?;
+        write_diagnosis(out, route)?;
+    }
+    for note in result["notes"].as_array().into_iter().flatten() {
+        writeln!(out, "• {}", note.as_str().unwrap_or_default())?
+    }
+    Ok(())
+}
+
+fn write_status(out: &mut impl Write, s: &Value) -> io::Result<()> {
     for list in ["inputs", "outputs"] {
         for ch in s[list].as_array().into_iter().flatten() {
             let name = ch["name"].as_str().unwrap_or_default();
@@ -400,6 +471,8 @@ fn print_status(s: &Value) {
                 } else {
                     "  offline (re-add app)"
                 }
+            } else if ch["offline"] == true && list == "outputs" {
+                "  offline"
             } else if ch["offline"] == true {
                 if ch["replacement_candidate"].is_object() {
                     "  check mic ID (input replace)"
@@ -416,7 +489,8 @@ fn print_status(s: &Value) {
             } else {
                 availability.to_owned()
             };
-            println!(
+            writeln!(
+                out,
                 "  {:6} {:30} {:4}   gain {:>5} dB   {:>10}{}",
                 list,
                 name,
@@ -424,7 +498,11 @@ fn print_status(s: &Value) {
                 number(&ch["gain_db"]),
                 level,
                 sends
-            );
+            )?;
+            if list == "inputs" {
+                write_diagnosis(out, ch)?;
+                write_quiet_effect(out, ch)?;
+            }
             let stereo = &ch[if list == "inputs" {
                 "processed_stereo"
             } else {
@@ -436,28 +514,25 @@ fn print_status(s: &Value) {
                         .as_f64()
                         .map_or_else(|| "-inf".into(), |n| format!("{n:.1}"))
                 };
-                println!(
+                writeln!(
+                    out,
                     "    {}L {}  R {} dBFS   hold {} / {}",
                     if list == "inputs" { "pre-mute " } else { "" },
                     value("left_db"),
                     value("right_db"),
                     value("left_hold_db"),
                     value("right_hold_db")
-                );
+                )?;
             }
             if let Some(error) = ch["output_error"].as_str() {
-                println!("    {error}")
+                writeln!(out, "    {error}")?
             }
         }
     }
     if let Some(error) = s["echo_reference_error"].as_str() {
-        println!("  Waiting for echo reference. {error}")
+        writeln!(out, "  Waiting for echo reference. {error}")?
     }
-    for e in [&s["error"], &s["microphone"]["error"]] {
-        if let Some(msg) = e.as_str().filter(|v| !v.is_empty()) {
-            println!("  {msg}")
-        }
-    }
+    Ok(())
 }
 fn print_value(v: &Value, compact: bool) -> Result<()> {
     if compact {
@@ -545,6 +620,25 @@ fn flags(schema: &Value, words: &[String]) -> Result<Value> {
             (flag, iter.next().context("Missing flag value")?.as_str())
         };
         let key = key.replace('-', "_");
+        if key == "expected_send" {
+            ensure!(
+                schema["properties"]["expected_sends"].is_object(),
+                "This command does not support --expected-send"
+            );
+            ensure!(!raw.is_empty(), "Expected a destination ID");
+            if args.get("expected_sends").is_none() {
+                args["expected_sends"] = json!([]);
+            }
+            let sends = args["expected_sends"]
+                .as_array_mut()
+                .context("Expected an array of destination IDs")?;
+            ensure!(
+                !sends.iter().any(|id| id == raw),
+                "Duplicate --expected-send"
+            );
+            sends.push(json!(raw));
+            continue;
+        }
         if key == "param" || key == "control" {
             let group = if key == "param" {
                 "parameters"
@@ -595,6 +689,7 @@ const HELP: &str = r#"VoxArc CLI   •   voxarc <command> [options] [--json]
   voxarc ui list                    (Windows desktop controls)
   voxarc profile list
   voxarc input replace --input C1U --replacement DEVICE_ID
+  voxarc input replace --input OLD_ID --replacement NEW_ID --restore-sends true --expected-send voxarc:mic
   voxarc check --input C1U
   voxarc chain --input C1U
   voxarc preset list --input C1U
@@ -613,6 +708,8 @@ const HELP: &str = r#"VoxArc CLI   •   voxarc <command> [options] [--json]
 
 Use --help after a command for its exact schema. Use --json for scripts.
 Use --param 'Low gain=-1.5' for spaced names. Repeat --param as needed.
+Replacement disables sends by default. To restore, review status --json first.
+Repeat --expected-send for every active destination ID on the old input.
 Use an ID or unique name for input and output. Raw calls require exact IDs.
 Use a single dash in place of a JSON object to read it from stdin.
 Use shell for a connected session. Type exit to leave.
@@ -718,6 +815,77 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_and_check_render_readiness_and_keep_json_intact() -> Result<()> {
+        let render = |name, data: &Value, json_mode| -> Result<String> {
+            let mut out = Vec::new();
+            write_report(&mut out, name, data, json_mode)?;
+            Ok(String::from_utf8(out)?)
+        };
+        for name in ["get_status", "check_signal"] {
+            let mut data = json!({
+                "running":false, "stopping":true,
+                "microphone":{"state":"offline","configured":true},
+                "autosave":{"state":"retrying","pending":true,"message":"Changes are unsaved."}
+            });
+            let text = render(name, &data, false)?;
+            assert!(text.contains("Stopping") && !text.contains("Standby"));
+            assert!(text.contains("VoxArc Mic  offline"));
+            assert!(text.contains("Autosave  retrying  Changes are unsaved."));
+            data["stopping"] = json!(false);
+            data["microphone"]["state"] = json!("setup_needed");
+            data["autosave"] = json!({"state":"pending"});
+            let stopped = render(name, &data, false)?;
+            assert!(stopped.contains("Standby"));
+            assert!(stopped.contains("setup needed"));
+            assert!(stopped.contains("Autosave  pending"));
+
+            let diagnosis = json!({"output":"phones","status":"Chain quiet","summary":"Check the compressor.","action":"Tune Compressor"});
+            data["running"] = json!(true);
+            data["microphone"]["state"] = json!("connected");
+            if name == "get_status" {
+                data["inputs"] = json!([{"why_silent":diagnosis,"first_quiet_effect":"Compress"}]);
+            } else {
+                data["routes"] = json!([{"why_silent":diagnosis}]);
+                data["first_quiet_effect"] = json!("Compress");
+            }
+            let live = render(name, &data, false)?;
+            assert!(live.contains("Live"));
+            assert!(live.contains("Why silent?  Chain quiet  Check the compressor."));
+            assert!(live.contains("[Tune Compressor]"));
+            assert!(live.contains("First quiet effect  Compress"));
+            assert_eq!(
+                serde_json::from_str::<Value>(&render(name, &data, true)?)?,
+                data
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_flags_keep_reviewed_ids_verbatim() -> Result<()> {
+        let schema =
+            json!({"properties":{"restore_sends":{}, "expected_sends":{"type":["array","null"]}}});
+        let words = shlex::split("--restore-sends true --expected-send voxarc:mic --expected-send '001' --expected-send='{A B}'").unwrap();
+        assert_eq!(
+            flags(&schema, &words)?,
+            json!({"restore_sends":true,"expected_sends":["voxarc:mic","001","{A B}"]})
+        );
+        assert_eq!(
+            flags(&schema, &["--expected-sends=[]".into()])?,
+            json!({"expected_sends":[]})
+        );
+        assert!(flags(&json!({}), &["--expected-send=x".into()]).is_err());
+        assert!(
+            flags(
+                &schema,
+                &["--expected-send=x".into(), "--expected-send=x".into()]
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn exact_effect_args() -> Result<()> {
         let schema = json!({"properties":{"input":{"type":"string"},"effect":{"enum":["Expand"]},"parameters":{},"enabled":{}}});
