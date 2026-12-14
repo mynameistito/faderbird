@@ -203,6 +203,18 @@ fn output_gain(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
         }
     }
 }
+fn output_ducking(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+    move |s, value| {
+        if let Some(j) = s.desk.selected(&s.session)
+            && s.session.outputs[j].device.id == id
+        {
+            s.session.outputs[j].duck_db = value;
+            true
+        } else {
+            false
+        }
+    }
+}
 fn send_gain(id: String, output: String) -> impl Fn(&mut State, f32) -> bool + Clone {
     move |s, value| {
         if let Some(j) = output_index(s, &output)
@@ -1846,9 +1858,16 @@ fn signal_view(s: &State) -> El {
                     .child(space())
                     .child(mono(readout(path.contribution), tint)),
             )
-            .child(meter_range(path.contribution, 278., 80.))
-            .child(line())
-            .child(cap("FULL MIX"));
+            .child(meter_range(path.contribution, 278., 80.));
+        if ch.source.media() && !m.backup && bus.duck_db > 0. {
+            card = card.child(
+                bar()
+                    .child(fine("Media reduction"))
+                    .child(space())
+                    .child(mono(format!("{:.1} dB", path.duck_reduction_db), WHITE)),
+            );
+        }
+        card = card.child(line()).child(cap("FULL MIX"));
         if let Some(error) = s.meters.output_error(i) {
             card = card
                 .child(label(format!("Reconnecting output. {error}"), 12., 550., 0xf0c574).wrap());
@@ -1857,7 +1876,7 @@ fn signal_view(s: &State) -> El {
             ("Momentary · 400 ms", l.momentary_lufs, "LUFS"),
             ("Short term · 3 s", l.short_term_lufs, "LUFS"),
             ("True peak · 3 s", l.true_peak_dbtp, "dBTP"),
-            ("Output reduction", Some(l.protection_db), "dB"),
+            ("Limiter reduction", Some(l.protection_db), "dB"),
         ] {
             let color = if unit == "dBTP" && value.is_some_and(|p| p >= 0.) {
                 RED
@@ -1895,7 +1914,7 @@ fn signal_view(s: &State) -> El {
         .w(344.)
         .child(title("Output checks"))
         .child(
-            fine("This input includes send and output gain, before summing and limiting.").wrap(),
+            fine("Estimates include send gain, media ducking, channel mode and output gain before summing and limiting.").wrap(),
         )
         .child(out)
         .child(button("Edit routing", false, |s| {

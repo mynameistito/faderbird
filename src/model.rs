@@ -331,6 +331,21 @@ pub struct Bus {
     pub mute: bool,
     #[serde(default)]
     pub mode: OutputMode,
+    #[serde(default)]
+    pub duck_db: f32,
+}
+impl Bus {
+    pub const MAX_DUCK_DB: f32 = 24.;
+
+    fn validate_ducking(&self) -> Result<()> {
+        ensure!(
+            (0.0..=Self::MAX_DUCK_DB).contains(&self.duck_db),
+            "Output '{}' ducking must be between 0 and {} dB.",
+            self.device.name,
+            Self::MAX_DUCK_DB
+        );
+        Ok(())
+    }
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -520,6 +535,7 @@ impl Session {
     }
     fn validate_mixer_settings(&self) -> Result<()> {
         for bus in &self.outputs {
+            bus.validate_ducking()?;
             ensure!(
                 bus.gain.is_finite() && (-48.0..=12.0).contains(&bus.gain),
                 "Output gain out of range for '{}'.",
@@ -739,6 +755,33 @@ mod tests {
         assert!(serde_json::from_value::<Session>(value).is_err());
         Ok(())
     }
+    #[test]
+    fn session_ducking_defaults_off_round_trips_and_rejects_invalid_amounts() -> Result<()> {
+        use crate::session_store::{parse_session, save_to};
+        let legacy = br#"{"inputs":[],"outputs":[{"device":{"id":"blood:mic","name":"Main"},"gain":-2.5,"mute":false}]}"#;
+        let mut session = parse_session(legacy)?;
+        assert!(session.outputs[0].device.is_mixer());
+        assert_eq!(session.outputs[0].duck_db, 0.);
+        session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        assert_eq!(session.outputs[1].duck_db, 0.);
+        session.outputs[0].duck_db = 24.;
+        session.outputs[1].duck_db = 3.75;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        save_to(&path, &session)?;
+        assert!(parse_session(&std::fs::read(path)?)? == session);
+        for invalid in [-0.01, 24.01, f32::INFINITY, f32::NAN] {
+            session.outputs[0].duck_db = invalid;
+            assert!(session.validate_and_normalize().is_err());
+            assert!(session.validate_snapshot().is_err());
+            assert!(parse_session(&serde_json::to_vec(&session)?).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn rename_keeps_the_mix() {
         let mut s = Session::default();

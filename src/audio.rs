@@ -307,6 +307,82 @@ fn observe_capture_gates(inputs: &mut [Input], session: &Session, reference_read
     }
 }
 
+// The detector sees the same post-DSP, post-mute blocks as the mix. Test each
+// mic send independently so two quiet mics cannot add up to a false trigger.
+#[derive(Default)]
+struct Ducking {
+    attenuation: f32, // fraction of media amplitude removed
+    hold_frames: usize,
+}
+
+impl Ducking {
+    fn mix<'a>(
+        &mut self,
+        bus: &Bus,
+        sources: impl Iterator<Item = (&'a Block, f32, bool)>,
+    ) -> Block {
+        let mut out = SILENCE;
+        let mut media = SILENCE;
+        let mut has_media = false;
+        let mut triggers = [false; N];
+        let threshold = amp(-36.);
+        for (block, send_db, is_media) in sources {
+            let scale = amp(send_db);
+            if is_media {
+                has_media = true;
+                add_send(&mut media, block, scale);
+            } else {
+                for ((y, x), trigger) in out.iter_mut().zip(block).zip(&mut triggers) {
+                    let [l, r] = x.map(|s| s * scale);
+                    // A mic can disappear when a mono bus sums opposite phases.
+                    let level = match bus.mode {
+                        OutputMode::Mono => mono([l, r]).abs(),
+                        OutputMode::Stereo | OutputMode::Swap => l.abs().max(r.abs()),
+                    };
+                    *trigger |= level > threshold;
+                    y[0] += l;
+                    y[1] += r;
+                }
+            }
+        }
+        if !has_media {
+            *self = Self::default();
+            return out;
+        }
+        // One-pole attack (8 ms) and release (120 ms), holding across short
+        // speech gaps. Advance once per stereo frame, never once per source.
+        let target = 1. - amp(-bus.duck_db);
+        let attack = 1. - (-1f32 / (48. * 8.)).exp();
+        let release = (-1f32 / (48. * 120.)).exp();
+        for ((y, music), trigger) in out.iter_mut().zip(media).zip(triggers) {
+            if trigger {
+                self.hold_frames = 48 * 180;
+            }
+            if self.hold_frames > 0 {
+                self.hold_frames -= 1;
+                self.attenuation += attack * (target - self.attenuation);
+            } else {
+                self.attenuation *= release;
+                if self.attenuation < 1e-6 {
+                    self.attenuation = 0.;
+                }
+            }
+            let gain = 1. - self.attenuation;
+            y[0] += music[0] * gain;
+            y[1] += music[1] * gain;
+        }
+        out
+    }
+
+    fn reduction_db(&self) -> f32 {
+        if self.attenuation == 0. {
+            0.
+        } else {
+            -db(1. - self.attenuation)
+        }
+    }
+}
+
 fn input_open(c: &Channel, reference_ready: bool, solo: bool, pressed: bool) -> bool {
     (reference_ready || !c.active(Fx::Echo)) && c.audible(solo, pressed)
 }
@@ -337,11 +413,23 @@ fn mono([left, right]: Frame) -> f32 {
     (left + right) * 0.5
 }
 
-// One envelope per output. A loud left sample must attenuate both channels equally.
-struct Ceiling(f32);
+fn add_send(out: &mut Block, block: &Block, scale: f32) {
+    for (y, x) in out.iter_mut().flatten().zip(block.iter().flatten()) {
+        *y += x * scale
+    }
+}
+
+// One stereo-linked limiter and media envelope per output.
+struct Ceiling {
+    gain: f32,
+    ducking: Ducking,
+}
 impl Default for Ceiling {
     fn default() -> Self {
-        Self(1.)
+        Self {
+            gain: 1.,
+            ducking: Ducking::default(),
+        }
     }
 }
 impl Ceiling {
@@ -349,28 +437,41 @@ impl Ceiling {
         &mut self,
         session: &Session,
         bus: usize,
-        blocks: impl Iterator<Item = &'a Block>,
+        blocks: impl Iterator<Item = (&'a Block, Path)>,
     ) -> Block {
-        self.mix(
-            &session.outputs[bus],
-            blocks
-                .zip(&session.inputs)
-                .filter(|(_, ch)| ch.sends[bus])
-                .map(|(block, ch)| (block, ch.send_gain[bus])),
-        )
+        let output = &session.outputs[bus];
+        let sources = blocks.zip(&session.inputs).filter(|(_, ch)| ch.sends[bus]);
+        if !output.mute && output.duck_db > 0. {
+            // A fallback is a microphone even on an app or playback channel.
+            let sends = sources.filter(|((_, path), _)| *path != Path::Offline).map(
+                |((block, path), ch)| {
+                    let media = path == Path::Primary && ch.source.media();
+                    (block, ch.send_gain[bus], media)
+                },
+            );
+            let out = self.ducking.mix(output, sends);
+            self.limit(output, out)
+        } else {
+            // Preserve the original addition order and rounding when disabled.
+            self.mix(
+                output,
+                sources.map(|((block, _), ch)| (block, ch.send_gain[bus])),
+            )
+        }
     }
     fn mix<'a>(&mut self, bus: &Bus, sources: impl Iterator<Item = (&'a Block, f32)>) -> Block {
+        self.ducking = Ducking::default();
         let mut out = SILENCE;
         if bus.mute {
-            self.0 = 1.;
+            self.gain = 1.;
             return out;
         }
         for (block, db) in sources {
-            let scale = amp(db);
-            for (y, x) in out.iter_mut().flatten().zip(block.iter().flatten()) {
-                *y += x * scale
-            }
+            add_send(&mut out, block, amp(db));
         }
+        self.limit(bus, out)
+    }
+    fn limit(&mut self, bus: &Bus, mut out: Block) -> Block {
         let gain = amp(bus.gain);
         let recovery = 1. - (-1f32 / (48. * 85.)).exp();
         for frame in &mut out {
@@ -381,9 +482,9 @@ impl Ceiling {
                 OutputMode::Swap => frame.swap(0, 1),
             }
             let peak = frame[0].abs().max(frame[1].abs()) * gain;
-            self.0 = (self.0 + recovery * (1. - self.0)).min(0.988 / peak.max(0.988));
+            self.gain = (self.gain + recovery * (1. - self.gain)).min(0.988 / peak.max(0.988));
             for y in frame {
-                *y *= gain * self.0
+                *y *= gain * self.gain
             }
         }
         out
@@ -627,7 +728,7 @@ fn run(
         let mut master = 0;
         let mut sinks = Vec::new();
         let mut meters = Vec::new();
-        let mut ceilings = Vec::new();
+        let mut ceilings: Vec<Ceiling> = Vec::new();
         let mut stats = Meters {
             controls: inputs.iter().map(|i| i.fx.controls().into()).collect(),
             ..Meters::for_session(&s)
@@ -642,6 +743,13 @@ fn run(
                             continue 'setup;
                         }
                         observe_capture_gates(&mut inputs, &next, reference_ready);
+                        // A mute or disable can be followed by a second edit
+                        // before we render another block. Still clear the hold.
+                        for (ceiling, bus) in ceilings.iter_mut().zip(&next.outputs) {
+                            if bus.mute || bus.duck_db == 0. {
+                                ceiling.ducking = Ducking::default();
+                            }
+                        }
                         // Apply every queued transition before rendering. A → B → Keep
                         // must discard A even if no block ran between B and Keep.
                         for i in preview_transitions(&s, &next) {
@@ -752,7 +860,13 @@ fn run(
                 }
             }
             for (i, (sink, bus)) in sinks.iter_mut().zip(&s.outputs).enumerate() {
-                let block = ceilings[i].mix_routed(&s, i, inputs.iter().map(|input| &input.block));
+                let block = ceilings[i].mix_routed(
+                    &s,
+                    i,
+                    inputs
+                        .iter()
+                        .map(|input| (&input.block, input.capture.path)),
+                );
                 if i == master {
                     sink.stream
                         .as_mut()
@@ -776,7 +890,8 @@ fn run(
                 } else if stats.output_errors[i].take().is_some() {
                     meters[i] = crate::signal::Analyzer::new()?;
                 }
-                stats.loudness[i] = meters[i].push(&block, ceilings[i].0)?;
+                stats.loudness[i] = meters[i].push(&block, ceilings[i].gain)?;
+                stats.loudness[i].duck_reduction_db = ceilings[i].ducking.reduction_db();
                 if bus.mute {
                     stats.stereo_outputs[i] = StereoMeter::default();
                 }
@@ -900,7 +1015,9 @@ mod tests {
         ] {
             s.outputs[1].mode = mode;
             assert!(topology(&original, &s));
-            let mix = |s: &Session, j| Ceiling::default().mix_routed(s, j, [&block].into_iter());
+            let mix = |s: &Session, j| {
+                Ceiling::default().mix_routed(s, j, [(&block, Path::Primary)].into_iter())
+            };
             assert_eq!(mix(&s, 0), block);
             for [left, right] in mix(&s, 1) {
                 assert!((left - expected[0] * scale).abs() < 1e-6);

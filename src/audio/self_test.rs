@@ -4,7 +4,7 @@
 //! loudness analyzer, and channel/bus limiters on synthetic 48 kHz stereo
 //! signals without touching devices, drivers, VST3 plug-ins, or the network.
 
-use super::{Ceiling, process_input};
+use super::{Ceiling, Path, process_input};
 use crate::{
     dsp::{Block, Chain, N, SILENCE, amp, db, peak},
     model::{Channel, Device, Fx, OutputMode, Session},
@@ -106,6 +106,7 @@ fn run_with_tap(mut tap: impl FnMut(&'static str, &mut Block)) -> Report {
             check_solo(&mut tap),
             check_bus_mixing(&mut tap),
             check_output_modes(&mut tap),
+            check_ducking(&mut tap),
             check_limiters(&mut tap),
         ],
         limitation: LIMITATION,
@@ -209,7 +210,11 @@ fn check_reopen(
 }
 
 fn mix_bus(ceiling: &mut Ceiling, session: &Session, bus_index: usize, blocks: &[Block]) -> Block {
-    ceiling.mix_routed(session, bus_index, blocks.iter())
+    ceiling.mix_routed(
+        session,
+        bus_index,
+        blocks.iter().map(|b| (b, Path::Primary)),
+    )
 }
 
 fn failed(id: &'static str, name: &'static str, err: anyhow::Error) -> CheckResult {
@@ -483,7 +488,7 @@ fn check_mute(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult {
             && in_mute_peak < SILENCE_CEILING
             && audible_bus_muted
             && bus_mute_peak < SILENCE_CEILING
-            && (ceiling.0 - 1.0).abs() < 1e-6;
+            && (ceiling.gain - 1.0).abs() < 1e-6;
 
         Ok(CheckResult {
             id: ID,
@@ -633,7 +638,7 @@ fn check_bus_mixing(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResu
                 tap("bus_sum", &mut mixed);
             }
             finite &= all_finite(&mixed);
-            loudness = analyzer.push(&mixed, ceiling.0)?;
+            loudness = analyzer.push(&mixed, ceiling.gain)?;
             last_out = mixed;
         }
 
@@ -699,6 +704,70 @@ fn check_output_modes(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckRe
     }
 }
 
+fn check_ducking(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult {
+    let mut session = Session::default();
+    session.add_bus(test_device("self-test:main", "Main"));
+    session.add_bus(test_device("self-test:monitor", "Monitor"));
+    session.outputs[0].duck_db = 12.;
+    session.outputs[1].duck_db = 24.;
+    session
+        .inputs
+        .push(bypassed_channel("self-test:mic", "Voice", 2));
+    let mut player = bypassed_channel("loopback:player", "Music", 2);
+    player.sends.fill(true);
+    session.inputs.push(player);
+
+    // A voiced syllable on the left and a steady reference tone on the right
+    // let us measure both signals independently after mixing.
+    let mut speech = SILENCE;
+    let music = sine_block(1000., -16., 0).map(|[s, _]| [0., s]);
+    let mut main = Ceiling::default();
+    let mut monitor = Ceiling::default();
+    let mut talking = SILENCE;
+    let mut independent = SILENCE;
+    for block in 0..12 {
+        speech = std::array::from_fn(|i| {
+            let t = (block * N + i) as f32 / 48_000.;
+            let phase = TAU * (160. * t + 90. * t * t);
+            let voice = phase.sin() + 0.5 * (2. * phase).sin() + 0.25 * (3. * phase).sin();
+            [0.1 * voice * (TAU * 4. * t).sin(), 0.]
+        });
+        talking = mix_bus(&mut main, &session, 0, &[speech, music]);
+        independent = mix_bus(&mut monitor, &session, 1, &[speech, music]);
+    }
+    tap("duck_talking", &mut talking);
+    tap("duck_monitor", &mut independent);
+    let mut recovered = SILENCE;
+    for _ in 0..110 {
+        recovered = mix_bus(&mut main, &session, 0, &[SILENCE, music]);
+    }
+    tap("duck_release", &mut recovered);
+    let reduction = db(peak(&music)) - db(super::BlockPeaks::measure(&talking).stereo[1]);
+    let residual = db(peak(&music)) - db(peak(&recovered));
+    let passed = all_finite(&talking)
+        && all_finite(&recovered)
+        && talking
+            .iter()
+            .zip(speech)
+            .all(|(out, mic)| out[0] == mic[0])
+        && independent == music
+        && (reduction - 12.).abs() < 0.05
+        && residual.abs() < 0.05;
+    CheckResult {
+        id: "ducking",
+        name: "Media ducking",
+        passed,
+        detail: format!(
+            "music reduced {reduction:.1} dB, after release {residual:.1} dB, monitor {}",
+            if independent == music {
+                "unchanged"
+            } else {
+                "changed"
+            }
+        ),
+    }
+}
+
 fn check_limiters(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult {
     const ID: &str = "limiter_ceiling";
     const NAME: &str = "Channel & bus limiter";
@@ -741,7 +810,7 @@ fn check_limiters(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult
         let ratio_ok =
             bus_block[0][0].abs() > 0.1 && (bus_block[0][1] / bus_block[0][0] - 0.25).abs() < 0.005;
         let bus_ok =
-            bus_finite && (0.980..=0.9885).contains(&bus_peak) && ratio_ok && ceiling.0 < 0.7;
+            bus_finite && (0.980..=0.9885).contains(&bus_peak) && ratio_ok && ceiling.gain < 0.7;
 
         let passed = ch_ok && bus_ok;
         Ok(CheckResult {
@@ -763,6 +832,212 @@ fn check_limiters(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn duck_session() -> Session {
+        let mut session = Session::default();
+        session.add_bus(test_device("out", "Main"));
+        session.outputs[0].duck_db = 12.;
+        let mut app = bypassed_channel("pid:7:123", "Player", 1);
+        app.sends[0] = true;
+        session.inputs.push(app);
+        session.inputs.push(bypassed_channel("mic", "Voice", 1));
+        session
+    }
+
+    #[test]
+    fn ducking_only_responds_to_audible_mics_in_the_output_mode() {
+        let mut session = duck_session();
+        let mut bus = Ceiling::default();
+        let music = [[0.125; 2]; N];
+        let opposite = [[0.25, -0.25]; N];
+        session.outputs[0].mode = OutputMode::Mono;
+        assert_eq!(mix_bus(&mut bus, &session, 0, &[music, opposite]), music);
+        assert_eq!(bus.ducking.reduction_db(), 0.);
+        session.outputs[0].mode = OutputMode::Swap;
+        mix_bus(&mut bus, &session, 0, &[music, opposite]);
+        assert!(bus.ducking.reduction_db() > 0.);
+    }
+
+    #[test]
+    fn ducking_tracks_speech_sample_by_sample_and_releases_across_blocks() {
+        let session = duck_session();
+        let mut bus = Ceiling::default();
+        let music = [[0.2, -0.1]; N];
+        let mut voice = SILENCE;
+        voice[N / 2][1] = -0.1;
+        let first = mix_bus(&mut bus, &session, 0, &[music, voice]);
+        assert_eq!(&first[..N / 2], &music[..N / 2]);
+        assert!((0.199..0.2).contains(&first[N / 2][0]));
+        assert!(first.windows(2).all(|w| w[0][0] >= w[1][0]));
+        assert!(first[N - 1][0] > 0.2 * amp(-12.));
+
+        // A single peak holds across a short pause, with linked stereo gain.
+        let mut held = SILENCE;
+        for _ in 0..16 {
+            held = mix_bus(&mut bus, &session, 0, &[music, SILENCE]);
+        }
+        assert!((bus.ducking.reduction_db() - 12.).abs() < 0.01);
+        assert!((held[0][0] - 0.2 * amp(-12.)).abs() < 1e-5);
+        assert_eq!(held[0][1], -0.5 * held[0][0]);
+        let mut previous = held[N - 1][0];
+        for i in 0..190 {
+            let out = mix_bus(&mut bus, &session, 0, &[music, SILENCE]);
+            for [left, _] in out {
+                assert!((0.0..0.0001).contains(&(left - previous)));
+                previous = left;
+            }
+            if i == 12 {
+                assert!((0.12..0.16).contains(&previous));
+            }
+        }
+        assert_eq!(previous, 0.2);
+        assert_eq!(bus.ducking.reduction_db(), 0.);
+    }
+
+    #[test]
+    fn ducking_uses_each_mic_after_send_gain_and_only_at_its_destination() {
+        let mut s = duck_session();
+        s.inputs.push(bypassed_channel("other", "Other mic", 1));
+        s.inputs
+            .push(bypassed_channel("loopback:music", "Playback", 1));
+        s.add_bus(test_device("monitor", "Monitor"));
+        for ch in &mut s.inputs {
+            ch.sends.fill(true);
+        }
+        s.outputs[1].duck_db = 24.;
+        s.inputs[1].send_gain = vec![0., 6.];
+        s.inputs[3].send_gain = vec![-6., -6.];
+        let saved = s.clone();
+        let mut buses = [Ceiling::default(), Ceiling::default()];
+        let app = [[0., 0.1]; N];
+        let mic = [[amp(-36.), 0.]; N];
+        let other = [[0.01, 0.]; N];
+        let playback = [[0., 0.2]; N];
+        let blocks = [app, mic, other, playback];
+        let music = 0.1 + 0.2 * amp(-6.);
+        for _ in 0..12 {
+            // Neither mic exceeds the threshold here, even though their sum does.
+            let quiet = mix_bus(&mut buses[0], &s, 0, &blocks);
+            assert_eq!(quiet, [[amp(-36.) + 0.01, music]; N]);
+            let talk = mix_bus(&mut buses[1], &s, 1, &blocks);
+            assert!(talk.iter().all(|f| f[0] == amp(-36.) * amp(6.) + 0.01));
+        }
+        let out = mix_bus(&mut buses[1], &s, 1, &blocks);
+        assert!((out[0][1] - music * amp(-24.)).abs() < 1e-5);
+        assert_eq!(buses[0].ducking.reduction_db(), 0.);
+        assert!((buses[1].ducking.reduction_db() - 24.).abs() < 0.01);
+        assert!(s == saved);
+    }
+
+    #[test]
+    fn muted_gated_solo_blocked_unrouted_and_offline_mics_cannot_duck() -> Result<()> {
+        let mut s = duck_session();
+        let music = [[0.25; 2]; N];
+        let voice = [[0.1; 2]; N];
+        for mode in ["mute", "gate", "solo", "push", "unrouted", "quiet"] {
+            let mut session = s.clone();
+            match mode {
+                "mute" => session.inputs[1].mute = true,
+                "gate" => {
+                    let gate = session.inputs[1]
+                        .stages
+                        .iter_mut()
+                        .find(|st| st.kind == Fx::Gate)
+                        .unwrap();
+                    gate.on = true;
+                    gate.values[0] = -10.;
+                }
+                "solo" => session.inputs[0].solo = true,
+                "push" => session.inputs[1].key = 0x76,
+                "unrouted" => session.inputs[1].sends[0] = false,
+                _ => {}
+            }
+            let mic = &session.inputs[1];
+            let mut chain = Chain::new(mic)?;
+            let mut bus = Ceiling::default();
+            let solo = session.inputs.iter().any(|ch| ch.solo);
+            let raw = if mode == "quiet" { SILENCE } else { voice };
+            let (block, _, _) = process_channel(&mut chain, mic, solo, raw)?;
+            assert_eq!(
+                mix_bus(&mut bus, &session, 0, &[music, block]),
+                music,
+                "{mode}"
+            );
+            assert_eq!(bus.ducking.reduction_db(), 0., "{mode}");
+        }
+        let mut bus = Ceiling::default();
+        let offline = [(&music, Path::Primary), (&voice, Path::Offline)];
+        assert_eq!(bus.mix_routed(&s, 0, offline.into_iter()), music);
+        s.inputs[1].source = test_device("loopback:paused", "Playback");
+        let backup = [(&music, Path::Primary), (&voice, Path::Backup)];
+        for _ in 0..12 {
+            bus.mix_routed(&s, 0, backup.into_iter());
+        }
+        let out = bus.mix_routed(&s, 0, backup.into_iter());
+        assert!((out[0][0] - (0.1 + 0.25 * amp(-12.))).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn ducking_precedes_output_gain_and_the_stereo_limiter() {
+        let mut session = duck_session();
+        session.outputs[0].gain = 6.;
+        let mut bus = Ceiling::default();
+        for _ in 0..12 {
+            mix_bus(&mut bus, &session, 0, &[SILENCE, [[0.05; 2]; N]]);
+        }
+        assert_eq!(bus.gain, 1.);
+        let out = mix_bus(&mut bus, &session, 0, &[[[0.8, 0.4]; N], [[0.7, 0.]; N]]);
+        let ratio = 0.4 * amp(-12.) / (0.7 + 0.8 * amp(-12.));
+        assert!(bus.gain < 1.);
+        assert!((peak(&out) - 0.988).abs() < 1e-5);
+        assert!(out.iter().all(|[l, r]| (r / l - ratio).abs() < 1e-5));
+    }
+
+    #[test]
+    fn ducking_resets_on_mute_or_disable_and_preserves_the_original_sum() {
+        let mut s = duck_session();
+        let mut bus = Ceiling::default();
+        let voice = [[0.25, 0.]; N];
+        let music = [[0., 0.5]; N];
+        for mute in [true, false] {
+            mix_bus(&mut bus, &s, 0, &[music, voice]);
+            assert!(bus.ducking.reduction_db() > 0.);
+            s.outputs[0].mute = mute;
+            s.outputs[0].duck_db = if mute { 12. } else { 0. };
+            let out = mix_bus(&mut bus, &s, 0, &[music, SILENCE]);
+            assert_eq!(out, if mute { SILENCE } else { music });
+            s.outputs[0].mute = false;
+            s.outputs[0].duck_db = 12.;
+            assert_eq!(mix_bus(&mut bus, &s, 0, &[music, SILENCE]), music);
+        }
+        s.outputs[0].duck_db = 0.;
+        s.inputs
+            .push(bypassed_channel("loopback:music", "Playback", 1));
+        s.inputs[2].sends[0] = true;
+        s.inputs[1].send_gain[0] = -1.5;
+        // Grouping the two media sends would change the first left sample
+        // from exactly zero to the very quiet microphone sample.
+        let music = [[1., -0.3]; N];
+        let voice = [[1e-8, 0.4]; N];
+        let mut legacy = Ceiling::default();
+        for level in [1., -0.8, 0.1, 0.01] {
+            let playback = [[-level, level]; N];
+            let blocks = [music, voice, playback];
+            let expected = legacy.mix(
+                &s.outputs[0],
+                [(&music, 0.), (&voice, -1.5), (&playback, 0.)].into_iter(),
+            );
+            let actual = mix_bus(&mut bus, &s, 0, &blocks);
+            assert!(
+                actual
+                    .as_flattened()
+                    .iter()
+                    .zip(expected.as_flattened())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
 
     #[test]
     fn muted_delay_is_visible_to_meters_and_compare_but_never_routed() -> Result<()> {
@@ -900,11 +1175,11 @@ mod tests {
             "expected all checks to pass:\n{}",
             first.format_text()
         );
-        assert_eq!(first.checks.len(), 8);
+        assert_eq!(first.checks.len(), 9);
         assert_eq!(first.failed_count(), 0);
         assert!(first.limitation.contains("physical microphones"));
         let text = first.format_text();
-        assert!(text.contains("PASS (8/8 checks passed)"));
+        assert!(text.contains("PASS (9/9 checks passed)"));
         assert!(text.contains("Limitation:"));
     }
 
@@ -959,6 +1234,9 @@ mod tests {
             }),
             ("output_mono", "output_modes", |b| b[0] = [0.75; 2]),
             ("output_swap", "output_modes", |b| b[0].swap(0, 1)),
+            ("duck_talking", "ducking", |b| *b = SILENCE),
+            ("duck_monitor", "ducking", |b| *b = SILENCE),
+            ("duck_release", "ducking", |b| *b = SILENCE),
             ("limit_channel", "limiter_ceiling", |b| *b = [[1.2; 2]; N]),
             ("limit_bus", "limiter_ceiling", |b| *b = [[1.2, 0.3]; N]),
             ("limit_bus", "limiter_ceiling", |b| *b = [[0.985, 0.985]; N]),

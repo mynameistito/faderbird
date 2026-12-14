@@ -17,6 +17,9 @@ pub struct Loudness {
     pub short_term_lufs: Option<f32>,
     pub true_peak_dbtp: Option<f32>,
     pub protection_db: f32,
+    // Report this separately from limiting, after accounting for pending edits.
+    #[serde(skip)]
+    pub duck_reduction_db: f32,
 }
 pub struct Analyzer {
     meter: EbuR128,
@@ -62,6 +65,7 @@ impl Analyzer {
 // never a voice detector or a claim about a downstream application.
 pub(crate) const FLOOR: f32 = 0.0001;
 pub(crate) const MONO_QUIET: &str = "Mono quiet";
+pub(crate) const DUCK_QUIET: &str = "Media ducked";
 
 pub(crate) fn input_meters_fresh(s: &State, i: usize) -> bool {
     s.engine.is_some()
@@ -135,6 +139,21 @@ pub struct Route {
     pub passing: bool,
     pub signal_present: bool,
     pub contribution: f32,
+    pub duck_reduction_db: f32,
+}
+
+pub fn duck_reduction_db(s: &State, j: usize) -> f32 {
+    let bus = &s.session.outputs[j];
+    if bus.duck_db == 0.
+        || bus.mute
+        || s.engine.is_none()
+        || s.meters.frames == 0
+        || !s.meters.matches(&s.session)
+        || s.meters.output_error(j).is_some()
+    {
+        return 0.;
+    }
+    s.meters.loudness.get(j).map_or(0., |m| m.duck_reduction_db)
 }
 
 pub(crate) fn live_input(s: &State, i: usize) -> Option<&InputMeter> {
@@ -210,11 +229,18 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
             passing: false,
             signal_present: false,
             contribution: 0.,
+            duck_reduction_db: 0.,
         };
     }
     // Estimate this source alone before summing and bus limiting. A loud
     // second input must not make an otherwise silent mic appear healthy.
-    let gain = crate::dsp::amp(ch.send_gain[j] + bus.gain);
+    let duck_reduction_db = if ch.source.media() && !meter.backup {
+        duck_reduction_db(s, j)
+    } else {
+        0.
+    };
+    let gain_db = ch.send_gain[j] + bus.gain;
+    let gain = crate::dsp::amp(gain_db - duck_reduction_db);
     let peak = match bus.mode {
         OutputMode::Mono => meter.mono_peak,
         OutputMode::Stereo | OutputMode::Swap => meter.peak,
@@ -225,6 +251,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         "Signal"
     } else if bus.mode == OutputMode::Mono && meter.peak * gain >= FLOOR {
         MONO_QUIET
+    } else if duck_reduction_db > 0. && peak * crate::dsp::amp(gain_db) >= FLOOR {
+        DUCK_QUIET
     } else if meter.raw < FLOOR {
         "Input quiet"
     } else if meter.peak >= FLOOR {
@@ -241,6 +269,7 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         passing: true,
         signal_present,
         contribution,
+        duck_reduction_db,
     }
 }
 
@@ -335,23 +364,28 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         // Diagnose the destination before recommending upstream changes.
         let mut low_send = false;
         let mut mono_quiet = false;
+        let mut duck_quiet = false;
         let mut signal_present = false;
         for j in 0..s.session.outputs.len() {
             let path = route(s, i, j);
             signal_present |= path.signal_present;
             match path.label {
                 MONO_QUIET => mono_quiet = true,
+                DUCK_QUIET => duck_quiet = true,
                 "Low send" => low_send = true,
                 _ => {}
             }
         }
+        if duck_quiet {
+            notes.push("Media ducking is lowering the quiet send. Check again after the microphone goes quiet.");
+        }
         if mono_quiet {
             notes.push("Mono averages left and right. Opposite phases can cancel. Try Stereo on the quiet output.");
-        } else if !signal_present && m.raw < FLOOR {
+        } else if !signal_present && !duck_quiet && m.raw < FLOOR {
             notes.push(
                 "No raw signal above −80 dBFS. Speak and check the device mute and input level.",
             );
-        } else if !signal_present && m.peak < FLOOR {
+        } else if !signal_present && !duck_quiet && m.peak < FLOOR {
             if s.meters.audition_input() == Some(i) {
                 notes.push("Finish the preset preview to check the saved chain.");
             } else if gate_blocked(s, i, &m) {
@@ -428,6 +462,7 @@ pub fn report(s: &State, i: usize) -> Value {
         let path = route(s,i,j);
         json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,"mode":b.mode,
         "why_silent":why_silent_summary(s, i, Some((j, path)), &mic),
+        "duck_db":b.duck_db,"duck_reduction_db":path.duck_reduction_db,
         "output_error":s.meters.output_error(j),"send_gain_db":ch.send_gain[j],"output_gain_db":b.gain,"passing":path.passing,
         "status":path.label,"signal_present":path.signal_present,"contribution_peak_db":level(path.contribution),
         "mix_stereo":stereo(s.meters.stereo_outputs.get(j).copied().unwrap_or_default()),"mix_peak_db":level(s.meters.outputs.get(j).copied().unwrap_or_default()),"mix":s.meters.loudness.get(j)})

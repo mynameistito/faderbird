@@ -339,6 +339,17 @@ fn number(v: &Value) -> String {
         .map(|v| (v as f32).to_string())
         .unwrap_or_else(|| "silent".into())
 }
+fn duck_status(output: &Value) -> String {
+    match output["duck_db"].as_f64() {
+        None => String::new(),
+        Some(0.) => "  duck off".into(),
+        Some(_) => format!(
+            "  duck {} dB  live reduction {:.1} dB",
+            number(&output["duck_db"]),
+            output["duck_reduction_db"].as_f64().unwrap_or(0.)
+        ),
+    }
+}
 fn write_report(out: &mut impl Write, name: &str, s: &Value, json_mode: bool) -> io::Result<()> {
     if json_mode {
         return writeln!(out, "{s}");
@@ -458,6 +469,9 @@ fn write_signal(out: &mut impl Write, result: &Value) -> io::Result<()> {
             measure(&route["mix"]["short_term_lufs"]),
             measure(&route["mix"]["true_peak_dbtp"])
         )?;
+        if let Some(db) = route["duck_reduction_db"].as_f64().filter(|db| *db >= 0.05) {
+            writeln!(out, "  Media ducking   {db:.1} dB reduction")?;
+        }
         write_diagnosis(out, route)?;
     }
     for note in result["notes"].as_array().into_iter().flatten() {
@@ -505,9 +519,9 @@ fn write_status(out: &mut impl Write, s: &Value) -> io::Result<()> {
             let details = if list == "inputs" {
                 format!("{availability}  -> {}", ch["sends"])
             } else if let Some(mode) = ch["mode"].as_str() {
-                format!("{availability}  {mode}")
+                format!("{availability}  {mode}{}", duck_status(ch))
             } else {
-                availability.to_owned()
+                format!("{availability}{}", duck_status(ch))
             };
             writeln!(
                 out,
@@ -732,6 +746,7 @@ const HELP: &str = r#"VoxArc CLI   •   voxarc <command> [options] [--json]
   voxarc effect set --input C1U --effect Expand --param Release=137.5
   voxarc input set --input C1U --gain-db -6
   voxarc output set --output DEVICE_ID --mode mono
+  voxarc output set --output voxarc:mic --duck-db 12
   voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
   voxarc send apply '{"patches":[{"input":"INPUT_ID","output":"voxarc:mic","expected_enabled":false,"enabled":true}]}'
   voxarc volume set --output Headphones --percent 40
@@ -1221,6 +1236,25 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn output_ducking_uses_the_discovered_flag_and_reports_live_reduction() -> Result<()> {
+        let schema =
+            json!({"properties":{"output":{"type":"string"},"duck_db":{"type":["number","null"]}}});
+        let words = shlex::split("--output voxarc:mic --duck-db 12.5").unwrap();
+        assert_eq!(alias("set_output"), "output set");
+        assert_eq!(
+            flags(&schema, &words)?,
+            json!({"output":"voxarc:mic","duck_db":12.5})
+        );
+        assert_eq!(
+            duck_status(&json!({"duck_db":12.5,"duck_reduction_db":8.75})),
+            "  duck 12.5 dB  live reduction 8.8 dB"
+        );
+        assert_eq!(duck_status(&json!({"duck_db":0})), "  duck off");
+        assert_eq!(duck_status(&json!({})), "");
+        Ok(())
+    }
+
     #[test]
     fn exact_effect_args() -> Result<()> {
         let schema = json!({"properties":{"input":{"type":"string"},"effect":{"enum":["Expand"]},"parameters":{},"enabled":{}}});

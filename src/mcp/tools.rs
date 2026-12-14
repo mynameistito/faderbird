@@ -85,8 +85,8 @@ tools! {
     ReplaceInput "replace_input" false "Replace a microphone or app in standby by exact device ID from list_devices. Keeps tuning and mute. Sends default off. To restore, set restore_sends=true and pass this input's reviewed get_status sends array as expected_sends. Any change to the active destination IDs cancels replacement." {input:String,replacement:String,restore_sends:Option<bool>,expected_sends:Option<Vec<String>>},
     Preview "preview_preset" false "Audition a preset on the selected input in Tune without saving. Can immediately change live sound." {input:String,name:String},
     FinishPreview "finish_preset_preview" false "Keep or cancel the named preset audition on this input." {input:String,name:String,keep:bool},
-    Signal "check_signal" true "Trace one input with per-route Why silent guidance, first quiet effect, stopping, virtual mic readiness and autosave state. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send gain, channel mode and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
-    Status "get_status" true "Read running and stopping, virtual mic readiness, autosave, MCP and Broadcast state, device IDs, gains, mute, solo, fallback, offline inputs, active sends, output modes, main output Why silent guidance, first quiet effect and stereo levels with one-second peak hold. Input processed_stereo is before mute. When plugin_meter_dry is true the insert and downstream meters exclude VST3 processing. Null dB indicates silence." {},
+    Signal "check_signal" true "Trace one input with per-route Why silent guidance, first quiet effect, stopping, virtual mic readiness and autosave state. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send gain, media ducking, channel mode and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
+    Status "get_status" true "Read running and stopping, virtual mic readiness, autosave, MCP and Broadcast state, device IDs, gains, mute, solo, fallback, offline inputs, active sends, output modes, main output Why silent guidance, first quiet effect and stereo levels with one-second peak hold. Outputs include configured duck_db and live duck_reduction_db. Input processed_stereo is before mute. When plugin_meter_dry is true the insert and downstream meters exclude VST3 processing. Null dB indicates silence." {},
     Devices "list_devices" true "Scan available microphones, playing applications, outputs and installed VST3 plug-ins. Paused players appear separately in paused_applications. Use the returned IDs for changes." {},
     Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves VoxArc Mic connected and silent." {running:bool},
     Connect "connect_microphone" false "Retry attaching VoxArc Mic using the installed driver. Poll get_status for completion." {},
@@ -95,8 +95,8 @@ tools! {
     Input "set_input" false "Patch an input by ID. Gain -36..24 dB, pan -1..1, delay 0..1000 ms. Use fallback_id 'none' to clear. hold_to_talk false means hold to mute." {input:String,gain_db:Option<f32>,mute:Option<bool>,solo:Option<bool>,mono:Option<bool>,pan:Option<f32>,delay_ms:Option<f32>,fallback_id:Option<String>,key:Option<Key>,hold_to_talk:Option<bool>},
     AddOutput "add_output" false "Add a playback destination or voxarc:mic with all sends off." {output:String},
     RemoveOutput "remove_output" false "Remove a mix destination and its sends. Stop the mix before removing the last one." {output:String},
-    Output "set_output" false "Patch gain (-48..12 dB), mute or mode by exact output ID. stereo preserves channels, mono averages both sides and swap exchanges left and right." {
-        output:String,gain_db:Option<f32>,mute:Option<bool>,
+    Output "set_output" false "Patch gain (-48..12 dB), mute, mode or duck_db (0..24 dB, 0 disables) by exact output ID. stereo preserves channels, mono averages both sides and swap exchanges left and right. Audible microphone sends above -36 dBFS lower only app and playback sends on that output." {
+        output:String,gain_db:Option<f32>,mute:Option<bool>,duck_db:Option<f32>,
         #[serde(default, deserialize_with = "output_mode")]
         #[schemars(with = "OutputMode")]
         mode:Option<OutputMode>
@@ -145,6 +145,7 @@ fn status(s: &State) -> Value {
         .map(|(i, o)| {
             json!({
                 "id":o.device.id,"name":o.device.name,"gain_db":o.gain,"mute":o.mute,"mode":o.mode,
+                "duck_db":o.duck_db,"duck_reduction_db":crate::signal::duck_reduction_db(s,i),
                 "offline":s.meters.output_error(i).is_some(),"output_error":s.meters.output_error(i),
                 "stereo":crate::signal::stereo(s.meters.stereo_outputs.get(i).copied().unwrap_or_default()),"loudness":s.meters.loudness.get(i),"peak_db":db(s.meters.outputs.get(i).copied().unwrap_or_default())
             })
@@ -537,6 +538,9 @@ impl Tool {
                 }
                 if let Some(m) = a.mute {
                     bus.mute = m
+                }
+                if let Some(db) = a.duck_db {
+                    bus.duck_db = bounded(db, 0., crate::model::Bus::MAX_DUCK_DB)?;
                 }
             }
             Self::Input(a) => {

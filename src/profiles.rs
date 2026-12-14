@@ -50,6 +50,7 @@ pub struct DestinationReview {
     pub is_mixer: bool,
     pub available: bool,
     pub gain: f32,
+    pub duck_db: f32,
     pub mute: bool,
     pub mode: OutputMode,
     pub send_count: usize,
@@ -211,6 +212,7 @@ pub fn review(profile: &Profile, devices: &Devices, mic_connected: bool) -> Revi
             is_mixer,
             available,
             gain: bus.gain,
+            duck_db: bus.duck_db,
             mute: bus.mute,
             mode: bus.mode,
             send_count,
@@ -411,6 +413,7 @@ mod tests {
         let mut s = Session::default();
         s.add_bus(Device::virtual_mic());
         s.outputs[0].gain = -3.5;
+        s.outputs[0].duck_db = 12.5;
         s.add_bus(Device {
             id: "headphones".into(),
             name: "Headphones (USB)".into(),
@@ -535,6 +538,8 @@ mod tests {
         assert_eq!(recalled.outputs[0].mode, OutputMode::Swap);
         assert_eq!(recalled.outputs[1].mode, OutputMode::Mono);
         assert_eq!(recalled.outputs[0].gain, -3.5);
+        assert_eq!(recalled.outputs[0].duck_db, 12.5);
+        assert_eq!(recalled.outputs[1].duck_db, 0.);
         assert_eq!(recalled.outputs[1].gain, -6.0);
         assert!(recalled.outputs[1].mute);
         assert_eq!(recalled.reference, session.reference);
@@ -566,6 +571,40 @@ mod tests {
         assert!(replaced.replaced);
         reopened.remove("streaming")?;
         assert!(Library::open(path).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_profiles_default_to_no_ducking_and_invalid_edits_leave_the_file_intact() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profiles.json");
+        let (mut session, _, _) = snapshot(&sample_session())?;
+        let mut store =
+            serde_json::json!({"version":1,"profiles":[{"name":"Old","session":session}]});
+        let outputs = store["profiles"][0]["session"]["outputs"]
+            .as_array_mut()
+            .unwrap();
+        for bus in outputs {
+            bus.as_object_mut().unwrap().remove("duck_db");
+        }
+        let original = serde_json::to_vec(&store)?;
+        fs::write(&path, &original)?;
+        let mut library = Library::open(path.clone());
+        let old = library.prepare_recall("Old")?;
+        assert!(old.outputs.iter().all(|bus| bus.duck_db == 0.));
+        session.outputs[0].duck_db = 24.5;
+        assert!(library.save(&session, "Old", true).is_err());
+        assert!(library.prepare_recall("Old")? == old);
+        assert_eq!(fs::read(&path)?, original);
+
+        store["profiles"][0]["session"]["outputs"][1]["duck_db"] = serde_json::json!(-1);
+        let invalid = serde_json::to_vec(&store)?;
+        fs::write(&path, &invalid)?;
+        let broken = Library::open(path.clone());
+        assert!(broken.problem.is_some());
+        assert!(broken.prepare_recall("Old").is_err());
+        assert_eq!(fs::read(&path)?, invalid);
         Ok(())
     }
 
@@ -762,6 +801,8 @@ mod tests {
         };
 
         let report = review(profile, &devices, false);
+        assert_eq!(report.destinations[0].duck_db, 12.5);
+        assert_eq!(report.destinations[1].duck_db, 0.);
         assert_eq!(report.sources.len(), 2);
         assert!(!report.sources[0].available);
         assert_eq!(
