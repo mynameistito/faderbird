@@ -181,13 +181,6 @@ impl OutputStatus {
         }
     }
 
-    pub(super) fn meter_peak(self) -> f32 {
-        match self {
-            Self::Signal(p) => p,
-            _ => 0.,
-        }
-    }
-
     pub(super) fn badge(self) -> El {
         match self {
             Self::Signal(_) => mono(self.text(), self.color()),

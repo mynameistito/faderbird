@@ -271,7 +271,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
 }
 
 pub fn stereo(m: crate::audio::StereoMeter) -> serde_json::Value {
-    let level = |p: f32| (p > 0.).then(|| db(p));
+    let level = |p: f32| (p >= crate::ui::LEVEL_READOUT_MIN).then(|| db(p));
     serde_json::json!({"left_db":level(m.level[0]), "right_db":level(m.level[1]),
         "left_hold_db":level(m.held[0]), "right_hold_db":level(m.held[1])})
 }

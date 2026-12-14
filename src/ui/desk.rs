@@ -420,7 +420,6 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         let name = &b.device.name;
         let id = b.device.id.clone();
         let status = route_status::output(s, index);
-        let peak = status.meter_peak();
         let count = s.session.inputs.iter().filter(|ch| ch.sends[index]).count();
         choices = choices.child(
             col()
@@ -450,7 +449,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
                         .child(label(name, 14., 650., WHITE).grow(1.).wrap())
                         .child(source_edit::output_remove_button(s, b).px(6.).h(26.)),
                 )
-                .child(meters::output(s, index, peak, SIDE - 66.))
+                .child(meters::output(s, index, status, SIDE - 66.))
                 .child(
                     bar()
                         .child(fine(format!(

@@ -12,8 +12,9 @@ fn fraction(level_db: f32) -> f32 {
     ((level_db + 60.) / 60.).clamp(0., 1.)
 }
 
-pub(super) fn output(s: &State, i: usize, peak: f32, width: f32) -> El {
-    let meter = if peak > 0. {
+pub(super) fn output(s: &State, i: usize, status: route_status::OutputStatus, width: f32) -> El {
+    use route_status::OutputStatus;
+    let meter = if matches!(status, OutputStatus::Signal(_) | OutputStatus::Quiet) {
         s.meters.stereo_outputs.get(i).copied().unwrap_or_default()
     } else {
         StereoMeter::default()

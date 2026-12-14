@@ -835,7 +835,16 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     s.meters.frames = N as u64;
     s.meters.outputs[0] = 0.9;
     s.meters.inputs[0].audible = true;
+    s.meters.inputs[0].stereo.level = [0.5, 1e-10];
+    s.meters.stereo_outputs[0].held = [0., 1.];
     let reading = crate::signal::report(&s, 0);
+    assert_eq!(
+        reading["processed_stereo"]["left_db"],
+        serde_json::json!(db(0.5))
+    );
+    assert!(reading["processed_stereo"]["right_db"].is_null());
+    assert_eq!(reading["routes"][0]["mix_stereo"]["right_hold_db"], 0.);
+    assert!(reading["routes"][0]["mix_stereo"]["left_hold_db"].is_null());
     let route = &reading["routes"][0];
     assert_eq!(route["passing"], true);
     assert_eq!(route["signal_present"], false);

@@ -503,7 +503,7 @@ fn meter_range(p: f32, w: f32, range: f32) -> El {
             .fill(c(if p > 0.93 { RED } else { GREEN })),
     )
 }
-const LEVEL_READOUT_MIN: f32 = 0.00001;
+pub(crate) const LEVEL_READOUT_MIN: f32 = 0.00001;
 
 fn readout(p: f32) -> String {
     if p < LEVEL_READOUT_MIN {
@@ -1997,7 +1997,6 @@ fn routing(s: &State) -> El {
         let bus_id = bus.device.id.clone();
         let mute_id = bus_id.clone();
         let status = route_status::output(s, i);
-        let p = status.meter_peak();
         let mut card = col()
             .key(format!("busCard{}", bus.device.id))
             .gap(12.)
@@ -2016,7 +2015,7 @@ fn routing(s: &State) -> El {
         card = card
             .child(
                 bar()
-                    .child(meters::output(s, i, p, 176.))
+                    .child(meters::output(s, i, status, 176.))
                     .child(space())
                     .child(
                         status
@@ -2590,10 +2589,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         foot = foot.child(cap("MAIN OUT"));
         if let Some(i) = main {
             let status = route_status::output(s, i);
-            let p = status.meter_peak();
             foot = foot
                 .child(body(&s.session.outputs[i].device.name).max_lines(1))
-                .child(meters::output(s, i, p, 155.))
+                .child(meters::output(s, i, status, 155.))
                 .child(status.badge().key("mainOutStatus"));
         } else {
             foot = foot
