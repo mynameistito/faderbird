@@ -47,7 +47,14 @@ pub(crate) fn test_player_id() -> String {
 }
 #[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
+    test_engine_for(&Session::default())
+}
+#[cfg(test)]
+pub(crate) fn test_engine_for(session: &Session) -> Engine {
     Engine {
+        submitted: Arc::new(session.clone()),
+        edit: 0,
+        duck_edits: Vec::new(),
         taps: mpsc::channel().0,
         update: mpsc::channel().0,
         report: mpsc::channel().1,
@@ -307,6 +314,84 @@ fn observe_capture_gates(inputs: &mut [Input], session: &Session, reference_read
     }
 }
 
+// The detector sees the same post-DSP, post-mute blocks as the mix. Test each
+// mic send independently so two quiet mics cannot add up to a false trigger.
+#[derive(Default)]
+struct Ducking {
+    attenuation: f32, // fraction of media amplitude removed
+    hold_frames: usize,
+}
+
+impl Ducking {
+    fn mix<'a>(
+        &mut self,
+        bus: &Bus,
+        sources: impl Iterator<Item = (&'a Block, f32, bool)>,
+        gains: &mut [f32; N],
+    ) -> Block {
+        let mut out = SILENCE;
+        let mut media = SILENCE;
+        let mut has_media = false;
+        let mut triggers = [false; N];
+        let threshold = amp(-36.);
+        for (block, send_db, is_media) in sources {
+            let scale = amp(send_db);
+            if is_media {
+                has_media = true;
+                add_send(&mut media, block, scale);
+            } else {
+                for ((y, x), trigger) in out.iter_mut().zip(block).zip(&mut triggers) {
+                    let [l, r] = x.map(|s| s * scale);
+                    // A mic can disappear when a mono bus sums opposite phases.
+                    let level = match bus.mode {
+                        OutputMode::Mono => mono([l, r]).abs(),
+                        OutputMode::Stereo | OutputMode::Swap => l.abs().max(r.abs()),
+                    };
+                    *trigger |= level > threshold;
+                    y[0] += l;
+                    y[1] += r;
+                }
+            }
+        }
+        if !has_media {
+            *self = Self::default();
+            return out;
+        }
+        // One-pole attack (8 ms) and release (120 ms), holding across short
+        // speech gaps. Advance once per stereo frame, never once per source.
+        let target = 1. - amp(-bus.duck_db);
+        let attack = 1. - (-1f32 / (48. * 8.)).exp();
+        let release = (-1f32 / (48. * 120.)).exp();
+        for (((y, music), trigger), applied) in out.iter_mut().zip(media).zip(triggers).zip(gains) {
+            if trigger {
+                self.hold_frames = 48 * 180;
+            }
+            if self.hold_frames > 0 {
+                self.hold_frames -= 1;
+                self.attenuation += attack * (target - self.attenuation);
+            } else {
+                self.attenuation *= release;
+                if self.attenuation < 1e-6 {
+                    self.attenuation = 0.;
+                }
+            }
+            let gain = 1. - self.attenuation;
+            *applied = gain;
+            y[0] += music[0] * gain;
+            y[1] += music[1] * gain;
+        }
+        out
+    }
+
+    fn reduction_db(&self) -> f32 {
+        if self.attenuation == 0. {
+            0.
+        } else {
+            -db(1. - self.attenuation)
+        }
+    }
+}
+
 fn input_open(c: &Channel, reference_ready: bool, solo: bool, pressed: bool) -> bool {
     (reference_ready || !c.active(Fx::Echo)) && c.audible(solo, pressed)
 }
@@ -337,11 +422,23 @@ fn mono([left, right]: Frame) -> f32 {
     (left + right) * 0.5
 }
 
-// One envelope per output. A loud left sample must attenuate both channels equally.
-struct Ceiling(f32);
+fn add_send(out: &mut Block, block: &Block, scale: f32) {
+    for (y, x) in out.iter_mut().flatten().zip(block.iter().flatten()) {
+        *y += x * scale
+    }
+}
+
+// One stereo-linked limiter and media envelope per output.
+struct Ceiling {
+    gain: f32,
+    ducking: Ducking,
+}
 impl Default for Ceiling {
     fn default() -> Self {
-        Self(1.)
+        Self {
+            gain: 1.,
+            ducking: Ducking::default(),
+        }
     }
 }
 impl Ceiling {
@@ -349,28 +446,49 @@ impl Ceiling {
         &mut self,
         session: &Session,
         bus: usize,
-        blocks: impl Iterator<Item = &'a Block>,
+        blocks: impl Iterator<Item = (&'a Block, Path)> + Clone,
+        meters: Option<&mut Meters>,
     ) -> Block {
-        self.mix(
-            &session.outputs[bus],
-            blocks
-                .zip(&session.inputs)
-                .filter(|(_, ch)| ch.sends[bus])
-                .map(|(block, ch)| (block, ch.send_gain[bus])),
-        )
+        let output = &session.outputs[bus];
+        let sources = blocks
+            .clone()
+            .zip(&session.inputs)
+            .filter(|(_, ch)| ch.sends[bus]);
+        if !output.mute && output.duck_db > 0. {
+            // A fallback is a microphone even on an app or playback channel.
+            let sends = sources.filter(|((_, path), _)| *path != Path::Offline).map(
+                |((block, path), ch)| {
+                    let media = path == Path::Primary && ch.source.media();
+                    (block, ch.send_gain[bus], media)
+                },
+            );
+            let mut gains = [1.; N];
+            let out = self.ducking.mix(output, sends, &mut gains);
+            if let Some(meters) = meters {
+                meters.measure_media(session, bus, blocks, &gains);
+            }
+            self.limit(output, out)
+        } else {
+            // Preserve the original addition order and rounding when disabled.
+            self.mix(
+                output,
+                sources.map(|((block, _), ch)| (block, ch.send_gain[bus])),
+            )
+        }
     }
     fn mix<'a>(&mut self, bus: &Bus, sources: impl Iterator<Item = (&'a Block, f32)>) -> Block {
+        self.ducking = Ducking::default();
         let mut out = SILENCE;
         if bus.mute {
-            self.0 = 1.;
+            self.gain = 1.;
             return out;
         }
         for (block, db) in sources {
-            let scale = amp(db);
-            for (y, x) in out.iter_mut().flatten().zip(block.iter().flatten()) {
-                *y += x * scale
-            }
+            add_send(&mut out, block, amp(db));
         }
+        self.limit(bus, out)
+    }
+    fn limit(&mut self, bus: &Bus, mut out: Block) -> Block {
         let gain = amp(bus.gain);
         let recovery = 1. - (-1f32 / (48. * 85.)).exp();
         for frame in &mut out {
@@ -381,9 +499,9 @@ impl Ceiling {
                 OutputMode::Swap => frame.swap(0, 1),
             }
             let peak = frame[0].abs().max(frame[1].abs()) * gain;
-            self.0 = (self.0 + recovery * (1. - self.0)).min(0.988 / peak.max(0.988));
+            self.gain = (self.gain + recovery * (1. - self.gain)).min(0.988 / peak.max(0.988));
             for y in frame {
-                *y *= gain * self.0
+                *y *= gain * self.gain
             }
         }
         out
@@ -485,10 +603,16 @@ impl InputMeter {
         }
     }
 }
+#[derive(Default, Clone, Copy)]
+pub(crate) struct MediaPeak {
+    pub stereo: f32,
+    pub mono: f32,
+}
+
 #[derive(Default, Clone)]
 pub struct Meters {
-    // Compare reports with the same topology that caused the worker to
-    // open these devices. Only the setup snapshot is shared across reports.
+    // Share the session that produced the report, including live route edits.
+    // The worker never has to copy the full session for a meter update.
     setup: Arc<Session>,
     pub controls: Vec<std::sync::Arc<[(u32, String, f32)]>>,
     pub inputs: Vec<InputMeter>,
@@ -497,6 +621,9 @@ pub struct Meters {
     pub output_errors: Vec<Option<Arc<str>>>,
     pub reference_error: Option<Arc<str>>,
     pub loudness: Vec<crate::signal::Loudness>,
+    // Flat output-major storage, allocated alongside the other meters.
+    pub(crate) media: Vec<Option<MediaPeak>>,
+    pub(crate) edit: u64,
     pub frames: u64,
 }
 impl Meters {
@@ -508,8 +635,63 @@ impl Meters {
             stereo_outputs: vec![StereoMeter::default(); s.outputs.len()],
             output_errors: vec![None; s.outputs.len()],
             loudness: vec![Default::default(); s.outputs.len()],
+            media: vec![None; s.outputs.len() * s.inputs.len()],
             ..Default::default()
         }
+    }
+    // The end-of-block reduction cannot be applied to a decaying input peak.
+    // A releasing envelope would amplify a reading from an earlier block.
+    fn measure_media<'a>(
+        &mut self,
+        s: &Session,
+        j: usize,
+        blocks: impl Iterator<Item = (&'a Block, Path)>,
+        gains: &[f32; N],
+    ) {
+        let offset = j * s.inputs.len();
+        for (i, ((block, path), ch)) in blocks.zip(&s.inputs).enumerate() {
+            let entry = &mut self.media[offset + i];
+            if !ch.sends[j]
+                || !ch.source.media()
+                || path != Path::Primary
+                || !self.inputs[i].audible
+            {
+                *entry = None;
+                continue;
+            }
+            let peaks = entry.get_or_insert_default();
+            peaks.stereo *= 0.94;
+            peaks.mono *= 0.94;
+            for (&frame, &gain) in block.iter().zip(gains) {
+                peaks.stereo = peaks.stereo.max(frame[0].abs().max(frame[1].abs()) * gain);
+                peaks.mono = peaks.mono.max(mono(frame).abs() * gain);
+            }
+        }
+    }
+    fn reset_input_levels(&mut self, i: usize) {
+        self.inputs[i].reset_levels();
+        // The new chain may have much lower gain. Discard the old reading on
+        // every destination without disturbing the other inputs or the hold.
+        for bus in self.media.chunks_exact_mut(self.inputs.len()) {
+            bus[i] = None;
+        }
+    }
+    fn edit_output(&mut self, j: usize, next: &Session, ceiling: &mut Ceiling) {
+        let bus = &next.outputs[j];
+        let reset = bus.mute || bus.duck_db == 0.;
+        if reset {
+            ceiling.ducking = Ducking::default();
+        }
+        if reset || media_mix_changed(&self.setup, next, j) {
+            self.clear_media(j);
+        }
+    }
+    fn clear_media(&mut self, j: usize) {
+        let count = self.inputs.len();
+        self.media[j * count..(j + 1) * count].fill(None);
+    }
+    pub(crate) fn media_peak(&self, i: usize, j: usize) -> Option<MediaPeak> {
+        self.media.get(j * self.inputs.len() + i).copied().flatten()
     }
     pub(crate) fn capture_identity(&self, i: usize) -> Option<(bool, bool, u64)> {
         self.inputs
@@ -529,14 +711,36 @@ impl Meters {
 }
 // A feed can attach after a playback-only mix was started. Keep it paired
 // with the exact routing edit that adds the virtual output.
-type Update = (Session, Option<Arc<Feed>>);
+pub(crate) type Update = (Arc<Session>, Option<Arc<Feed>>, u64);
 pub struct Engine {
+    submitted: Arc<Session>,
+    pub(crate) edit: u64,
+    duck_edits: Vec<u64>,
     taps: Sender<compare::LiveTap>,
     pub update: Sender<Update>,
     pub report: Receiver<Result<Meters>>,
     worker: thread::JoinHandle<()>,
 }
 impl Engine {
+    pub(crate) fn publish(&mut self, next: Session, feed: Option<Arc<Feed>>) {
+        // Compare consecutive submissions, even while reports are in flight.
+        // A quick off/on must invalidate the older report, but a headphone
+        // edit must not extend the wait for an earlier speaker edit.
+        self.edit += 1;
+        self.duck_edits.resize(next.outputs.len(), 0);
+        for (j, edit) in self.duck_edits.iter_mut().enumerate() {
+            if next.outputs[j].duck_db > 0. && media_mix_changed(&self.submitted, &next, j) {
+                *edit = self.edit;
+            }
+        }
+        self.submitted = Arc::new(next);
+        let _ = self.update.send((self.submitted.clone(), feed, self.edit));
+    }
+    pub(crate) fn media_current(&self, meters: &Meters, j: usize) -> bool {
+        self.duck_edits
+            .get(j)
+            .is_none_or(|edit| meters.edit >= *edit)
+    }
     // Dropping both channels requests shutdown and releases blocked sends.
     // The UI only polls completion; device teardown can block indefinitely.
     pub fn retire(self) -> thread::JoinHandle<()> {
@@ -547,22 +751,56 @@ pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
     let (taps, requests) = mpsc::channel();
     let (update, rx) = mpsc::channel();
     let (tx, report) = mpsc::sync_channel(4);
+    let submitted = Arc::new(session);
+    let initial = submitted.clone();
     let worker = thread::Builder::new()
         .name("VoxArc mixer".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            if let Err(e) = run(session, rx, &tx, feed, requests) {
+            if let Err(e) = run(initial, rx, &tx, feed, requests) {
                 let _ = tx.send(Err(e));
             }
         })
         .expect("audio worker");
     Engine {
+        submitted,
+        edit: 0,
+        duck_edits: Vec::new(),
         taps,
         update,
         report,
         worker,
     }
 }
+// Each microphone can drive the detector. A change to any of this bus's
+// sends can therefore change the measured contribution of every media send.
+fn media_mix_changed(prev: &Session, next: &Session, j: usize) -> bool {
+    if prev.outputs.get(j) != next.outputs.get(j) || prev.inputs.len() != next.inputs.len() {
+        return true;
+    }
+    let solo = |s: &Session| s.inputs.iter().any(|ch| ch.solo);
+    solo(prev) != solo(next)
+        || prev.inputs.iter().zip(&next.inputs).any(|(a, b)| {
+            if !a.sends[j] || !b.sends[j] {
+                return a.sends[j] != b.sends[j];
+            }
+            a.send_gain[j] != b.send_gain[j]
+                || a.mute != b.mute
+                || a.solo != b.solo
+                || a.gain != b.gain
+                || a.pan != b.pan
+                || a.mono != b.mono
+                || a.delay != b.delay
+                || a.key != b.key
+                || a.talk != b.talk
+                || a.source != b.source
+                || a.fallback != b.fallback
+                || a.plugin != b.plugin
+                || a.controls != b.controls
+                || a.stages != b.stages
+        })
+}
+
 fn topology(a: &Session, b: &Session) -> bool {
     a.outputs.len() == b.outputs.len() && can_keep_streams(a, b)
 }
@@ -594,7 +832,7 @@ fn preview_transitions(a: &Session, b: &Session) -> impl Iterator<Item = usize> 
 }
 
 fn run(
-    mut s: Session,
+    mut s: Arc<Session>,
     rx: Receiver<Update>,
     tx: &SyncSender<Result<Meters>>,
     mut feed: Option<Arc<Feed>>,
@@ -602,6 +840,7 @@ fn run(
 ) -> Result<()> {
     backend::init()?;
     let mut tap = None;
+    let mut edit = 0;
     'setup: loop {
         ensure!(
             !s.inputs.is_empty() && !s.outputs.is_empty(),
@@ -627,21 +866,29 @@ fn run(
         let mut master = 0;
         let mut sinks = Vec::new();
         let mut meters = Vec::new();
-        let mut ceilings = Vec::new();
+        let mut ceilings: Vec<Ceiling> = Vec::new();
         let mut stats = Meters {
+            edit,
             controls: inputs.iter().map(|i| i.fx.controls().into()).collect(),
             ..Meters::for_session(&s)
         };
         loop {
             loop {
                 match rx.try_recv() {
-                    Ok((next, next_feed)) => {
+                    Ok((next, next_feed, revision)) => {
+                        edit = revision;
+                        stats.edit = revision;
                         feed = next_feed;
                         if !can_keep_streams(&s, &next) {
                             s = next;
                             continue 'setup;
                         }
                         observe_capture_gates(&mut inputs, &next, reference_ready);
+                        // Invalidate old peaks on each edit, even when an off/on
+                        // pair arrives before the next block is rendered.
+                        for (j, ceiling) in ceilings.iter_mut().enumerate() {
+                            stats.edit_output(j, &next, ceiling);
+                        }
                         // Apply every queued transition before rendering. A → B → Keep
                         // must discard A even if no block ran between B and Keep.
                         for i in preview_transitions(&s, &next) {
@@ -649,14 +896,12 @@ fn run(
                                 .fx
                                 .update_preview(&s.inputs[i], &next.inputs[i])
                                 .with_context(|| next.inputs[i].source.name.clone())?;
-                            stats.inputs[i].reset_levels();
+                            stats.reset_input_levels(i);
                         }
                         for (input, ch) in inputs.iter_mut().zip(&next.inputs) {
                             input.fx.prepare_speech(ch);
                         }
-                        if s.audition != next.audition {
-                            stats.setup = Arc::new(next.clone());
-                        }
+                        stats.setup = next.clone();
                         s = next;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
@@ -679,12 +924,12 @@ fn run(
                     ceilings.push(Ceiling::default());
                 }
                 if stats.outputs.len() != sinks.len() {
-                    stats.setup = Arc::new(s.clone());
                     stats.outputs.resize(sinks.len(), 0.);
                     stats
                         .stereo_outputs
                         .resize(sinks.len(), StereoMeter::default());
                     stats.loudness.resize(sinks.len(), Default::default());
+                    stats.media.resize(sinks.len() * inputs.len(), None);
                     stats.output_errors.resize(sinks.len(), None);
                 }
             }
@@ -729,19 +974,22 @@ fn run(
                 tap = None;
             }
             let solo = s.inputs.iter().any(|c| c.solo);
-            for ((input, c), m) in inputs.iter_mut().zip(&s.inputs).zip(&mut stats.inputs) {
+            for (i, (input, c)) in inputs.iter_mut().zip(&s.inputs).enumerate() {
                 let audible = input
                     .tick(c, solo, far.as_ref(), &mut tap)
                     .with_context(|| c.source.name.clone())?;
+                let m = &mut stats.inputs[i];
                 m.set_path(input.capture.path);
                 m.capture_error = input.capture.error().cloned();
                 if m.offline {
                     continue;
                 }
-                if m.plugin_meter_dry != input.fx.plugin_meter_dry() {
-                    m.reset_levels();
-                    m.plugin_meter_dry = input.fx.plugin_meter_dry();
+                let dry = input.fx.plugin_meter_dry();
+                if m.plugin_meter_dry != dry {
+                    stats.reset_input_levels(i);
                 }
+                let m = &mut stats.inputs[i];
+                m.plugin_meter_dry = dry;
                 m.raw = input.raw.max(m.raw * 0.94);
                 m.update_peaks(input.processed, audible);
                 m.gate_open = c.active(Fx::Gate) && input.fx.open;
@@ -752,7 +1000,14 @@ fn run(
                 }
             }
             for (i, (sink, bus)) in sinks.iter_mut().zip(&s.outputs).enumerate() {
-                let block = ceilings[i].mix_routed(&s, i, inputs.iter().map(|input| &input.block));
+                let block = ceilings[i].mix_routed(
+                    &s,
+                    i,
+                    inputs
+                        .iter()
+                        .map(|input| (&input.block, input.capture.path)),
+                    Some(&mut stats),
+                );
                 if i == master {
                     sink.stream
                         .as_mut()
@@ -770,13 +1025,15 @@ fn run(
                     stats.outputs[i] = 0.;
                     stats.stereo_outputs[i] = StereoMeter::default();
                     stats.loudness[i] = Default::default();
+                    stats.clear_media(i);
                     stats.output_errors[i] = sink.error.clone();
                     ceilings[i] = Ceiling::default();
                     continue;
                 } else if stats.output_errors[i].take().is_some() {
                     meters[i] = crate::signal::Analyzer::new()?;
                 }
-                stats.loudness[i] = meters[i].push(&block, ceilings[i].0)?;
+                stats.loudness[i] = meters[i].push(&block, ceilings[i].gain)?;
+                stats.loudness[i].duck_reduction_db = ceilings[i].ducking.reduction_db();
                 if bus.mute {
                     stats.stereo_outputs[i] = StereoMeter::default();
                 }
@@ -878,6 +1135,87 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn live_send_edits_drop_the_affected_media_peaks_without_resetting_the_hold() {
+        let mut session = Session::default();
+        for id in ["out", "phones"] {
+            session.add_bus(Device {
+                id: id.into(),
+                name: id.into(),
+            });
+            session.outputs.last_mut().unwrap().duck_db = 24.;
+        }
+        let mut media = Channel::new(
+            Device {
+                id: "loopback:music".into(),
+                name: "Music".into(),
+            },
+            2,
+        );
+        media.sends.fill(true);
+        session.inputs.push(media);
+        let mut meters = Meters::for_session(&session);
+        meters.media.fill(Some(MediaPeak {
+            stereo: 0.1,
+            mono: 0.1,
+        }));
+        let mut ceilings = [Ceiling::default(), Ceiling::default()];
+        ceilings[0].ducking.hold_frames = 120;
+        for enabled in [false, true] {
+            session.inputs[0].sends[0] = enabled;
+            for (j, ceiling) in ceilings.iter_mut().enumerate() {
+                meters.edit_output(j, &session, ceiling);
+            }
+            meters.setup = Arc::new(session.clone());
+        }
+        assert!(meters.media_peak(0, 0).is_none());
+        assert_eq!(meters.media_peak(0, 1).unwrap().mono, 0.1);
+        assert_eq!(ceilings[0].ducking.hold_frames, 120);
+    }
+    #[test]
+    fn effect_edits_invalidate_the_duck_meter_only_where_the_source_is_sent() {
+        let mut session = Session::default();
+        for id in ["speakers", "phones"] {
+            session.add_bus(Device {
+                id: id.into(),
+                name: id.into(),
+            });
+            session.outputs.last_mut().unwrap().duck_db = 12.;
+        }
+        let mut mic = Channel::new(Device::default(), 2);
+        mic.sends = vec![true, false];
+        session.inputs.push(mic);
+        let mut engine = test_engine_for(&session);
+        let mut meters = Meters::for_session(&session);
+        let mut ceiling = Ceiling::default();
+        for edit in 0..3 {
+            let ch = &mut session.inputs[0];
+            let stage = ch
+                .stages
+                .iter_mut()
+                .find(|stage| stage.kind == Fx::Gate)
+                .unwrap();
+            match edit {
+                0 => stage.on = !stage.on,
+                1 => stage.values[0] += 1.,
+                _ => {
+                    ch.controls.insert(7, 0.75);
+                }
+            }
+            engine.publish(session.clone(), None);
+            assert!(!engine.media_current(&meters, 0), "edit {edit}");
+            assert!(engine.media_current(&meters, 1));
+            meters.media[0] = Some(MediaPeak {
+                stereo: 0.2,
+                mono: 0.1,
+            });
+            meters.edit_output(0, &session, &mut ceiling);
+            assert!(meters.media_peak(0, 0).is_none());
+            meters.setup = engine.submitted.clone();
+            meters.edit = engine.edit;
+            assert!(engine.media_current(&meters, 0));
+        }
+    }
+    #[test]
     fn output_modes_preserve_routes_and_reuse_streams() {
         let mut s = Session::default();
         s.add_bus(Device::virtual_mic());
@@ -900,7 +1238,9 @@ mod tests {
         ] {
             s.outputs[1].mode = mode;
             assert!(topology(&original, &s));
-            let mix = |s: &Session, j| Ceiling::default().mix_routed(s, j, [&block].into_iter());
+            let mix = |s: &Session, j| {
+                Ceiling::default().mix_routed(s, j, [(&block, Path::Primary)].into_iter(), None)
+            };
             assert_eq!(mix(&s, 0), block);
             for [left, right] in mix(&s, 1) {
                 assert!((left - expected[0] * scale).abs() < 1e-6);
@@ -1063,6 +1403,9 @@ fn stop_retires_writer_before_restart() {
         done.send(()).unwrap();
     });
     let retiring = Engine {
+        submitted: Arc::default(),
+        edit: 0,
+        duck_edits: Vec::new(),
         taps: mpsc::channel().0,
         update,
         report,
@@ -1095,10 +1438,8 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     s.nv.devices = physical.clone();
     let (update, changes) = mpsc::channel();
     s.engine = Some(Engine {
-        taps: mpsc::channel().0,
         update,
-        report: mpsc::channel().1,
-        worker: thread::spawn(|| {}),
+        ..test_engine_for(&s.session)
     });
     s.waiting = Some(mpsc::channel().1);
     s.reads_mic = true;
@@ -1109,13 +1450,13 @@ fn live_edits_during_refresh_keep_only_the_return_paused() {
     s.session.inputs[0].gain = -6.;
     s.changed();
     s.save = None;
-    let (edited, _) = changes.try_recv().unwrap();
+    let (edited, _, _) = changes.try_recv().unwrap();
     assert_eq!(edited.inputs[0].gain, -6.);
     assert_eq!(edited.inputs[0].sends, [false, true]);
     s.waiting = None;
     s.nv.devices = physical;
     s.update_live();
-    let (restored, _) = changes.try_recv().unwrap();
+    let (restored, _, _) = changes.try_recv().unwrap();
     assert_eq!(restored.inputs[0].gain, -6.);
     assert_eq!(restored.inputs[0].sends, [true, true]);
 }
@@ -1125,12 +1466,7 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     let mut s = crate::State::test_state();
     s.session.add_bus(Device::virtual_mic());
     s.session.inputs.push(Channel::new(Device::default(), 1));
-    s.engine = Some(Engine {
-        taps: mpsc::channel().0,
-        update: mpsc::channel().0,
-        report: mpsc::channel().1,
-        worker: thread::spawn(|| {}),
-    });
+    s.engine = Some(test_engine_for(&s.session));
     s.meters = Meters::for_session(&s.session);
     s.meters.frames = N as u64;
     s.meters.outputs[0] = 0.9;
@@ -1226,12 +1562,7 @@ fn exiting_a_soloed_player_never_transmits_a_blocked_mic() {
     s.session.inputs.push(app.clone());
     app.source.id = "pid:8:456".into();
     s.session.inputs.push(app);
-    s.engine = Some(Engine {
-        taps: mpsc::channel().0,
-        update: mpsc::channel().0,
-        report: mpsc::channel().1,
-        worker: thread::spawn(|| {}),
-    });
+    s.engine = Some(test_engine_for(&s.session));
     s.meters = Meters::for_session(&s.session);
     s.meters.frames = N as u64;
     s.meters.inputs[1].offline = true;
@@ -1270,10 +1601,8 @@ fn meter_reports_follow_devices_across_live_routing_edits() {
     }
     let (tx, report) = mpsc::channel();
     s.engine = Some(Engine {
-        taps: mpsc::channel().0,
-        update: mpsc::channel().0,
         report,
-        worker: thread::spawn(|| {}),
+        ..test_engine_for(&s.session)
     });
     let mut old = Meters::for_session(&s.session);
     old.frames = N as u64;

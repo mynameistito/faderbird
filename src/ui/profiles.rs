@@ -191,7 +191,7 @@ fn sidebar(s: &State, selected_name: Option<&str>) -> El {
     }
 
     side = side.child(
-        fine("Saves chains, gains, sends, output levels and modes, fallbacks and hotkeys. Excludes app audio, A/B swaps, active VST3 state and Broadcast.")
+        fine("Saves chains, gains, sends, output levels, modes and media ducking, fallbacks and hotkeys. Excludes app audio, A/B swaps, active VST3 state and Broadcast.")
             .wrap(),
     );
 
@@ -324,7 +324,7 @@ fn overview_panel() -> El {
         .child(line())
         .child(cap("PRESERVED IN PROFILES"))
         .child(
-            body("Microphones, speaker audio loopbacks, effect chains, gains, pan, sync delay, mute, solo, mono, routing sends, output levels and modes, fallback mics, echo reference and push keys.")
+            body("Microphones, speaker audio loopbacks, effect chains, gains, pan, sync delay, mute, solo, mono, routing sends, output levels, modes and media ducking, fallback mics, echo reference and push keys.")
                 .wrap(),
         )
         .child(line())
@@ -513,6 +513,11 @@ fn review_panel(s: &State, profile: &Profile) -> El {
         let mut details = vec![
             format!("Output {}", format_db(dst.gain)),
             dst.mode.name().into(),
+            if dst.duck_db == 0. {
+                "Ducking off".into()
+            } else {
+                format!("Duck media {} dB", dst.duck_db)
+            },
             format!(
                 "{} {}",
                 dst.send_count,
@@ -663,6 +668,7 @@ mod tests {
                 s.profiles = profiles::Library::open(store_path.clone());
                 s.session.add_bus(Device::virtual_mic());
                 s.session.outputs[0].gain = -2.5;
+                s.session.outputs[0].duck_db = 7.5;
                 s.session.add_bus(Device {
                     id: "phones".into(),
                     name: "Headphones (USB)".into(),
@@ -766,6 +772,7 @@ mod tests {
                 rt.update(|s, _| {
                     s.session.inputs[0].gain = -12.0;
                     s.session.outputs[1].mode = OutputMode::Swap;
+                    s.session.outputs[0].duck_db = 0.;
                     s.session.inputs.push(Channel::new(
                         Device {
                             id: "mic-substitute".into(),
@@ -828,6 +835,11 @@ mod tests {
                 // Selecting a profile opens review without recalling immediately; cancel closes review.
                 tap(&mut rt, "selectProfile0");
                 assert_eq!(rt.state.session.inputs[0].gain, -12.0);
+                assert!(rt.elements().iter().any(|el| {
+                    el.text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("Duck media 7.5 dB"))
+                }));
                 assert!(rt.find("confirmRecallProfile").is_some());
                 tap(&mut rt, "cancelRecallProfile");
                 assert!(rt.find("confirmRecallProfile").is_none());
@@ -877,6 +889,8 @@ mod tests {
                 assert!(!restored.active(Fx::Plugin));
                 assert!(restored.alternate.is_none());
                 assert_eq!(rt.state.session.outputs[0].gain, -2.5);
+                assert_eq!(rt.state.session.outputs[0].duck_db, 7.5);
+                assert_eq!(rt.state.session.outputs[1].duck_db, 0.);
                 assert_eq!(rt.state.session.outputs[1].gain, -7.0);
                 assert!(rt.state.session.outputs[1].mute);
                 assert_eq!(rt.state.session.outputs[1].mode, OutputMode::Mono);

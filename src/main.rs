@@ -819,10 +819,8 @@ impl State {
         if let Some(sink) = &self.live_sink {
             let _ = sink.send(next.clone());
         }
-        if let Some(engine) = &self.engine {
-            let _ = engine
-                .update
-                .send((next, self.mic.as_ref().map(|m| m.feed.clone())));
+        if let Some(engine) = &mut self.engine {
+            engine.publish(next, self.mic.as_ref().map(|m| m.feed.clone()));
         }
     }
     fn retire_engine(&mut self) {

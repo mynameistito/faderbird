@@ -470,10 +470,7 @@ mod tests {
     };
     use std::{sync::mpsc, thread};
 
-    type EngineUpdate = (
-        crate::model::Session,
-        Option<std::sync::Arc<crate::microphone::Feed>>,
-    );
+    use crate::audio::Update as EngineUpdate;
 
     fn text_of(rt: &rune::Runtime<State>, key: &str) -> String {
         let elements = rt.elements();
@@ -590,7 +587,7 @@ mod tests {
                 assert!(
                     typed_updates
                         .iter()
-                        .all(|(sess, _)| !sess.inputs[1].sends[0])
+                        .all(|(sess, _, _)| !sess.inputs[1].sends[0])
                 );
                 assert_eq!(
                     typed_updates.last().unwrap().0.inputs[1].send_gain[0],
@@ -615,7 +612,7 @@ mod tests {
                 assert!(
                     drag_updates
                         .iter()
-                        .all(|(sess, _)| !sess.inputs[1].sends[0])
+                        .all(|(sess, _, _)| !sess.inputs[1].sends[0])
                 );
 
                 // Off-send on a secondary output is also present and dimmed.

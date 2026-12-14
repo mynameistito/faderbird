@@ -110,6 +110,14 @@ The L/R bars below each channel show the processed input before mute and solo. T
 
 In **Mixer**, choose **Remove** on a channel or output, check the name and affected sends, then confirm. Offline devices work the same way. You can also remove inputs from **Tune** and outputs from **Routing**. Stop the mix first if it’s the last input or output. To keep the tuning and change microphones instead, choose **Edit → Replace source** in standby.
 
+### Lower music while you speak
+
+In **Mixer**, select the output that carries your voice and music. Set **Duck media** to the amount you want the music to drop. Try **12 dB** on VoxArc Mic and leave your headphone mix at **0 dB**. Each output accepts 0–24 dB. Zero turns ducking off and is the default, including for older sessions and profiles.
+
+An audible microphone send must exceed −36 dBFS after effects and send gain. A stereo output checks either side. A mono output checks the channel average. A muted, silent, offline, solo-blocked or unrouted mic cannot trigger ducking. A fallback microphone counts as a mic. Any sound above the threshold can trigger it, including background noise.
+
+Only app and speaker playback sends on that output get quieter. **Live reduction** shows how much. The gain eases down, holds for 180 ms across short pauses and returns smoothly. Microphones and other destinations keep their levels. Ducking never changes sends or their saved gains. The output limiter still protects the combined mix.
+
 ### Hear what your effects change
 
 1. Choose **Tune** on your microphone and open **Compare** above the signal chain. Confirm the microphone shown next to **Record from**. To change it, go back to **Tune** and select another mic. You can record while live or in standby. Live recording uses the selected mic before effects and stops if it disconnects or switches to a fallback.
@@ -121,7 +129,7 @@ The take stays in memory. Use **Discard take** to clear it and stay in Compare. 
 
 ### Save a mix or switch setups
 
-Choose **Mixer → Profiles**, name your mix and select **Save**. For example, keep separate mixes for calls and streaming. A profile includes input processing, hotkeys, fallback microphones, outputs, sends and levels. Review each output’s channel mode before recall. Applications are session-only. A/B comparisons and Broadcast settings stay outside the profile, and VST3 inserts load bypassed.
+Choose **Mixer → Profiles**, name your mix and select **Save**. For example, keep separate mixes for calls and streaming. A profile includes input processing, hotkeys, fallback microphones, outputs, sends and levels. Review each output’s channel mode and media ducking before recall. Applications are session-only. A/B comparisons and Broadcast settings stay outside the profile, and VST3 inserts load bypassed.
 
 Stop the mix and select a profile to review its sources and destinations. **Refresh devices** checks for missing hardware. **Recall in Standby** replaces the current mix, including any app channels. Save a profile first if you want to return to the current setup. Missing devices keep their IDs. Check your sends before starting again.
 
@@ -142,7 +150,7 @@ Open **Signal check**, choose your input and select a destination in the **Why s
 
 ### Native audio self-test
 
-Choose **Signal check → Run self-test**. Eight offline checks cover silence, voice processing, send levels, mutes, solo, summing, output modes and limiting. They use synthetic audio and never open a microphone or transmit a signal. Check real devices, drivers, plug-ins and the receiving app separately.
+Choose **Signal check → Run self-test**. Nine offline checks cover silence, voice processing, send levels, mutes, solo, summing, output modes, media ducking and limiting. They use synthetic audio and never open a microphone or transmit a signal. Check real devices, drivers, plug-ins and the receiving app separately.
 
 <details>
 <summary>Run the self-test from a terminal or source checkout</summary>
@@ -180,7 +188,7 @@ cargo run --locked --bin voxarc -- --self-test
 <details>
 <summary>Read signal levels, loudness and true peaks</summary>
 
-Each destination shows **This input · estimated** separately from **Full mix**. The first meter estimates the selected input’s peak after send gain, output mode and output gain, before summing and limiting. A loud app can keep the full mix moving while your microphone is silent. **Input quiet**, **Gate closed**, **Chain quiet** and **Low send** show where to look. **Mono quiet** means the channel average fell below the signal threshold. Opposite-phase signals can cancel each other. Try **Stereo** on that output to compare. This measures signal level, so even background noise can register.
+Each destination shows **This input · estimated** separately from **Full mix**. The first meter estimates the selected input’s peak after send gain, media ducking, output mode and output gain, before summing and limiting. A loud app can keep the full mix moving while your microphone is silent. **Input quiet**, **Gate closed**, **Chain quiet** and **Low send** show where to look. **Mono quiet** means the channel average fell below the signal threshold. Opposite-phase signals can cancel each other. Try **Stereo** on that output to compare. This measures signal level, so even background noise can register.
 
 In `check_signal`, `passing` means the path is open. `signal_present` means this input’s estimated peak is at least −80 dBFS on that path. Read `status` for the reason and `contribution_peak_db` for the level. Verify the receiving device and input meter separately in Discord or your recording app.
 
@@ -313,6 +321,8 @@ voxarc output set --output voxarc:mic --mode mono
 voxarc output set --output voxarc:mic --mode stereo
 voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
 voxarc send set --input C1U --output voxarc:mic --gain-db -6
+voxarc output set --output voxarc:mic --duck-db 12
+voxarc status
 voxarc chain --input G321
 voxarc devices --json
 voxarc volume set --output Headphones --percent 40
@@ -345,10 +355,13 @@ For an input with a backup mic, review both IDs and the current capture state be
 
 MCP `set_sends` accepts the same JSON object. A missing ID, duplicate cell, stale switch or feedback loop rejects the whole batch. Read status again before retrying. A successful call returns the updated status and keeps all send levels, mute and solo settings.
 
-For a mode change, use the exact `outputs[].id` from `voxarc status --json` or `get_status`. Choose `--mode stereo`, `--mode mono` or `--mode swap`. The equivalent MCP call is `set_output` with `{"output":"<output ID>","mode":"swap"}`. You can include `gain_db` and `mute` in the same call. An invalid mode leaves all three settings unchanged. Read `outputs[].mode` in status or `routes[].mode` in `check_signal`.
+For a mode change, use the exact `outputs[].id` from `voxarc status --json` or `get_status`. Choose `--mode stereo`, `--mode mono` or `--mode swap`. The equivalent MCP call is `set_output` with `{"output":"<output ID>","mode":"swap"}`. You can include `gain_db` and `mute` in the same call. An invalid mode leaves all settings unchanged. Read `outputs[].mode` in status or `routes[].mode` in `check_signal`.
+
+Use `voxarc output set --output voxarc:mic --duck-db 0` to disable ducking. In MCP, call `set_output` with `{"output":"voxarc:mic","duck_db":12}` to set a 12 dB drop. In `get_status` and `status --json`, `outputs[].duck_db` is the configured amount and `outputs[].duck_reduction_db` is the live reduction. Both use positive dB values. In `check_signal`, each route’s `duck_reduction_db` applies to the selected input only and is zero for microphones and blocked sends.
 
 | CLI | MCP |
 | --- | --- |
+| `output set --output voxarc:mic --duck-db 12` | `set_output` |
 | `profile list [--name Desk]` | `list_profiles` |
 | `profile save --name Desk [--replace true]` | `save_profile` |
 | `profile recall --name Desk --confirm true` | `recall_profile` |

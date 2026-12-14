@@ -442,7 +442,7 @@ fn output_modes(bus: &crate::model::Bus) -> El {
 }
 
 fn outputs(s: &State, bus: Option<usize>) -> El {
-    let mut side = panel().w(SIDE).gap(10.).child(
+    let mut side = panel().w(SIDE).gap(6.).child(
         bar()
             .child(title("Outputs"))
             .child(space())
@@ -451,7 +451,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
     let Some(j) = bus else {
         return side.child(fine("Add a destination to start routing channels.").wrap());
     };
-    let mut choices = scroll("deskOutputs").gap(7.);
+    let mut choices = scroll("deskOutputs").gap(6.);
     for (index, b) in s.session.outputs.iter().enumerate() {
         let selected = index == j;
         let name = &b.device.name;
@@ -461,8 +461,9 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         choices = choices.child(
             col()
                 .key(format!("deskOutput{id}"))
-                .gap(8.)
-                .padding(12.)
+                .gap(5.)
+                .px(12.)
+                .py(6.)
                 .radius(9.)
                 .fill(c(if selected { 0x2b2129 } else { RAISED }))
                 .border(1., c(if selected { 0x994353 } else { LINE }))
@@ -483,7 +484,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
                         } else {
                             DIM
                         })))
-                        .child(label(name, 14., 650., WHITE).grow(1.).wrap())
+                        .child(label(name, 14., 650., WHITE).grow(1.).wrap().max_lines(2))
                         .child(source_edit::output_remove_button(s, b).px(6.).h(26.)),
                 )
                 .child(meters::output(s, index, status, SIDE - 66.))
@@ -503,20 +504,48 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         )
     }
     let bus = &s.session.outputs[j];
+    let reduction = crate::signal::duck_reduction_db(s, j);
+    let reading = if bus.duck_db == 0. {
+        "Off".to_owned()
+    } else {
+        format!("{reduction:.1} dB")
+    };
     side = side
         .child(choices)
         .child(line())
-        .child(cap("SELECTED OUTPUT"))
-        .child(body(&bus.device.name).wrap().max_lines(2))
+        .child(
+            col()
+                .gap(3.)
+                .child(cap("SELECTED OUTPUT"))
+                .child(body(&bus.device.name).wrap().max_lines(2)),
+        )
         .child(output_modes(bus))
         .child(slider(
             s,
             format!("deskMaster{}", bus.device.id),
             ("Gain", -48., 12., 0., "dB"),
             bus.gain,
-            SIDE - 40.,
+            SIDE - 36.,
             output_gain(bus.device.id.clone()),
         ))
+        .child(
+            col()
+                .gap(3.)
+                .child(slider(
+                    s,
+                    format!("deskDuck{}", bus.device.id),
+                    ("Duck media", 0., crate::model::Bus::MAX_DUCK_DB, 0., "dB"),
+                    bus.duck_db,
+                    SIDE - 36.,
+                    output_ducking(bus.device.id.clone()),
+                ))
+                .child(
+                    bar().child(fine("Live reduction")).child(space()).child(
+                        mono(reading, if reduction >= 0.05 { GREEN } else { MUTED })
+                            .key(format!("deskDuckLive{}", bus.device.id)),
+                    ),
+                ),
+        )
         .child(
             button(
                 if bus.mute {
@@ -883,6 +912,102 @@ mod tests {
             .inputs
             .push(Channel::new(device("other", "Mic"), 0));
         assert!(s.mic_replacement(&s.session.inputs[0]).is_none());
+    }
+
+    #[test]
+    fn ducking_edits_only_the_selected_output_and_fits_the_minimum_window() {
+        let mut s = State::test_state();
+        s.session.add_bus(Device::virtual_mic());
+        s.session
+            .add_bus(device("phones", "Headphones (USB Audio Device)"));
+        s.session.inputs.push(Channel::new(device("mic", "Mic"), 2));
+        let mut player = Channel::new(device("loopback:player", "Music"), 2);
+        player.sends.fill(true);
+        player.send_gain = vec![-6., -3.];
+        s.session.inputs.push(player);
+        let before = s.session.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.live_sink = Some(tx);
+        let mut rt = mixer(s);
+        rt.click("deskOutputphones");
+        let check_layout = |rt: &rune::Runtime<State>| {
+            let elements = rt.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} missing"))
+                    .rect
+            };
+            let list = rect("deskOutputs");
+            let last = rect("deskOutputphones");
+            assert!(
+                last[1] + last[3] <= list[1] + list[3],
+                "Output card clipped: {last:?} in {list:?}"
+            );
+            let mut bottom = 0.;
+            for key in [
+                "deskOutputs",
+                "deskMasterphonesTrack",
+                "deskDuckphonesValue",
+                "deskDuckphonesTrack",
+                "deskDuckLivephones",
+                "deskMasterMutephones",
+                "footerBar",
+            ] {
+                let [x, y, w, h] = rect(key);
+                assert!(
+                    x >= 0. && w > 0. && x + w <= 1070.,
+                    "{key} outside window: {:?}",
+                    rect(key)
+                );
+                assert!(
+                    y >= bottom && h > 0. && y + h <= 650.,
+                    "{key} overlaps or overflows: {:?}",
+                    rect(key)
+                );
+                bottom = y + h;
+            }
+        };
+        check_layout(&rt);
+        rt.click("deskDuckphones");
+        rt.key(rune::Key::Text("24.1".into()).into());
+        rt.click("applyNumber");
+        assert!(rt.state.number.as_ref().is_some_and(|n| n.invalid));
+        assert!(rt.state.session == before);
+        assert!(rx.try_recv().is_err());
+        check_layout(&rt);
+        rt.click("cancelNumber");
+        rt.click("deskDuckphones");
+        rt.key(rune::Key::Text("12.5".into()).into());
+        rt.click("applyNumber");
+        let mut expected = before;
+        expected.outputs[1].duck_db = 12.5;
+        assert!(rt.state.session == expected);
+        assert!(rx.try_recv().unwrap() == expected);
+        rt.update(|s, _| {
+            s.engine = Some(crate::audio::test_engine());
+            s.meters = crate::audio::Meters::for_session(&s.session);
+            s.meters.frames = crate::dsp::N as u64;
+            s.meters.loudness[1].duck_reduction_db = 7.5;
+        });
+        rt.frame(0.02);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some("deskDuckLivephones")
+                    && el.text.as_deref() == Some("7.5 dB"))
+        );
+        check_layout(&rt);
+        rt.click("deskOutputvoxarc:mic");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some("deskDuckLivevoxarc:mic")
+                    && el.text.as_deref() == Some("Off"))
+        );
+        assert!(!output_ducking("phones".into())(&mut rt.state, 6.));
+        assert!(rt.state.session == expected);
     }
 
     #[test]

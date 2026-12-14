@@ -331,6 +331,21 @@ pub struct Bus {
     pub mute: bool,
     #[serde(default)]
     pub mode: OutputMode,
+    #[serde(default)]
+    pub duck_db: f32,
+}
+impl Bus {
+    pub const MAX_DUCK_DB: f32 = 24.;
+
+    fn validate_ducking(&self) -> Result<()> {
+        ensure!(
+            (0.0..=Self::MAX_DUCK_DB).contains(&self.duck_db),
+            "Output '{}' ducking must be between 0 and {} dB.",
+            self.device.name,
+            Self::MAX_DUCK_DB
+        );
+        Ok(())
+    }
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -520,6 +535,7 @@ impl Session {
     }
     fn validate_mixer_settings(&self) -> Result<()> {
         for bus in &self.outputs {
+            bus.validate_ducking()?;
             ensure!(
                 bus.gain.is_finite() && (-48.0..=12.0).contains(&bus.gain),
                 "Output gain out of range for '{}'.",
@@ -542,6 +558,16 @@ impl Session {
                 "Sync delay out of range for '{}'.",
                 ch.source.name
             );
+            if let Some(fb) = &ch.fallback {
+                ensure!(
+                    !fb.id.trim().is_empty()
+                        && !fb.media()
+                        && !fb.is_mixer()
+                        && fb.id != "blood:mic"
+                        && fb.id != ch.source.id,
+                    "Invalid fallback microphone."
+                );
+            }
             ensure!(
                 ch.push_key_name().is_some(),
                 "Invalid push key binding for '{}'.",
@@ -593,17 +619,6 @@ impl Session {
                 );
             }
             ensure!(seen_inputs.insert(id), "Duplicate input device ID: {id}");
-            if let Some(fb) = &ch.fallback {
-                ensure!(
-                    !fb.id.trim().is_empty()
-                        && fb.app().is_none()
-                        && fb.playback_id().is_none()
-                        && !fb.is_mixer()
-                        && fb.id != "blood:mic"
-                        && fb.id != ch.source.id,
-                    "Invalid fallback microphone."
-                );
-            }
             ensure!(
                 ch.sends.len() == self.outputs.len() && ch.send_gain.len() == self.outputs.len(),
                 "Channel sends do not match output count."
@@ -739,6 +754,55 @@ mod tests {
         assert!(serde_json::from_value::<Session>(value).is_err());
         Ok(())
     }
+    #[test]
+    fn saved_session_rejects_a_media_source_as_a_backup_mic() {
+        let mut session = Session::default();
+        session.add_bus(Device::virtual_mic());
+        let mut mic = Channel::new(
+            Device {
+                id: "primary".into(),
+                name: "Mic".into(),
+            },
+            1,
+        );
+        for id in ["loopback:phones", "pid:87:900"] {
+            mic.fallback = Some(Device {
+                id: id.into(),
+                name: "Media".into(),
+            });
+            session.inputs = vec![mic.clone()];
+            let bytes = serde_json::to_vec(&session).unwrap();
+            assert!(crate::session_store::parse_session(&bytes).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn session_ducking_defaults_off_round_trips_and_rejects_invalid_amounts() -> Result<()> {
+        use crate::session_store::{parse_session, save_to};
+        let legacy = br#"{"inputs":[],"outputs":[{"device":{"id":"blood:mic","name":"Main"},"gain":-2.5,"mute":false}]}"#;
+        let mut session = parse_session(legacy)?;
+        assert!(session.outputs[0].device.is_mixer());
+        assert_eq!(session.outputs[0].duck_db, 0.);
+        session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        assert_eq!(session.outputs[1].duck_db, 0.);
+        session.outputs[0].duck_db = 24.;
+        session.outputs[1].duck_db = 3.75;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        save_to(&path, &session)?;
+        assert!(parse_session(&std::fs::read(path)?)? == session);
+        for invalid in [-0.01, 24.01, f32::INFINITY, f32::NAN] {
+            session.outputs[0].duck_db = invalid;
+            assert!(session.validate_and_normalize().is_err());
+            assert!(session.validate_snapshot().is_err());
+            assert!(parse_session(&serde_json::to_vec(&session)?).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn rename_keeps_the_mix() {
         let mut s = Session::default();

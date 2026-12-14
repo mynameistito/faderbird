@@ -273,6 +273,7 @@ enum DiagnosisKind {
     GateClosed,
     ChainQuiet,
     MonoQuiet,
+    MediaDucked,
     LowSend,
     Passing,
 }
@@ -527,7 +528,7 @@ fn diagnose_route(
     }
 
     // Never make quiet, gate, offline, or passing claims from stale or uninitialized meters.
-    if !meters_fresh(s, i, j) || route.label == "Starting" {
+    if !meters_fresh(s, i, j) || matches!(route.label, "Starting" | "Updating meters") {
         return Diagnosis {
             kind: DiagnosisKind::WaitingForMeters,
             status: "Updating meters",
@@ -711,6 +712,23 @@ fn diagnose_route(
             ),
             action: Some((
                 "Check output mode".into(),
+                FixAction::Mixer {
+                    output_id: Some(out_id),
+                    input_id: Some(in_id),
+                    open_app_picker: false,
+                },
+            )),
+        },
+        crate::signal::DUCK_QUIET => Diagnosis {
+            kind: DiagnosisKind::MediaDucked,
+            status: crate::signal::DUCK_QUIET,
+            color: AMBER,
+            summary: format!(
+                "Media ducking is lowering {in_name} by {:.1} dB on {out_name}. Check again after speech stops or reduce Duck media.",
+                route.duck_reduction_db
+            ),
+            action: Some((
+                "Review ducking".into(),
                 FixAction::Mixer {
                     output_id: Some(out_id),
                     input_id: Some(in_id),
