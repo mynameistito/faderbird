@@ -38,6 +38,11 @@ root = element("root", "VoxArc", "frame", kids=[
 app = element("app", kids=[root, element("wrong", "Other", "frame")])
 bus = element("bus", kids=[app, element("unrelated", kids=[root], pid=7)])
 Atspi = Obj(get_desktop=lambda i: bus, Role=roles, StateType=states, ScrollType=Obj(ANYWHERE="scroll"))
+GLib = Obj(Error=type("AtspiError", (RuntimeError,), {}))
+# Record retry delays without waiting in the fixture.
+delays = []
+time = Obj(sleep=delays.append)
+root.clear_cache = lambda: None
 os.path.samefile = lambda path, exe: path == "/proc/42/exe" and exe == "/app/voxarc"
 
 
@@ -73,3 +78,83 @@ invoke("set", "Edit", text, "name")
 invoke("focus", "42./object/edit", None, "node")
 invoke("scroll", "edit")
 assert events == [-3.5, "check", text, "focus", "scroll"]
+
+# A view can retire nodes while the tree is being read, but a queued action
+# must never run twice if the bridge disconnects after dispatch.
+snapshot = root.get_child_at_index
+calls = []
+
+
+original_count = root.get_child_count
+delays.clear()
+root.get_child_count = lambda: original_count() if delays else 0
+assert invoke("focus", "edit") == {"dispatched": True}
+assert delays == [0.1] and events.count("focus") == 2
+root.get_child_count = original_count
+
+
+def interrupted(index):
+    if index == 1 and not calls:
+        calls.append(index)
+        raise GLib.Error("Unknown object")
+    return snapshot(index)
+
+
+root.get_child_at_index = interrupted
+assert invoke("list") == rows and calls == [1]
+calls.clear()
+
+
+def removed(index):
+    if index == 1 and not calls:
+        calls.append(index)
+        return None
+    return snapshot(index)
+
+
+root.get_child_at_index = removed
+assert invoke("press", "check") == {"dispatched": True}
+assert events.count("check") == 2 and calls == [1]
+calls.clear()
+rejects("press", "42./object/check", None, "node")
+assert events.count("check") == 2
+calls.clear()
+rejects("set", "Edit", "replacement", "name")
+assert calls == [1] and "replacement" not in events
+calls.clear()
+
+
+def gone(index):
+    calls.append(index)
+    raise GLib.Error("Unknown object")
+
+
+root.get_child_at_index = gone
+rejects("list")
+assert calls == [0, 0, 0]
+calls.clear()
+other = element("other", "VoxArc", "frame", kids=[snapshot(0)])
+original_child = app.get_child_at_index
+
+
+def replaced(index):
+    if index == 0 and calls:
+        return other
+    return original_child(index)
+
+
+app.get_child_at_index = replaced
+rejects("press", "check")
+assert calls == [0] and events.count("check") == 2
+app.get_child_at_index = original_child
+root.get_child_at_index = snapshot
+
+
+def dispatched_then_lost(_):
+    events.append("sent")
+    raise GLib.Error("No response after dispatch")
+
+
+snapshot(0).do_action = dispatched_then_lost
+rejects("press", "check")
+assert events.count("sent") == 1
