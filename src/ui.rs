@@ -2108,7 +2108,7 @@ fn routing(s: &State) -> El {
             .child(fine("Install the signed USBip driver once to use VoxArc Mic as a Windows microphone. Windows will ask for administrator approval.").wrap())
             .child(fine("USB devices reconnect briefly. Finish calls and file transfers before setup.").wrap())
             .child(button("Install driver and connect",true,State::install_driver));
-            if !s.mic_error.is_empty() && !s.mic_error.starts_with("Install usbip-win2") {
+            if !s.mic_error.is_empty() && !s.mic_error.contains("Install the VoxArc Mic driver") {
                 choices = choices.child(label(&s.mic_error, 12., 500., RED).wrap());
             }
         } else {

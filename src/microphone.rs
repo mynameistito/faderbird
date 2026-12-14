@@ -13,9 +13,9 @@ use std::{
 use usbip_audio::{
     Clock, MonotonicClock, Server,
     uac2::{Uac2Config, Uac2Device, Uac2Streams},
-    usbip_exe,
 };
 use wasapi::{DeviceEnumerator, Direction};
+mod controller;
 
 const RATE: u64 = 48_000;
 const SLOTS: usize = 16;
@@ -25,7 +25,7 @@ pub const NAME: &str = "VoxArc Mic";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const SETUP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/usbip-setup.bin"));
 pub fn installed() -> bool {
-    usbip_exe::find().is_some_and(|p| p.is_file())
+    controller::path().is_ok()
 }
 pub fn setup(verify_only: bool) -> Result<()> {
     let folder = std::env::temp_dir().join(format!(
@@ -156,8 +156,6 @@ pub struct Microphone {
     pub feed: Arc<Feed>,
     pub endpoint: String,
     server: Server,
-    exe: PathBuf,
-    port: u32,
 }
 fn endpoint() -> Result<Option<String>> {
     let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Capture)?;
@@ -174,8 +172,6 @@ impl Microphone {
     // restarts and routing changes, including Stop mix and Start mix.
     pub fn attach() -> Result<Self> {
         wasapi::initialize_mta().ok()?;
-        let exe = usbip_exe::find()
-            .context("Install usbip-win2 to use VoxArc Mic, then retry in Routing")?;
         ensure!(
             endpoint()?.is_none(),
             "VoxArc Mic already exists. Close the other VoxArc window and retry."
@@ -184,7 +180,7 @@ impl Microphone {
         let server = Server::start(0, feed.clock.clone())?;
         let device = Self::device(feed.clone())?;
         server.add(BUS, Arc::new(device));
-        Self::attach_server(feed, server, exe)
+        Self::attach_server(feed, server)
     }
     fn device(feed: Arc<Feed>) -> Result<Uac2Device<Arc<Feed>>> {
         let config = Uac2Config {
@@ -205,36 +201,12 @@ impl Microphone {
         };
         Uac2Device::new(config, feed).map_err(anyhow::Error::msg)
     }
-    fn attach_server(feed: Arc<Feed>, server: Server, exe: PathBuf) -> Result<Self> {
-        let response = Command::new(&exe)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "--tcp-port",
-                &server.port().to_string(),
-                "attach",
-                "--remote",
-                "127.0.0.1",
-                "--bus-id",
-                BUS,
-                "--once",
-                "--terse",
-            ])
-            .output()?;
-        let stdout = String::from_utf8_lossy(&response.stdout);
-        ensure!(
-            response.status.success(),
-            "VoxArc Mic attach failed: {stdout} {}",
-            String::from_utf8_lossy(&response.stderr)
-        );
-        let port = stdout
-            .trim()
-            .parse()
-            .context("usbip did not report its port")?;
+    fn attach_server(feed: Arc<Feed>, server: Server) -> Result<Self> {
+        controller::attach(server.port())
+            .context("Could not connect VoxArc Mic to the USB/IP controller")?;
         let mut mic = Self {
             feed,
             server,
-            exe,
-            port,
             endpoint: String::new(),
         };
         for _ in 0..100 {
@@ -249,40 +221,10 @@ impl Microphone {
         ))
     }
 }
-// usbip-win2 prints a zero-padded port header and the remote URI on a later line.
-fn owns_port(list: &str, port: u32, tcp_port: u16) -> bool {
-    let uri = format!("usbip://127.0.0.1:{tcp_port}/{BUS}");
-    let mut current = None;
-    for line in list.lines().map(str::trim) {
-        if let Some(header) = line.strip_prefix("Port ") {
-            current = header
-                .split_once(':')
-                .and_then(|(n, _)| n.parse::<u32>().ok());
-        } else if current == Some(port) && line.split_whitespace().any(|s| s == uri) {
-            return true;
-        }
-    }
-    false
-}
 impl Drop for Microphone {
     fn drop(&mut self) {
-        // Never detach another program's devices. A lost connection may
-        // already have freed and reassigned this port.
-        let status = Command::new(&self.exe)
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg("port")
-            .output();
-        if let Ok(output) = status
-            && output.status.success()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if owns_port(&text, self.port, self.server.port()) {
-                let _ = Command::new(&self.exe)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(["detach", "--port", &self.port.to_string()])
-                    .output();
-            }
-        }
+        // A one-shot attachment ends when our server closes its connection.
+        // Never launch a helper during shutdown or detach a reused port.
         self.server.remove(BUS);
     }
 }
@@ -351,15 +293,6 @@ mod tests {
         engine.retire().join().unwrap();
     }
 
-    #[test]
-    fn detach_only_our_port() {
-        let ports = "Port 01: in use\n  -> usbip://127.0.0.1:51234/1-1\nPort 02: in use\n  -> usbip://127.0.0.1:51235/1-1";
-        assert!(owns_port(ports, 1, 51234));
-        assert!(!owns_port(ports, 1, 51235));
-        assert!(!owns_port(ports, 2, 51234));
-        assert!(!owns_port(ports, 1, 5123));
-        assert!(!owns_port(&ports.replace("1-1", "1-10"), 1, 51234));
-    }
     /// Check the full USB/IP -> Windows USB audio -> WASAPI path on an
     /// isolated serial so the user's running microphone stays silent.
     #[test]
@@ -375,8 +308,7 @@ mod tests {
         cfg.product_id = 0x0002;
         let device = Uac2Device::new(cfg, feed.clone()).unwrap();
         server.add(BUS, Arc::new(device));
-        let exe = usbip_exe::find().unwrap();
-        let port = usbip_exe::attach(&exe, server.port(), BUS).unwrap();
+        controller::attach(server.port()).unwrap();
         let devices = DeviceEnumerator::new().unwrap();
         let d = (0..100)
             .find_map(|_| {
@@ -437,7 +369,22 @@ mod tests {
             }
         }
         client.stop_stream().unwrap();
-        usbip_exe::detach(&exe, port).unwrap();
+        drop(capture);
+        drop(client);
+        drop(d);
+        server.remove(BUS);
+        drop(server);
+        assert!(
+            (0..50).any(|_| {
+                thread::sleep(Duration::from_millis(100));
+                let list = devices.get_device_collection(Direction::Capture).unwrap();
+                !(&list).into_iter().flatten().any(|dev| {
+                    dev.get_friendlyname()
+                        .is_ok_and(|s| s.contains("VoxArc Audio Probe"))
+                })
+            }),
+            "one-shot microphone remained attached"
+        );
         let active = peaks.iter().filter(|&&p| p > 0.001).count();
         eprintln!(
             "1 kHz tone detected in {active} of {} packets. Peak {}",

@@ -236,7 +236,7 @@ On Windows, **App audio** lists active playback sessions. Helpers with the same 
 
 Add headphones and enable selected sends for monitoring. Keep speaker monitoring off to prevent acoustic feedback. For a call, leave the call app off the outgoing mic mix. This is mix-minus. App capture copies a running process tree's playback without changing its Windows playback destination. App sources are session-only and start with sends off.
 
-VoxArc serves one capture-only stereo USB Audio Class 2 microphone using [usbip-audio](https://github.com/network-audio/usbip-audio) on the loopback interface. Windows connects through usbip-win2 and uses its built-in USB audio class driver. No VB-CABLE device is needed. Existing playback devices, including cables, remain optional destinations. USBip is a shared system driver and stays installed when VoxArc closes.
+VoxArc serves one capture-only stereo USB Audio Class 2 microphone using [usbip-audio](https://github.com/network-audio/usbip-audio) on the loopback interface. VoxArc connects directly to the signed usbip-win2 0.9.8.1 controller. Windows uses its built-in USB audio class driver. Closing the local connection releases the one-shot attachment without launching usbip.exe during shutdown. No VB-CABLE device is needed. Existing playback devices, including cables, remain optional destinations. USBip is a shared system driver and stays installed when VoxArc closes.
 
 </details>
 

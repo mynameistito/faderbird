@@ -35,7 +35,7 @@ impl VirtualMicFacts {
         }
         Self {
             supported: cfg!(windows),
-            driver_installed: crate::microphone::installed(),
+            driver_installed: s.mic.is_some() || crate::microphone::installed(),
             connected: s.mic.is_some(),
             attaching: s.attaching.is_some(),
             installing: s.installing,

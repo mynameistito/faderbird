@@ -2,9 +2,15 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         println!("cargo:rerun-if-changed=assets/voxarc.ico");
         println!("cargo:rerun-if-changed=assets/voxarc.rc");
-        embed_resource::compile("assets/voxarc.rc", embed_resource::NONE)
+        let version = [
+            concat!("VOX_MAJOR=", env!("CARGO_PKG_VERSION_MAJOR")),
+            concat!("VOX_MINOR=", env!("CARGO_PKG_VERSION_MINOR")),
+            concat!("VOX_PATCH=", env!("CARGO_PKG_VERSION_PATCH")),
+            concat!("VOX_VERSION=", env!("CARGO_PKG_VERSION")),
+        ];
+        embed_resource::compile("assets/voxarc.rc", version)
             .manifest_required()
-            .expect("Windows app icon");
+            .expect("Windows app resources");
     }
     println!("cargo:rerun-if-env-changed=VOXARC_USBIP_INSTALLER");
     let output =
