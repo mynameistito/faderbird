@@ -233,7 +233,7 @@ impl Client {
                 "Update VoxArc before restoring sends. This server cannot check reviewed destinations."
             );
         }
-        if !raw {
+        if !raw && name != "set_sends" {
             self.resolve(&name, &mut args)?
         }
         let result = self.call(&name, args)?;
@@ -245,6 +245,7 @@ impl Client {
                 | "set_mix"
                 | "set_output"
                 | "set_send"
+                | "set_sends"
                 | "add_input"
                 | "remove_input"
                 | "add_output"
@@ -564,6 +565,7 @@ fn alias(n: &str) -> &str {
         "remove_output" => "output remove",
         "set_output" => "output set",
         "set_send" => "send set",
+        "set_sends" => "send apply",
         "set_echo_reference" => "echo set",
         "list_presets" => "preset list",
         "save_preset" => "preset save",
@@ -703,6 +705,7 @@ const HELP: &str = r#"VoxArc CLI   •   voxarc <command> [options] [--json]
   voxarc effect set --input C1U --effect Expand --param Release=137.5
   voxarc input set --input C1U --gain-db -6
   voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
+  voxarc send apply '{"patches":[{"input":"INPUT_ID","output":"voxarc:mic","expected_enabled":false,"enabled":true}]}'
   voxarc volume set --output Headphones --percent 40
   voxarc broadcast mix
   voxarc broadcast effect --effect noise_removal --enabled true --param strength=0.65
@@ -714,7 +717,7 @@ Use --help after a command for its exact schema. Use --json for scripts.
 Use --param 'Low gain=-1.5' for spaced names. Repeat --param as needed.
 Replacement disables sends by default. To restore, review status --json first.
 Repeat --expected-send for every active destination ID on the old input.
-Use an ID or unique name for input and output. Raw calls require exact IDs.
+Use an ID or unique name for input and output. Raw calls and send apply require exact IDs.
 Use a single dash in place of a JSON object to read it from stdin.
 Use shell for a connected session. Type exit to leave.
 

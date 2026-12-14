@@ -57,7 +57,7 @@ pub(crate) fn test_engine() -> Engine {
 
 // The creation time travels with the ID, so refreshing the device list
 // cannot change the meaning of a selection held by another client.
-fn check_app(device: &Device) -> Result<()> {
+pub(crate) fn check_app(device: &Device) -> Result<()> {
     if let Some(raw) = device.id.strip_prefix("pid:") {
         let selected = raw
             .split_once(':')
@@ -356,8 +356,34 @@ pub struct InputMeter {
     pub gate_open: bool,
     pub backup: bool,
     pub offline: bool,
+    pub(crate) capture_changes: u64,
     pub audible: bool,
     pub levels: StageLevels,
+}
+impl InputMeter {
+    fn reset_preview(&mut self) {
+        // Audition keeps the same capture stream while levels restart.
+        *self = Self {
+            offline: self.offline,
+            backup: self.backup,
+            capture_changes: self.capture_changes,
+            capture_error: self.capture_error.take(),
+            ..Default::default()
+        };
+    }
+    fn set_path(&mut self, path: Path) {
+        let offline = path == Path::Offline;
+        let backup = path == Path::Backup;
+        if (self.offline, self.backup) != (offline, backup) {
+            // Preserve short switches even when a full report queue skips a block.
+            *self = Self {
+                offline,
+                backup,
+                capture_changes: self.capture_changes.wrapping_add(1),
+                ..Default::default()
+            };
+        }
+    }
 }
 #[derive(Default, Clone)]
 pub struct Meters {
@@ -384,6 +410,12 @@ impl Meters {
             loudness: vec![Default::default(); s.outputs.len()],
             ..Default::default()
         }
+    }
+    pub(crate) fn capture_identity(&self, i: usize) -> Option<(bool, bool, u64)> {
+        self.inputs
+            .get(i)
+            .filter(|_| self.frames > 0)
+            .map(|m| (m.offline, m.backup, m.capture_changes))
     }
     pub fn output_error(&self, i: usize) -> Option<&str> {
         self.output_errors.get(i).and_then(Option::as_deref)
@@ -513,7 +545,7 @@ fn run(
                                 .fx
                                 .update_preview(&s.inputs[i], &next.inputs[i])
                                 .with_context(|| next.inputs[i].source.name.clone())?;
-                            stats.inputs[i] = InputMeter::default();
+                            stats.inputs[i].reset_preview();
                         }
                         if s.audition != next.audition {
                             stats.setup = Arc::new(next.clone());
@@ -592,22 +624,11 @@ fn run(
                 let audible = input
                     .tick(c, solo, far.as_ref(), &mut tap)
                     .with_context(|| c.source.name.clone())?;
-                if input.capture.path == Path::Offline {
-                    *m = InputMeter {
-                        offline: true,
-                        capture_error: input.capture.error().cloned(),
-                        ..Default::default()
-                    };
+                m.set_path(input.capture.path);
+                m.capture_error = input.capture.error().cloned();
+                if m.offline {
                     continue;
                 }
-                let backup = input.capture.path == Path::Backup;
-                if m.backup != backup || m.offline {
-                    *m = InputMeter {
-                        backup,
-                        ..Default::default()
-                    };
-                }
-                m.capture_error = input.capture.error().cloned();
                 m.audible = audible;
                 m.raw = input.raw.max(m.raw * 0.94);
                 m.processed = m.stereo.update(input.processed);
@@ -669,6 +690,36 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_round_trip_survives_a_dropped_meter_report() {
+        let mut m = InputMeter::default();
+        m.set_path(Path::Primary);
+        m.peak = 0.7;
+        m.set_path(Path::Primary);
+        assert_eq!(m.peak, 0.7);
+        m.set_path(Path::Backup);
+        m.set_path(Path::Primary);
+        assert_eq!(m.capture_changes, 2);
+        assert_eq!(m.peak, 0.);
+        m.set_path(Path::Offline);
+        m.set_path(Path::Offline);
+        assert_eq!(m.capture_changes, 3);
+    }
+    #[test]
+    fn preview_resets_levels_without_changing_backup_review() {
+        let mut input = InputMeter::default();
+        for path in [Path::Backup, Path::Primary, Path::Offline] {
+            input.set_path(path);
+            let identity = (input.offline, input.backup, input.capture_changes);
+            input.peak = 0.5;
+            input.reset_preview();
+            assert_eq!(
+                (input.offline, input.backup, input.capture_changes),
+                identity
+            );
+            assert_eq!(input.peak, 0.);
+        }
+    }
     #[test]
     fn stereo_tracks_independent_transients_and_releases_after_one_second() {
         let mut meter = StereoMeter::default();

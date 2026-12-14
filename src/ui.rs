@@ -3,6 +3,7 @@ mod compare;
 pub(super) use compare::{Comparison, TAB as COMPARE, poll as poll_comparison};
 mod credits;
 mod desk;
+mod matrix;
 mod meters;
 pub(super) use desk::Desk;
 pub(super) const TUNE: usize = 6;
@@ -543,7 +544,6 @@ fn logo() -> El {
 }
 fn navigate(s: &mut State, tab: usize) {
     s.number = None;
-    s.desk.close_picker();
     s.source_edit.clear();
     if tab != 4 {
         s.self_test.close();
@@ -864,10 +864,14 @@ fn send_switch(s: &State, input: usize, bus: usize) -> El {
         else {
             return;
         };
-        let Some(send) = s.session.inputs[input].sends.get_mut(bus) else {
+        let channel = &mut s.session.inputs[input];
+        let Some(&on) = channel.sends.get(bus) else {
             return;
         };
-        *send ^= true;
+        if let Err(error) = channel.set_send(bus, !on) {
+            s.error = error.to_string();
+            return;
+        }
         if s.session.inputs[input].sends[bus]
             && (s.session.playback_cycle() || s.feedback(&s.session))
         {

@@ -1,6 +1,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub enum Fx {
@@ -241,6 +244,17 @@ impl Channel {
     pub fn active(&self, fx: Fx) -> bool {
         self.stages.iter().any(|s| s.on && s.kind == fx)
     }
+    pub(crate) fn set_send(&mut self, output: usize, enabled: bool) -> Result<()> {
+        let Some(send) = self.sends.get_mut(output) else {
+            anyhow::bail!("Channel sends do not match output count.");
+        };
+        // An app channel can outlive the process. Leave stale routes removable.
+        if enabled && !*send {
+            crate::audio::check_app(&self.source)?;
+        }
+        *send = enabled;
+        Ok(())
+    }
     pub fn audible(&self, solo: bool, pressed: bool) -> bool {
         !self.mute && (!solo || self.solo) && (self.key == 0 || self.talk == pressed)
     }
@@ -285,6 +299,34 @@ pub struct Bus {
     pub gain: f32,
     pub mute: bool,
 }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CaptureState {
+    Standby,
+    Starting,
+    Offline,
+    Primary,
+    Backup,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CaptureReview {
+    pub fallback_id: String,
+    pub state: CaptureState,
+    pub revision: u64,
+}
+
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SendPatch {
+    pub input: String,
+    pub output: String,
+    pub expected_enabled: bool,
+    pub enabled: bool,
+    pub expected_capture: Option<CaptureReview>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Session {
     pub inputs: Vec<Channel>,
@@ -343,6 +385,80 @@ impl Session {
             ch.sends.remove(i);
             ch.send_gain.remove(i);
         }
+    }
+    /// Resolve against the current session, including session-only apps. Never
+    /// substitute friendly names or legacy aliases for a reviewed device ID.
+    pub(crate) fn with_sends(
+        &self,
+        patches: &[SendPatch],
+        capture: impl Fn(usize) -> Option<CaptureReview>,
+    ) -> Result<Self> {
+        ensure!(!patches.is_empty(), "Provide at least one send patch.");
+        let mut inputs = HashMap::new();
+        let mut outputs = HashMap::new();
+        for (i, ch) in self.inputs.iter().enumerate() {
+            ensure!(
+                inputs.insert(&ch.source.id, i).is_none(),
+                "Duplicate input device ID."
+            );
+            ensure!(
+                ch.sends.len() == self.outputs.len() && ch.send_gain.len() == self.outputs.len(),
+                "Channel sends do not match output count."
+            );
+        }
+        for (j, bus) in self.outputs.iter().enumerate() {
+            ensure!(
+                outputs.insert(&bus.device.id, j).is_none(),
+                "Duplicate output device ID."
+            );
+        }
+        let mut seen = HashSet::new();
+        let mut next = self.clone();
+        for (index, patch) in patches.iter().enumerate() {
+            let number = index + 1;
+            ensure!(
+                !patch.input.trim().is_empty() && !patch.output.trim().is_empty(),
+                "Send patch {number} requires exact input and output IDs."
+            );
+            let Some(&i) = inputs.get(&patch.input) else {
+                anyhow::bail!("Unknown input ID in send patch {number}. Check get_status.");
+            };
+            let Some(&j) = outputs.get(&patch.output) else {
+                anyhow::bail!("Unknown output ID in send patch {number}. Check get_status.");
+            };
+            ensure!(seen.insert((i, j)), "Duplicate send in patch {number}.");
+            ensure!(
+                self.inputs[i].sends[j] == patch.expected_enabled,
+                "Send in patch {number} changed since review. Check get_status."
+            );
+            if patch.enabled && !patch.expected_enabled {
+                ensure!(
+                    patch.expected_capture == capture(i),
+                    "Check the primary and backup for send {number}. Review the current capture again."
+                );
+            }
+            next.inputs[i].set_send(j, patch.enabled)?;
+        }
+        Ok(next)
+    }
+    /// Mark every destination that can reach a target through playback capture.
+    /// Work backwards so each bus is visited once, even for a cyclic draft.
+    pub(crate) fn routes_to(&self, target: impl Fn(&Device) -> bool) -> Vec<bool> {
+        let mut reaches: Vec<_> = self.outputs.iter().map(|bus| target(&bus.device)).collect();
+        let mut pending: Vec<_> = (0..reaches.len()).filter(|&j| reaches[j]).collect();
+        while let Some(to) = pending.pop() {
+            for ch in &self.inputs {
+                if ch.sends.get(to) == Some(&true)
+                    && let Some(id) = ch.source.playback_id()
+                    && let Some(from) = self.outputs.iter().position(|bus| bus.device.id == id)
+                    && !reaches[from]
+                {
+                    reaches[from] = true;
+                    pending.push(from);
+                }
+            }
+        }
+        reaches
     }
     // Follow active loopback sends between playback endpoints, including indirect cycles.
     pub fn playback_cycle(&self) -> bool {

@@ -31,6 +31,7 @@ use microphone::Microphone;
 use model::{Channel, Device, Fx, Session};
 use rune::{AppSpec, Tx};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::mpsc::{self, Receiver},
     thread,
@@ -89,6 +90,8 @@ struct State {
     installing: bool,
     start_when_ready: bool,
     meters: Meters,
+    // A mic keeps its revision if rows move or it is removed and re-added.
+    capture_revisions: HashMap<String, u64>,
     tab: usize,
     desk: ui::Desk,
     guide: ui::Guide,
@@ -222,6 +225,7 @@ impl State {
             installing: false,
             start_when_ready: false,
             meters: Meters::default(),
+            capture_revisions: HashMap::new(),
             tab: 0,
             desk: ui::Desk::default(),
             guide: ui::Guide::default(),
@@ -340,16 +344,22 @@ impl State {
     fn paused_returns(session: &Session) -> Session {
         // Pause existing returns in the worker only, preserving saved routes.
         let mut safe = session.clone();
-        for ch in &mut safe.inputs {
-            if Self::broadcast_input(ch) {
-                for (bus, send) in safe.outputs.iter().zip(&mut ch.sends) {
-                    if bus.device.cable() || bus.device.is_mixer() {
-                        *send = false;
-                    }
+        let returns = Self::virtual_returns(session);
+        for ch in safe
+            .inputs
+            .iter_mut()
+            .filter(|ch| Self::broadcast_input(ch))
+        {
+            for (&returns, send) in returns.iter().zip(&mut ch.sends) {
+                if returns {
+                    *send = false;
                 }
             }
         }
         safe
+    }
+    fn virtual_returns(session: &Session) -> Vec<bool> {
+        session.routes_to(|device| device.is_mixer() || device.cable())
     }
     fn nvidia(&mut self, action: Action) {
         if self.waiting.is_some() {
@@ -456,6 +466,7 @@ impl State {
     #[cfg(windows)]
     fn on_tray_hide(&mut self) {
         // Leave only the committed mix running while the window is hidden.
+        self.desk.discard_pending_sends();
         self.cancel_preset_preview();
         if self.tab == ui::COMPARE {
             self.set_tab(ui::TUNE);
@@ -633,6 +644,45 @@ impl State {
         self.session.inputs[self.selected].stages[index].on ^= true;
         self.changed()
     }
+    fn validate_mix_edit(&self, next: &Session, editing_chain: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.engine.is_none() || (!next.inputs.is_empty() && !next.outputs.is_empty()),
+            "Stop the mix before removing its last input or output"
+        );
+        anyhow::ensure!(
+            next.reference.is_some() || !next.inputs.iter().any(|ch| ch.active(Fx::Echo)),
+            "Choose an echo reference before enabling Echo"
+        );
+        anyhow::ensure!(
+            !next.playback_cycle(),
+            "Playback would feed back into itself"
+        );
+        anyhow::ensure!(
+            !self.feedback(next) || (self.refreshing() && editing_chain),
+            "This would route NVIDIA Broadcast back into itself"
+        );
+        Ok(())
+    }
+    fn apply_sends(&mut self, patches: &[model::SendPatch]) -> anyhow::Result<()> {
+        // Both a click and an MCP call can precede the next UI poll.
+        if patches
+            .iter()
+            .any(|p| p.enabled && p.expected_capture.is_some())
+        {
+            self.drain_reports();
+        }
+        let next = self
+            .session
+            .with_sends(patches, |i| signal::capture_review(self, i))?;
+        // A reroute can remove a return and enable another in either order.
+        // Only the complete graph may reach the worker or the session store.
+        self.validate_mix_edit(&next, false)?;
+        if next != self.session {
+            self.session = next;
+            self.changed();
+        }
+        Ok(())
+    }
     fn feedback(&self, session: &Session) -> bool {
         Self::guarded_feedback(session, &self.nv, self.pending_mic.as_deref())
     }
@@ -663,13 +713,19 @@ impl State {
         // System Default can silently change to either virtual endpoint even
         // after confirmation. A Broadcast return requires a fixed physical mic.
         let dynamic = name.is_empty() || name.contains("System Default");
+        if !session.inputs.iter().any(Self::broadcast_input) {
+            return false;
+        }
+        let cable = dynamic || name.to_lowercase().contains("cable");
+        let mic = dynamic || name.contains(microphone::NAME);
+        let returns = session.routes_to(|d| (cable && d.cable()) || (mic && d.is_mixer()));
         session.inputs.iter().any(|ch| {
             Self::broadcast_input(ch)
-                && session.outputs.iter().zip(&ch.sends).any(|(b, &send)| {
-                    send && ((b.device.cable()
-                        && (dynamic || name.to_lowercase().contains("cable")))
-                        || (b.device.is_mixer() && (dynamic || name.contains(microphone::NAME))))
-                })
+                && ch
+                    .sends
+                    .iter()
+                    .zip(&returns)
+                    .any(|(&send, &reaches)| send && reaches)
         })
     }
     fn stop_feedback(&mut self) -> bool {
@@ -731,6 +787,7 @@ impl State {
         }
     }
     fn changed(&mut self) {
+        self.desk.discard_pending_sends();
         self.number = None;
         self.guide.clear_verified();
         self.schedule_save();
@@ -770,6 +827,7 @@ impl State {
     }
     fn retire_engine(&mut self) {
         if let Some(engine) = self.engine.take() {
+            self.desk.discard_pending_sends();
             self.retiring = Some(engine.retire());
         }
     }
@@ -840,6 +898,7 @@ impl State {
                 return;
             }
             let initial = self.start_session();
+            self.desk.discard_pending_sends();
             self.engine = Some(audio::start(
                 initial,
                 self.mic.as_ref().map(|m| m.feed.clone()),
@@ -877,6 +936,73 @@ impl State {
             Some(e) => self.error = e,
             None => self.error.clear(),
         }
+    }
+    fn drain_reports(&mut self) -> bool {
+        let mut draw = false;
+        let mut observed = false;
+        if let Some(e) = &self.engine {
+            let mut stopped = false;
+            loop {
+                match e.report.try_recv() {
+                    Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
+                    Ok(Ok(stats)) => {
+                        draw = true;
+                        if self.meters.capture_identity(self.selected)
+                            != stats.capture_identity(self.selected)
+                        {
+                            self.history.fill(Default::default());
+                        }
+                        // A fallback and recovery can both happen between draws.
+                        // Preserve every transition for pending UI and MCP approvals.
+                        for (i, input) in self.session.inputs.iter().enumerate() {
+                            if input.fallback.is_some()
+                                && self.meters.capture_identity(i) != stats.capture_identity(i)
+                            {
+                                let revision = self
+                                    .capture_revisions
+                                    .entry(input.source.id.clone())
+                                    .or_default();
+                                *revision = revision.wrapping_add(1);
+                            }
+                        }
+                        self.meters = stats;
+                        observed = true;
+                        self.history.rotate_left(1);
+                        self.history[79] = self
+                            .meters
+                            .inputs
+                            .get(self.selected)
+                            .map(|m| m.levels[self.fx as usize])
+                            .unwrap_or_default()
+                    }
+                    Ok(Err(e)) => {
+                        self.error = format!("{e:#}");
+                        stopped = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.error = "Audio worker stopped".into();
+                        stopped = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if stopped {
+                self.retire_engine();
+                self.refresh_devices();
+                self.meters = Meters::default();
+                self.history.fill(dsp::StageLevel::default());
+                self.guide.clear_verified();
+                observed = false;
+                draw = true
+            }
+        }
+        if observed {
+            ui::observe_guide(self);
+            self.observe_send_review();
+        }
+        draw
     }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
         if self.loading {
@@ -969,59 +1095,7 @@ impl State {
             }
             draw = true;
         }
-        let mut observed = false;
-        if let Some(e) = &self.engine {
-            let mut stopped = false;
-            loop {
-                match e.report.try_recv() {
-                    Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
-                    Ok(Ok(stats)) => {
-                        draw = true;
-                        let source = |stats: &Meters| {
-                            stats
-                                .inputs
-                                .get(self.selected)
-                                .map(|m| (m.offline, m.backup))
-                        };
-                        if source(&self.meters) != source(&stats) {
-                            self.history.fill(Default::default());
-                        }
-                        self.meters = stats;
-                        observed = true;
-                        self.history.rotate_left(1);
-                        self.history[79] = self
-                            .meters
-                            .inputs
-                            .get(self.selected)
-                            .map(|m| m.levels[self.fx as usize])
-                            .unwrap_or_default()
-                    }
-                    Ok(Err(e)) => {
-                        self.error = format!("{e:#}");
-                        stopped = true;
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.error = "Audio worker stopped".into();
-                        stopped = true;
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                }
-            }
-            if stopped {
-                self.retire_engine();
-                self.refresh_devices();
-                self.meters = Meters::default();
-                self.history.fill(dsp::StageLevel::default());
-                self.guide.clear_verified();
-                observed = false;
-                draw = true
-            }
-        }
-        if observed {
-            ui::observe_guide(self);
-        }
+        draw |= self.drain_reports();
         mcp::finish(self);
         #[cfg(windows)]
         if let Some(tray) = &self.desktop.tray {
@@ -1219,6 +1293,40 @@ mod tests {
             &Broadcast::default(),
             None
         ));
+    }
+    #[test]
+    fn broadcast_refresh_pauses_only_branches_that_reach_a_virtual_return() {
+        let mut session = Session::default();
+        for id in ["phones", "monitor", "cable"] {
+            session.add_bus(Device {
+                id: id.into(),
+                name: id.into(),
+            });
+        }
+        let mut ch = Channel::new(
+            Device {
+                id: "primary".into(),
+                name: "USB Mic".into(),
+            },
+            3,
+        );
+        ch.fallback = Some(Device {
+            id: "nv".into(),
+            name: "NVIDIA Broadcast".into(),
+        });
+        ch.sends = vec![true, true, false];
+        session.inputs.push(ch);
+        let mut capture = Channel::new(session.outputs[0].device.loopback(), 3);
+        capture.sends[2] = true;
+        session.inputs.push(capture);
+        let mut nv = Broadcast::default();
+        assert!(State::session_feedback(&session, &nv, None));
+        nv.devices = serde_json::json!({"microphones":[{"active":true,"name":"Physical mic"}]});
+        assert!(!State::session_feedback(&session, &nv, None));
+        let safe = State::paused_returns(&session);
+        assert_eq!(safe.inputs[0].sends, [false, true, false]);
+        assert_eq!(safe.inputs[1].sends, session.inputs[1].sends);
+        assert!(session.inputs[0].sends[0]);
     }
     #[test]
     fn broadcast_return_is_never_sent_back_to_the_mix() {

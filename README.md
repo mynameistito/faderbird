@@ -89,6 +89,10 @@ On Windows, open **Mixer → First call**. The guide lets you skip steps and kee
 
 Start in **Mixer**. Choose an output on the right to see which channels feed it. On a channel, choose **Tune** to change its sound or **Check** to trace its signal to that output. Choosing another destination in **Signal check** also selects it when you return to Mixer.
 
+Choose **Matrix** to check all sends before a call. Each cell shows the switch and its saved gain, even when the send is off. Hover over a channel or output name to see its full device ID. Select a cell to stage a change, or select it again to undo. Arrows mark pending changes.
+
+Choose **Review changes** to see pending routes across all output pages. **Apply** changes the mix immediately and preserves gains, mute and solo. **Cancel**, leaving Matrix or changing the mix elsewhere discards the draft. The regular channel rows still make changes immediately.
+
 **Settings** groups Routing, NVIDIA Broadcast (when detected), MCP and About. The **Routing** shortcut at the bottom opens device setup, echo reference and advanced routing directly.
 
 ## Mix a mic and music
@@ -324,6 +328,19 @@ Use `status --json` for left and right dBFS readings and held peaks under `input
 - `autosave.state` is `idle`, `pending`, `retrying` after a failed write, or `paused` after a failed load. Check `autosave.pending` for queued writes. Recovery details and confirmations stay in the desktop app.
 - `inputs[].why_silent` in status and `why_silent` in check give the main output ID, status, summary and suggested desktop action, if any. Check `routes[].why_silent` for other destinations. `first_quiet_effect` on the input or check result identifies the first enabled stage that drops the signal below −80 dBFS in a quiet chain. It uses the effect ID from `get_chain`, or null when no stage can be identified.
 
+To switch several sends together, read `voxarc status --json` or call `get_status` first. Copy exact IDs from `inputs[].id` and `outputs[].id`. For each input, set `expected_enabled` to `true` if its `sends` array contains that output ID, otherwise `false`. Check `send_gain_db` for the saved level. Set `enabled` to the state you want.
+
+This PowerShell example takes a call app out of the virtual mic mix and sends it to headphones. Replace both placeholder IDs, check the current switches, and review the routes before running it. **Applying can send live audio immediately.**
+
+```powershell
+voxarc status --json
+'{"patches":[{"input":"CALL_APP_ID","output":"voxarc:mic","expected_enabled":true,"enabled":false},{"input":"CALL_APP_ID","output":"HEADPHONES_ID","expected_enabled":false,"enabled":true}]}' | voxarc send apply - --json
+```
+
+For an input with a backup mic, review both IDs and the current capture state before enabling a send. Copy the input’s `capture_review` object, including its revision, from status into the patch as `expected_capture`. If the backup ID changes or the mic switches, even briefly, review again. You can still turn off sends for a closed app.
+
+MCP `set_sends` accepts the same JSON object. A missing ID, duplicate cell, stale switch or feedback loop rejects the whole batch. Read status again before retrying. A successful call returns the updated status and keeps all send levels, mute and solo settings.
+
 | CLI | MCP |
 | --- | --- |
 | `profile list [--name Desk]` | `list_profiles` |
@@ -331,6 +348,7 @@ Use `status --json` for left and right dBFS readings and held peaks under `input
 | `profile recall --name Desk --confirm true` | `recall_profile` |
 | `profile delete --name Desk --confirm true` | `delete_profile` |
 | `input replace --input OLD_ID --replacement NEW_ID [--restore-sends true --expected-send ID …]` | `replace_input` |
+| `send apply '{...}'` or `send apply -` | `set_sends` |
 | `preset preview --input C1U --name "Clear speech"` | `preview_preset` |
 | `preset finish --input C1U --name "Clear speech" --keep false` | `finish_preset_preview` |
 
@@ -344,7 +362,7 @@ voxarc input replace --input OLD_ID --replacement NEW_ID --restore-sends true --
 
 For MCP, pass `restore_sends: true` and the reviewed `get_status` array as `expected_sends`. Order does not matter. A missing list, duplicate ID or changed set of active destinations cancels the replacement. Review the new status before retrying. For an empty list, omit restoration or pass `--expected-sends '[]'` with `--restore-sends true`.
 
-The commands accept exact device IDs or unambiguous parts of a device name for input and output. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarc call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls expect exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
+The `--input` and `--output` flags accept exact device IDs or unambiguous parts of a device name. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarc call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls and `send apply` require exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
 
 ### Local desktop controls
 
@@ -374,7 +392,7 @@ Use `tools/list` for exact argument schemas. The following commands act on the s
 | Inspect the running mix, levels and available device IDs | `get_status`, `list_devices`, `check_signal` |
 | Reconnect the installed microphone and start or stop processing | `connect_microphone`, `set_mix` |
 | Manage sources, gain, mute, solo, balance, mono, delay, fallback and hotkeys | `add_input`, `set_input`, `replace_input`, `remove_input` |
-| Manage destinations, monitoring, mix-minus and echo reference | `add_output`, `set_output`, `set_playback_volume`, `remove_output`, `set_send`, `set_echo_reference` |
+| Manage destinations, monitoring, mix-minus and echo reference | `add_output`, `set_output`, `set_playback_volume`, `remove_output`, `set_send`, `set_sends`, `set_echo_reference` |
 | Inspect, set, reset and reorder effects, select VST3 and automate controls | `get_chain`, `set_effect`, `move_effect`, `set_plugin` |
 | List, save, preview, apply, compare and remove voice presets | `list_presets`, `save_preset`, `preview_preset`, `finish_preset_preview`, `apply_preset`, `swap_preset`, `delete_preset` |
 | Review, save, recall and remove mix profiles | `list_profiles`, `save_profile`, `recall_profile`, `delete_profile` |
