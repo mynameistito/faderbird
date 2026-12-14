@@ -188,14 +188,14 @@ impl Output {
 struct Speech {
     live: AudioProcessing,
     meter: AudioProcessing,
-    meter_used: bool,
+    meter_drain: u8,
 }
 impl Speech {
     fn new(echo: bool) -> Self {
         Self {
             live: speech(echo),
             meter: speech(echo),
-            meter_used: false,
+            meter_drain: 0,
         }
     }
     fn run(
@@ -206,12 +206,14 @@ impl Speech {
     ) -> Result<()> {
         output.process_live(b, |input| enhance(&mut self.live, input, reference))?;
         if output == Output::MeterOnly {
-            self.meter_used = true;
             enhance(&mut self.meter, b, reference)?;
-        } else if self.meter_used {
-            // Keep overlap from a previous mute out of the next one.
+            // Drain 300 ms of overlap and filter tails after a mute.
+            // The isolated meter can then sleep until it has input again.
+            self.meter_drain = 30;
+        } else if self.meter_drain > 0 {
             let mut silence = SILENCE;
             enhance(&mut self.meter, &mut silence, reference)?;
+            self.meter_drain -= 1;
         }
         Ok(())
     }
@@ -623,18 +625,23 @@ mod tests {
             let reference = echo.then_some((&SILENCE, 0));
             let mut impulse = SILENCE;
             impulse[N - 1] = [0.9; 2];
-            speech.run(&mut impulse, reference, Output::MeterOnly)?;
-            for _ in 0..30 {
+            for mut input in [impulse, [[1.; 2]; N]] {
+                speech.run(&mut input, reference, Output::MeterOnly)?;
+                for output in [Output::AwaitingInput, Output::Live] {
+                    for _ in 0..16 {
+                        let mut silent = SILENCE;
+                        speech.run(&mut silent, reference, output)?;
+                    }
+                }
+                assert_eq!(speech.meter_drain, 0);
                 let mut silent = SILENCE;
-                speech.run(&mut silent, reference, Output::AwaitingInput)?;
+                speech.run(&mut silent, reference, Output::MeterOnly)?;
+                assert!(
+                    peak(&silent) < 0.00001,
+                    "echo={echo} peak={}",
+                    peak(&silent)
+                );
             }
-            let mut silent = SILENCE;
-            speech.run(&mut silent, reference, Output::MeterOnly)?;
-            assert!(
-                peak(&silent) < 0.00001,
-                "echo={echo} peak={}",
-                peak(&silent)
-            );
         }
         Ok(())
     }
