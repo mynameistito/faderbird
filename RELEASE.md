@@ -1,17 +1,29 @@
-# VoxArc 0.5.0
+# VoxArc 0.6.0
 
 > [!IMPORTANT]
-> These installers have no publisher certificate. The Mac app is ad hoc signed and the PKG is unnotarized. SmartScreen or Gatekeeper may block installation. The Windows virtual microphone still uses a prototype USB identity. This release has automated audio and packaging tests, but live hardware and call apps have not been verified for 0.5.0. A full distribution license review is still pending.
+> These installers have no publisher certificate. The Mac app is ad hoc signed and the PKG is unnotarized. SmartScreen or Gatekeeper may block installation. The Windows virtual microphone still uses a prototype USB identity. This release has automated audio and packaging tests, but live hardware and call apps have not been verified for 0.6.0. A full distribution license review is still pending.
 
-## What changed since 0.4.1
+## What changed since 0.5.0
 
 ### New features
 
-- Keep VoxArc in the Windows tray and optionally start it at sign-in (#32)
+- Lower media independently on each output while you speak (#58)
+- Choose stereo, mono or swapped channels for each output (#57)
+- Review sends across multiple outputs before applying them (#52)
+- Run offline self-tests and control the local desktop with voxarc (#51)
+- Review restored sends and explain silent routes in the CLI and MCP (#49)
+- Use voxarc as the CLI and expose profiles, source replacement and stereo readings (#36)
+- Show horizontal stereo meters with dBFS markings and peak hold (#35)
 
 ### Fixes and improvements
 
-- Record and play back microphone comparisons while the mix stays live (#30)
+- Improve Linux control reads and Windows installation feedback for voxarc (#60)
+- Keep the server stopped on save failure and validate saved mixer settings (#55)
+- Show the microphone supplying audio in First Call and Signal check (#54)
+- Keep muted and paused audio from replaying when a channel reopens (#53)
+- Open VoxArc without a debug console and load the mixer in the background (#50)
+- Offer a safe recovery path for microphones with changed Windows IDs (#34)
+- Release VoxArc Mic without launching USB/IP helpers at shutdown (#33)
 
 ## Upgrading and recovery
 
@@ -29,10 +41,10 @@ If a saved session is unreadable or contains duplicate device IDs, VoxArc pauses
 
 Compare the installer’s SHA-256 hash with the matching entry in `SHA256SUMS`.
 
-- **Windows x64** — run `VoxArc-0.5.0-windows-x64-setup.exe`. The optional USBip driver installs separately in Routing. Finish calls and USB transfers first. Windows may change its default microphone.
-- **macOS on Apple silicon** — open `VoxArc-0.5.0-macos-arm64.pkg` and allow microphone access.
-- **Ubuntu 24.04 amd64** — run `sudo apt install ./VoxArc-0.5.0-linux-amd64.deb`.
+- **Windows x64** — run `VoxArc-0.6.0-windows-x64-setup.exe`. The optional USBip driver installs separately in Routing. Finish calls and USB transfers first. Windows may change its default microphone.
+- **macOS on Apple silicon** — open `VoxArc-0.6.0-macos-arm64.pkg` and allow microphone access.
+- **Ubuntu 24.04 amd64** — run `sudo apt install ./VoxArc-0.6.0-linux-amd64.deb`.
 
 Audio on macOS and Linux is experimental. Choose a 48 kHz device and a playback destination. VoxArc Mic, app and speaker capture, global push keys, system volume and NVIDIA Broadcast integration require Windows.
 
-[Setup guide](https://github.com/mynameistito/voxarc#readme) · [Changes since 0.4.1](https://github.com/mynameistito/voxarc/compare/v0.4.1...v0.5.0) · [Third-party credits](https://github.com/mynameistito/voxarc/blob/v0.5.0/THIRD_PARTY.md)
+[Setup guide](https://github.com/mynameistito/voxarc#readme) · [Changes since 0.5.0](https://github.com/mynameistito/voxarc/compare/v0.5.0...v0.6.0) · [Third-party credits](https://github.com/mynameistito/voxarc/blob/v0.6.0/THIRD_PARTY.md)
