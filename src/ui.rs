@@ -1583,13 +1583,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
                 })),
         );
         let mut keys = bar().gap(5.);
-        for (key, name) in [
-            (0, "Off"),
-            (0x76, "F7"),
-            (0x77, "F8"),
-            (0x78, "F9"),
-            (0x79, "F10"),
-        ] {
+        for (key, name) in Channel::PUSH_KEYS {
             let key_id = source_id.clone();
             keys = keys.child(button(name, ch.key == key, move |s| {
                 if s.inspector == Inspector::Input

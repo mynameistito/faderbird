@@ -258,15 +258,17 @@ impl Channel {
     pub fn audible(&self, solo: bool, pressed: bool) -> bool {
         !self.mute && (!solo || self.solo) && (self.key == 0 || self.talk == pressed)
     }
+    pub const PUSH_KEYS: [(u8, &'static str); 5] = [
+        (0, "Off"),
+        (0x76, "F7"),
+        (0x77, "F8"),
+        (0x78, "F9"),
+        (0x79, "F10"),
+    ];
     pub fn push_key_name(&self) -> Option<&'static str> {
-        match self.key {
-            0 => Some("Off"),
-            0x76 => Some("F7"),
-            0x77 => Some("F8"),
-            0x78 => Some("F9"),
-            0x79 => Some("F10"),
-            _ => None,
-        }
+        Self::PUSH_KEYS
+            .into_iter()
+            .find_map(|(key, name)| (self.key == key).then_some(name))
     }
     pub fn disable_plugin(&mut self) -> bool {
         let mut disabled = false;
