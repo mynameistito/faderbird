@@ -87,7 +87,8 @@ pub(crate) fn live_capture(meters: &Meters, i: usize) -> CaptureState {
 }
 
 pub(crate) fn capture_review(s: &State, i: usize) -> Option<CaptureReview> {
-    let fallback = s.session.inputs.get(i)?.fallback.as_ref()?;
+    let input = s.session.inputs.get(i)?;
+    let fallback = input.fallback.as_ref()?;
     let state = if s.engine.is_none() {
         CaptureState::Standby
     } else if !input_meters_fresh(s, i) {
@@ -98,7 +99,11 @@ pub(crate) fn capture_review(s: &State, i: usize) -> Option<CaptureReview> {
     Some(CaptureReview {
         fallback_id: fallback.id.clone(),
         state,
-        revision: s.capture_revisions.get(i).copied().unwrap_or_default(),
+        revision: s
+            .capture_revisions
+            .get(&input.source.id)
+            .copied()
+            .unwrap_or_default(),
     })
 }
 

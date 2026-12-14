@@ -31,6 +31,7 @@ use microphone::Microphone;
 use model::{Channel, Device, Fx, Session};
 use rune::{AppSpec, Tx};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::mpsc::{self, Receiver},
     thread,
@@ -89,7 +90,8 @@ struct State {
     installing: bool,
     start_when_ready: bool,
     meters: Meters,
-    capture_revisions: Vec<u64>,
+    // A mic keeps its revision if rows move or it is removed and re-added.
+    capture_revisions: HashMap<String, u64>,
     tab: usize,
     desk: ui::Desk,
     guide: ui::Guide,
@@ -223,7 +225,7 @@ impl State {
             installing: false,
             start_when_ready: false,
             meters: Meters::default(),
-            capture_revisions: Vec::new(),
+            capture_revisions: HashMap::new(),
             tab: 0,
             desk: ui::Desk::default(),
             guide: ui::Guide::default(),
@@ -952,11 +954,14 @@ impl State {
                         }
                         // A fallback and recovery can both happen between draws.
                         // Preserve every transition for pending UI and MCP approvals.
-                        self.capture_revisions.resize(self.session.inputs.len(), 0);
-                        for (i, revision) in self.capture_revisions.iter_mut().enumerate() {
-                            if self.session.inputs[i].fallback.is_some()
+                        for (i, input) in self.session.inputs.iter().enumerate() {
+                            if input.fallback.is_some()
                                 && self.meters.capture_identity(i) != stats.capture_identity(i)
                             {
+                                let revision = self
+                                    .capture_revisions
+                                    .entry(input.source.id.clone())
+                                    .or_default();
                                 *revision = revision.wrapping_add(1);
                             }
                         }

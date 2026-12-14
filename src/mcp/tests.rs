@@ -434,6 +434,48 @@ fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<
 }
 
 #[test]
+fn backup_review_follows_the_mic_when_an_earlier_row_is_removed() -> Result<()> {
+    let mut s = send_fixture();
+    let mut mic = s.session.inputs[0].clone();
+    mic.source.id = "reviewed".into();
+    mic.fallback = Some(Device {
+        id: "backup".into(),
+        name: "Backup".into(),
+    });
+    s.session.inputs[1] = mic;
+    let (reports, rx) = std::sync::mpsc::channel();
+    s.engine = Some(crate::audio::test_engine());
+    s.engine.as_mut().unwrap().report = rx;
+    let mut primary = crate::audio::Meters::for_session(&s.session);
+    primary.frames = 480;
+    reports.send(Ok(primary.clone()))?;
+    assert!(s.drain_reports());
+    let status = call_tool(&mut s, "get_status", json!({}))?;
+    let approval = &status["inputs"][1]["capture_review"];
+    let batch = json!({"patches":[
+        {"input":"reviewed","output":"phones","expected_enabled":false,"enabled":true,
+          "expected_capture":approval}
+    ]});
+
+    let mut backup = primary.clone();
+    backup.inputs[1].backup = true;
+    reports.send(Ok(backup))?;
+    reports.send(Ok(primary))?;
+    assert!(s.drain_reports());
+    s.session.inputs.remove(0);
+    s.meters = Default::default();
+    let mut moved = crate::audio::Meters::for_session(&s.session);
+    moved.frames = 480;
+    reports.send(Ok(moved))?;
+    let before = s.session.clone();
+    assert!(call_tool(&mut s, "set_sends", batch).is_err());
+    assert!(s.session == before && s.save.is_none());
+    let current = call_tool(&mut s, "get_status", json!({}))?;
+    assert_ne!(&current["inputs"][0]["capture_review"], approval);
+    Ok(())
+}
+
+#[test]
 fn send_batch_guards_the_final_playback_graph_and_pending_broadcast_device() -> Result<()> {
     let mut s = send_fixture();
     s.session.add_bus(Device {

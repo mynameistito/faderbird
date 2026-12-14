@@ -361,6 +361,16 @@ pub struct InputMeter {
     pub levels: StageLevels,
 }
 impl InputMeter {
+    fn reset_preview(&mut self) {
+        // Audition keeps the same capture stream while levels restart.
+        *self = Self {
+            offline: self.offline,
+            backup: self.backup,
+            capture_changes: self.capture_changes,
+            capture_error: self.capture_error.take(),
+            ..Default::default()
+        };
+    }
     fn set_path(&mut self, path: Path) {
         let offline = path == Path::Offline;
         let backup = path == Path::Backup;
@@ -535,7 +545,7 @@ fn run(
                                 .fx
                                 .update_preview(&s.inputs[i], &next.inputs[i])
                                 .with_context(|| next.inputs[i].source.name.clone())?;
-                            stats.inputs[i] = InputMeter::default();
+                            stats.inputs[i].reset_preview();
                         }
                         if s.audition != next.audition {
                             stats.setup = Arc::new(next.clone());
@@ -694,6 +704,21 @@ mod tests {
         m.set_path(Path::Offline);
         m.set_path(Path::Offline);
         assert_eq!(m.capture_changes, 3);
+    }
+    #[test]
+    fn preview_resets_levels_without_changing_backup_review() {
+        let mut input = InputMeter::default();
+        for path in [Path::Backup, Path::Primary, Path::Offline] {
+            input.set_path(path);
+            let identity = (input.offline, input.backup, input.capture_changes);
+            input.peak = 0.5;
+            input.reset_preview();
+            assert_eq!(
+                (input.offline, input.backup, input.capture_changes),
+                identity
+            );
+            assert_eq!(input.peak, 0.);
+        }
     }
     #[test]
     fn stereo_tracks_independent_transients_and_releases_after_one_second() {
