@@ -137,11 +137,6 @@ struct CaptureGate {
     remaining: usize,
 }
 impl CaptureGate {
-    fn observe(&mut self, channel: &Channel, solo: bool, pressed: bool) {
-        // Several updates can arrive while a large playback buffer drains.
-        // Only a capture read may clear the remembered closure.
-        self.closed |= !channel.audible(solo, pressed);
-    }
     fn begin(&mut self, open: bool, queued: usize) {
         if !open {
             self.remaining = 0;
@@ -305,9 +300,9 @@ impl Input {
 fn observe_capture_gates(inputs: &mut [Input], session: &Session) {
     let solo = session.inputs.iter().any(|ch| ch.solo);
     for (input, ch) in inputs.iter_mut().zip(&session.inputs) {
-        let pressed = backend::pressed(ch.key);
+        let open = ch.audible(solo, backend::pressed(ch.key));
         for stream in input.capture.streams_mut() {
-            stream.source.gate().observe(ch, solo, pressed);
+            stream.source.observe_gate(open);
         }
     }
 }

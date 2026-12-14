@@ -213,8 +213,9 @@ impl Source {
             },
         })
     }
-    pub(super) fn gate(&mut self) -> &mut CaptureGate {
-        &mut self.buffer.gate
+    pub(super) fn observe_gate(&mut self, open: bool) {
+        // WASAPI packets remain on the device until the next poll.
+        self.buffer.gate.closed |= !open;
     }
     pub(super) fn capture(&mut self, open: bool) -> Result<Option<CapturePacket>> {
         if let Some(player) = &self.player {

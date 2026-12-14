@@ -226,8 +226,17 @@ impl Source {
     pub(super) fn new(d: &Device) -> Result<Self> {
         Ok(Self(Port::start(d, true)?, CaptureGate::default()))
     }
-    pub(super) fn gate(&mut self) -> &mut CaptureGate {
-        &mut self.1
+    pub(super) fn observe_gate(&mut self, open: bool) {
+        if !open {
+            self.1.closed = true;
+        } else if self.1.closed
+            && let Ok(queue) = self.0.frames.try_lock()
+        {
+            // Count the blocked prefix at unmute so callbacks arriving before
+            // playback refills are preserved. An in-flight callback keeps the
+            // gate closed until we can take a consistent snapshot.
+            self.1.begin(true, queue.len());
+        }
     }
     pub(super) fn capture(&mut self, open: bool) -> Result<Option<CapturePacket>> {
         self.0.check()?;
@@ -259,25 +268,31 @@ fn capture_packet(
 fn gate_closures_between_playback_refills_protect_the_whole_callback() {
     for reason in ["mute", "solo", "hold"] {
         let mut channel = Channel::new(Device::default(), 0);
-        let mut gate = CaptureGate::default();
-        let mut q = VecDeque::new();
+        let q = Queue::default();
+        let port = Port {
+            _stream: None,
+            frames: q.clone(),
+            period: Arc::new(AtomicUsize::new(4096)),
+            errors: mpsc::channel().1,
+        };
+        let mut source = Source(port, CaptureGate::default());
         channel.mute = reason == "mute";
         channel.key = if reason == "hold" { 0x76 } else { 0 };
         channel.talk = false;
-        gate.observe(&channel, reason == "solo", reason == "hold");
+        source.observe_gate(channel.audible(reason == "solo", reason == "hold"));
         // A complete capture callback arrives while playback is still full.
-        q.extend([[0.5; 2]; 4096]);
+        q.lock().unwrap().extend([[0.5; 2]; 4096]);
         channel.mute = false;
-        gate.observe(&channel, false, false);
-        q.extend([[0.25; 2]; 2 * N]);
+        source.observe_gate(channel.audible(false, false));
+        q.lock().unwrap().extend([[0.25; 2]; 2 * N]);
         for _ in 0..4096 / N {
-            let packet = capture_packet(&mut q, &mut gate, true).unwrap();
+            let packet = source.capture(true).unwrap().unwrap();
             assert_eq!(packet.blocked, N, "{reason}");
         }
-        let packet = capture_packet(&mut q, &mut gate, true).unwrap();
+        let packet = source.capture(true).unwrap().unwrap();
         assert_eq!(packet.blocked, 4096 % N);
         assert_eq!(packet.raw[packet.blocked], [0.25; 2]);
-        assert_eq!(capture_packet(&mut q, &mut gate, true).unwrap().blocked, 0);
+        assert_eq!(source.capture(true).unwrap().unwrap().blocked, 0);
     }
 }
 
