@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_only_recognizes_the_previous_faderbird_command() -> Result<()> {
+    fn migration_only_recognizes_the_legacy_voxarcctl_command() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let dest = dir
             .path()

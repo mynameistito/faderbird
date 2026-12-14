@@ -10,7 +10,9 @@ if ($setup.Count -ne 1) { throw 'Expected one Windows installer.' }
 $cliHome = Join-Path $env:RUNNER_TEMP ('Faderbird upgrade ' + [guid]::NewGuid())
 $folder = Join-Path $cliHome 'AppData\Local\Programs\Faderbird'
 function Install-TestFaderbird {
-    $parameters = @('/VERYSILENT', '/NORESTART', '/SP-', '/NOICONS', '/SUPPRESSMSGBOXES', ('/DIR="' + $folder + '"'))
+    param([switch]$Upgrade)
+    $parameters = @('/VERYSILENT', '/NORESTART', '/SP-', '/NOICONS', '/SUPPRESSMSGBOXES')
+    if (!$Upgrade) { $parameters += '/DIR="' + $folder + '"' }
     $process = Start-Process -FilePath $setup[0].FullName -ArgumentList $parameters -WindowStyle Hidden -PassThru
     if (!$process.WaitForExit(90000) -or $process.ExitCode -ne 0) {
         throw 'Silent installation failed or timed out.'
@@ -143,7 +145,7 @@ try {
         Set-Content -LiteralPath (Join-Path $folder 'README.md') -Value 'Previous installation'
         $legacyCli = Join-Path $folder 'voxarcctl.exe'
         Copy-Item -LiteralPath (Join-Path $folder 'faderbird-cli.exe') -Destination $legacyCli
-        Install-TestFaderbird
+        Install-TestFaderbird -Upgrade
         if (Test-Path -LiteralPath $legacyCli) { throw 'Upgrade left the old bundled CLI installed.' }
         if ($run.GetValue('Faderbird') -cne $command) { throw 'Upgrade lost the sign-in opt-in.' }
         if ($proxy.HasExited) { throw 'Upgrading interrupted the stdio proxy.' }

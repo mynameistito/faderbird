@@ -124,6 +124,15 @@ fn apt_fallback_quotes_the_verified_path_as_one_argument() {
 #[test]
 fn cleanup_preserves_recent_packages_and_unrelated_files() -> Result<()> {
     let cache = tempfile::tempdir()?;
+    let legacy = cache.path().join("voxarc-update-old");
+    std::fs::create_dir(&legacy)?;
+    let old = legacy.join(format!("VoxArc-0.6.0-{}", platform()?.0));
+    let mismatched = legacy.join(format!("Faderbird-0.7.0-{}", platform()?.0));
+    for path in [&old, &mismatched] {
+        File::create(path)?.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400),
+        )?;
+    }
     let staging = cache.path().join("faderbird-update-empty");
     std::fs::create_dir(&staging)?;
     let older = cache.path().join("faderbird-update-older");
@@ -142,6 +151,8 @@ fn cleanup_preserves_recent_packages_and_unrelated_files() -> Result<()> {
     std::fs::write(older.join("user.txt"), "keep")?;
     expire_packages(cache.path());
     assert!(!older.join(&file).exists());
+    assert!(!old.exists());
+    assert!(mismatched.is_file());
     assert!(staging.is_dir());
     assert!(newer.join(&file).is_file());
     assert!(other.join(&file).is_file());

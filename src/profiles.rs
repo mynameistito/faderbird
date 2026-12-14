@@ -1,7 +1,7 @@
 //! Named full-mix profiles stored atomically alongside `session.json`.
 use crate::{
     audio::Devices,
-    model::{Channel, Device, OutputMode, Session},
+    model::{Channel, OutputMode, Session},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -100,9 +100,7 @@ fn sanitize(session: &Session) -> (Session, usize, usize) {
     snap.inputs.retain(|ch| ch.source.app().is_none());
     let excluded_apps = before - snap.inputs.len();
     snap.broadcast_mix = false;
-    if let Some(bus) = snap.outputs.iter_mut().find(|b| b.device.id == "blood:mic") {
-        bus.device = Device::virtual_mic();
-    }
+    snap.refresh_virtual_mic();
     let mut bypassed_plugins = 0;
     for ch in &mut snap.inputs {
         ch.alternate = None;
@@ -284,14 +282,7 @@ impl Library {
                 );
                 profile.session.validate_snapshot()?;
                 profile.session.broadcast_mix = false;
-                if let Some(bus) = profile
-                    .session
-                    .outputs
-                    .iter_mut()
-                    .find(|b| b.device.id == "blood:mic")
-                {
-                    bus.device = Device::virtual_mic();
-                }
+                profile.session.refresh_virtual_mic();
                 for ch in &mut profile.session.inputs {
                     ch.alternate = None;
                     ch.disable_plugin();
@@ -407,7 +398,7 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Fx, Stage};
+    use crate::model::{Device, Fx, Stage};
 
     fn sample_session() -> Session {
         let mut s = Session::default();
@@ -485,6 +476,25 @@ mod tests {
         loopback.send_gain = vec![-12.0, 0.0];
         s.inputs.push(loopback);
         s
+    }
+
+    #[test]
+    fn voxarc_profile_refreshes_mic_on_open_and_recall() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profiles.json");
+        fs::write(&path, br#"{"version":1,"profiles":[{"name":"Desk","session":{
+            "inputs":[],"outputs":[{"device":{"id":"voxarc:mic","name":"VoxArc Mic"},"gain":-3,"mute":true}]
+        }}]}"#)?;
+        let library = Library::open(path);
+        assert_eq!(
+            library.find("Desk").unwrap().session.outputs[0].device,
+            Device::virtual_mic()
+        );
+        let recalled = library.prepare_recall("Desk")?;
+        assert_eq!(recalled.outputs[0].device, Device::virtual_mic());
+        assert_eq!(recalled.outputs[0].gain, -3.);
+        assert!(recalled.outputs[0].mute);
+        Ok(())
     }
 
     #[test]

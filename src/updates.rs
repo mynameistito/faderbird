@@ -106,12 +106,16 @@ fn expire_packages(root: &Path) {
         return;
     };
     for dir in entries.flatten() {
-        if !dir
-            .file_name()
-            .to_string_lossy()
-            .starts_with("faderbird-update-")
-            || !dir.file_type().is_ok_and(|ty| ty.is_dir())
-        {
+        let folder = dir.file_name();
+        let folder = folder.to_string_lossy();
+        let prefix = if folder.starts_with("faderbird-update-") {
+            "Faderbird-"
+        } else if folder.starts_with("voxarc-update-") {
+            "VoxArc-"
+        } else {
+            continue;
+        };
+        if !dir.file_type().is_ok_and(|ty| ty.is_dir()) {
             continue;
         }
         let Ok(contents) = std::fs::read_dir(dir.path()) else {
@@ -122,7 +126,7 @@ fn expire_packages(root: &Path) {
             let name = entry.file_name();
             let Some(version) = name
                 .to_str()
-                .and_then(|s| s.strip_prefix("Faderbird-"))
+                .and_then(|s| s.strip_prefix(prefix))
                 .and_then(|s| s.strip_suffix(platform))
                 .and_then(|s| s.strip_suffix('-'))
             else {

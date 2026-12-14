@@ -433,6 +433,7 @@ fn check_endpoint_name(name: &str) -> Result<()> {
     ensure!(
         ![
             "faderbird mic",
+            "voxarc mic",
             "bloodmixer",
             "cable",
             "loopback",
@@ -965,6 +966,7 @@ mod tests {
             ("", "Default"),
             ("voxarc:mic", "Renamed"),
             ("local-id", "Microphone (Faderbird Mic)"),
+            ("local-id", "Microphone (VoxArc Mic)"),
             ("local-id", "CABLE Input (16ch)"),
             ("pid:stale", "Player"),
             ("loopback:local-id", "Headphones"),

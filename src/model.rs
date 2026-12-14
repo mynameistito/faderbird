@@ -387,6 +387,14 @@ pub struct Session {
     pub audition: Option<usize>,
 }
 impl Session {
+    pub(crate) fn refresh_virtual_mic(&mut self) {
+        for bus in &mut self.outputs {
+            if bus.device.is_mixer() || bus.device.id == "blood:mic" {
+                bus.device = Device::virtual_mic();
+            }
+        }
+    }
+
     pub fn main_output(&self) -> Option<usize> {
         self.outputs
             .iter()
@@ -712,11 +720,9 @@ impl Session {
                 }
             }
         }
+        self.refresh_virtual_mic();
         let mut outputs = std::collections::HashSet::new();
-        for bus in &mut self.outputs {
-            if bus.device.is_mixer() || bus.device.id == "blood:mic" {
-                bus.device = Device::virtual_mic();
-            }
+        for bus in &self.outputs {
             anyhow::ensure!(
                 outputs.insert(&bus.device.id),
                 "Duplicate output device ID: {}",
