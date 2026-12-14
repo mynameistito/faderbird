@@ -454,6 +454,38 @@ pub(super) fn review_mic(s: &mut State, target: &str, candidate: &str) {
     s.error.clear();
 }
 
+pub(crate) fn replace_input(
+    s: &mut State,
+    target_id: String,
+    replacement: &str,
+    restore_sends: bool,
+) -> Result<()> {
+    let ch = s
+        .session
+        .inputs
+        .iter()
+        .find(|ch| ch.source.id == target_id)
+        .context("Unknown input")?;
+    let candidate = s
+        .devices
+        .inputs
+        .iter()
+        .chain(&s.devices.apps)
+        .chain(&s.devices.paused_apps)
+        .find(|d| d.id == replacement)
+        .context("Unknown replacement. Run list_devices.")?;
+    let draft = ReplaceDraft {
+        target_id,
+        candidate: Some(candidate.clone()),
+        preview_sends: active_send_ids(&s.session.outputs, ch),
+        restore_sends,
+        show_paused: false,
+    };
+    validate_and_apply_replace(s, &draft)?;
+    s.source_edit.clear();
+    Ok(())
+}
+
 fn validate_and_apply_replace(s: &mut State, draft: &ReplaceDraft) -> Result<()> {
     ensure!(s.engine.is_none() && !s.stopping(), "{LIVE_REPLACE_ERROR}");
     let proposed = draft

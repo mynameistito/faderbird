@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys;print(json.load(sys.stdin)["packages"][0]["version"])')
-[[ $(target/release/voxarcctl --version) == "voxarcctl $version" ]]
+[[ $(target/release/voxarc-cli --version) == "voxarc $version" ]]
 mkdir -p dist target
 work=$(mktemp -d "$PWD/target/package.XXXXXXXX")
 stage="$work/root"
@@ -35,18 +35,18 @@ case "$(uname -s)" in
         ;;
     *) echo "Unsupported build system" >&2; exit 1 ;;
 esac
-install -m755 target/release/voxarc target/release/voxarcctl "$bin/"
+install -m755 target/release/voxarc target/release/voxarc-cli "$bin/"
 mkdir -p "$docs/assets"
 cp README.md LICENSE THIRD_PARTY.md THIRD-PARTY-NOTICES.txt "$docs/"
 cp assets/voxarc.png "$docs/assets/"
 if [[ $(uname -s) == Darwin ]]; then
-    codesign --force --sign - "$bin/voxarcctl"
+    codesign --force --sign - "$bin/voxarc-cli"
     codesign --force --sign - "$app"
     codesign --verify --strict --deep "$app"
     output="dist/VoxArc-$version-macos-$arch.pkg"
     pkgbuild --root "$stage" --install-location /Applications --identifier io.github.mynameistito.voxarc --version "$version" --ownership recommended "$output"
     pkgutil --payload-files "$output" | sed 's|^\./||' >"$work/payload"
-    for file in MacOS/voxarc MacOS/voxarcctl Resources/THIRD-PARTY-NOTICES.txt; do
+    for file in MacOS/voxarc MacOS/voxarc-cli Resources/THIRD-PARTY-NOTICES.txt; do
         grep -Fxq "VoxArc.app/Contents/$file" "$work/payload" || {
             echo "Missing $file in macOS installer" >&2
             exit 1
@@ -55,7 +55,7 @@ if [[ $(uname -s) == Darwin ]]; then
 else
     mkdir "$work/debian"
     printf 'Source: voxarc\nSection: sound\nPriority: optional\nMaintainer: VoxArc contributors <mynameistito@users.noreply.github.com>\n\nPackage: voxarc\nArchitecture: any\nDescription: VoxArc desktop mixer\n' > "$work/debian/control"
-    deps=$(cd "$work" && dpkg-shlibdeps -O root/usr/bin/voxarc root/usr/bin/voxarcctl | sed 's/^shlibs:Depends=//')
+    deps=$(cd "$work" && dpkg-shlibdeps -O root/usr/bin/voxarc root/usr/bin/voxarc-cli | sed 's/^shlibs:Depends=//')
     [[ -n "$deps" ]]
     cat > "$stage/DEBIAN/control" <<EOF
 Package: voxarc
@@ -73,7 +73,7 @@ EOF
     dpkg-deb --info "$output"
     dpkg-deb --extract "$output" "$work/check"
     test -x "$work/check/usr/bin/voxarc"
-    test -x "$work/check/usr/bin/voxarcctl"
+    test -x "$work/check/usr/bin/voxarc-cli"
     cmp THIRD-PARTY-NOTICES.txt "$work/check/usr/share/doc/voxarc/THIRD-PARTY-NOTICES.txt"
-    [[ $("$work/check/usr/bin/voxarcctl" --version) == "voxarcctl $version" ]]
+    [[ $("$work/check/usr/bin/voxarc" --version) == "voxarc $version" ]]
 fi

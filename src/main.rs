@@ -1109,6 +1109,11 @@ impl Drop for State {
     }
 }
 fn main() {
+    #[cfg(unix)]
+    if let Err(error) = cli::dispatch() {
+        eprintln!("voxarc  {error:#}");
+        std::process::exit(1);
+    }
     if std::env::args().nth(1).as_deref() == Some("--install-cli") {
         match cli::install() {
             Ok(msg) => println!("{msg}"),

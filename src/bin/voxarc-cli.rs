@@ -27,20 +27,17 @@ impl Client {
         )
         .join("Programs/VoxArc/VoxArc.exe");
         #[cfg(windows)]
-        let exe = if cfg!(debug_assertions) {
+        let exe = if cfg!(debug_assertions)
+            && env::current_exe()?
+                .file_stem()
+                .is_some_and(|n| n == "voxarc-cli")
+        {
             env::current_exe()?.with_file_name("voxarc.exe")
         } else {
             installed
         };
         #[cfg(unix)]
-        let exe = {
-            let sibling = env::current_exe()?.with_file_name("voxarc");
-            if sibling.is_file() {
-                sibling
-            } else {
-                std::path::PathBuf::from("voxarc")
-            }
-        };
+        let exe = env::current_exe()?.with_file_name("voxarc");
         let mut child = Command::new(exe)
             .arg("--mcp-stdio")
             .stdout(Stdio::piped())
@@ -54,7 +51,7 @@ impl Client {
             id: 0,
             tools: Vec::new(),
         };
-        client.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"voxarcctl","version":env!("CARGO_PKG_VERSION")}}))?;
+        client.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"voxarc","version":env!("CARGO_PKG_VERSION")}}))?;
         client.rpc("notifications/initialized", json!({}))?;
         client.tools =
             serde_json::from_value(client.rpc("tools/list", json!({}))?["tools"].take())?;
@@ -133,6 +130,10 @@ impl Client {
         Ok(())
     }
     fn execute(&mut self, mut words: Vec<String>, interactive: bool) -> Result<()> {
+        #[cfg(windows)]
+        if words.first().is_some_and(|word| word == "ui") {
+            return desktop(&words[1..]);
+        }
         let json_mode = words.iter().any(|w| w == "--json");
         words.retain(|w| w != "--json");
         let cmd = words.first().map(String::as_str).unwrap_or("help");
@@ -395,7 +396,11 @@ fn print_status(s: &Value) {
                     "  offline (re-add app)"
                 }
             } else if ch["offline"] == true {
-                "  reconnecting"
+                if ch["replacement_candidate"].is_object() {
+                    "  check mic ID (input replace)"
+                } else {
+                    "  reconnecting"
+                }
             } else if ch["using_fallback"] == true {
                 "  backup mic"
             } else {
@@ -415,6 +420,26 @@ fn print_status(s: &Value) {
                 level,
                 sends
             );
+            let stereo = &ch[if list == "inputs" {
+                "processed_stereo"
+            } else {
+                "stereo"
+            }];
+            if stereo.is_object() {
+                let value = |key: &str| {
+                    stereo[key]
+                        .as_f64()
+                        .map_or_else(|| "-inf".into(), |n| format!("{n:.1}"))
+                };
+                println!(
+                    "    {}L {}  R {} dBFS   hold {} / {}",
+                    if list == "inputs" { "pre-mute " } else { "" },
+                    value("left_db"),
+                    value("right_db"),
+                    value("left_hold_db"),
+                    value("right_hold_db")
+                );
+            }
             if let Some(error) = ch["output_error"].as_str() {
                 println!("    {error}")
             }
@@ -439,6 +464,13 @@ fn print_value(v: &Value, compact: bool) -> Result<()> {
 }
 fn alias(n: &str) -> &str {
     match n {
+        "list_profiles" => "profile list",
+        "save_profile" => "profile save",
+        "recall_profile" => "profile recall",
+        "delete_profile" => "profile delete",
+        "replace_input" => "input replace",
+        "preview_preset" => "preset preview",
+        "finish_preset_preview" => "preset finish",
         "get_status" => "status",
         "check_signal" => "check",
         "list_devices" => "devices",
@@ -552,24 +584,27 @@ fn flags(schema: &Value, words: &[String]) -> Result<Value> {
     }
     Ok(args)
 }
-const HELP: &str = r#"VoxArc CLI   •   voxarcctl <command> [options] [--json]
+const HELP: &str = r#"VoxArc CLI   •   voxarc <command> [options] [--json]
 
-  voxarcctl status
-  voxarcctl check --input C1U
-  voxarcctl chain --input C1U
-  voxarcctl preset list --input C1U
-  voxarcctl preset save --input C1U --name "Desk mic"
-  voxarcctl preset apply --input C1U --name "Clear speech"
-  voxarcctl preset swap --input C1U
-  voxarcctl effect set --input C1U --effect Expand --param Release=137.5
-  voxarcctl input set --input C1U --gain-db -6
-  voxarcctl send set --input C1U --output voxarc:mic --enabled true --gain-db -3
-  voxarcctl volume set --output Headphones --percent 40
-  voxarcctl broadcast mix
-  voxarcctl broadcast effect --effect noise_removal --enabled true --param strength=0.65
-  voxarcctl cli search "microphone gain"
-  voxarcctl schema effect set
-  voxarcctl call get_status '{}'
+  voxarc status
+  voxarc ui list                    (Windows desktop controls)
+  voxarc profile list
+  voxarc input replace --input C1U --replacement DEVICE_ID
+  voxarc check --input C1U
+  voxarc chain --input C1U
+  voxarc preset list --input C1U
+  voxarc preset save --input C1U --name "Desk mic"
+  voxarc preset apply --input C1U --name "Clear speech"
+  voxarc preset swap --input C1U
+  voxarc effect set --input C1U --effect Expand --param Release=137.5
+  voxarc input set --input C1U --gain-db -6
+  voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
+  voxarc volume set --output Headphones --percent 40
+  voxarc broadcast mix
+  voxarc broadcast effect --effect noise_removal --enabled true --param strength=0.65
+  voxarc cli search "microphone gain"
+  voxarc schema effect set
+  voxarc call get_status '{}'
 
 Use --help after a command for its exact schema. Use --json for scripts.
 Use --param 'Low gain=-1.5' for spaced names. Repeat --param as needed.
@@ -578,10 +613,59 @@ Use a single dash in place of a JSON object to read it from stdin.
 Use shell for a connected session. Type exit to leave.
 
 Commands                 MCP tool"#;
+#[cfg(windows)]
+fn desktop(args: &[String]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const USAGE: &str = "voxarc ui list | press ID | set ID VALUE | focus ID | scroll ID. Use name:LABEL for an exact, unique accessible name.";
+    if args.is_empty() || args == ["--help"] {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    ensure!(
+        matches!(args, [op] if op == "list")
+            || matches!(args, [op, _] if matches!(op.as_str(), "press" | "focus" | "scroll"))
+            || matches!(args, [op, _, _] if op == "set"),
+        "{USAGE}"
+    );
+    let shell = std::path::PathBuf::from(env::var_os("SystemRoot").context("Missing SystemRoot")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    // A fixed script receives JSON on stdin. Labels and field values are never code.
+    let mut child = Command::new(shell)
+        .env_remove("PSModulePath")
+        .creation_flags(0x08000000)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("desktop.ps1"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    writeln!(
+        child.stdin.take().context("Missing desktop pipe")?,
+        "{}",
+        json!({"args":args})
+    )?;
+    let result = child.wait_with_output()?;
+    ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    io::stdout().write_all(&result.stdout)?;
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let words = env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(windows)]
+    if words.first().is_some_and(|word| word == "ui") {
+        return desktop(&words[1..]);
+    }
     if words == ["--version"] {
-        println!("voxarcctl {}", env!("CARGO_PKG_VERSION"));
+        println!("voxarc {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     let mut client = Client::open()?;
@@ -620,7 +704,7 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("voxarcctl  {e:#}");
+            eprintln!("voxarc  {e:#}");
             std::process::ExitCode::FAILURE
         }
     }

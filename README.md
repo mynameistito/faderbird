@@ -176,7 +176,7 @@ Each destination shows **This input · estimated** separately from **Full mix**.
 
 In `check_signal`, `passing` means the path is open. `signal_present` means this input’s estimated peak is at least −80 dBFS on that path. Read `status` for the reason and `contribution_peak_db` for the level. Verify the receiving device and input meter separately in Discord or your recording app.
 
-Full mix readings include every source sent to that mix. Momentary loudness covers 400 ms and short-term loudness covers 3 seconds. Allow a few seconds for the meters to fill. A true peak near or above 0 dBTP can indicate inter-sample clipping even when the sample limiter is working. Reduce the output gain if needed. Run `voxarcctl check --input C1U` or call `check_signal` with the exact device ID to inspect the same path without recording audio.
+Full mix readings include every source sent to that mix. Momentary loudness covers 400 ms and short-term loudness covers 3 seconds. Allow a few seconds for the meters to fill. A true peak near or above 0 dBTP can indicate inter-sample clipping even when the sample limiter is working. Reduce the output gain if needed. Run `voxarc check --input C1U` or call `check_signal` with the exact device ID to inspect the same path without recording audio.
 
 </details>
 
@@ -278,41 +278,57 @@ Open **Settings → MCP** in VoxArc. The server starts on `http://127.0.0.1:4738
 </details>
 
 <details>
-<summary>Use voxarcctl and browse the command reference</summary>
+<summary>Use voxarc and browse the command reference</summary>
 
 ## Use the command line
 
-Go to **Settings → MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow VoxArc to control Terminal when prompted. This prompt understands VoxArc commands only. Omit the leading `voxarcctl` when using it.
+Go to **Settings → MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow VoxArc to control Terminal when prompted. This prompt understands VoxArc commands only. Omit the leading `voxarc` when using it.
 
-Choose **Install CLI** to add `voxarcctl.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The desktop app and its server must be running to control live audio. The command uses VoxArc's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
+Choose **Install CLI** to add `voxarc.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The desktop app and its server must be running to control live audio. The command uses VoxArc's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
 
-In these PowerShell examples, replace `C1U`, `G321` and `Headphones` with names from `voxarcctl devices`. Run commands individually. Some examples unmute inputs, start audio or change system volume.
+In these PowerShell examples, replace `C1U`, `G321` and `Headphones` with names from `voxarc devices`. Run commands individually. Some examples unmute inputs, start audio or change system volume.
 
 ```powershell
-voxarcctl status
-voxarcctl cli search "microphone gain"
-voxarcctl schema effect set
-voxarcctl chain --input C1U
-voxarcctl check --input C1U
-voxarcctl preset list --input C1U
-voxarcctl preset save --input C1U --name "Desk mic"
-voxarcctl preset apply --input C1U --name "Clear speech"
-voxarcctl preset swap --input C1U
-voxarcctl effect set --input C1U --effect Expand --param Release=145
-voxarcctl input set --input C1U --mute true
-voxarcctl input set --input C1U --mute false
-voxarcctl send set --input C1U --output voxarc:mic --enabled true --gain-db -3
-voxarcctl chain --input G321
-voxarcctl devices --json
-voxarcctl volume set --output Headphones --percent 40
-voxarcctl broadcast mix
-voxarcctl broadcast effect --effect noise_removal --enabled true --param strength=0.65
-voxarcctl broadcast status --json
-voxarcctl tools --json | ConvertFrom-Json
-'{"running":true}' | voxarcctl call set_mix - --json
+voxarc status
+voxarc cli search "microphone gain"
+voxarc schema effect set
+voxarc chain --input C1U
+voxarc check --input C1U
+voxarc preset list --input C1U
+voxarc preset save --input C1U --name "Desk mic"
+voxarc preset apply --input C1U --name "Clear speech"
+voxarc preset swap --input C1U
+voxarc effect set --input C1U --effect Expand --param Release=145
+voxarc input set --input C1U --mute true
+voxarc input set --input C1U --mute false
+voxarc send set --input C1U --output voxarc:mic --enabled true --gain-db -3
+voxarc chain --input G321
+voxarc devices --json
+voxarc volume set --output Headphones --percent 40
+voxarc broadcast mix
+voxarc broadcast effect --effect noise_removal --enabled true --param strength=0.65
+voxarc broadcast status --json
+voxarc tools --json | ConvertFrom-Json
+'{"running":true}' | voxarc call set_mix - --json
 ```
 
-The commands accept exact device IDs or unambiguous parts of a device name for input and output. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarcctl call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls expect exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
+Use `status --json` for left and right dBFS readings and held peaks under `inputs[].processed_stereo` and `outputs[].stereo`. Silence is null. `check_signal` also reports the stereo values for the selected input and each output route. The original peak field for inputs remains post-mute.
+
+| CLI | MCP |
+| --- | --- |
+| `profile list [--name Desk]` | `list_profiles` |
+| `profile save --name Desk [--replace true]` | `save_profile` |
+| `profile recall --name Desk --confirm true` | `recall_profile` |
+| `profile delete --name Desk --confirm true` | `delete_profile` |
+| `input replace --input OLD_ID --replacement NEW_ID [--restore-sends true]` | `replace_input` |
+| `preset preview --input C1U --name "Clear speech"` | `preview_preset` |
+| `preset finish --input C1U --name "Clear speech" --keep false` | `finish_preset_preview` |
+
+Run `devices` before reviewing hardware or replacing a source. Use the exact replacement ID. Replacement and profile recall require standby. Replacement keeps mute and tuning and disables sends by default. Audition changes live sound and opens Tune. Leaving the preview cancels it.
+
+On Windows, `voxarc ui list` reads the open VoxArc window’s accessibility tree as JSON, even with MCP stopped. Use `ui press nav0` to open Mixer, `ui press ID` for buttons and toggles, `ui set ID VALUE` for text fields and sliders, and `ui focus ID` or `ui scroll ID` to navigate. Use a listed selector or `name:LABEL` for an exact unique name. Refresh the list after changing views. Temporary node selectors belong to the current view. A successful press means Windows accepted the action. Check the resulting state before continuing. These local commands include the same confirmations as the desktop, including for recording, updates, and settings. They never send the desktop tree over MCP.
+
+The commands accept exact device IDs or unambiguous parts of a device name for input and output. For automation use IDs from `status --json` or `devices --json`. Every MCP tool is available as `voxarc call TOOL_NAME` with a single quoted JSON object or a dash for stdin. Raw calls expect exact IDs. Use `--param 'Low gain=-1.5'` for parameters containing spaces and `--control 12=0.5` for VST3 automation. Repeat these flags to set multiple values. Errors go to stderr with a nonzero exit code.
 
 ### Command reference
 
@@ -366,7 +382,7 @@ Review the version and [release notes](RELEASE.md) in the generated PR. Change t
 
 Run `python tools/notices.py` after changing dependencies and review the resulting notices and About inventory. Before public distribution, test on native hardware, arrange signing, review licenses and replace the prototype USB identity. CI does not install drivers.
 
-On macOS install the Xcode command line tools. On Ubuntu see the development packages in [the build workflow](.github/workflows/build.yml). Use stable Rust and run `cargo build --release --locked`. Run `bash packaging/unix.sh` for a native installer or launch `target/release/voxarc` with `voxarcctl` alongside it. The Windows build can exercise the CPAL code using `cargo test --locked --features portable`. It still uses Windows for system integration.
+On macOS install the Xcode command line tools. On Ubuntu see the development packages in [the build workflow](.github/workflows/build.yml). Use stable Rust and run `cargo build --release --locked`. Run `bash packaging/unix.sh` for a native installer or launch `target/release/voxarc` with `voxarc` alongside it. The Windows build can exercise the CPAL code using `cargo test --locked --features portable`. It still uses Windows for system integration.
 
 ## Build and verify on Windows
 

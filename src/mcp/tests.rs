@@ -283,7 +283,7 @@ fn authenticated_http_and_rebind() -> Result<()> {
         .body_mut()
         .read_json()?;
     assert_eq!(body["id"], "client");
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 35);
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     server.port = TextEdit::new(occupied.local_addr()?.port().to_string());
     assert!(server.configure(true, false, &path).is_err());
@@ -342,5 +342,80 @@ fn remote_eq_preserves_history_and_reports_narrow_peaks() -> Result<()> {
     let preview = eq["response_preview"].as_array().unwrap();
     let center = preview.iter().find(|v| v["hz"] == 3000.5).unwrap();
     assert!((center["gain_db"].as_f64().unwrap() - 15.).abs() < 0.01);
+    Ok(())
+}
+
+#[test]
+fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut s = State::test_state();
+    s.profiles = crate::profiles::Library::open(dir.path().join("profiles.json"));
+    s.session.add_bus(Device::virtual_mic());
+    let mut ch = Channel::new(
+        Device {
+            id: "old".into(),
+            name: "USB mic".into(),
+        },
+        1,
+    );
+    ch.mute = true;
+    ch.sends[0] = true;
+    ch.gain = -5.;
+    s.session.inputs.push(ch);
+    s.devices.inputs.push(Device {
+        id: "new".into(),
+        name: "USB mic".into(),
+    });
+    s.meters = crate::audio::Meters::for_session(&s.session);
+    s.meters.inputs[0].stereo.level = [1., 0.];
+    s.meters.stereo_outputs[0].held = [0., 1.];
+    let mut call = |name: &str, args: Value| {
+        let (tx, rx) = oneshot::channel();
+        tools::Tool::parse(name, args)?.dispatch(&mut s, tx);
+        s.save = None;
+        rx.blocking_recv()?
+    };
+    let status = call("get_status", json!({}))?;
+    assert_eq!(status["inputs"][0]["processed_stereo"]["left_db"], 0.);
+    assert!(status["inputs"][0]["processed_stereo"]["right_db"].is_null());
+    assert_eq!(status["outputs"][0]["stereo"]["right_hold_db"], 0.);
+    assert_eq!(status["inputs"][0]["replacement_candidate"]["id"], "new");
+    call("save_profile", json!({"name":"Desk"}))?;
+    assert!(call("save_profile", json!({"name":"Desk"})).is_err());
+    assert_eq!(
+        call("list_profiles", json!({"name":"Desk"}))?["review"]["missing_sources"],
+        1
+    );
+    assert!(call("replace_input", json!({"input":"old","replacement":"gone"})).is_err());
+    let replaced = call("replace_input", json!({"input":"old","replacement":"new"}))?;
+    assert_eq!(replaced["inputs"][0]["mute"], true);
+    assert_eq!(replaced["inputs"][0]["gain_db"], -5.);
+    assert_eq!(replaced["inputs"][0]["sends"], json!([]));
+    let preview = call(
+        "preview_preset",
+        json!({"input":"new","name":"Clear speech"}),
+    )?;
+    assert_eq!(preview["preset_preview"]["input"], "new");
+    assert!(
+        call(
+            "finish_preset_preview",
+            json!({"input":"old","name":"Clear speech","keep":true})
+        )
+        .is_err()
+    );
+    call(
+        "finish_preset_preview",
+        json!({"input":"new","name":"Clear speech","keep":false}),
+    )?;
+    assert!(call("recall_profile", json!({"name":"Desk","confirm":false})).is_err());
+    call("recall_profile", json!({"name":"Desk","confirm":true}))?;
+    let restored = call(
+        "replace_input",
+        json!({"input":"old","replacement":"new","restore_sends":true}),
+    )?;
+    assert_eq!(restored["inputs"][0]["sends"], json!(["voxarc:mic"]));
+    assert!(call("delete_profile", json!({"name":"Desk","confirm":false})).is_err());
+    call("delete_profile", json!({"name":"Desk","confirm":true}))?;
+    assert_eq!(call("list_profiles", json!({}))?["profiles"], json!([]));
     Ok(())
 }

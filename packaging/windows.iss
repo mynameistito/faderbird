@@ -5,7 +5,7 @@
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 #define RunValue "VoxArc"
 #define DesktopHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarc.exe")
-#define CliHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarcctl.exe")
+#define CliHash GetSHA256OfFile(AddBackslash(SourcePath) + "..\target\release\voxarc-cli.exe")
 [Setup]
 AppId={{21C53983-176E-47E0-BCF7-AD463E2CC011}
 AppName=VoxArc
@@ -33,7 +33,7 @@ RestartApplications=no
 VersionInfoVersion={#Version}.0
 [Files]
 Source: "..\target\release\voxarc.exe"; DestDir: "{app}"; DestName: "VoxArc.exe"; Flags: ignoreversion
-Source: "..\target\release\voxarcctl.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\voxarc-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -67,7 +67,7 @@ begin
   try
     Result :=
       (CompareText(GetSHA256OfFile(ExpandConstant('{app}\VoxArc.exe')), '{#DesktopHash}') = 0) and
-      (CompareText(GetSHA256OfFile(ExpandConstant('{app}\voxarcctl.exe')), '{#CliHash}') = 0);
+      (CompareText(GetSHA256OfFile(ExpandConstant('{app}\voxarc-cli.exe')), '{#CliHash}') = 0);
   except
     Log(GetExceptionMessage);
     Result := False;
@@ -157,7 +157,7 @@ begin
   if CurStep = ssInstall then begin
     try
       Stage('VoxArc.exe', OldDesktop);
-      Stage('voxarcctl.exe', OldCli);
+      Stage('voxarc-cli.exe', OldCli);
     except
       SuppressibleMsgBox(GetExceptionMessage, mbError, MB_OK, IDOK);
       Abort;
@@ -181,12 +181,12 @@ end;
 procedure DeinitializeSetup;
 begin
   Finish('VoxArc.exe', OldDesktop);
-  Finish('voxarcctl.exe', OldCli);
+  Finish('voxarc-cli.exe', OldCli);
   // A previous rollback might have been unable to restore a locked path.
   // Keep those copies through every failed attempt.
   if Installed then begin
     CleanBackups(ExpandConstant('{app}\VoxArc.exe'));
-    CleanBackups(ExpandConstant('{app}\voxarcctl.exe'));
+    CleanBackups(ExpandConstant('{app}\voxarc-cli.exe'));
   end;
 end;
 
