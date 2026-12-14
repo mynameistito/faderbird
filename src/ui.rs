@@ -1672,7 +1672,8 @@ fn signal_view(s: &State) -> El {
     }
     let mut sources = scroll("check-inputs");
     for (i, input) in s.session.inputs.iter().enumerate() {
-        let level = s.meters.inputs.get(i).cloned().unwrap_or_default();
+        let current = crate::signal::live_input(s, i);
+        let raw = current.map_or(0., |m| m.raw);
         let active = i == s.selected;
         let id = input.source.id.clone();
         let name = input
@@ -1680,6 +1681,10 @@ fn signal_view(s: &State) -> El {
             .name
             .trim_start_matches("Microphone (")
             .trim_end_matches(')');
+        let name = match crate::signal::active_source(input, current.filter(|m| m.backup)) {
+            Some(backup) => format!("{name} · Backup mic · {}", backup.name),
+            None => name.to_owned(),
+        };
         sources = sources.child(
             col()
                 .key(format!("signalInput{}", input.source.id))
@@ -1689,29 +1694,28 @@ fn signal_view(s: &State) -> El {
                 .fill(c(if active { WINE } else { RAISED }))
                 .role("button")
                 .focusable(true)
-                .label(name)
+                .label(name.clone())
                 .on_press(move |s: &mut State| {
                     if let Some(index) = input_index(s, &id) {
                         s.select(index);
                     }
                 })
                 .child(body(name).wrap())
-                .child(
-                    bar()
-                        .child(meter(level.raw, 112.))
-                        .child(space())
-                        .child(mono(
-                            if input.mute {
-                                "Muted".into()
-                            } else {
-                                readout(level.raw)
-                            },
-                            if input.mute { RED } else { MUTED },
-                        )),
-                ),
+                .child(bar().child(meter(raw, 112.)).child(space()).child(mono(
+                    if input.mute {
+                        "Muted".into()
+                    } else if s.engine.is_some() && current.is_none() {
+                        "Updating".into()
+                    } else {
+                        readout(raw)
+                    },
+                    if input.mute { RED } else { MUTED },
+                ))),
         );
     }
-    let m = s.meters.inputs.get(s.selected).cloned().unwrap_or_default();
+    let m = crate::signal::live_input(s, s.selected)
+        .cloned()
+        .unwrap_or_default();
     let left = panel()
         .w(270.)
         .child(title("Choose input"))
@@ -2841,6 +2845,49 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn signal_check_names_unselected_backups_and_waits_for_current_preview_levels() {
+        run_ui(|| {
+            let mut s = State::test_state();
+            s.tab = 4;
+            s.session.inputs = vec![channel("one"), channel("two")];
+            s.session.inputs[1].fallback = Some(Device {
+                id: "backup".into(),
+                name: "Headset".into(),
+            });
+            s.engine = Some(crate::audio::test_engine());
+            let mut preview = s.session.clone();
+            preview.audition = Some(0);
+            s.meters = crate::audio::Meters::for_session(&preview);
+            s.meters.frames = 480;
+            s.meters.inputs[0].raw = 0.5;
+            s.meters.inputs[0].processed = 0.5;
+            s.meters.inputs[1].backup = true;
+            s.meters.inputs[1].raw = 0.25;
+            let mut rt = runtime(s);
+            let visible = |rt: &rune::Runtime<State>, peak| {
+                let text = readout(peak);
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(text.as_str()))
+            };
+            assert!(
+                rt.find_by_role("button", "Mic two · Backup mic · Headset")
+                    .is_ok()
+            );
+            assert!(!visible(&rt, 0.5));
+            assert!(visible(&rt, 0.25));
+            rt.update(|s, _| {
+                s.meters = crate::audio::Meters::for_session(&s.session);
+                s.meters.frames = 960;
+                s.meters.inputs[0].raw = 0.5;
+            });
+            rt.frame(0.02);
+            assert!(visible(&rt, 0.5));
+            assert!(rt.find_by_role("button", "Mic two").is_ok());
+        });
     }
 
     #[test]

@@ -9,6 +9,40 @@ fn call_tool(s: &mut State, name: &str, args: Value) -> Result<Value> {
     rx.blocking_recv()?
 }
 
+fn live_reports(s: &mut State) -> std::sync::mpsc::Sender<Result<crate::audio::Meters>> {
+    let (reports, rx) = std::sync::mpsc::channel();
+    let mut engine = crate::audio::test_engine();
+    engine.report = rx;
+    s.engine = Some(engine);
+    reports
+}
+
+#[test]
+fn pending_capture_reports_precede_status_and_signal_requests() -> Result<()> {
+    let mut s = diagnostic_state();
+    s.session.inputs[0].fallback = Some(Device {
+        id: "backup".into(),
+        name: "Headset".into(),
+    });
+    let reports = live_reports(&mut s);
+    let mut primary = crate::audio::Meters::for_session(&s.session);
+    primary.frames = 480;
+    let mut backup = primary.clone();
+    backup.inputs[0].backup = true;
+    for name in ["get_status", "check_signal"] {
+        s.meters = primary.clone();
+        reports.send(Ok(backup.clone()))?;
+        let result = if name == "get_status" {
+            call_tool(&mut s, name, json!({}))?["inputs"][0].clone()
+        } else {
+            call_tool(&mut s, name, json!({"input":"mic"}))?
+        };
+        assert_eq!(result["active_source"]["id"], "backup", "{name}");
+        assert_eq!(result["using_fallback"], true, "{name}");
+    }
+    Ok(())
+}
+
 fn diagnostic_state() -> State {
     let mut s = State::test_state();
     let mic = Device {
@@ -71,7 +105,7 @@ fn reports_distinguish_stopping_standby_and_offline_inputs() -> Result<()> {
             .contains("Reconnect")
     );
 
-    s.engine = Some(crate::audio::test_engine());
+    let _reports = live_reports(&mut s);
     s.meters = crate::audio::Meters::for_session(&s.session);
     s.meters.frames = 480;
     s.meters.inputs[0].offline = true;
@@ -100,7 +134,7 @@ fn reports_follow_effect_order_and_avoid_stale_meter_diagnoses() -> Result<()> {
         stage.on = matches!(stage.kind, Fx::Compress | Fx::Eq);
     }
     ch.stages.reverse();
-    s.engine = Some(crate::audio::test_engine());
+    let _reports = live_reports(&mut s);
     s.meters = crate::audio::Meters::for_session(&s.session);
     s.meters.frames = 480;
     let meter = &mut s.meters.inputs[0];
@@ -145,7 +179,7 @@ fn quiet_diagnoses_follow_the_first_effect_and_only_the_previewed_channel() -> R
     other.stages.sort_by_key(|stage| stage.kind != Fx::Expand);
     other.stages[0].on = true;
     s.session.inputs.push(other);
-    s.engine = Some(crate::audio::test_engine());
+    let _reports = live_reports(&mut s);
     let quiet = |session: &crate::Session| {
         let mut meters = crate::audio::Meters::for_session(session);
         meters.frames = 480;
@@ -251,13 +285,11 @@ fn send_fixture() -> State {
 #[test]
 fn dry_insert_meter_is_identified_on_all_level_reports() -> Result<()> {
     let mut s = send_fixture();
-    s.engine = Some(crate::audio::test_engine());
+    let reports = live_reports(&mut s);
     s.meters = crate::audio::Meters::for_session(&s.session);
     s.meters.frames = 480;
     s.selected = 0;
     s.fx = crate::Fx::Plugin;
-    let (reports, rx) = std::sync::mpsc::channel();
-    s.engine.as_mut().unwrap().report = rx;
     for dry in [true, false] {
         for level in &mut s.history {
             level.after = 0.4;
@@ -405,7 +437,7 @@ fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<
     other.source.id = "other".into();
     other.fallback.as_mut().unwrap().id = "other-backup".into();
     s.session.inputs.push(other);
-    s.engine = Some(crate::audio::test_engine());
+    let reports = live_reports(&mut s);
     s.meters = crate::audio::Meters::for_session(&s.session);
     s.meters.frames = 480;
     let (tx, updates) = std::sync::mpsc::channel();
@@ -422,8 +454,6 @@ fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<
         {"input":"mic","output":"phones","expected_enabled":false,"enabled":true}
     ]});
     assert!(call_tool(&mut s, "set_sends", batch.clone()).is_err());
-    let (reports, rx) = std::sync::mpsc::channel();
-    s.engine.as_mut().unwrap().report = rx;
     let mut backup = s.meters.clone();
     backup.inputs[0].backup = true;
     // MCP can run before the next UI poll. Even a complete round trip
@@ -479,9 +509,7 @@ fn backup_review_follows_the_mic_when_an_earlier_row_is_removed() -> Result<()> 
         name: "Backup".into(),
     });
     s.session.inputs[1] = mic;
-    let (reports, rx) = std::sync::mpsc::channel();
-    s.engine = Some(crate::audio::test_engine());
-    s.engine.as_mut().unwrap().report = rx;
+    let reports = live_reports(&mut s);
     let mut primary = crate::audio::Meters::for_session(&s.session);
     primary.frames = 480;
     reports.send(Ok(primary.clone()))?;
@@ -957,7 +985,7 @@ fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow
     s.meters = crate::audio::Meters::for_session(&s.session);
     s.meters.inputs[0].stereo.level = [1., 0.];
     s.meters.stereo_outputs[0].held = [0., 1.];
-    s.engine = Some(crate::audio::test_engine());
+    let _reports = live_reports(&mut s);
     s.meters.frames = 480;
     let status = call_tool(&mut s, "get_status", json!({}))?;
     assert_eq!(status["inputs"][0]["processed_stereo"]["left_db"], 0.);

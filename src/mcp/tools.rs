@@ -179,11 +179,12 @@ fn presets(s: &State, input: Option<&Channel>) -> Value {
 fn chain(s: &State, id: &str) -> Result<Value> {
     let i = input_index(&s.session, id)?;
     let ch = &s.session.inputs[i];
+    let meter = crate::signal::live_input(s, i);
     let stages:Vec<_>=ch.stages.iter().map(|stage|{
         let parameters:Vec<_>=stage.kind.params().iter().zip(&stage.values).map(|(p,value)|
             json!({"name":p.0,"min":p.1,"max":p.2,"default":p.3,"unit":p.4,"value":value})
         ).collect();
-        let level=s.meters.inputs.get(i).map(|m|m.levels[stage.kind as usize]).unwrap_or_default();
+        let level=meter.map(|m|m.levels[stage.kind as usize]).unwrap_or_default();
         let mut data = json!({"effect":stage.kind,"name":stage.kind.name(),"enabled":stage.on,"parameters":parameters,
             "gain_reduction_db":level.reduction_db,"input_peak_db":db(level.before),"output_peak_db":db(level.after)});
         if stage.kind == Fx::Eq {
@@ -201,7 +202,7 @@ fn chain(s: &State, id: &str) -> Result<Value> {
         json!({"id":id,"name":name,"value":ch.controls.get(id).unwrap_or(default)})).collect();
     Ok(
         json!({"input":id,"stages":stages,"plugin":ch.plugin,"controls":controls,
-        "plugin_meter_dry":s.meters.inputs.get(i).is_some_and(|m| m.plugin_meter_dry),
+        "plugin_meter_dry":meter.is_some_and(|m| m.plugin_meter_dry),
         "preset":s.presets.current(ch),"alternate":s.presets.alternate(ch)}),
     )
 }
@@ -240,6 +241,9 @@ impl Tool {
     }
     fn run(self, s: &mut State) -> Result<Outcome> {
         use Outcome::*;
+        if matches!(self, Self::Status(_) | Self::Signal(_) | Self::Chain(_)) {
+            s.drain_reports();
+        }
         let data = match self {
             Self::Status(_) => status(s),
             Self::Sends(a) => {
