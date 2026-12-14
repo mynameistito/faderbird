@@ -421,6 +421,39 @@ pub(super) fn output_removal_confirm(s: &State, i: usize, bus: &Bus) -> Option<E
     )
 }
 
+pub(super) fn review_mic(s: &mut State, target: &str, candidate: &str) {
+    if !is_standby(s) {
+        s.error = LIVE_REPLACE_ERROR.into();
+        return;
+    }
+    let Some((i, ch)) = s
+        .session
+        .inputs
+        .iter()
+        .enumerate()
+        .find(|(_, ch)| ch.source.id == target)
+    else {
+        return;
+    };
+    let Some(device) = s.mic_replacement(ch).filter(|d| d.id == candidate) else {
+        s.error = "Microphones changed. Refresh and try again.".into();
+        return;
+    };
+    let draft = ReplaceDraft {
+        target_id: target.into(),
+        candidate: Some(device.clone()),
+        preview_sends: active_send_ids(&s.session.outputs, ch),
+        restore_sends: false,
+        show_paused: false,
+    };
+    s.desk.close_picker();
+    s.set_tab(TUNE);
+    s.select(i);
+    s.set_inspector(Inspector::Input);
+    s.source_edit.replace = Some(draft);
+    s.error.clear();
+}
+
 fn validate_and_apply_replace(s: &mut State, draft: &ReplaceDraft) -> Result<()> {
     ensure!(s.engine.is_none() && !s.stopping(), "{LIVE_REPLACE_ERROR}");
     let proposed = draft
@@ -679,6 +712,9 @@ pub(super) fn replace_section(s: &State, ch: &Channel) -> Option<El> {
                 )
                 .wrap(),
             );
+        if kind == SourceKind::Mic && proposed.name == ch.source.name {
+            card = card.child(fine("Same name, different device ID. Verify this microphone before restoring sends.").wrap());
+        }
         if ch.fallback.as_ref().is_some_and(|fb| fb.id == proposed.id) {
             card = card.child(
                 label(
