@@ -136,6 +136,22 @@ pub struct Route {
     pub contribution: f32,
 }
 
+pub(crate) fn live_input(s: &State, i: usize) -> Option<&InputMeter> {
+    input_meters_fresh(s, i).then(|| &s.meters.inputs[i])
+}
+
+// The primary ID remains the address for controls during failover.
+pub(crate) fn active_source<'a>(
+    ch: &'a crate::Channel,
+    meter: Option<&InputMeter>,
+) -> Option<&'a crate::Device> {
+    if meter.filter(|m| !m.offline)?.backup {
+        ch.fallback.as_ref()
+    } else {
+        Some(&ch.source)
+    }
+}
+
 // Never release a solo automatically. Doing so could put an unrelated
 // microphone on a call just because a music player exited.
 pub fn offline_app_solo(s: &State) -> Option<usize> {
@@ -228,19 +244,15 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         return vec!["Waiting for updated meter readings."];
     }
     let ch = &s.session.inputs[i];
-    let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
+    let meter = live_input(s, i);
+    let m = meter.cloned().unwrap_or_default();
     let mut notes = vec![];
     if s.retiring.is_some() {
         notes.push("Wait for the mix to finish stopping.")
     } else if s.engine.is_none() {
         notes.push("Start the mix for live readings.")
     }
-    if let Some(error) = s
-        .meters
-        .inputs
-        .get(i)
-        .and_then(|meter| meter.capture_error.as_deref())
-    {
+    if let Some(error) = meter.and_then(|meter| meter.capture_error.as_deref()) {
         notes.push(error);
     }
     if ch.source.app().is_some() && (m.offline || m.backup) {
@@ -382,7 +394,14 @@ pub(crate) fn main_diagnosis(s: &State, i: usize, mic: &MicrophoneStatus<'_>) ->
 pub fn report(s: &State, i: usize) -> Value {
     let ch = &s.session.inputs[i];
     let mic = MicrophoneStatus::from_state(s);
-    let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
+    let meter = live_input(s, i);
+    let m = meter.cloned().unwrap_or_default();
+    let active_source = active_source(ch, meter);
+    let backup_note = active_source
+        .filter(|_| m.backup)
+        .map(|device| format!("Live levels come from {}.", device.name));
+    let mut notes = notes(s, i);
+    notes.extend(backup_note.as_deref());
     let paths:Vec<_>=s.session.outputs.iter().enumerate().map(|(j,b)|{
         let path = route(s,i,j);
         json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,
@@ -399,13 +418,13 @@ pub fn report(s: &State, i: usize) -> Value {
     with_readiness(
         s,
         &mic,
-        json!({"input":ch.source.id,"name":ch.source.name,"raw_peak_db":level(m.raw),
+        json!({"input":ch.source.id,"name":ch.source.name,"active_source":active_source,"raw_peak_db":level(m.raw),
         "why_silent":why_silent,"first_quiet_effect":first_quiet_effect(s, i),
         "plugin_meter_dry":m.plugin_meter_dry,
         "processed_stereo":stereo(m.stereo),"processed_peak_db":level(m.processed),"post_mute_peak_db":level(m.peak),"audible":m.audible,
         "echo_reference_error":s.meters.reference_error.as_deref(),"offline":m.offline,"capture_error":m.capture_error.as_deref(),"using_fallback":m.backup,
         "compression_db":reduction(&m,Fx::Compress),"limiting_db":reduction(&m,Fx::Limit),
-        "notes":notes(s,i),"routes":paths}),
+        "notes":notes,"routes":paths}),
     )
 }
 pub fn reduction(m: &InputMeter, kind: Fx) -> f32 {
@@ -416,6 +435,39 @@ pub fn reduction(m: &InputMeter, kind: Fx) -> f32 {
 mod tests {
     use super::*;
     use crate::dsp::{N, SILENCE};
+
+    #[test]
+    fn active_source_requires_current_live_capture() {
+        let mut s = State::test_state();
+        let mut ch = crate::Channel::new(crate::Device::default(), 0);
+        ch.fallback = Some(crate::Device {
+            id: "backup".into(),
+            name: "Headset".into(),
+        });
+        s.session.inputs.push(ch);
+        s.meters = crate::audio::Meters::for_session(&s.session);
+        s.meters.inputs[0].backup = true;
+        s.meters.frames = N as u64;
+        assert!(report(&s, 0)["active_source"].is_null());
+        s.engine = Some(crate::audio::test_engine());
+        let active = report(&s, 0);
+        assert_eq!(active["active_source"]["id"], "backup");
+        assert!(active["notes"].to_string().contains("Headset"));
+
+        s.meters.inputs[0] = InputMeter {
+            offline: true,
+            ..Default::default()
+        };
+        assert!(report(&s, 0)["active_source"].is_null());
+        s.meters.inputs[0].offline = false;
+        s.meters.inputs[0].backup = true;
+        s.session.inputs[0].fallback.as_mut().unwrap().id = "replacement".into();
+        let stale = report(&s, 0);
+        assert!(stale["active_source"].is_null());
+        assert_eq!(stale["using_fallback"], false);
+        assert!(!stale["notes"].to_string().contains("Headset"));
+    }
+
     #[test]
     fn calibrated_stereo_and_silence() {
         let mut a = Analyzer::new().unwrap();

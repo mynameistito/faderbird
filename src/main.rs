@@ -962,9 +962,11 @@ impl State {
                         // A fallback and recovery can both happen between draws.
                         // Preserve every transition for pending UI and MCP approvals.
                         for (i, input) in self.session.inputs.iter().enumerate() {
-                            if input.fallback.is_some()
-                                && self.meters.capture_identity(i) != stats.capture_identity(i)
-                            {
+                            if self.meters.capture_identity(i) == stats.capture_identity(i) {
+                                continue;
+                            }
+                            self.guide.capture_changed(&input.source.id);
+                            if input.fallback.is_some() {
                                 let revision = self
                                     .capture_revisions
                                     .entry(input.source.id.clone())

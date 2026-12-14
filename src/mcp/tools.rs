@@ -113,10 +113,12 @@ tools! {
 fn status(s: &State) -> Value {
     let mic = crate::ui::MicrophoneStatus::from_state(s);
     let inputs:Vec<_>=s.session.inputs.iter().enumerate().map(|(i,ch)|{
-        let m=s.meters.inputs.get(i).cloned().unwrap_or_default();
+        let meter = crate::signal::live_input(s, i);
+        let m = meter.cloned().unwrap_or_default();
         let sends = crate::ui::active_send_ids(&s.session.outputs, ch);
         let gains: BTreeMap<_,_>=s.session.outputs.iter().zip(&ch.send_gain).map(|(o,g)|(&o.device.id,g)).collect();
         json!({"send_gain_db":gains,"id":ch.source.id,"name":ch.source.name,"gain_db":ch.gain,"mute":ch.mute,"solo":ch.solo,
+            "active_source":crate::signal::active_source(ch, meter),
             "capture_review":crate::signal::capture_review(s, i),
             "why_silent":crate::signal::main_diagnosis(s, i, &mic),"first_quiet_effect":crate::signal::first_quiet_effect(s, i),
             "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,"capture_error":m.capture_error.as_deref(),
@@ -177,11 +179,12 @@ fn presets(s: &State, input: Option<&Channel>) -> Value {
 fn chain(s: &State, id: &str) -> Result<Value> {
     let i = input_index(&s.session, id)?;
     let ch = &s.session.inputs[i];
+    let meter = crate::signal::live_input(s, i);
     let stages:Vec<_>=ch.stages.iter().map(|stage|{
         let parameters:Vec<_>=stage.kind.params().iter().zip(&stage.values).map(|(p,value)|
             json!({"name":p.0,"min":p.1,"max":p.2,"default":p.3,"unit":p.4,"value":value})
         ).collect();
-        let level=s.meters.inputs.get(i).map(|m|m.levels[stage.kind as usize]).unwrap_or_default();
+        let level=meter.map(|m|m.levels[stage.kind as usize]).unwrap_or_default();
         let mut data = json!({"effect":stage.kind,"name":stage.kind.name(),"enabled":stage.on,"parameters":parameters,
             "gain_reduction_db":level.reduction_db,"input_peak_db":db(level.before),"output_peak_db":db(level.after)});
         if stage.kind == Fx::Eq {
@@ -199,7 +202,7 @@ fn chain(s: &State, id: &str) -> Result<Value> {
         json!({"id":id,"name":name,"value":ch.controls.get(id).unwrap_or(default)})).collect();
     Ok(
         json!({"input":id,"stages":stages,"plugin":ch.plugin,"controls":controls,
-        "plugin_meter_dry":s.meters.inputs.get(i).is_some_and(|m| m.plugin_meter_dry),
+        "plugin_meter_dry":meter.is_some_and(|m| m.plugin_meter_dry),
         "preset":s.presets.current(ch),"alternate":s.presets.alternate(ch)}),
     )
 }
@@ -238,6 +241,9 @@ impl Tool {
     }
     fn run(self, s: &mut State) -> Result<Outcome> {
         use Outcome::*;
+        // Edits return live state too. Consume queued capture transitions
+        // before the command can change the topology those reports refer to.
+        s.drain_reports();
         let data = match self {
             Self::Status(_) => status(s),
             Self::Sends(a) => {
