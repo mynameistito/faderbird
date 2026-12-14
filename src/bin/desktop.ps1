@@ -5,9 +5,19 @@ try {
     $request = [Console]::ReadLine() | ConvertFrom-Json
     # The tray and console can own other windows, including the handle
     # reported by Process.MainWindowHandle. Match the desktop by title and PID.
-    $exe = [IO.Path]::GetFullPath($request.exe)
+    # Open CLI uses a canonical path. Get-Process may report the same
+    # executable with or without the extended drive or UNC prefix.
+    function Get-VoxArcImagePath([string]$image) {
+        $path = [IO.Path]::GetFullPath($image)
+        if ($path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+            return '\\' + $path.Substring(8)
+        }
+        if ($path -match '^\\\\\?\\[A-Za-z]:\\') { return $path.Substring(4) }
+        return $path
+    }
+    $exe = Get-VoxArcImagePath $request.exe
     $owners = @(Get-Process -Name VoxArc -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $exe } | Select-Object -ExpandProperty Id)
+        Where-Object { $_.Path -and (Get-VoxArcImagePath $_.Path) -eq $exe } | Select-Object -ExpandProperty Id)
     $missing = 'Expected one visible VoxArc window. Run voxarc ui open first.'
     if (!$owners.Count) { throw $missing }
     Add-Type -AssemblyName UIAutomationClient

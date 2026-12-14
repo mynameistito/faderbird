@@ -12,9 +12,14 @@ fn desktop_exe() -> Result<PathBuf> {
     let cli = env::current_exe()?;
     #[cfg(windows)]
     {
-        if cfg!(debug_assertions) && cli.file_stem().is_some_and(|n| n == "voxarc-cli") {
-            return Ok(cli.with_file_name("voxarc.exe"));
+        let name = cli.file_name().context("Missing VoxArc command name")?;
+        if name.eq_ignore_ascii_case("voxarc-cli.exe") {
+            return Ok(cli.with_file_name("VoxArc.exe"));
         }
+        ensure!(
+            name.eq_ignore_ascii_case("voxarc.exe"),
+            "Run the installed voxarc command or the bundled voxarc-cli.exe"
+        );
         Ok(
             PathBuf::from(env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
                 .join(r"Programs\VoxArc\VoxArc.exe"),

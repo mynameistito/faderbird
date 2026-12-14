@@ -286,7 +286,7 @@ Open **Settings → MCP** in VoxArc. The server starts on `http://127.0.0.1:4738
 
 Go to **Settings → MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow VoxArc to control Terminal when prompted. This prompt understands VoxArc commands only. Omit the leading `voxarc` when using it.
 
-Choose **Install CLI** to add `voxarc.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The desktop app and its server must be running to control live audio. The command uses VoxArc's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
+Choose **Install CLI** to add `voxarc.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The public Windows command requires the standard desktop installation in `%LOCALAPPDATA%\Programs\VoxArc`. For a custom install or a development build, use **Open CLI** to run the bundled command beside that desktop. The desktop app and its server must be running to control live audio. The command uses VoxArc's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
 
 In these PowerShell examples, replace `C1U`, `G321` and `Headphones` with names from `voxarc devices`. Run commands individually. Some examples unmute inputs, start audio or change system volume.
 

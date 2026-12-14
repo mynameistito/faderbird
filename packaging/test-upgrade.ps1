@@ -44,8 +44,29 @@ $setupCli.Arguments = '--install-cli'
 $setupCli.UseShellExecute = $false
 $setupCli.CreateNoWindow = $true
 $setupCli.Environment['USERPROFILE'] = $cliHome
-$setupCli.Environment['LOCALAPPDATA'] = Join-Path $cliHome 'AppData\Local'
 $cliPath = Join-Path $cliHome '.local/bin/voxarc.exe'
+# Emulate launching this copy from outside the standard installation. Its
+# bundled CLI must still use the sibling desktop, but publishing a shared
+# command that would start a different desktop must fail before any write.
+$setupCli.Environment['LOCALAPPDATA'] = Join-Path $cliHome 'Other Local'
+$other = [Diagnostics.Process]::Start($setupCli)
+if (!$other.WaitForExit(10000) -or $other.ExitCode -eq 0 -or (Test-Path -LiteralPath $cliPath)) {
+    throw 'A nonstandard installation published a command for another desktop.'
+}
+$sibling = [Diagnostics.ProcessStartInfo]::new()
+$sibling.FileName = Join-Path $folder 'voxarc-cli.exe'
+$sibling.Arguments = 'self-test'
+$sibling.UseShellExecute = $false
+$sibling.CreateNoWindow = $true
+$sibling.RedirectStandardOutput = $true
+$sibling.Environment['USERPROFILE'] = $cliHome
+$sibling.Environment['LOCALAPPDATA'] = $setupCli.Environment['LOCALAPPDATA']
+$localTest = [Diagnostics.Process]::Start($sibling)
+$report = $localTest.StandardOutput.ReadToEndAsync()
+if (!$localTest.WaitForExit(30000) -or $localTest.ExitCode -ne 0 -or !$report.Result.Contains('VoxArc native audio self-test: PASS')) {
+    throw 'The bundled command did not use its sibling desktop.'
+}
+$setupCli.Environment['LOCALAPPDATA'] = Join-Path $cliHome 'AppData\Local'
 foreach ($attempt in 1..2) {
     $install = [Diagnostics.Process]::Start($setupCli)
     if (!$install.WaitForExit(10000) -or $install.ExitCode -ne 0) { throw 'CLI installation failed.' }

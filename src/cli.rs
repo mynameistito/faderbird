@@ -9,6 +9,21 @@ fn bundled() -> Result<PathBuf> {
     Ok(path)
 }
 fn installed() -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        // Only the public copy looks up its desktop in the standard location.
+        // Do not claim or update it from an unrelated side-by-side installation.
+        let standard =
+            PathBuf::from(env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
+                .join(r"Programs\VoxArc\VoxArc.exe");
+        let current = env::current_exe()?.canonicalize()?;
+        ensure!(
+            standard
+                .canonicalize()
+                .is_ok_and(|p| p.as_os_str().eq_ignore_ascii_case(current.as_os_str())),
+            "Install the public command from the standard Windows installation. Use Open CLI in this copy."
+        );
+    }
     Ok(PathBuf::from(
         env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .context("Home directory not found")?,
