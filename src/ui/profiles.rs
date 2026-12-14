@@ -616,8 +616,8 @@ pub(super) fn view(s: &State) -> El {
         .as_deref()
         .and_then(|name| s.profiles.find(name));
     let right = match selected {
-        Some(profile) => review_panel(s, profile),
-        None => overview_panel(),
+        Some(profile) => review_panel(s, profile).key("profileReviewPanel"),
+        None => overview_panel().key("profilesOverview"),
     };
     row()
         .grow(1.)
