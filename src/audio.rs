@@ -1,7 +1,7 @@
 use crate::{
     dsp::*,
     microphone::Feed,
-    model::{Bus, Channel, Device, Fx, Session},
+    model::{Bus, Channel, Device, Fx, OutputMode, Session},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -241,7 +241,7 @@ struct Input {
     fx: Chain,
     block: Block,
     raw: f32,
-    processed: Frame,
+    processed: BlockPeaks,
 }
 impl Input {
     fn new(c: &Channel) -> Result<Self> {
@@ -250,7 +250,7 @@ impl Input {
             fx: Chain::new(c)?,
             block: SILENCE,
             raw: 0.,
-            processed: [0.; 2],
+            processed: BlockPeaks::default(),
         })
     }
     fn tick(
@@ -318,7 +318,7 @@ fn process_input(
     reference: Option<&Block>,
     solo: bool,
     pressed: bool,
-) -> Result<(Frame, bool)> {
+) -> Result<(BlockPeaks, bool)> {
     let blocked = reference.is_none() && c.active(Fx::Echo);
     if blocked {
         // Never process mic samples recorded without an echo reference.
@@ -326,11 +326,15 @@ fn process_input(
     }
     let audible = input_open(c, reference.is_some(), solo, pressed);
     chain.run_for_mix(c, block, reference.unwrap_or(&SILENCE), audible)?;
-    let processed = stereo_peak(block);
+    let processed = BlockPeaks::measure(block);
     if !audible {
         *block = SILENCE;
     }
     Ok((processed, audible))
+}
+
+fn mono([left, right]: Frame) -> f32 {
+    (left + right) * 0.5
 }
 
 // One envelope per output. A loud left sample must attenuate both channels equally.
@@ -370,6 +374,12 @@ impl Ceiling {
         let gain = amp(bus.gain);
         let recovery = 1. - (-1f32 / (48. * 85.)).exp();
         for frame in &mut out {
+            // The linked limiter must see the final channel layout.
+            match bus.mode {
+                OutputMode::Stereo => {}
+                OutputMode::Mono => *frame = [mono(*frame); 2],
+                OutputMode::Swap => frame.swap(0, 1),
+            }
             let peak = frame[0].abs().max(frame[1].abs()) * gain;
             self.0 = (self.0 + recovery * (1. - self.0)).min(0.988 / peak.max(0.988));
             for y in frame {
@@ -380,10 +390,23 @@ impl Ceiling {
     }
 }
 
-fn stereo_peak(block: &Block) -> Frame {
-    block
-        .iter()
-        .fold([0.; 2], |[l, r], [a, b]| [l.max(a.abs()), r.max(b.abs())])
+#[derive(Default, Clone, Copy)]
+struct BlockPeaks {
+    stereo: Frame,
+    mono: f32,
+}
+impl BlockPeaks {
+    fn measure(block: &Block) -> Self {
+        // Independent peaks lose phase and timing. Measure the signed average
+        // in the same pass so all mono sends can share one reading per input.
+        let mut peaks = Self::default();
+        for &frame in block {
+            peaks.stereo[0] = peaks.stereo[0].max(frame[0].abs());
+            peaks.stereo[1] = peaks.stereo[1].max(frame[1].abs());
+            peaks.mono = peaks.mono.max(mono(frame).abs());
+        }
+        peaks
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -417,6 +440,7 @@ pub struct InputMeter {
     pub processed: f32,
     pub stereo: StereoMeter,
     pub peak: f32,
+    pub mono_peak: f32,
     pub gate_open: bool,
     pub backup: bool,
     pub offline: bool,
@@ -447,6 +471,17 @@ impl InputMeter {
                 capture_changes: self.capture_changes.wrapping_add(1),
                 ..Default::default()
             };
+        }
+    }
+    fn update_peaks(&mut self, peaks: BlockPeaks, audible: bool) {
+        self.audible = audible;
+        self.processed = self.stereo.update(peaks.stereo);
+        if audible {
+            self.peak = peaks.stereo[0].max(peaks.stereo[1]).max(self.peak * 0.94);
+            self.mono_peak = peaks.mono.max(self.mono_peak * 0.94);
+        } else {
+            self.peak = 0.;
+            self.mono_peak = 0.;
         }
     }
 }
@@ -707,16 +742,8 @@ fn run(
                     m.reset_levels();
                     m.plugin_meter_dry = input.fx.plugin_meter_dry();
                 }
-                m.audible = audible;
                 m.raw = input.raw.max(m.raw * 0.94);
-                m.processed = m.stereo.update(input.processed);
-                m.peak = if m.audible {
-                    input.processed[0]
-                        .max(input.processed[1])
-                        .max(m.peak * 0.94)
-                } else {
-                    0.
-                };
+                m.update_peaks(input.processed, audible);
                 m.gate_open = c.active(Fx::Gate) && input.fx.open;
                 for (window, block) in m.levels.iter_mut().zip(&input.fx.levels) {
                     window.before = window.before.max(block.before);
@@ -753,7 +780,8 @@ fn run(
                 if bus.mute {
                     stats.stereo_outputs[i] = StereoMeter::default();
                 }
-                stats.outputs[i] = stats.stereo_outputs[i].update(stereo_peak(&block));
+                stats.outputs[i] =
+                    stats.stereo_outputs[i].update(BlockPeaks::measure(&block).stereo);
             }
             stats.frames += N as u64;
             if stats.frames.is_multiple_of(4 * N as u64) {
@@ -804,7 +832,7 @@ mod tests {
         let mut block = SILENCE;
         block[0][0] = -0.95;
         block[N - 1][1] = 0.1;
-        assert_eq!(meter.update(stereo_peak(&block)), 0.95);
+        assert_eq!(meter.update(BlockPeaks::measure(&block).stereo), 0.95);
         assert_eq!(meter.level, [0.95, 0.1]);
         for _ in 0..48_000 / N {
             meter.update([0., 0.2]);
@@ -848,6 +876,115 @@ mod tests {
             }
         }
         Ok(())
+    }
+    #[test]
+    fn output_modes_preserve_routes_and_reuse_streams() {
+        let mut s = Session::default();
+        s.add_bus(Device::virtual_mic());
+        s.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        let mut ch = Channel::new(Device::default(), 2);
+        ch.sends[1] = true;
+        ch.send_gain[1] = -6.;
+        s.inputs.push(ch);
+        s.outputs[1].gain = -3.;
+        let original = s.clone();
+        let block = [[0.75, -0.25]; N];
+        let scale = amp(-6.) * amp(-3.);
+        for (mode, expected) in [
+            (OutputMode::Stereo, [0.75, -0.25]),
+            (OutputMode::Mono, [0.25, 0.25]),
+            (OutputMode::Swap, [-0.25, 0.75]),
+        ] {
+            s.outputs[1].mode = mode;
+            assert!(topology(&original, &s));
+            let mix = |s: &Session, j| Ceiling::default().mix_routed(s, j, [&block].into_iter());
+            assert_eq!(mix(&s, 0), block);
+            for [left, right] in mix(&s, 1) {
+                assert!((left - expected[0] * scale).abs() < 1e-6);
+                assert!((right - expected[1] * scale).abs() < 1e-6);
+            }
+            s.outputs[1].mute = true;
+            assert_eq!(mix(&s, 1), SILENCE);
+            s.outputs[1].mute = false;
+            s.inputs[0].sends[1] = false;
+            assert_eq!(mix(&s, 1), SILENCE);
+            s.inputs[0].sends[1] = true;
+        }
+    }
+    #[test]
+    fn output_contribution_measures_mono_before_taking_the_peak() {
+        let mut s = crate::State::test_state();
+        s.session.add_bus(Device::virtual_mic());
+        s.session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        s.session.outputs[1].mode = OutputMode::Mono;
+        s.session.outputs[1].gain = -3.;
+        let mut ch = Channel::new(Device::default(), 2);
+        ch.sends[1] = true;
+        ch.send_gain[1] = -6.;
+        s.session.inputs.push(ch);
+        s.engine = Some(test_engine());
+        s.meters = Meters::for_session(&s.session);
+        s.meters.frames = N as u64;
+        s.meters.outputs[1] = 0.9; // Another input can still drive the mix.
+        let opposite = [[0.5, -0.5]; N];
+        let meter = &mut s.meters.inputs[0];
+        meter.raw = 0.5;
+        meter.update_peaks(BlockPeaks::measure(&opposite), true);
+        let report = crate::signal::report(&s, 0);
+        assert_eq!(report["routes"][0]["signal_present"], true);
+        let route = &report["routes"][1];
+        assert_eq!(route["mode"], "mono");
+        assert_eq!(route["status"], "Mono quiet");
+        assert_eq!(route["why_silent"]["status"], "Mono quiet");
+        assert_eq!(route["why_silent"]["action"], "Check output mode");
+        assert_eq!(route["passing"], true);
+        assert_eq!(route["signal_present"], false);
+        assert!(route["contribution_peak_db"].is_null());
+        assert!(route["mix_peak_db"].as_f64().unwrap() > -1.);
+        assert!(report["notes"].to_string().contains("Mono"));
+
+        let mut panned = SILENCE;
+        panned[0] = [0.5, 0.];
+        panned[N - 1] = [0., -0.5];
+        s.meters.inputs[0].update_peaks(BlockPeaks::measure(&panned), true);
+        let mono = crate::signal::route(&s, 0, 1);
+        assert!(mono.signal_present);
+        assert!((mono.contribution - 0.25 * amp(-9.)).abs() < 1e-6);
+        s.session.outputs[1].mode = OutputMode::Swap;
+        let swap = crate::signal::route(&s, 0, 1);
+        assert!((swap.contribution - 0.5 * amp(-9.)).abs() < 1e-6);
+        let meter = &mut s.meters.inputs[0];
+        meter.update_peaks(BlockPeaks::measure(&panned), false);
+        assert_eq!((meter.peak, meter.mono_peak), (0., 0.));
+        assert_eq!(meter.processed, 0.5);
+    }
+    #[test]
+    fn output_mode_precedes_the_linked_ceiling() {
+        let mut bus = Bus {
+            mode: OutputMode::Mono,
+            ..Default::default()
+        };
+        let mut block = [[1.5, -1.5]; N];
+        block[1] = [1.5, 0.];
+        block[2] = [0., -0.5];
+        block[N - 1] = [2., 1.];
+        let mut ceiling = Ceiling::default();
+        let mixed = ceiling.mix(&bus, [(&block, 0.)].into_iter());
+        assert_eq!(mixed[0], [0.; 2]);
+        assert_eq!(mixed[1], [0.75; 2]);
+        assert_eq!(mixed[2], [-0.25; 2]);
+        assert_eq!(mixed[N - 1][0], mixed[N - 1][1]);
+        assert!((mixed[N - 1][0] - 0.988).abs() < 1e-6);
+        bus.mode = OutputMode::Swap;
+        let swapped = Ceiling::default().mix(&bus, [(&block, 0.)].into_iter());
+        assert!((swapped[N - 1][0] - 0.494).abs() < 1e-6);
+        assert!((swapped[N - 1][1] - 0.988).abs() < 1e-6);
     }
     #[test]
     fn sum_and_ceiling() {

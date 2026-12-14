@@ -23,7 +23,7 @@ mod self_test;
 mod source_edit;
 use crate::{
     dsp::{LEVEL_READOUT_MIN, StageLevel, db},
-    model::{Channel, Device, Fx, Param, Stage},
+    model::{Channel, Device, Fx, OutputMode, Param, Stage},
 };
 pub(super) use profiles::Profiles;
 use rune::{
@@ -1836,7 +1836,7 @@ fn signal_view(s: &State) -> El {
             )
             .child(
                 bar()
-                    .child(fine("Send level"))
+                    .child(fine(format!("Send level · {}", bus.mode.name())))
                     .child(space())
                     .child(mono(format!("{} dB", ch.send_gain[i]), WHITE)),
             )
@@ -2659,9 +2659,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(body("No output").key("mainOutStatus"))
                 .child(meters::stereo(Default::default(), 155., false));
         }
+        let mode = main.map_or(OutputMode::Stereo, |i| s.session.outputs[i].mode);
         foot = foot
             .child(space())
-            .child(mono("48 kHz   /   Stereo", DIM))
+            .child(mono(format!("48 kHz   /   {}", mode.name()), DIM).key("mainOutMode"))
             .child(button("Routing", false, |s| navigate(s, 1)).key("footerRouting"))
     }
     let mut footer = col().w_full();

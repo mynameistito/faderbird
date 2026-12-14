@@ -305,11 +305,32 @@ impl Channel {
         Ok(())
     }
 }
+#[derive(
+    Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputMode {
+    #[default]
+    Stereo,
+    Mono,
+    Swap,
+}
+impl OutputMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stereo => "Stereo",
+            Self::Mono => "Mono",
+            Self::Swap => "Swap L/R",
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Bus {
     pub device: Device,
     pub gain: f32,
     pub mute: bool,
+    #[serde(default)]
+    pub mode: OutputMode,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -693,6 +714,31 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_modes_default_to_stereo_and_round_trip() -> Result<()> {
+        let mut session: Session = serde_json::from_value(serde_json::json!({
+            "inputs": [], "outputs": [{
+                "device": {"id":"phones", "name":"Headphones"}, "gain":-6, "mute":true
+            }]
+        }))?;
+        session.validate_and_normalize()?;
+        session.add_bus(Device::virtual_mic());
+        assert!(session.outputs.iter().all(|b| b.mode == OutputMode::Stereo));
+        for (mode, name) in [
+            (OutputMode::Stereo, "stereo"),
+            (OutputMode::Mono, "mono"),
+            (OutputMode::Swap, "swap"),
+        ] {
+            session.outputs[0].mode = mode;
+            let value = serde_json::to_value(&session)?;
+            assert_eq!(value["outputs"][0]["mode"], name);
+            assert!(serde_json::from_value::<Session>(value)? == session);
+        }
+        let mut value = serde_json::to_value(&session)?;
+        value["outputs"][0]["mode"] = "unknown".into();
+        assert!(serde_json::from_value::<Session>(value).is_err());
+        Ok(())
+    }
     #[test]
     fn rename_keeps_the_mix() {
         let mut s = Session::default();

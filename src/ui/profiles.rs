@@ -191,7 +191,7 @@ fn sidebar(s: &State, selected_name: Option<&str>) -> El {
     }
 
     side = side.child(
-        fine("Saves chains, gains, sends, output levels, fallbacks and hotkeys. Excludes app audio, A/B swaps, active VST3 state and Broadcast.")
+        fine("Saves chains, gains, sends, output levels and modes, fallbacks and hotkeys. Excludes app audio, A/B swaps, active VST3 state and Broadcast.")
             .wrap(),
     );
 
@@ -324,7 +324,7 @@ fn overview_panel() -> El {
         .child(line())
         .child(cap("PRESERVED IN PROFILES"))
         .child(
-            body("Microphones, speaker audio loopbacks, effect chains, gains, pan, sync delay, mute, solo, mono, routing sends, output levels, fallback mics, echo reference and push keys.")
+            body("Microphones, speaker audio loopbacks, effect chains, gains, pan, sync delay, mute, solo, mono, routing sends, output levels and modes, fallback mics, echo reference and push keys.")
                 .wrap(),
         )
         .child(line())
@@ -512,6 +512,7 @@ fn review_panel(s: &State, profile: &Profile) -> El {
     for (i, dst) in report.destinations.iter().enumerate() {
         let mut details = vec![
             format!("Output {}", format_db(dst.gain)),
+            dst.mode.name().into(),
             format!(
                 "{} {}",
                 dst.send_count,
@@ -668,6 +669,7 @@ mod tests {
                 });
                 s.session.outputs[1].gain = -7.0;
                 s.session.outputs[1].mute = true;
+                s.session.outputs[1].mode = OutputMode::Mono;
                 s.session.broadcast_mix = true;
 
                 let mut mic = Channel::new(
@@ -763,6 +765,7 @@ mod tests {
                 // Mutate live state and introduce stale selections/edits.
                 rt.update(|s, _| {
                     s.session.inputs[0].gain = -12.0;
+                    s.session.outputs[1].mode = OutputMode::Swap;
                     s.session.inputs.push(Channel::new(
                         Device {
                             id: "mic-substitute".into(),
@@ -876,6 +879,7 @@ mod tests {
                 assert_eq!(rt.state.session.outputs[0].gain, -2.5);
                 assert_eq!(rt.state.session.outputs[1].gain, -7.0);
                 assert!(rt.state.session.outputs[1].mute);
+                assert_eq!(rt.state.session.outputs[1].mode, OutputMode::Mono);
                 assert_eq!(rt.state.selected, 0);
                 assert!(rt.state.inspector == Inspector::Effect);
                 assert_eq!(rt.state.eq_band, 0);

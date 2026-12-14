@@ -412,8 +412,37 @@ fn output_picker(s: &State) -> El {
     side.child(fine("New outputs start with all sends off.").wrap())
 }
 
+fn output_modes(bus: &crate::model::Bus) -> El {
+    let mut modes = bar()
+        .gap(6.)
+        .role("radiogroup")
+        .focus_group()
+        .label(format!("Channel mode for {}", bus.device.name));
+    for mode in [OutputMode::Stereo, OutputMode::Mono, OutputMode::Swap] {
+        let id = bus.device.id.clone();
+        let selected = mode == bus.mode;
+        modes = modes.child(
+            button(mode.name(), selected, move |s| {
+                if let Some(j) = output_index(s, &id)
+                    && s.session.outputs[j].mode != mode
+                {
+                    s.session.outputs[j].mode = mode;
+                    s.changed();
+                }
+            })
+            .key(format!("deskMode{mode:?}{}", bus.device.id))
+            .role("radio")
+            .checked(selected)
+            .focus_selected(selected)
+            .px(4.)
+            .w(70.),
+        );
+    }
+    modes
+}
+
 fn outputs(s: &State, bus: Option<usize>) -> El {
-    let mut side = panel().w(SIDE).child(
+    let mut side = panel().w(SIDE).gap(10.).child(
         bar()
             .child(title("Outputs"))
             .child(space())
@@ -478,7 +507,8 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         .child(choices)
         .child(line())
         .child(cap("SELECTED OUTPUT"))
-        .child(body(&bus.device.name).wrap())
+        .child(body(&bus.device.name).wrap().max_lines(2))
+        .child(output_modes(bus))
         .child(slider(
             s,
             format!("deskMaster{}", bus.device.id),
@@ -1035,6 +1065,77 @@ mod tests {
         assert_eq!(rt.state.session.inputs[2].source.name, "Renamed USB mic");
         assert_eq!(rt.state.selected, 2);
         assert!(rt.state.error.is_empty());
+    }
+
+    #[test]
+    fn output_mode_controls_follow_device_ids_at_minimum_size() {
+        let mut s = State::test_state();
+        s.desk.test_virtual_mic = Some(route_status::VirtualMicProbe {
+            supported: true,
+            driver_installed: true,
+            connected: true,
+        });
+        s.session.add_bus(Device::virtual_mic());
+        s.session
+            .add_bus(device("phones", "Headphones (USB Audio)"));
+        s.session.outputs[1].gain = -3.;
+        let mic = device("voice", "Desk mic");
+        s.devices.inputs.push(mic.clone());
+        let mut voice = Channel::new(mic, 2);
+        voice.sends[1] = true;
+        voice.send_gain[1] = -9.;
+        s.session.inputs.push(voice);
+        let mut music = Channel::new(device("loopback:player", "Playback · Music"), 2);
+        music.sends[1] = true;
+        music.send_gain[1] = -6.;
+        s.session.inputs.push(music);
+        let mut expected = s.session.clone();
+        let (updates, live) = std::sync::mpsc::channel();
+        s.live_sink = Some(updates);
+        let mut rt = mixer(s);
+        rt.click("deskOutputphones");
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|el| el.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let mut right = 0.;
+        for name in ["Stereo", "Mono", "Swap"] {
+            let [x, y, w, h] = rect(&format!("deskMode{name}phones"));
+            assert!(x >= right && x + w <= 1070.);
+            assert!(y > 0. && y + h <= rect("deskMasterphonesValue")[1]);
+            right = x + w;
+        }
+        let [_, y, _, h] = rect("deskMasterMutephones");
+        assert!(y + h <= 650.);
+        rt.click("deskModeMonophones");
+        expected.outputs[1].mode = OutputMode::Mono;
+        assert!(rt.state.session == expected);
+        assert!(live.try_recv().unwrap() == expected);
+        rt.click("deskModeMonophones");
+        assert!(live.try_recv().is_err());
+        rt.click("deskOutputvoxarc:mic");
+        rt.click("deskModeSwapvoxarc:mic");
+        expected.outputs[0].mode = OutputMode::Swap;
+        assert!(rt.state.session == expected);
+        assert!(rt.elements().iter().any(|el| {
+            el.key.as_deref() == Some("mainOutMode")
+                && el.text.as_deref().is_some_and(|t| t.ends_with("Swap L/R"))
+        }));
+        rt.click("deskModeStereovoxarc:mic");
+        expected.outputs[0].mode = OutputMode::Stereo;
+        assert!(rt.state.session == expected);
+
+        // A replacement in the same slot must never receive a stale click.
+        click_while_changing(&mut rt, "deskModeSwapvoxarc:mic", |s| {
+            s.session.remove_bus(0);
+        });
+        expected.remove_bus(0);
+        assert!(rt.state.session == expected);
+        assert!(rt.find("deskModeMonophones").is_some());
     }
 
     #[test]

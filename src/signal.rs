@@ -3,7 +3,7 @@ use crate::{
     Fx, State,
     audio::{InputMeter, Meters},
     dsp::{Block, db, readout_db as level},
-    model::{CaptureReview, CaptureState},
+    model::{CaptureReview, CaptureState, OutputMode},
     ui::{MicrophoneStatus, why_silent_summary},
 };
 use anyhow::Result;
@@ -61,6 +61,7 @@ impl Analyzer {
 // The same -80 dBFS floor as the editor graphs. This is a level indicator,
 // never a voice detector or a claim about a downstream application.
 pub(crate) const FLOOR: f32 = 0.0001;
+pub(crate) const MONO_QUIET: &str = "Mono quiet";
 
 pub(crate) fn input_meters_fresh(s: &State, i: usize) -> bool {
     s.engine.is_some()
@@ -213,10 +214,17 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
     }
     // Estimate this source alone before summing and bus limiting. A loud
     // second input must not make an otherwise silent mic appear healthy.
-    let contribution = meter.peak * crate::dsp::amp(ch.send_gain[j] + bus.gain);
+    let gain = crate::dsp::amp(ch.send_gain[j] + bus.gain);
+    let peak = match bus.mode {
+        OutputMode::Mono => meter.mono_peak,
+        OutputMode::Stereo | OutputMode::Swap => meter.peak,
+    };
+    let contribution = peak * gain;
     let signal_present = contribution >= FLOOR;
     let label = if signal_present {
         "Signal"
+    } else if bus.mode == OutputMode::Mono && meter.peak * gain >= FLOOR {
+        MONO_QUIET
     } else if meter.raw < FLOOR {
         "Input quiet"
     } else if meter.peak >= FLOOR {
@@ -335,11 +343,22 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
             } else {
                 notes.push("The raw signal is present. Check gain and the first quiet effect in the chain.");
             }
-        } else if (0..s.session.outputs.len()).any(|j| {
-            let path = route(s, i, j);
-            path.passing && !path.signal_present
-        }) {
-            notes.push("Check the send and output gain on the quiet route.");
+        } else {
+            let mut low_send = false;
+            let mut mono_quiet = false;
+            for j in 0..s.session.outputs.len() {
+                match route(s, i, j).label {
+                    MONO_QUIET => mono_quiet = true,
+                    "Low send" => low_send = true,
+                    _ => {}
+                }
+            }
+            if mono_quiet {
+                notes.push("Mono averages left and right. Opposite phases can cancel. Try Stereo on the quiet output.");
+            }
+            if low_send {
+                notes.push("Check the send and output gain on the quiet route.");
+            }
         }
     }
     if s.meters.audition_input() == Some(i) {
@@ -404,7 +423,7 @@ pub fn report(s: &State, i: usize) -> Value {
     notes.extend(backup_note.as_deref());
     let paths:Vec<_>=s.session.outputs.iter().enumerate().map(|(j,b)|{
         let path = route(s,i,j);
-        json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,
+        json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,"mode":b.mode,
         "why_silent":why_silent_summary(s, i, Some((j, path)), &mic),
         "output_error":s.meters.output_error(j),"send_gain_db":ch.send_gain[j],"output_gain_db":b.gain,"passing":path.passing,
         "status":path.label,"signal_present":path.signal_present,"contribution_peak_db":level(path.contribution),
