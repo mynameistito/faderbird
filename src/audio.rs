@@ -262,7 +262,7 @@ impl Input {
     ) -> Result<bool> {
         let before = self.capture.path;
         let pressed = backend::pressed(c.key);
-        let open = input_open(c, reference, solo, pressed);
+        let open = input_open(c, reference.is_some(), solo, pressed);
         let mut received = false;
         let mut blocked = 0;
         self.block = self
@@ -297,18 +297,18 @@ impl Input {
     }
 }
 
-fn observe_capture_gates(inputs: &mut [Input], session: &Session) {
+fn observe_capture_gates(inputs: &mut [Input], session: &Session, reference_ready: bool) {
     let solo = session.inputs.iter().any(|ch| ch.solo);
     for (input, ch) in inputs.iter_mut().zip(&session.inputs) {
-        let open = ch.audible(solo, backend::pressed(ch.key));
+        let open = input_open(ch, reference_ready, solo, backend::pressed(ch.key));
         for stream in input.capture.streams_mut() {
             stream.source.observe_gate(open);
         }
     }
 }
 
-fn input_open(c: &Channel, reference: Option<&Block>, solo: bool, pressed: bool) -> bool {
-    (reference.is_some() || !c.active(Fx::Echo)) && c.audible(solo, pressed)
+fn input_open(c: &Channel, reference_ready: bool, solo: bool, pressed: bool) -> bool {
+    (reference_ready || !c.active(Fx::Echo)) && c.audible(solo, pressed)
 }
 
 fn process_input(
@@ -324,7 +324,7 @@ fn process_input(
         // Never process mic samples recorded without an echo reference.
         *block = SILENCE;
     }
-    let audible = input_open(c, reference, solo, pressed);
+    let audible = input_open(c, reference.is_some(), solo, pressed);
     chain.run_for_mix(c, block, reference.unwrap_or(&SILENCE), audible)?;
     let processed = stereo_peak(block);
     if !audible {
@@ -586,7 +586,9 @@ fn run(
             .iter()
             .map(|ch| Input::new(ch).with_context(|| ch.source.name.clone()))
             .collect::<Result<Vec<_>>>()?;
-        observe_capture_gates(&mut inputs, &s);
+        // Only a successful reference read can reopen Echo capture.
+        let mut reference_ready = false;
+        observe_capture_gates(&mut inputs, &s, reference_ready);
         let mut master = 0;
         let mut sinks = Vec::new();
         let mut meters = Vec::new();
@@ -604,7 +606,7 @@ fn run(
                             s = next;
                             continue 'setup;
                         }
-                        observe_capture_gates(&mut inputs, &next);
+                        observe_capture_gates(&mut inputs, &next, reference_ready);
                         // Apply every queued transition before rendering. A → B → Keep
                         // must discard A even if no block ran between B and Keep.
                         for i in preview_transitions(&s, &next) {
@@ -663,7 +665,7 @@ fn run(
                 }
                 Destination::Playback(sink) => {
                     if sink.wait()? {
-                        observe_capture_gates(&mut inputs, &s);
+                        observe_capture_gates(&mut inputs, &s, reference_ready);
                         continue;
                     }
                     sink.period()
@@ -684,6 +686,7 @@ fn run(
             if let Ok(request) = requests.try_recv() {
                 tap = Some(request);
             }
+            reference_ready = far.is_some();
             if tap
                 .as_ref()
                 .is_some_and(|t| !s.inputs.iter().any(|c| c.source.id == t.id))

@@ -264,26 +264,57 @@ fn capture_packet(
     })
 }
 
+#[cfg(test)]
+fn buffered_source() -> (Source, Queue) {
+    let q = Queue::default();
+    let port = Port {
+        _stream: None,
+        frames: q.clone(),
+        period: Arc::new(AtomicUsize::new(4096)),
+        errors: mpsc::channel().1,
+    };
+    (Source(port, CaptureGate::default()), q)
+}
+
+#[test]
+fn playback_wait_cannot_reopen_an_input_without_an_echo_reference() -> Result<()> {
+    let mut ch = Channel::new(Device::default(), 0);
+    ch.stages
+        .iter_mut()
+        .find(|s| s.kind == Fx::Echo)
+        .unwrap()
+        .on = true;
+    let (mut source, q) = buffered_source();
+    assert!(source.capture(false)?.is_none());
+    source.observe_gate(input_open(&ch, false, false, false));
+    q.lock().unwrap().extend([[0.25; 2]; N]);
+    let recovered = source
+        .capture(input_open(&ch, true, false, false))?
+        .unwrap();
+    assert_eq!(recovered.blocked, N);
+    q.lock().unwrap().extend([[0.5; 2]; N]);
+    assert_eq!(source.capture(true)?.unwrap().blocked, 0);
+    Ok(())
+}
+
 #[test]
 fn gate_closures_between_playback_refills_protect_the_whole_callback() {
     for reason in ["mute", "solo", "hold"] {
         let mut channel = Channel::new(Device::default(), 0);
-        let q = Queue::default();
-        let port = Port {
-            _stream: None,
-            frames: q.clone(),
-            period: Arc::new(AtomicUsize::new(4096)),
-            errors: mpsc::channel().1,
-        };
-        let mut source = Source(port, CaptureGate::default());
+        let (mut source, q) = buffered_source();
         channel.mute = reason == "mute";
         channel.key = if reason == "hold" { 0x76 } else { 0 };
         channel.talk = false;
-        source.observe_gate(channel.audible(reason == "solo", reason == "hold"));
+        source.observe_gate(input_open(
+            &channel,
+            true,
+            reason == "solo",
+            reason == "hold",
+        ));
         // A complete capture callback arrives while playback is still full.
         q.lock().unwrap().extend([[0.5; 2]; 4096]);
         channel.mute = false;
-        source.observe_gate(channel.audible(false, false));
+        source.observe_gate(input_open(&channel, true, false, false));
         q.lock().unwrap().extend([[0.25; 2]; 2 * N]);
         for _ in 0..4096 / N {
             let packet = source.capture(true).unwrap().unwrap();
