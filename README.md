@@ -373,10 +373,11 @@ Use `tools/list` for exact argument schemas. The following commands act on the s
 | --- | --- |
 | Inspect the running mix, levels and available device IDs | `get_status`, `list_devices`, `check_signal` |
 | Reconnect the installed microphone and start or stop processing | `connect_microphone`, `set_mix` |
-| Manage sources, gain, mute, solo, balance, mono, delay, fallback and hotkeys | `add_input`, `set_input`, `remove_input` |
+| Manage sources, gain, mute, solo, balance, mono, delay, fallback and hotkeys | `add_input`, `set_input`, `replace_input`, `remove_input` |
 | Manage destinations, monitoring, mix-minus and echo reference | `add_output`, `set_output`, `set_playback_volume`, `remove_output`, `set_send`, `set_echo_reference` |
 | Inspect, set, reset and reorder effects, select VST3 and automate controls | `get_chain`, `set_effect`, `move_effect`, `set_plugin` |
-| List, save, apply, compare and remove voice presets | `list_presets`, `save_preset`, `apply_preset`, `swap_preset`, `delete_preset` |
+| List, save, preview, apply, compare and remove voice presets | `list_presets`, `save_preset`, `preview_preset`, `finish_preset_preview`, `apply_preset`, `swap_preset`, `delete_preset` |
+| Review, save, recall and remove mix profiles | `list_profiles`, `save_profile`, `recall_profile`, `delete_profile` |
 | Read and configure NVIDIA devices, effects, camera modes and mix routing | `get_broadcast`, `set_broadcast_device`, `set_broadcast_effect`, `set_broadcast_resolution`, `route_broadcast_mix` |
 
 Use `preset save --input C1U --name "Desk mic" --replace true` to update a saved sound. To remove it use `preset delete --name "Desk mic" --confirm true`. The corresponding MCP arguments are `replace` and `confirm`. Both require an explicit true value to overwrite or delete.

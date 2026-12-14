@@ -64,6 +64,7 @@ $probe.Environment['USERPROFILE'] = $cliHome
 $probe.Environment['LOCALAPPDATA'] = $setupCli.Environment['LOCALAPPDATA']
 foreach ($check in @(
     @{ arguments = 'ui --help'; expected = 'voxarc ui open' },
+    @{ arguments = 'tools --json'; expected = 'get_status' },
     @{ arguments = 'self-test'; expected = 'VoxArc native audio self-test: PASS' }
 )) {
     $probe.Arguments = $check.arguments
@@ -71,6 +72,15 @@ foreach ($check in @(
     $output = $commandTest.StandardOutput.ReadToEndAsync()
     if (!$commandTest.WaitForExit(30000) -or $commandTest.ExitCode -ne 0 -or !$output.Result.Contains($check.expected)) {
         throw "Staged voxarc $($check.arguments) failed."
+    }
+    if ($check.arguments -eq 'tools --json') {
+        $commands = @{}
+        foreach ($entry in ($output.Result | ConvertFrom-Json)) {
+            if (!$entry.command -or $entry.command -eq $entry.tool -or $commands.ContainsKey($entry.command)) {
+                throw "Missing or duplicate voxarc command for $($entry.tool)."
+            }
+            $commands.Add($entry.command, $entry.tool)
+        }
     }
 }
 Set-Content -LiteralPath $cliPath -Value 'Foreign command' -NoNewline
