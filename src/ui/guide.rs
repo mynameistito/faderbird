@@ -1,11 +1,10 @@
 //! Optional "First call" guided checklist and contextual "Why silent?" diagnosis.
 use super::*;
+use crate::signal::{FLOOR, Route, first_quiet_effect};
 
 pub(super) const TAB: usize = 8;
 
 const AMBER: u32 = 0xf0c574;
-// Matches signal.rs's -80 dBFS floor for raw capture and per-stage inspection.
-const FLOOR: f32 = 0.0001;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Step {
@@ -152,11 +151,7 @@ fn open_at(s: &mut State, step: Step, input_id: Option<String>, output_id: Optio
 
 /// Returns true only when live meters exist and match the current session topology.
 pub(crate) fn meters_fresh(s: &State, i: usize, j: usize) -> bool {
-    s.engine.is_some()
-        && s.meters.frames > 0
-        && s.meters.matches(&s.session)
-        && i < s.meters.inputs.len()
-        && j < s.meters.outputs.len()
+    crate::signal::input_meters_fresh(s, i) && j < s.meters.outputs.len()
 }
 
 pub(crate) fn observe(s: &mut State) {
@@ -226,6 +221,7 @@ enum DiagnosisKind {
     NoOutput,
     SendOff,
     OutputMuted,
+    Stopping,
     StandbySetup,
     StandbyInputMuted,
     StandbySoloBlocked,
@@ -270,26 +266,57 @@ struct Diagnosis {
     action: Option<(String, FixAction)>,
 }
 
-fn first_quiet_effect(s: &State, i: usize) -> Option<Fx> {
-    let ch = s.session.inputs.get(i)?;
-    let meter = s.meters.inputs.get(i)?;
-    ch.stages.iter().find_map(|stage| {
-        if !stage.on {
-            return None;
-        }
-        let level = meter.levels[stage.kind as usize];
-        (level.before >= FLOOR && level.after < FLOOR).then_some(stage.kind)
+fn no_output() -> Diagnosis {
+    Diagnosis {
+        kind: DiagnosisKind::NoOutput,
+        status: "No output",
+        color: AMBER,
+        summary: "No output destination is configured yet. Add VoxArc Mic or a playback output in Routing.".into(),
+        action: Some(("Open Routing".into(), FixAction::Routing)),
+    }
+}
+
+pub(crate) fn why_silent_summary(
+    s: &State,
+    i: usize,
+    target: Option<(usize, Route)>,
+    mic: &MicrophoneStatus<'_>,
+) -> Value {
+    let diagnosis = match target {
+        Some((j, route)) => diagnose_route(s, i, j, route, mic),
+        None => no_output(),
+    };
+    json!({
+        "output": target.map(|(j, _)| &s.session.outputs[j].device.id),
+        "status": diagnosis.status,
+        "summary": diagnosis.summary,
+        "action": diagnosis.action.map(|(label, _)| label),
     })
 }
 
 fn diagnose(s: &State, i: usize, j: usize) -> Diagnosis {
+    diagnose_route(
+        s,
+        i,
+        j,
+        crate::signal::route(s, i, j),
+        &MicrophoneStatus::from_state(s),
+    )
+}
+
+fn diagnose_route(
+    s: &State,
+    i: usize,
+    j: usize,
+    route: Route,
+    mic: &MicrophoneStatus<'_>,
+) -> Diagnosis {
     let ch = &s.session.inputs[i];
     let bus = &s.session.outputs[j];
     let in_id = ch.source.id.clone();
     let out_id = bus.device.id.clone();
     let in_name = short_name(&ch.source);
     let out_name = short_name(&bus.device);
-    let route = crate::signal::route(s, i, j);
 
     // Static session / engine checks do not depend on live meter frames.
     match route.label {
@@ -329,16 +356,23 @@ fn diagnose(s: &State, i: usize, j: usize) -> Diagnosis {
                 )),
             };
         }
+        "Stopping" => {
+            return Diagnosis {
+                kind: DiagnosisKind::Stopping,
+                status: "Stopping",
+                color: MUTED,
+                summary: "Audio devices are closing. Wait for standby before starting the mix or replacing a source.".into(),
+                action: None,
+            };
+        }
         "Standby" => {
-            let needs_mic =
-                s.mic.is_none() && s.session.outputs.iter().any(|b| b.device.is_mixer());
-            if needs_mic {
+            if let Some((status, summary)) = mic.standby_issue() {
                 return Diagnosis {
                     kind: DiagnosisKind::StandbySetup,
-                    status: "Setup needed",
+                    status,
                     color: AMBER,
-                    summary: "VoxArc Mic is not connected yet. Connect it or remove it in Routing before starting the mix.".into(),
-                    action: Some(("Set up VoxArc Mic in Routing".into(), FixAction::Routing)),
+                    summary: summary.into(),
+                    action: Some(("Open Routing".into(), FixAction::Routing)),
                 };
             }
             if ch.mute {
@@ -725,13 +759,7 @@ pub(super) fn why_silent(s: &State) -> El {
     let selected_bus = s.guide.selected_signal_output(&s.session);
     let diagnosis = match selected_bus {
         Some(j) => diagnose(s, s.selected, j),
-        None => Diagnosis {
-            kind: DiagnosisKind::NoOutput,
-            status: "No output",
-            color: AMBER,
-            summary: "No output destination is configured yet. Add VoxArc Mic or a playback output in Routing.".into(),
-            action: Some(("Open Routing".into(), FixAction::Routing)),
-        },
+        None => no_output(),
     };
 
     let target_line = match selected_bus {

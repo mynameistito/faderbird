@@ -66,11 +66,11 @@ tools! {
     SaveProfile "save_profile" false "Save the current mix. App channels are excluded. Set replace=true to overwrite." {name:String,replace:Option<bool>},
     RecallProfile "recall_profile" false "Replace the current mix in standby, including session-only apps. Review with list_profiles first." {name:String,confirm:bool},
     DeleteProfile "delete_profile" false "Delete a named mix profile with confirm=true." {name:String,confirm:bool},
-    ReplaceInput "replace_input" false "Replace a microphone or app in standby by exact device ID from list_devices. Keeps tuning and mute. Sends default off. Explicitly set restore_sends=true to retain enabled sends." {input:String,replacement:String,restore_sends:Option<bool>},
+    ReplaceInput "replace_input" false "Replace a microphone or app in standby by exact device ID from list_devices. Keeps tuning and mute. Sends default off. To restore, set restore_sends=true and pass this input's reviewed get_status sends array as expected_sends. Any change to the active destination IDs cancels replacement." {input:String,replacement:String,restore_sends:Option<bool>,expected_sends:Option<Vec<String>>},
     Preview "preview_preset" false "Audition a preset on the selected input in Tune without saving. Can immediately change live sound." {input:String,name:String},
     FinishPreview "finish_preset_preview" false "Keep or cancel the named preset audition on this input." {input:String,name:String,keep:bool},
-    Signal "check_signal" true "Trace one input from raw capture through effects, mute, sends and output mixes. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
-    Status "get_status" true "Read mix, virtual mic, MCP and Broadcast connection state, device IDs, gains, mute, solo, fallback, offline inputs, routes and stereo levels with one-second peak hold. Input processed_stereo is before mute. Null dB indicates silence." {},
+    Signal "check_signal" true "Trace one input with per-route Why silent guidance, first quiet effect, stopping, virtual mic readiness and autosave state. Passing means the route is open. Signal_present measures this input at −80 dBFS or above after send and output gain, before summing and limiting. LUFS and true peak cover the entire mix." {input:String},
+    Status "get_status" true "Read running and stopping, virtual mic readiness, autosave, MCP and Broadcast state, device IDs, gains, mute, solo, fallback, offline inputs, active sends, main output Why silent guidance, first quiet effect and stereo levels with one-second peak hold. Input processed_stereo is before mute. Null dB indicates silence." {},
     Devices "list_devices" true "Scan available microphones, playing applications, outputs and installed VST3 plug-ins. Paused players appear separately in paused_applications. Use the returned IDs for changes." {},
     Mix "set_mix" false "Start or stop live processing. Starting can transmit routed audio to other apps. Stop leaves VoxArc Mic connected and silent." {running:bool},
     Connect "connect_microphone" false "Retry attaching VoxArc Mic using the installed driver. Poll get_status for completion." {},
@@ -100,11 +100,13 @@ tools! {
 }
 
 fn status(s: &State) -> Value {
+    let mic = crate::ui::MicrophoneStatus::from_state(s);
     let inputs:Vec<_>=s.session.inputs.iter().enumerate().map(|(i,ch)|{
         let m=s.meters.inputs.get(i).cloned().unwrap_or_default();
-        let sends:Vec<_>=s.session.outputs.iter().zip(&ch.sends).filter(|(_,on)|**on).map(|(o,_)|&o.device.id).collect();
+        let sends = crate::ui::active_send_ids(&s.session.outputs, ch);
         let gains: BTreeMap<_,_>=s.session.outputs.iter().zip(&ch.send_gain).map(|(o,g)|(&o.device.id,g)).collect();
         json!({"send_gain_db":gains,"id":ch.source.id,"name":ch.source.name,"gain_db":ch.gain,"mute":ch.mute,"solo":ch.solo,
+            "why_silent":crate::signal::main_diagnosis(s, i, &mic),"first_quiet_effect":crate::signal::first_quiet_effect(s, i),
             "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,"capture_error":m.capture_error.as_deref(),
             "key":if ch.key==0 {"Off".into()}else{format!("F{}",ch.key-111)},"hold_to_talk":ch.talk,
             "processed_stereo":crate::signal::stereo(m.stereo),"replacement_candidate":s.mic_replacement(ch),"gate_open":m.gate_open,"peak_db":db(m.peak),"sends":sends})
@@ -122,9 +124,13 @@ fn status(s: &State) -> Value {
             })
         })
         .collect();
-    json!({"preset_preview":s.active_preset_preview().map(|p| json!({"input":p.source_id,"name":p.preset})), "running":s.engine.is_some(),"frames":s.meters.frames,"inputs":inputs,"outputs":outputs,
-        "echo_reference":s.session.reference,"echo_reference_error":s.meters.reference_error.as_deref(),"error":s.error,"microphone":{"connected":s.mic.is_some(),"connecting":s.attaching.is_some(),"error":s.mic_error},
-        "broadcast":s.nv.transport,"broadcast_detected":s.nv_detected,"broadcast_mix":s.nv.through_mix(),"mcp_url":s.mcp.url()})
+    crate::signal::with_readiness(
+        s,
+        &mic,
+        json!({"preset_preview":s.active_preset_preview().map(|p| json!({"input":p.source_id,"name":p.preset})), "frames":s.meters.frames,"inputs":inputs,"outputs":outputs,
+        "echo_reference":s.session.reference,"echo_reference_error":s.meters.reference_error.as_deref(),"error":s.error,
+        "broadcast":s.nv.transport,"broadcast_detected":s.nv_detected,"broadcast_mix":s.nv.through_mix(),"mcp_url":s.mcp.url()}),
+    )
 }
 fn input_index(session: &Session, id: &str) -> Result<usize> {
     session
@@ -254,6 +260,7 @@ impl Tool {
                     a.input,
                     &a.replacement,
                     a.restore_sends.unwrap_or(false),
+                    a.expected_sends,
                 )?;
                 status(s)
             }

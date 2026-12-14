@@ -12,10 +12,12 @@ mod equalizer;
 mod general;
 mod guide;
 pub(super) use credits::Credits;
+pub(crate) use guide::why_silent_summary;
 pub(super) use guide::{Guide, observe as observe_guide};
 mod preset_view;
 mod profiles;
 mod route_status;
+pub(crate) use route_status::MicrophoneStatus;
 mod self_test;
 mod source_edit;
 use crate::{
@@ -30,7 +32,7 @@ use rune::{
 pub(super) use self_test::SelfTest;
 use serde_json::{Value, json};
 pub(super) use source_edit::SourceEdit;
-pub(crate) use source_edit::replace_input;
+pub(crate) use source_edit::{active_send_ids, replace_input};
 
 const BG: u32 = 0x101115;
 const PANEL: u32 = 0x191a20;

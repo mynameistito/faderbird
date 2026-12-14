@@ -12,11 +12,12 @@ pub(super) struct VirtualMicProbe {
     pub connected: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(super) struct VirtualMicFacts {
     pub supported: bool,
     pub driver_installed: bool,
     pub connected: bool,
+    #[serde(rename = "connecting")]
     pub attaching: bool,
     pub installing: bool,
 }
@@ -43,7 +44,8 @@ impl VirtualMicFacts {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum VirtualMicState {
     Unsupported,
     SetupNeeded,
@@ -53,7 +55,64 @@ pub(super) enum VirtualMicState {
     Connected,
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct MicrophoneStatus<'a> {
+    #[serde(flatten)]
+    facts: VirtualMicFacts,
+    state: VirtualMicState,
+    configured: bool,
+    error: &'a str,
+}
+
+impl<'a> MicrophoneStatus<'a> {
+    pub(crate) fn from_state(s: &'a State) -> Self {
+        let facts = VirtualMicFacts::from_state(s);
+        Self {
+            facts,
+            state: VirtualMicState::resolve(facts),
+            configured: s.session.outputs.iter().any(|b| b.device.is_mixer()),
+            error: &s.mic_error,
+        }
+    }
+
+    pub(super) fn standby_issue(&self) -> Option<(&'static str, &'static str)> {
+        if !self.configured {
+            return None;
+        }
+        let guidance = match self.state {
+            VirtualMicState::Unsupported => {
+                "VoxArc Mic requires Windows. Choose a playback output in Routing."
+            }
+            VirtualMicState::SetupNeeded => {
+                "Set up VoxArc Mic or remove it in Routing before starting the mix."
+            }
+            VirtualMicState::Installing => {
+                "Wait for VoxArc Mic setup to finish before starting the mix."
+            }
+            VirtualMicState::Connecting => {
+                "Wait for VoxArc Mic to connect before starting the mix."
+            }
+            VirtualMicState::Offline => {
+                "VoxArc Mic is offline. Reconnect it or remove it in Routing before starting the mix."
+            }
+            VirtualMicState::Connected => return None,
+        };
+        Some((self.state.label(), guidance))
+    }
+}
+
 impl VirtualMicState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unsupported => "Unavailable",
+            Self::SetupNeeded => "Setup needed",
+            Self::Installing => "Setting up…",
+            Self::Connecting => "Connecting…",
+            Self::Offline => "Offline",
+            Self::Connected => "Connected",
+        }
+    }
+
     pub(super) fn resolve(facts: VirtualMicFacts) -> Self {
         if !facts.supported {
             Self::Unsupported
@@ -167,11 +226,11 @@ impl OutputStatus {
 
     pub(super) fn text(self) -> String {
         match self {
-            Self::SetupNeeded => "Setup needed".into(),
-            Self::Installing => "Setting up…".into(),
-            Self::Connecting => "Connecting…".into(),
-            Self::Unavailable => "Unavailable".into(),
-            Self::Offline => "Offline".into(),
+            Self::SetupNeeded => VirtualMicState::SetupNeeded.label().into(),
+            Self::Installing => VirtualMicState::Installing.label().into(),
+            Self::Connecting => VirtualMicState::Connecting.label().into(),
+            Self::Unavailable => VirtualMicState::Unsupported.label().into(),
+            Self::Offline => VirtualMicState::Offline.label().into(),
             Self::Stopping => "Stopping…".into(),
             Self::Muted { .. } => "Muted".into(),
             Self::ConnectedStandby => "Connected · Standby".into(),
@@ -225,18 +284,17 @@ pub(super) struct HeaderStatus {
 }
 
 pub(super) fn header(s: &State) -> HeaderStatus {
-    let vmic = VirtualMicState::resolve(VirtualMicFacts::from_state(s));
+    let mic = MicrophoneStatus::from_state(s);
     let main_status = s
         .session
         .main_output()
-        .map(|i| output_with_vmic(s, i, vmic));
-    let has_virtual_mic = s.session.outputs.iter().any(|b| b.device.is_mixer());
+        .map(|i| output_with_vmic(s, i, mic.state));
     header_from(
         s.engine.is_some(),
         s.retiring.is_some(),
         s.session.outputs.is_empty(),
-        has_virtual_mic,
-        vmic,
+        mic.configured,
+        mic.state,
         main_status,
     )
 }
@@ -288,62 +346,12 @@ fn header_from(
         };
     }
     if has_virtual_mic {
-        match vmic {
-            VirtualMicState::SetupNeeded => {
-                return HeaderStatus {
-                    dot: AMBER,
-                    status: "Setup needed",
-                    status_color: AMBER,
-                    cta: "Set up mic",
-                    cta_label: "Set up VoxArc Mic",
-                    stop_style: false,
-                    action: HeaderAction::OpenRouting,
-                };
-            }
-            VirtualMicState::Installing => {
-                return HeaderStatus {
-                    dot: AMBER,
-                    status: "Setting up…",
-                    status_color: AMBER,
-                    cta: "Setting up…",
-                    cta_label: "Setting up VoxArc Mic",
-                    stop_style: false,
-                    action: HeaderAction::OpenRouting,
-                };
-            }
-            VirtualMicState::Connecting => {
-                return HeaderStatus {
-                    dot: AMBER,
-                    status: "Connecting…",
-                    status_color: AMBER,
-                    cta: "Connecting…",
-                    cta_label: "Connecting VoxArc Mic",
-                    stop_style: false,
-                    action: HeaderAction::OpenRouting,
-                };
-            }
-            VirtualMicState::Offline => {
-                return HeaderStatus {
-                    dot: AMBER,
-                    status: "Offline",
-                    status_color: AMBER,
-                    cta: "Connect mic",
-                    cta_label: "Connect VoxArc Mic",
-                    stop_style: false,
-                    action: HeaderAction::OpenRouting,
-                };
-            }
-            VirtualMicState::Unsupported => {
-                return HeaderStatus {
-                    dot: AMBER,
-                    status: "Unavailable",
-                    status_color: AMBER,
-                    cta: "Choose output",
-                    cta_label: "Choose an output in Routing",
-                    stop_style: false,
-                    action: HeaderAction::OpenRouting,
-                };
-            }
+        let (cta, cta_label) = match vmic {
+            VirtualMicState::SetupNeeded => ("Set up mic", "Set up VoxArc Mic"),
+            VirtualMicState::Installing => (vmic.label(), "Setting up VoxArc Mic"),
+            VirtualMicState::Connecting => (vmic.label(), "Connecting VoxArc Mic"),
+            VirtualMicState::Offline => ("Connect mic", "Connect VoxArc Mic"),
+            VirtualMicState::Unsupported => ("Choose output", "Choose an output in Routing"),
             VirtualMicState::Connected => {
                 let (dot, status, status_color) = match main_status {
                     Some(OutputStatus::Muted {
@@ -362,7 +370,16 @@ fn header_from(
                     action: HeaderAction::ToggleMix,
                 };
             }
-        }
+        };
+        return HeaderStatus {
+            dot: AMBER,
+            status: vmic.label(),
+            status_color: AMBER,
+            cta,
+            cta_label,
+            stop_style: false,
+            action: HeaderAction::OpenRouting,
+        };
     }
     let (dot, status, status_color) = match main_status {
         Some(OutputStatus::Muted { .. }) => (RED, "Standby · Muted", RED),
@@ -395,7 +412,10 @@ impl SendStatus {
     pub(super) fn is_blocker(&self) -> bool {
         self.enabled
             && !self.route.passing
-            && !matches!(self.route.label, "Send off" | "Standby" | "Starting")
+            && !matches!(
+                self.route.label,
+                "Send off" | "Standby" | "Stopping" | "Starting"
+            )
     }
 
     pub(super) fn color(&self) -> u32 {
@@ -695,6 +715,52 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn virtual_mic_report_and_standby_guidance_follow_the_header() {
+        let mut s = State::test_state();
+        s.session.add_bus(Device::virtual_mic());
+        s.devices.inputs.push(Device::default());
+        s.session.inputs.push(Channel::new(Device::default(), 1));
+        s.session.inputs[0].sends[0] = true;
+        let probe = |supported, driver_installed, connected| {
+            Some(VirtualMicProbe {
+                supported,
+                driver_installed,
+                connected,
+            })
+        };
+        let check = |s: &State, expected: &str| {
+            let report = crate::signal::report(s, 0);
+            let mic = &report["microphone"];
+            assert_eq!(mic["configured"], true);
+            assert_eq!(mic["state"], expected);
+            assert_eq!(mic["connecting"], s.attaching.is_some());
+            assert_eq!(mic["installing"], s.installing);
+            assert_eq!(mic["connected"], expected == "connected");
+            let status = if expected == "connected" {
+                "Standby"
+            } else {
+                header(s).status
+            };
+            assert_eq!(report["why_silent"]["status"], status);
+        };
+        s.desk.test_virtual_mic = probe(false, false, false);
+        check(&s, "unsupported");
+        s.desk.test_virtual_mic = probe(true, false, false);
+        check(&s, "setup_needed");
+        let (_tx, rx) = mpsc::channel();
+        s.attaching = Some(rx);
+        s.installing = true;
+        check(&s, "installing");
+        s.installing = false;
+        check(&s, "connecting");
+        s.attaching = None;
+        s.desk.test_virtual_mic = probe(true, true, false);
+        check(&s, "offline");
+        s.desk.test_virtual_mic = probe(true, true, true);
+        check(&s, "connected");
     }
 
     #[test]
