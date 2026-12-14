@@ -1248,8 +1248,10 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         Some("App stopped. Re-add it in Mixer.")
     } else if m.offline && ch.source.playback_id().is_some() {
         Some("Playback offline. Retrying automatically.")
+    } else if (m.offline || missing_mic(s, ch)) && s.mic_replacement(ch).is_some() {
+        Some("Same mic name, different ID. In Standby, open + Mic to review.")
     } else if m.offline {
-        Some("Mic unavailable. Retrying automatically.")
+        Some("Mic unavailable. Retrying the saved device ID.")
     } else if missing_mic(s, ch) && ch.fallback.is_none() {
         Some("Mic offline. VoxArc will retry while the mix is live.")
     } else if s.engine.is_none() {

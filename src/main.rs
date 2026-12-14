@@ -436,6 +436,40 @@ impl State {
             let _ = tx.send(broadcast::request(nv, action));
         });
     }
+    // A friendly name can suggest a replacement, never authorize a route.
+    fn mic_replacement(&self, ch: &Channel) -> Option<&Device> {
+        let source = &ch.source;
+        if source.media()
+            || source.cable()
+            || source.name.trim().is_empty()
+            || self.devices.inputs.iter().any(|d| d.id == source.id)
+            || self
+                .session
+                .inputs
+                .iter()
+                .filter(|c| !c.source.media() && c.source.name == source.name)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let mut matches = self
+            .devices
+            .inputs
+            .iter()
+            .filter(|d| d.name == source.name && !d.cable() && !d.media());
+        let candidate = matches.next()?;
+        if matches.next().is_some()
+            || self
+                .session
+                .inputs
+                .iter()
+                .any(|c| c.source.id == candidate.id)
+        {
+            return None;
+        }
+        Some(candidate)
+    }
     fn select(&mut self, i: usize) {
         if self.selected != i {
             self.preset_name = rune::TextEdit::new(String::new());

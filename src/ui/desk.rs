@@ -80,6 +80,8 @@ fn source(s: &State, i: usize, width: f32, check: El) -> El {
     let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
     let (kind, color) = if m.offline && d.app().is_some() {
         ("OFFLINE".into(), 0xf0c574)
+    } else if (m.offline || missing_mic(s, ch)) && s.mic_replacement(ch).is_some() {
+        ("CHECK MIC ID".into(), 0xf0c574)
     } else if m.offline {
         ("RETRYING".into(), 0xf0c574)
     } else if m.backup {
@@ -258,6 +260,42 @@ fn picker_panel(s: &State, kind: Picker) -> El {
                 ""
             };
             info = info.child(mono(format!("{status}PID {pid}"), MUTED));
+        }
+        if kind == Picker::Mic
+            && let Some((i, ch)) = s
+                .session
+                .inputs
+                .iter()
+                .enumerate()
+                .find(|(_, ch)| s.mic_replacement(ch).is_some_and(|mic| mic.id == id))
+        {
+            let target = ch.source.id.clone();
+            let candidate = id.clone();
+            list = list.child(
+                label(
+                    format!(
+                        "{} matches channel {:02} by name but has a different ID.",
+                        short_name(d),
+                        i + 1
+                    ),
+                    12.,
+                    550.,
+                    0xf0c574,
+                )
+                .wrap(),
+            );
+            if !source_edit::is_standby(s) {
+                list = list.child(
+                    fine("Stop the mix to review this mic. + adds a separate channel.").wrap(),
+                );
+            } else {
+                list = list.child(
+                    button("Review replacement", false, move |s| {
+                        source_edit::review_mic(s, &target, &candidate);
+                    })
+                    .key(format!("reviewMic{id}")),
+                );
+            }
         }
         list = list.child(
             picker_row(d, format!("pick-{id}"), info, added)
@@ -761,6 +799,45 @@ mod tests {
         rt.update(|s, _| change(s));
         rt.pointer_up(x, y);
         rt.frame(0.02);
+    }
+
+    #[test]
+    fn changed_mic_id_opens_review_without_adding_or_enabling_sends() {
+        let mut s = State::test_state();
+        s.session.add_bus(Device::virtual_mic());
+        let mut ch = Channel::new(device("old", "USB Mic"), 1);
+        ch.sends[0] = true;
+        ch.mute = true;
+        s.session.inputs.push(ch);
+        s.devices.inputs.push(device("new", "USB Mic"));
+        s.desk.picker = Some(Picker::Mic);
+        let mut rt = mixer(s);
+        rt.click("reviewMicnew");
+        assert!(rt.find("replaceProposedSource").is_some());
+        assert_eq!(rt.state.session.inputs[0].source.id, "old");
+        rt.click("confirmReplaceSource");
+        assert_eq!(rt.state.session.inputs.len(), 1);
+        let ch = &rt.state.session.inputs[0];
+        assert_eq!(ch.source.id, "new");
+        assert!(ch.mute);
+        assert!(!ch.sends[0]);
+    }
+
+    #[test]
+    fn mic_hints_require_unique_names_and_a_missing_saved_id() {
+        let mut s = State::test_state();
+        s.session.inputs.push(Channel::new(device("old", "Mic"), 0));
+        s.devices.inputs.push(device("new", "Mic"));
+        assert!(s.mic_replacement(&s.session.inputs[0]).is_some());
+        s.devices.inputs.push(device("other", "Mic"));
+        assert!(s.mic_replacement(&s.session.inputs[0]).is_none());
+        s.devices.inputs[1] = device("old", "Renamed");
+        assert!(s.mic_replacement(&s.session.inputs[0]).is_none());
+        s.devices.inputs.pop();
+        s.session
+            .inputs
+            .push(Channel::new(device("other", "Mic"), 0));
+        assert!(s.mic_replacement(&s.session.inputs[0]).is_none());
     }
 
     #[test]

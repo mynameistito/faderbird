@@ -101,6 +101,8 @@ pub fn route(s: &State, i: usize, j: usize) -> Route {
         Some("Output offline")
     } else if meter.offline && ch.source.app().is_some() {
         Some("Offline")
+    } else if meter.offline && s.mic_replacement(ch).is_some() {
+        Some("Check mic ID")
     } else if meter.offline {
         Some("Reconnecting")
     } else if ch.active(Fx::Echo) && s.meters.reference_error.is_some() {
@@ -168,8 +170,10 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         notes.push(
             "Playback source unavailable. VoxArc will reconnect when the same device returns.",
         )
+    } else if !m.backup && (m.offline || s.engine.is_none()) && s.mic_replacement(ch).is_some() {
+        notes.push("A microphone with the same name has a different device ID. In Standby, open + Mic and review the replacement.")
     } else if m.offline {
-        notes.push("Microphone unavailable. VoxArc will reconnect automatically.")
+        notes.push("Microphone unavailable. VoxArc will retry the saved device ID.")
     } else if m.backup {
         notes.push("Backup mic active. VoxArc will switch back when the primary returns.")
     }
