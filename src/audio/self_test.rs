@@ -4,13 +4,13 @@
 //! loudness analyzer, and channel/bus limiters on synthetic 48 kHz stereo
 //! signals without touching devices, drivers, VST3 plug-ins, or the network.
 
-use super::Ceiling;
+use super::{Ceiling, process_input};
 use crate::{
     dsp::{Block, Chain, N, SILENCE, amp, db, peak},
     model::{Channel, Device, Fx, Session},
     signal::Analyzer,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::{
     f32::consts::TAU,
     fmt::Write as _,
@@ -152,13 +152,59 @@ fn process_channel(
     solo: bool,
     mut block: Block,
 ) -> Result<(Block, f32, bool)> {
-    chain.run(ch, &mut block, &SILENCE)?;
-    let processed = peak(&block);
-    let audible = ch.audible(solo, false);
-    if !audible {
-        block = SILENCE;
+    let ([left, right], audible) =
+        process_input(chain, ch, &mut block, Some(&SILENCE), solo, false)?;
+    Ok((block, left.max(right), audible))
+}
+
+// One 10 ms block of delay puts the last blocked sample in the first
+// reopened block. Use the live input path, including its pre-mute meters.
+fn check_reopen(
+    probe: &'static str,
+    mut ch: Channel,
+    solo: bool,
+    pressed: bool,
+    tap: &mut impl FnMut(&'static str, &mut Block),
+) -> Result<()> {
+    ch.delay = 10.;
+    ch.mono = false;
+    let mut chain = Chain::new(&ch)?;
+    let mut impulse = SILENCE;
+    impulse[N - 1] = [0.75, -0.25];
+    let mut block = impulse;
+    let (_, audible) = process_input(&mut chain, &ch, &mut block, Some(&SILENCE), solo, pressed)?;
+    ensure!(
+        !audible && block == SILENCE,
+        "{probe} did not block the input"
+    );
+    ensure!(
+        chain.levels[Fx::HighPass as usize].before == 0.75,
+        "{probe} lost pre-mute levels"
+    );
+
+    ch.mute = false;
+    let mut tick = |mut block| -> Result<Block> {
+        let (_, audible) = process_input(
+            &mut chain,
+            &ch,
+            &mut block,
+            Some(&SILENCE),
+            false,
+            ch.key != 0 && !pressed,
+        )?;
+        ensure!(audible, "{probe} did not reopen");
+        Ok(block)
+    };
+    for i in 0..3 {
+        let mut block = tick(SILENCE)?;
+        tap(probe, &mut block);
+        ensure!(block == SILENCE, "{probe} replayed audio in block {i}");
     }
-    Ok((block, processed, audible))
+    ensure!(
+        tick(impulse)? == SILENCE && tick(SILENCE)? == impulse,
+        "{probe} lost or mistimed fresh audio"
+    );
+    Ok(())
 }
 
 fn mix_bus(ceiling: &mut Ceiling, session: &Session, bus_index: usize, blocks: &[Block]) -> Block {
@@ -402,6 +448,7 @@ fn check_mute(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult {
         )?;
         let mut input_muted_out = mix_bus(&mut ceiling, &session, 0, &[b_muted]);
         tap("mute_input", &mut input_muted_out);
+        check_reopen("unmute", session.inputs[0].clone(), false, false, tap)?;
 
         // Bus mute: input audible, Ceiling::mix must output silence and reset ceiling.
         session.inputs[0].mute = false;
@@ -414,6 +461,13 @@ fn check_mute(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult {
         )?;
         let mut bus_muted_out = mix_bus(&mut ceiling, &session, 0, &[b_bus_muted]);
         tap("mute_bus", &mut bus_muted_out);
+
+        let mut keyed = session.inputs[0].clone();
+        keyed.key = 0x76; // F7, injected without querying the OS.
+        keyed.talk = true;
+        check_reopen("hold_to_talk", keyed.clone(), false, false, tap)?;
+        keyed.talk = false;
+        check_reopen("hold_to_mute", keyed, false, true, tap)?;
 
         let active_peak = peak(&active_out);
         let in_mute_peak = peak(&input_muted_out);
@@ -500,6 +554,7 @@ fn check_solo(tap: &mut impl FnMut(&'static str, &mut Block)) -> CheckResult {
         )?;
         let mut solo_muted_out = mix_bus(&mut ceiling, &session, 0, &[b0_m, b1_m]);
         tap("solo_muted", &mut solo_muted_out);
+        check_reopen("clear_solo", session.inputs[0].clone(), solo, false, tap)?;
 
         let solo_peak = peak(&solo_out);
         let muted_peak = peak(&solo_muted_out);
@@ -672,6 +727,132 @@ mod tests {
     use super::*;
 
     #[test]
+    fn muted_delay_is_visible_to_meters_and_compare_but_never_routed() -> Result<()> {
+        let mut ch = bypassed_channel("mic", "Voice", 1);
+        ch.mono = false;
+        ch.pan = 0.5;
+        ch.delay = 10.;
+        ch.mute = true;
+        let mut live = Chain::new(&ch)?;
+        let mut compare = Chain::new(&ch)?;
+        let mut impulse = SILENCE;
+        impulse[N - 1] = [0.75, -0.25];
+        for (mut block, expected) in [(impulse, [0.; 2]), (SILENCE, [0.375, 0.25])] {
+            let mut rendered = block;
+            compare.run(&ch, &mut rendered, &SILENCE)?;
+            let (meter, audible) =
+                process_input(&mut live, &ch, &mut block, Some(&SILENCE), false, false)?;
+            assert!(!audible && block == SILENCE);
+            assert_eq!(meter, expected);
+            assert_eq!(rendered[N - 1], [expected[0], -expected[1]]);
+        }
+        // Increasing the delay must not recover old audio even after wraparound.
+        ch.mute = false;
+        ch.delay = 1000.;
+        let mut fresh = SILENCE;
+        fresh[0] = [0.5, 0.125];
+        for i in 0..100 {
+            let input = if i == 0 { fresh } else { SILENCE };
+            let (block, _, audible) = process_channel(&mut live, &ch, false, input)?;
+            assert!(audible && block == SILENCE, "replay at block {i}");
+        }
+        let (block, _, _) = process_channel(&mut live, &ch, false, SILENCE)?;
+        fresh[0][0] *= 0.5;
+        assert!(block == fresh);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_discards_queued_audio_and_effect_tails() -> Result<()> {
+        for kind in [
+            Fx::HighPass,
+            Fx::LowPass,
+            Fx::Eq,
+            Fx::DeEss,
+            Fx::Pitch,
+            Fx::Reverb,
+            Fx::Suppression,
+            Fx::Echo,
+        ] {
+            let mut ch = bypassed_channel("mic", "Voice", 1);
+            ch.delay = 25.;
+            let effect = ch.stages.iter_mut().find(|s| s.kind == kind).unwrap();
+            effect.on = true;
+            if kind == Fx::Eq {
+                effect.values[4] = 6.;
+            }
+            let mut chain = Chain::new(&ch)?;
+            let mut impulse = SILENCE;
+            impulse[N - 1] = [0.75; 2];
+            for muted in [false, true] {
+                ch.mute = muted;
+                let mut block = impulse;
+                let (processed, audible) =
+                    process_input(&mut chain, &ch, &mut block, Some(&SILENCE), false, false)?;
+                assert_eq!(audible, !muted);
+                assert_eq!(processed, [0.; 2]);
+                assert!(block == SILENCE);
+            }
+            ch.mute = false;
+            for i in 0..16 {
+                let mut block = SILENCE;
+                let (_, audible) =
+                    process_input(&mut chain, &ch, &mut block, Some(&SILENCE), false, false)?;
+                assert!(audible);
+                assert!(block == SILENCE, "{kind:?} block {i} peak {}", peak(&block));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_echo_reference_blocks_the_mic_before_processing() -> Result<()> {
+        let mut ch = bypassed_channel("mic", "Voice", 1);
+        ch.stages
+            .iter_mut()
+            .find(|s| s.kind == Fx::Echo)
+            .unwrap()
+            .on = true;
+        ch.delay = 10.;
+        let mut chain = Chain::new(&ch)?;
+        let mut block = [[0.5; 2]; N];
+        let (_, audible) = process_input(&mut chain, &ch, &mut block, None, false, false)?;
+        assert!(!audible && block == SILENCE);
+        assert_eq!(chain.levels[Fx::Echo as usize].before, 0.);
+        for _ in 0..3 {
+            let (block, _, audible) = process_channel(&mut chain, &ch, false, SILENCE)?;
+            assert!(audible && block == SILENCE);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_speech_cannot_mix_with_the_first_fresh_audio() -> Result<()> {
+        for kind in [Fx::Suppression, Fx::Echo] {
+            let mut ch = bypassed_channel("mic", "Voice", 1);
+            ch.stages.iter_mut().find(|s| s.kind == kind).unwrap().on = true;
+            ch.delay = 10.;
+            ch.mute = true;
+            let mut live = Chain::new(&ch)?;
+            let mut control = Chain::new(&ch)?;
+            let mut impulse = SILENCE;
+            impulse[N - 1] = [0.75; 2];
+            process_channel(&mut live, &ch, false, impulse)?;
+            process_channel(&mut control, &ch, false, SILENCE)?;
+            ch.mute = false;
+            let mut heard = false;
+            for input in [sine_block(1000., -12., 0), SILENCE, SILENCE, SILENCE] {
+                let (actual, _, _) = process_channel(&mut live, &ch, false, input)?;
+                let (expected, _, _) = process_channel(&mut control, &ch, false, input)?;
+                assert!(actual == expected, "{kind:?} replayed blocked input");
+                heard |= peak(&actual) > 0.;
+            }
+            assert!(heard, "{kind:?} failed to pass fresh input");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn self_test_passes_deterministically() {
         let first = run();
         let second = run();
@@ -727,8 +908,12 @@ mod tests {
             ("mute_active", "mute_control", |b| *b = SILENCE),
             ("mute_input", "mute_control", |b| *b = [[0.02; 2]; N]),
             ("mute_bus", "mute_control", |b| *b = [[0.02; 2]; N]),
+            ("unmute", "mute_control", |b| b[0][0] = 0.5),
+            ("hold_to_talk", "mute_control", |b| b[0][0] = 0.5),
+            ("hold_to_mute", "mute_control", |b| b[0][0] = 0.5),
             ("solo_active", "solo_control", |b| *b = [[0.25; 2]; N]),
             ("solo_muted", "solo_control", |b| *b = [[0.02; 2]; N]),
+            ("clear_solo", "solo_control", |b| b[0][0] = 0.5),
             ("bus_sum", "bus_mixing", |b| {
                 for sample in b.iter_mut().flatten() {
                     *sample *= 0.5;

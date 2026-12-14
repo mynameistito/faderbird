@@ -1,5 +1,5 @@
 use crate::model::{Channel, Fx, Fx::*};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use sonora::{AudioProcessing, Config, StreamConfig};
 use std::f32::consts::TAU;
 use vst3_host::{AudioBuffers, Plugin as Vst};
@@ -159,6 +159,57 @@ fn enhance(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Output {
+    Live,
+    MeterOnly,
+    // Keep draining effects with internal buffers until fresh input arrives.
+    AwaitingInput,
+}
+impl Output {
+    // The live processor must never see blocked speech, and its residual
+    // output must never enter the downstream effects while it drains.
+    fn process_live(
+        self,
+        b: &mut Block,
+        process: impl FnOnce(&mut Block) -> Result<()>,
+    ) -> Result<()> {
+        if self == Self::Live {
+            process(b)
+        } else {
+            let mut silence = SILENCE;
+            process(&mut silence)
+        }
+    }
+}
+
+// Sonora owns overlap buffers with no allocation-free reset. Keep blocked
+// samples in an independent meter path and advance the live path with silence.
+struct Speech {
+    live: AudioProcessing,
+    meter: AudioProcessing,
+}
+impl Speech {
+    fn new(echo: bool) -> Self {
+        Self {
+            live: speech(echo),
+            meter: speech(echo),
+        }
+    }
+    fn run(
+        &mut self,
+        b: &mut Block,
+        reference: Option<(&Block, i32)>,
+        output: Output,
+    ) -> Result<()> {
+        output.process_live(b, |input| enhance(&mut self.live, input, reference))?;
+        if output == Output::MeterOnly {
+            enhance(&mut self.meter, b, reference)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct StageLevel {
     pub before: f32,
@@ -166,6 +217,42 @@ pub struct StageLevel {
     pub reduction_db: f32,
 }
 pub type StageLevels = [StageLevel; crate::model::ORDER.len()];
+
+// Writes always restart at zero, so only the prefix written since the last
+// reset is readable. Even the one-second sync delay resets in constant time.
+struct History<const LEN: usize> {
+    frames: Vec<Frame>,
+    head: usize,
+    valid: usize,
+}
+impl<const LEN: usize> History<LEN> {
+    fn new() -> Self {
+        Self {
+            frames: vec![[0.; 2]; LEN],
+            head: 0,
+            valid: 0,
+        }
+    }
+    fn clear(&mut self) {
+        self.head = 0;
+        self.valid = 0;
+    }
+    fn read(&self, index: usize) -> Frame {
+        if index < self.valid {
+            self.frames[index]
+        } else {
+            [0.; 2]
+        }
+    }
+    fn past(&self, frames: usize) -> Frame {
+        self.read((self.head + LEN - frames) % LEN)
+    }
+    fn push(&mut self, frame: Frame) {
+        self.frames[self.head] = frame;
+        self.valid = self.valid.max(self.head + 1);
+        self.head = (self.head + 1) % LEN;
+    }
+}
 
 pub struct Chain {
     pub levels: StageLevels,
@@ -185,15 +272,13 @@ pub struct Chain {
     norm: f32,
     tail: f32,
     early: f32,
-    delay: Vec<Frame>,
-    cursor: usize,
-    room: Vec<Frame>,
-    room_index: usize,
-    pitch: Vec<Frame>,
+    output: Output,
+    delay: History<48001>,
+    room: History<4093>,
+    pitch: History<2048>,
     phase: f32,
-    head: usize,
-    noise: Option<AudioProcessing>,
-    echo: Option<AudioProcessing>,
+    noise: Option<Speech>,
+    echo: Option<Speech>,
     insert: Option<Insert>,
 }
 pub(crate) fn delay_frames(c: &Channel) -> usize {
@@ -229,7 +314,7 @@ impl Chain {
         *self = Self::fresh(c, self.insert.take());
     }
     fn fresh(c: &Channel, insert: Option<Insert>) -> Self {
-        Self {
+        let mut chain = Self {
             levels: StageLevels::default(),
             hp: Default::default(),
             lp: Default::default(),
@@ -247,19 +332,62 @@ impl Chain {
             norm: 1.,
             tail: 0.,
             early: 0.,
-            delay: vec![[0.; 2]; 48001],
-            cursor: 0,
-            room: vec![[0.; 2]; 4093],
-            room_index: 0,
-            pitch: vec![[0.; 2]; 2048],
+            output: Output::Live,
+            delay: History::new(),
+            room: History::new(),
+            pitch: History::new(),
             phase: 0.,
-            head: 0,
-            noise: c.active(Suppression).then(|| speech(false)),
-            echo: c.active(Echo).then(|| speech(true)),
+            noise: None,
+            echo: None,
             insert,
+        };
+        chain.prepare_speech(c);
+        chain
+    }
+    // Build the processors when the configuration changes, never on a
+    // mute or push-key transition in the block processor.
+    pub(crate) fn prepare_speech(&mut self, c: &Channel) {
+        for (kind, state) in [(Suppression, &mut self.noise), (Echo, &mut self.echo)] {
+            let enabled = c.active(kind);
+            if enabled != state.is_some() {
+                *state = enabled.then(|| Speech::new(kind == Echo));
+            }
         }
     }
+    fn update_output(&mut self, audible: bool, input_peak: f32) {
+        if self.output == Output::MeterOnly && audible {
+            // The meters kept running while blocked. Drop all buffered samples
+            // before the first reopened block, even if the delay has changed.
+            self.delay.clear();
+            self.room.clear();
+            self.pitch.clear();
+            self.phase = 0.;
+            self.hp = Biquad::default();
+            self.lp = Biquad::default();
+            self.eq.fill(Biquad::default());
+            self.sibilance = Biquad::default();
+            self.split = [0.; 2];
+        }
+        self.output = if !audible {
+            Output::MeterOnly
+        } else if self.output != Output::Live && input_peak == 0. {
+            Output::AwaitingInput
+        } else {
+            Output::Live
+        };
+    }
     pub fn run(&mut self, c: &Channel, b: &mut Block, reference: &Block) -> Result<()> {
+        // Offline renders (including Compare) deliberately ignore mixer gates.
+        self.prepare_speech(c);
+        self.run_for_mix(c, b, reference, true)
+    }
+    pub(crate) fn run_for_mix(
+        &mut self,
+        c: &Channel,
+        b: &mut Block,
+        reference: &Block,
+        audible: bool,
+    ) -> Result<()> {
         let gain = amp(c.gain);
         for f in &mut *b {
             if c.mono {
@@ -272,11 +400,20 @@ impl Chain {
         // Measure in signal order, before downstream effects, mute and sends.
         // Index by effect so reordering cannot move the meter to another stage.
         let mut before = peak(b);
+        self.update_output(audible, before);
         for fx in &c.stages {
             let meter = &mut self.levels[fx.kind as usize];
             meter.before = before;
             meter.reduction_db = 0.;
-            if !fx.on {
+            if !fx.on || (matches!(fx.kind, Pitch | Reverb) && fx.values[0] == 0.) {
+                match fx.kind {
+                    Pitch => {
+                        self.pitch.clear();
+                        self.phase = 0.;
+                    }
+                    Reverb => self.room.clear(),
+                    _ => {}
+                }
                 meter.after = before;
                 continue;
             }
@@ -311,12 +448,16 @@ impl Chain {
                         filter.filter(b, Eq, band[0], band[2], band[1])
                     }
                 }
-                Suppression => enhance(self.noise.get_or_insert_with(|| speech(false)), b, None)?,
-                Echo => enhance(
-                    self.echo.get_or_insert_with(|| speech(true)),
-                    b,
-                    Some((reference, p[0] as i32)),
-                )?,
+                Suppression => self
+                    .noise
+                    .as_mut()
+                    .context("Noise suppression not initialized")?
+                    .run(b, None, self.output)?,
+                Echo => self
+                    .echo
+                    .as_mut()
+                    .context("Echo cancellation not initialized")?
+                    .run(b, Some((reference, p[0] as i32)), self.output)?,
                 Compress | Expand | Limit => {
                     let (env, atk, rel, makeup) = match fx.kind {
                         Compress => (&mut self.comp, coeff(p[2]), coeff(p[3]), amp(p[4])),
@@ -400,39 +541,39 @@ impl Chain {
                     }
                 }
                 Pitch => {
-                    if p[0] != 0. {
-                        let step = (1. - 2f32.powf(p[0] / 12.)) / 1920.;
-                        for f in &mut *b {
-                            self.pitch[self.head] = *f;
-                            *f = [0.; 2];
-                            for phase in [self.phase, (self.phase + 0.5).fract()] {
-                                let pos = (self.head as f32 + 2048. - phase * 1920.) % 2048.;
-                                let w = 0.5 - 0.5 * (TAU * phase).cos();
-                                for (j, x) in f.iter_mut().enumerate() {
-                                    let a = self.pitch[pos as usize][j];
-                                    let z = self.pitch[(pos as usize + 1) % 2048][j];
-                                    *x += w * (a + (z - a) * pos.fract())
-                                }
+                    let step = (1. - 2f32.powf(p[0] / 12.)) / 1920.;
+                    for f in &mut *b {
+                        let head = self.pitch.head;
+                        self.pitch.push(*f);
+                        *f = [0.; 2];
+                        for phase in [self.phase, (self.phase + 0.5).fract()] {
+                            let pos = (head as f32 + 2048. - phase * 1920.) % 2048.;
+                            let w = 0.5 - 0.5 * (TAU * phase).cos();
+                            let a = self.pitch.read(pos as usize);
+                            let z = self.pitch.read((pos as usize + 1) % 2048);
+                            for (j, x) in f.iter_mut().enumerate() {
+                                *x += w * (a[j] + (z[j] - a[j]) * pos.fract())
                             }
-                            self.head = (self.head + 1) % 2048;
-                            self.phase = (self.phase + step).rem_euclid(1.)
                         }
+                        self.phase = (self.phase + step).rem_euclid(1.)
                     }
                 }
                 Reverb => {
                     for f in &mut *b {
-                        for (j, x) in f.iter_mut().enumerate() {
-                            let tap = self.room
-                                [(self.room_index + if j == 0 { 1076 } else { 0 }) % 4093][j];
-                            self.room[self.room_index][j] = *x + tap * p[1] * 0.01;
-                            smooth(x, tap, p[0] * 0.01)
+                        let tap = [self.room.past(3017)[0], self.room.past(4093)[1]];
+                        self.room
+                            .push(std::array::from_fn(|j| f[j] + tap[j] * p[1] * 0.01));
+                        for (x, y) in f.iter_mut().zip(tap) {
+                            smooth(x, y, p[0] * 0.01)
                         }
-                        self.room_index = (self.room_index + 1) % 4093
                     }
                 }
                 Plugin => {
                     if let Some(v) = &mut self.insert {
-                        v.run(b, p[0] * 0.01, c)?
+                        // Keep one plug-in instance. While blocked its meters
+                        // see the dry signal and the insert receives silence.
+                        self.output
+                            .process_live(b, |input| v.run(input, p[0] * 0.01, c))?
                     }
                 }
             }
@@ -441,9 +582,9 @@ impl Chain {
         }
         let n = delay_frames(c);
         for f in b {
-            self.delay[self.cursor] = [f[0] * (1. - c.pan.max(0.)), f[1] * (1. + c.pan.min(0.))];
-            *f = self.delay[(self.cursor + 48001 - n) % 48001];
-            self.cursor = (self.cursor + 1) % 48001;
+            self.delay
+                .push([f[0] * (1. - c.pan.max(0.)), f[1] * (1. + c.pan.min(0.))]);
+            *f = self.delay.past(n + 1);
             for x in f {
                 if !x.is_finite() {
                     *x = 0.
@@ -464,6 +605,37 @@ mod tests {
             s.on = s.kind == k
         }
         c
+    }
+    #[test]
+    fn bypass_discards_effect_history() -> Result<()> {
+        for kind in [Pitch, Reverb] {
+            let mut active = channel(kind);
+            active.delay = 10.;
+            let mut off = active.clone();
+            off.stages.iter_mut().find(|s| s.kind == kind).unwrap().on = false;
+            let mut zero = active.clone();
+            zero.stages
+                .iter_mut()
+                .find(|s| s.kind == kind)
+                .unwrap()
+                .values[0] = 0.;
+            for (mode, middle) in [("active", &active), ("off", &off), ("zero", &zero)] {
+                let mut chain = Chain::new(&active)?;
+                let mut impulse = SILENCE;
+                impulse[N - 1] = [0.75; 2];
+                chain.run(&active, &mut impulse, &SILENCE)?;
+                let mut bypass = SILENCE;
+                chain.run(middle, &mut bypass, &SILENCE)?;
+                let mut tail = 0f32;
+                for _ in 0..12 {
+                    let mut block = SILENCE;
+                    chain.run(&active, &mut block, &SILENCE)?;
+                    tail = tail.max(peak(&block));
+                }
+                assert_eq!(tail > 0., mode == "active", "{kind:?} {mode}: {tail}");
+            }
+        }
+        Ok(())
     }
     #[test]
     #[ignore = "requires the vst3-rs example gain binary in target/plugin-test"]

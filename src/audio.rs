@@ -252,23 +252,41 @@ impl Input {
             self.fx.reset_capture(c);
         }
         self.raw = peak(&self.block);
-        let blocked = reference.is_none() && c.active(Fx::Echo);
-        if blocked {
-            // Never feed mic samples recorded without an echo reference
-            // into a delay line that could replay them after reconnection.
-            self.block = SILENCE;
-        }
-        self.fx
-            .run(c, &mut self.block, reference.unwrap_or(&SILENCE))?;
-        self.processed = stereo_peak(&self.block);
-        let pressed = backend::pressed(c.key);
-        let audible = !blocked && c.audible(solo, pressed);
-        if !audible {
-            self.block = SILENCE
-        }
+        let (processed, audible) = process_input(
+            &mut self.fx,
+            c,
+            &mut self.block,
+            reference,
+            solo,
+            backend::pressed(c.key),
+        )?;
+        self.processed = processed;
         Ok(audible)
     }
 }
+
+fn process_input(
+    chain: &mut Chain,
+    c: &Channel,
+    block: &mut Block,
+    reference: Option<&Block>,
+    solo: bool,
+    pressed: bool,
+) -> Result<(Frame, bool)> {
+    let blocked = reference.is_none() && c.active(Fx::Echo);
+    if blocked {
+        // Never process mic samples recorded without an echo reference.
+        *block = SILENCE;
+    }
+    let audible = !blocked && c.audible(solo, pressed);
+    chain.run_for_mix(c, block, reference.unwrap_or(&SILENCE), audible)?;
+    let processed = stereo_peak(block);
+    if !audible {
+        *block = SILENCE;
+    }
+    Ok((processed, audible))
+}
+
 // One envelope per output. A loud left sample must attenuate both channels equally.
 struct Ceiling(f32);
 impl Default for Ceiling {
@@ -546,6 +564,9 @@ fn run(
                                 .update_preview(&s.inputs[i], &next.inputs[i])
                                 .with_context(|| next.inputs[i].source.name.clone())?;
                             stats.inputs[i].reset_preview();
+                        }
+                        for (input, ch) in inputs.iter_mut().zip(&next.inputs) {
+                            input.fx.prepare_speech(ch);
                         }
                         if s.audition != next.audition {
                             stats.setup = Arc::new(next.clone());
