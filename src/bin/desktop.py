@@ -3,13 +3,18 @@ import json
 import math
 import os
 import sys
+import time
+
+
+class TreeChanged(RuntimeError):
+    """The accessibility bridge retired an object during traversal."""
 
 
 def children(parent):
     for index in range(parent.get_child_count()):
         child = parent.get_child_at_index(index)
         if child is None:
-            raise RuntimeError("The accessibility tree changed. Run voxarc ui list again.")
+            raise TreeChanged("The accessibility tree changed. Run voxarc ui list again.")
         yield child
 
 
@@ -119,18 +124,44 @@ def perform(node, row, request):
     raise RuntimeError("Control does not support this action.")
 
 
-def desktop(request):
-    pid, root = window(request["exe"])
+def read_view(request, pid, root):
     nodes = controls(pid, root)
     if request["op"] == "list":
         return [describe(node, keys) for node, keys in nodes]
     matches = [(node, keys) for node, keys in nodes if keys[request["by"]] == request["key"]]
+    if not matches:
+        raise TreeChanged("No matching control. Run voxarc ui list.")
     if len(matches) != 1:
         raise RuntimeError("Expected one matching control. Run voxarc ui list.")
     node, keys = matches[0]
     if node.get_process_id() != pid or node.get_role() == Atspi.Role.PASSWORD_TEXT:
         raise RuntimeError("Control changed. Run voxarc ui list.")
-    if not perform(node, describe(node, keys), request):
+    return node, describe(node, keys)
+
+
+def desktop(request):
+    pid, root = window(request["exe"])
+    # During a screen change AT-SPI can return a retired child or a stale
+    # object path. Retry only reads, on the same window, with a stable selector.
+    retryable = request["op"] == "list" or request["by"] == "id"
+    for attempt in range(3):
+        try:
+            result = read_view(request, pid, root)
+            break
+        except (TreeChanged, GLib.Error):
+            if not retryable or attempt == 2:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+            current_pid, current = window(request["exe"])
+            if current_pid != pid or current.path != root.path:
+                raise RuntimeError("VoxArc window changed. Run voxarc ui list.") from None
+            root = current
+            root.clear_cache()
+    if request["op"] == "list":
+        return result
+    # Never retry a dispatch. An error may arrive after the app handled it.
+    node, row = result
+    if not perform(node, row, request):
         raise RuntimeError("AT-SPI rejected the action.")
     return {"dispatched": True}
 

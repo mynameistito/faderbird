@@ -28,7 +28,9 @@ fn installed() -> Result<PathBuf> {
         env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .context("Home directory not found")?,
     )
-    .join(format!(".local/bin/voxarc{}", env::consts::EXE_SUFFIX)))
+    .join(".local")
+    .join("bin")
+    .join(format!("voxarc{}", env::consts::EXE_SUFFIX)))
 }
 pub fn available() -> bool {
     let Ok(dest) = installed() else { return false };
@@ -197,6 +199,19 @@ fn publish_upgrade(
     Ok(())
 }
 
+fn same_command_folder(entry: &std::path::Path, folder: &std::path::Path) -> bool {
+    if !cfg!(windows) {
+        return entry == folder;
+    }
+    // Compare Windows path components without probing every PATH directory.
+    // The configured directory may mix slashes or end in a separator.
+    entry.components().count() == folder.components().count()
+        && entry
+            .components()
+            .zip(folder.components())
+            .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
 pub fn install() -> Result<String> {
     #[cfg(windows)]
     let source = bundled()?;
@@ -219,9 +234,8 @@ pub fn install() -> Result<String> {
         }
     }
     // A help string can suggest an upgrade, but cannot prove ownership of a user file.
-    let on_path = env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path).any(|p| p.as_os_str().eq_ignore_ascii_case(folder.as_os_str()))
-    });
+    let on_path = env::var_os("PATH")
+        .is_some_and(|path| env::split_paths(&path).any(|p| same_command_folder(&p, folder)));
     Ok(if on_path {
         "Installed voxarc for your account.".into()
     } else {
@@ -266,6 +280,41 @@ pub fn open() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn command_folder_accepts_windows_path_spelling() {
+        let folder = PathBuf::from(r"C:\Users\A Name\.local/bin");
+        for path in [
+            r"C:\Users\A Name\.local\bin",
+            r"c:/users/A Name/.LOCAL/bin/",
+            r"C:\Users\A Name\.local\bin\",
+        ] {
+            assert!(same_command_folder(path.as_ref(), &folder), "{path}");
+        }
+        for path in [
+            r"C:\Users\A Name\.local",
+            r"D:\Users\A Name\.local\bin",
+            r"C:\Users\A Name\.local\bin\subfolder",
+            r"C:\Users\A Name\.local\binary",
+        ] {
+            assert!(!same_command_folder(path.as_ref(), &folder), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_folder_keeps_unix_path_case() {
+        let folder = PathBuf::from("/home/User/.local/bin");
+        assert!(same_command_folder(
+            "/home/User/.local/bin/".as_ref(),
+            &folder
+        ));
+        assert!(!same_command_folder(
+            "/home/user/.local/bin".as_ref(),
+            &folder
+        ));
+    }
 
     #[cfg(windows)]
     #[test]
