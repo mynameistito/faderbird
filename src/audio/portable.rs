@@ -226,6 +226,9 @@ impl Source {
     pub(super) fn new(d: &Device) -> Result<Self> {
         Ok(Self(Port::start(d, true)?, CaptureGate::default()))
     }
+    pub(super) fn gate(&mut self) -> &mut CaptureGate {
+        &mut self.1
+    }
     pub(super) fn capture(&mut self, open: bool) -> Result<Option<CapturePacket>> {
         self.0.check()?;
         let mut q = self.0.frames.lock().unwrap();
@@ -250,6 +253,32 @@ fn capture_packet(
         raw,
         blocked: gate.consume(N),
     })
+}
+
+#[test]
+fn gate_closures_between_playback_refills_protect_the_whole_callback() {
+    for reason in ["mute", "solo", "hold"] {
+        let mut channel = Channel::new(Device::default(), 0);
+        let mut gate = CaptureGate::default();
+        let mut q = VecDeque::new();
+        channel.mute = reason == "mute";
+        channel.key = if reason == "hold" { 0x76 } else { 0 };
+        channel.talk = false;
+        gate.observe(&channel, reason == "solo", reason == "hold");
+        // A complete capture callback arrives while playback is still full.
+        q.extend([[0.5; 2]; 4096]);
+        channel.mute = false;
+        gate.observe(&channel, false, false);
+        q.extend([[0.25; 2]; 2 * N]);
+        for _ in 0..4096 / N {
+            let packet = capture_packet(&mut q, &mut gate, true).unwrap();
+            assert_eq!(packet.blocked, N, "{reason}");
+        }
+        let packet = capture_packet(&mut q, &mut gate, true).unwrap();
+        assert_eq!(packet.blocked, 4096 % N);
+        assert_eq!(packet.raw[packet.blocked], [0.25; 2]);
+        assert_eq!(capture_packet(&mut q, &mut gate, true).unwrap().blocked, 0);
+    }
 }
 
 #[test]

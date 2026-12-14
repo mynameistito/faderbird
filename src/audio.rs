@@ -137,6 +137,11 @@ struct CaptureGate {
     remaining: usize,
 }
 impl CaptureGate {
+    fn observe(&mut self, channel: &Channel, solo: bool, pressed: bool) {
+        // Several updates can arrive while a large playback buffer drains.
+        // Only a capture read may clear the remembered closure.
+        self.closed |= !channel.audible(solo, pressed);
+    }
     fn begin(&mut self, open: bool, queued: usize) {
         if !open {
             self.remaining = 0;
@@ -294,6 +299,16 @@ impl Input {
             process_input(&mut self.fx, c, &mut self.block, reference, solo, pressed)?;
         self.processed = processed;
         Ok(audible)
+    }
+}
+
+fn observe_capture_gates(inputs: &mut [Input], session: &Session) {
+    let solo = session.inputs.iter().any(|ch| ch.solo);
+    for (input, ch) in inputs.iter_mut().zip(&session.inputs) {
+        let pressed = backend::pressed(ch.key);
+        for stream in input.capture.streams_mut() {
+            stream.source.gate().observe(ch, solo, pressed);
+        }
     }
 }
 
@@ -576,6 +591,7 @@ fn run(
             .iter()
             .map(|ch| Input::new(ch).with_context(|| ch.source.name.clone()))
             .collect::<Result<Vec<_>>>()?;
+        observe_capture_gates(&mut inputs, &s);
         let mut master = 0;
         let mut sinks = Vec::new();
         let mut meters = Vec::new();
@@ -593,6 +609,7 @@ fn run(
                             s = next;
                             continue 'setup;
                         }
+                        observe_capture_gates(&mut inputs, &next);
                         // Apply every queued transition before rendering. A → B → Keep
                         // must discard A even if no block ran between B and Keep.
                         for i in preview_transitions(&s, &next) {
@@ -651,6 +668,7 @@ fn run(
                 }
                 Destination::Playback(sink) => {
                     if sink.wait()? {
+                        observe_capture_gates(&mut inputs, &s);
                         continue;
                     }
                     sink.period()

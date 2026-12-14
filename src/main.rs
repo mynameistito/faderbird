@@ -947,8 +947,15 @@ impl State {
                     Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
                     Ok(Ok(stats)) => {
                         draw = true;
+                        let dry_insert = |meters: &Meters| {
+                            meters
+                                .inputs
+                                .get(self.selected)
+                                .is_some_and(|m| m.plugin_meter_dry)
+                        };
                         if self.meters.capture_identity(self.selected)
                             != stats.capture_identity(self.selected)
+                            || dry_insert(&self.meters) != dry_insert(&stats)
                         {
                             self.history.fill(Default::default());
                         }

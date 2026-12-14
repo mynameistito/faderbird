@@ -213,6 +213,9 @@ impl Source {
             },
         })
     }
+    pub(super) fn gate(&mut self) -> &mut CaptureGate {
+        &mut self.buffer.gate
+    }
     pub(super) fn capture(&mut self, open: bool) -> Result<Option<CapturePacket>> {
         if let Some(player) = &self.player {
             ensure!(
@@ -250,7 +253,9 @@ impl CaptureBuffer {
             .is_some_and(|last| now.duration_since(last) >= CAPTURE_GAP)
         {
             self.queue.clear();
-            self.gate = CaptureGate::default();
+            // Drop the stale prefix, but a closed gate still protects the
+            // device packets that arrive with the next poll.
+            self.gate.remaining = 0;
             self.phase = 0.;
             self.primed = false;
             self.last_packet = None;
@@ -335,6 +340,30 @@ mod capture_buffer_tests {
             }
             assert!(fresh);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_gap_during_mute_keeps_the_gate_closed_until_the_first_new_packet() -> Result<()> {
+        let mut buffer = CaptureBuffer::default();
+        let start = Instant::now();
+        let mut tick = |ms: u64, open, value, n| {
+            buffer.poll(start + Duration::from_millis(ms), open, |queue| {
+                queue.extend(std::iter::repeat_n(value, n));
+                Ok(())
+            })
+        };
+        assert!(tick(0, false, OLD, 2 * N)?.is_some());
+        for ms in [10, 30, 60, 90] {
+            assert!(tick(ms, false, OLD, 0)?.is_none());
+        }
+        assert!(tick(100, true, OLD, N)?.is_none());
+        let first = tick(110, true, NEW, N)?.unwrap();
+        assert_eq!(first.raw, [OLD; N]);
+        assert_eq!(first.blocked, N);
+        let second = tick(120, true, NEW, N)?.unwrap();
+        assert_eq!(second.raw, [NEW; N]);
+        assert_eq!(second.blocked, 0);
         Ok(())
     }
 
