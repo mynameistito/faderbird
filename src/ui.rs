@@ -19,7 +19,7 @@ mod route_status;
 mod self_test;
 mod source_edit;
 use crate::{
-    dsp::{StageLevel, db},
+    dsp::{LEVEL_READOUT_MIN, StageLevel, db},
     model::{Channel, Device, Fx, Param, Stage},
 };
 pub(super) use profiles::Profiles;
@@ -503,7 +503,6 @@ fn meter_range(p: f32, w: f32, range: f32) -> El {
             .fill(c(if p > 0.93 { RED } else { GREEN })),
     )
 }
-pub(crate) const LEVEL_READOUT_MIN: f32 = 0.00001;
 
 fn readout(p: f32) -> String {
     if p < LEVEL_READOUT_MIN {
@@ -1286,7 +1285,7 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         "Standby"
     } else if kind == Fx::Gate {
         if m.gate_open { "Open" } else { "Closed" }
-    } else if level.before < 0.00001 {
+    } else if level.before < LEVEL_READOUT_MIN {
         "No signal"
     } else {
         "Enabled"
@@ -1724,7 +1723,7 @@ fn signal_view(s: &State) -> El {
         let kind = stage.kind;
         let level = m.levels[kind as usize];
         let compact = |p: f32| {
-            if p < 0.00001 {
+            if p < LEVEL_READOUT_MIN {
                 "−∞".to_owned()
             } else {
                 format!("{:.1}", db(p))

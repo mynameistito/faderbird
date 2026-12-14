@@ -2,7 +2,7 @@
 use crate::{
     Fx, State,
     audio::InputMeter,
-    dsp::{Block, db},
+    dsp::{Block, db, readout_db as level},
 };
 use anyhow::Result;
 use ebur128::{EbuR128, Mode};
@@ -41,7 +41,7 @@ impl Analyzer {
         self.value.protection_db = (-db(protection)).max(self.value.protection_db * 0.96);
         if self.blocks.is_multiple_of(4) {
             let p = self.peaks.iter().copied().fold(0., f32::max);
-            self.value.true_peak_dbtp = (p > 0.).then(|| db(p));
+            self.value.true_peak_dbtp = level(p);
             if self.blocks >= 40 {
                 let m = self.meter.loudness_momentary()?;
                 self.value.momentary_lufs = m.is_finite().then_some(m as f32);
@@ -271,7 +271,6 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
 }
 
 pub fn stereo(m: crate::audio::StereoMeter) -> serde_json::Value {
-    let level = |p: f32| (p >= crate::ui::LEVEL_READOUT_MIN).then(|| db(p));
     serde_json::json!({"left_db":level(m.level[0]), "right_db":level(m.level[1]),
         "left_hold_db":level(m.held[0]), "right_hold_db":level(m.held[1])})
 }
@@ -280,7 +279,6 @@ pub fn report(s: &State, i: usize) -> serde_json::Value {
     use serde_json::json;
     let ch = &s.session.inputs[i];
     let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
-    let level = |v: f32| (v > 0.).then(|| db(v));
     let paths:Vec<_>=s.session.outputs.iter().enumerate().map(|(j,b)|{
         let path = route(s,i,j);
         json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,

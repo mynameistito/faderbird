@@ -850,6 +850,12 @@ fn check_signal_separates_a_quiet_input_from_a_loud_mix() {
     assert_eq!(route["signal_present"], false);
     assert_eq!(route["status"], "Input quiet");
     assert!(route["mix_peak_db"].as_f64().unwrap() > -1.);
+    s.meters.outputs[0] = 1e-10;
+    s.meters.stereo_outputs[0].level = [1e-10, 0.];
+    let quiet = crate::signal::report(&s, 0);
+    assert!(quiet["routes"][0]["mix_peak_db"].is_null());
+    assert!(quiet["routes"][0]["mix_stereo"]["left_db"].is_null());
+    s.meters.outputs[0] = 0.9;
     s.meters.inputs[0].offline = true;
     s.meters.inputs[0].capture_error = Some("Unsupported input format".into());
     s.meters.inputs[0].audible = false;

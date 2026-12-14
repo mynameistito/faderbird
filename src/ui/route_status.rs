@@ -109,7 +109,7 @@ impl OutputStatus {
                     connected_mic: is_mic,
                 };
             }
-            return if peak >= 0.00001 {
+            return if peak >= LEVEL_READOUT_MIN {
                 Self::Signal(peak)
             } else {
                 Self::Quiet
