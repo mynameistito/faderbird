@@ -19,6 +19,7 @@ mod preset_view;
 mod profiles;
 mod route_status;
 pub(crate) use route_status::MicrophoneStatus;
+use route_status::ViewStatus;
 mod self_test;
 mod source_edit;
 use crate::{
@@ -599,7 +600,7 @@ fn settings_open(s: &State) -> bool {
     matches!(s.tab, 1 | 2 | 3 | 5)
 }
 
-fn top(s: &State) -> El {
+fn top(s: &State, status: &ViewStatus<'_>) -> El {
     let tabs = bar()
         .gap(4.)
         .child(navigation_button(
@@ -614,7 +615,7 @@ fn top(s: &State) -> El {
         ))
         .child(navigation_button(4, "Signal check", s.tab == 4))
         .child(navigation_button(1, "Settings", settings_open(s)));
-    let head = route_status::header(s);
+    let head = status.header();
     let header = bar()
         .h(if settings_open(s) { 58. } else { 74. })
         .px(20.)
@@ -1650,7 +1651,7 @@ fn input_editor(s: &State, ch: &Channel) -> El {
         )
         .child(form)
 }
-fn signal_view(s: &State) -> El {
+fn signal_view(s: &State, status: &ViewStatus<'_>) -> El {
     let Some(ch) = s.session.inputs.get(s.selected) else {
         return row()
             .grow(1.)
@@ -1806,7 +1807,7 @@ fn signal_view(s: &State) -> El {
                 .child(mono("dBFS", MUTED)),
         )
         .child(path);
-    let mut out = scroll("signal-buses").child(guide::why_silent(s));
+    let mut out = scroll("signal-buses").child(guide::why_silent(s, status));
     let selected_bus = s.guide.selected_signal_output(&s.session);
     for note in crate::signal::notes(s, s.selected) {
         out = out.child(label(note, 13., 500., 0xf0c574).wrap());
@@ -1816,7 +1817,7 @@ fn signal_view(s: &State) -> El {
     }
     for (i, bus) in s.session.outputs.iter().enumerate() {
         let l = s.meters.loudness.get(i).copied().unwrap_or_default();
-        let path = crate::signal::route(s, s.selected, i);
+        let path = status.routes.route(s.selected, i);
         let selected = selected_bus == Some(i);
         let bus_id = bus.device.id.clone();
         let tint = if path.signal_present {
@@ -1931,7 +1932,7 @@ fn signal_view(s: &State) -> El {
             .child(right),
     )
 }
-fn routing(s: &State) -> El {
+fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
     let mut sources = scroll("source-picker");
     let loopbacks = s.devices.loopbacks();
     let show_paused = s.desk.routing_paused;
@@ -2039,7 +2040,7 @@ fn routing(s: &State) -> El {
     for (i, bus) in s.session.outputs.iter().enumerate() {
         let bus_id = bus.device.id.clone();
         let mute_id = bus_id.clone();
-        let status = route_status::output(s, i);
+        let status = view_status.output(i);
         let mut card = col()
             .key(format!("busCard{}", bus.device.id))
             .gap(12.)
@@ -2095,7 +2096,7 @@ fn routing(s: &State) -> El {
         }
         card = card.child(line()).child(cap("SEND TO THIS OUTPUT"));
         for (j, ch) in s.session.inputs.iter().enumerate() {
-            let send = route_status::SendStatus::for_route(s, j, i);
+            let send = route_status::SendStatus::for_route(&view_status.routes, j, i);
             let src = &ch.source.id;
             let dst = &bus.device.id;
             card = card
@@ -2151,7 +2152,7 @@ fn routing(s: &State) -> El {
                 })
                 .wrap(),
             );
-        } else if !crate::microphone::installed() {
+        } else if !view_status.driver_installed() {
             choices=choices.child(title("Faderbird Mic"))
             .child(fine("Install the signed USBip driver once to use Faderbird Mic as a Windows microphone. Windows will ask for administrator approval.").wrap())
             .child(fine("USB devices reconnect briefly. Finish calls and file transfers before setup.").wrap())
@@ -2618,17 +2619,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(logo())
             .child(status);
     }
+    let view_status = ViewStatus::new(s);
     let main = match s.tab {
-        0 => desk::view(s, cx.window_size().0),
-        1 => routing(s),
+        0 => desk::view(s, cx.window_size().0, &view_status),
+        1 => routing(s, &view_status),
         2 => broadcast(s),
         3 => mcp_settings(s),
-        4 => signal_view(s),
+        4 => signal_view(s, &view_status),
         5 => credits::view(s),
         #[cfg(windows)]
         general::TAB => general::view(s),
         PROFILES => profiles::view(s),
-        guide::TAB => guide::view(s),
+        guide::TAB => guide::view(s, &view_status),
         COMPARE => compare::view(s, cx.window_size()),
         _ => {
             let mut mixer = row().grow(1.).gap(14.).child(input_list(s));
@@ -2669,7 +2671,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let main = s.session.main_output();
         foot = foot.child(cap("MAIN OUT"));
         if let Some(i) = main {
-            let status = route_status::output(s, i);
+            let status = view_status.output(i);
             foot = foot
                 .child(body(&s.session.outputs[i].device.name).max_lines(1))
                 .child(meters::output(s, i, status, 155.))
@@ -2763,7 +2765,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(c(BG))
-        .child(top(s))
+        .child(top(s, &view_status))
         .child(
             col()
                 .px(20.)

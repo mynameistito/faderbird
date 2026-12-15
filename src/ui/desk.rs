@@ -345,7 +345,7 @@ fn pick_output(s: &mut State, id: &str, tx: &mut rune::Tx) {
     if output_index(s, id).is_none() {
         let mic = Device::virtual_mic();
         let device = if id == mic.id {
-            if !route_status::VirtualMicFacts::from_state(s).supported {
+            if !route_status::VirtualMicFacts::availability(s).0 {
                 s.error = "Faderbird Mic is available on Windows.".into();
                 return;
             }
@@ -374,7 +374,7 @@ fn pick_output(s: &mut State, id: &str, tx: &mut rune::Tx) {
 }
 
 fn output_picker(s: &State) -> El {
-    let mic = route_status::VirtualMicFacts::from_state(s);
+    let (supported, connected) = route_status::VirtualMicFacts::availability(s);
     let mut side = picker_sidebar(
         s,
         "Add an output",
@@ -382,7 +382,7 @@ fn output_picker(s: &State) -> El {
     );
     let mut list = scroll("deskOutputPicker").gap(7.);
     let mut shown = std::collections::HashSet::new();
-    let virtual_mic = mic.supported.then(Device::virtual_mic);
+    let virtual_mic = supported.then(Device::virtual_mic);
     for d in virtual_mic.iter().chain(
         s.devices
             .outputs
@@ -405,7 +405,7 @@ fn output_picker(s: &State) -> El {
         list = list.child(fine("No playback devices found.").wrap());
     }
     side = side.child(list).child(line());
-    if mic.supported && !mic.connected {
+    if supported && !connected {
         side = side
             .child(button("Faderbird Mic setup in Routing", false, routing).key("deskMicSetup"));
     }
@@ -441,7 +441,7 @@ fn output_modes(bus: &crate::model::Bus) -> El {
     modes
 }
 
-fn outputs(s: &State, bus: Option<usize>) -> El {
+fn outputs(s: &State, bus: Option<usize>, status: &ViewStatus<'_>) -> El {
     let mut side = panel().w(SIDE).gap(6.).child(
         bar()
             .child(title("Outputs"))
@@ -456,7 +456,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         let selected = index == j;
         let name = &b.device.name;
         let id = b.device.id.clone();
-        let status = route_status::output(s, index);
+        let status = status.output(index);
         let count = s.session.inputs.iter().filter(|ch| ch.sends[index]).count();
         choices = choices.child(
             col()
@@ -504,7 +504,7 @@ fn outputs(s: &State, bus: Option<usize>) -> El {
         )
     }
     let bus = &s.session.outputs[j];
-    let reduction = crate::signal::duck_reduction_db(s, j);
+    let reduction = status.routes.duck_reduction_db(j);
     let reading = if bus.duck_db == 0. {
         "Off".to_owned()
     } else {
@@ -595,7 +595,13 @@ impl Columns {
     }
 }
 
-fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El {
+fn channel(
+    s: &State,
+    routes: &crate::signal::Routes<'_>,
+    i: usize,
+    target: Option<usize>,
+    columns: &Columns,
+) -> El {
     let ch = &s.session.inputs[i];
     let m = s.meters.inputs.get(i).cloned().unwrap_or_default();
     // Rune follows a held control across rebuilds. A removed row must not
@@ -662,7 +668,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
         );
     if let Some(j) = target {
         let dest = &s.session.outputs[j].device.id;
-        let send = route_status::SendStatus::for_route(s, i, j);
+        let send = route_status::SendStatus::for_route(routes, i, j);
         strip = strip
             .child(send_switch(s, i, j).key(format!("deskSend{id}|{dest}")))
             .child(fader(
@@ -717,7 +723,7 @@ fn channel(s: &State, i: usize, target: Option<usize>, columns: &Columns) -> El 
         .child(meters::stereo(m.stereo, width, true))
 }
 
-pub(super) fn view(s: &State, width: f32) -> El {
+pub(super) fn view(s: &State, width: f32, status: &ViewStatus<'_>) -> El {
     if let Some(matrix) = &s.desk.matrix {
         return matrix.view(s, width);
     }
@@ -788,7 +794,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
     } else {
         let mut channels = scroll("deskChannels").gap(8.);
         for i in 0..s.session.inputs.len() {
-            channels = channels.child(channel(s, i, bus, &columns))
+            channels = channels.child(channel(s, &status.routes, i, bus, &columns))
         }
         let footer = if let Some(i) = crate::signal::offline_app_solo(s) {
             let app = &s.session.inputs[i].source;
@@ -837,7 +843,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
     }
     let side = match s.desk.picker {
         Some(kind) => picker_panel(s, kind),
-        None => outputs(s, bus),
+        None => outputs(s, bus, status),
     };
     row().grow(1.).gap(14.).child(desk).child(side)
 }
