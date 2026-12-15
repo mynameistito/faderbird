@@ -27,6 +27,12 @@ fn coeff(ms: f32) -> f32 {
 fn smooth(x: &mut f32, target: f32, k: f32) {
     *x += k * (target - *x)
 }
+// Stop recursive tails at -400 dBFS, well before subnormal rounding can
+// stall decay. Clean state once per block except for delay-line writes.
+const STATE_FLOOR: f32 = 1e-20;
+fn flush_tiny(x: f32) -> f32 {
+    if x.abs() < STATE_FLOOR { 0. } else { x }
+}
 fn level(f: Frame) -> f32 {
     f[0].abs().max(f[1].abs())
 }
@@ -56,6 +62,13 @@ impl Biquad {
                 self.z1[i] = (v * *x + 2. * cos * y) * norm + self.z2[i];
                 self.z2[i] = (w * *x - (1. - alpha / a) * y) * norm;
                 *x = y;
+            }
+        }
+        // Keep both state values of a ringing channel together.
+        for (a, b) in self.z1.iter_mut().zip(&mut self.z2) {
+            if a.abs() < STATE_FLOOR && b.abs() < STATE_FLOOR {
+                *a = 0.;
+                *b = 0.;
             }
         }
     }
@@ -452,6 +465,7 @@ impl Chain {
                             *x *= self.gate
                         }
                     }
+                    self.gate = flush_tiny(self.gate);
                 }
                 HighPass => self.hp.filter(b, HighPass, p[0], 0.707, 0.),
                 LowPass => self.lp.filter(b, LowPass, p[0], 0.707, 0.),
@@ -482,7 +496,7 @@ impl Chain {
                         let x = level(*f).max(1e-7) / threshold;
                         let target = match fx.kind {
                             Compress => x.max(1.).powf(1. / p[1] - 1.),
-                            Expand => x.min(1.).powf(p[1] - 1.),
+                            Expand => flush_tiny(x.min(1.).powf(p[1] - 1.)),
                             _ => x.max(1.).recip(),
                         };
                         smooth(env, target, if target < *env { atk } else { rel });
@@ -491,6 +505,7 @@ impl Chain {
                             *x *= *env * makeup
                         }
                     }
+                    *env = flush_tiny(*env);
                     meter.reduction_db = -db(min_gain);
                 }
                 Agc | Normalize => {
@@ -533,6 +548,8 @@ impl Chain {
                             *low += 2. * v;
                         }
                     }
+                    self.split = self.split.map(flush_tiny);
+                    self.ess = flush_tiny(self.ess);
                 }
                 Dereverb => {
                     // Attenuate late energy relative to the short direct-sound envelope.
@@ -546,6 +563,8 @@ impl Chain {
                             *x *= 1. - (1. - ratio) * p[0] * 0.01
                         }
                     }
+                    self.early = flush_tiny(self.early);
+                    self.tail = flush_tiny(self.tail);
                 }
                 Drive => {
                     for x in b.iter_mut().flatten() {
@@ -573,8 +592,9 @@ impl Chain {
                 Reverb => {
                     for f in &mut *b {
                         let tap = [self.room.past(3017)[0], self.room.past(4093)[1]];
-                        self.room
-                            .push(std::array::from_fn(|j| f[j] + tap[j] * p[1] * 0.01));
+                        self.room.push(std::array::from_fn(|j| {
+                            flush_tiny(f[j] + tap[j] * p[1] * 0.01)
+                        }));
                         for (x, y) in f.iter_mut().zip(tap) {
                             smooth(x, y, p[0] * 0.01)
                         }
@@ -748,6 +768,58 @@ mod tests {
         chain.run(&c, &mut b, &SILENCE).unwrap();
         assert_eq!(chain.levels[Expand as usize].before, 0.);
         assert!(chain.levels[Gate as usize].before > 0.);
+    }
+    #[test]
+    fn recursive_states_settle_to_zero() -> Result<()> {
+        let mut c = channel(Gate);
+        for stage in &mut c.stages {
+            stage.on = matches!(stage.kind, Gate | Expand | DeEss | Dereverb | HighPass);
+            if stage.kind == Expand {
+                stage.values[..2].copy_from_slice(&[-10., 8.]);
+            } else if stage.kind == DeEss {
+                stage.values[0] = 2500.;
+            }
+        }
+        let mut chain = Chain::new(&c)?;
+        // Start near the end of a long release to keep the test short.
+        chain.gate = 1e-19;
+        chain.exp = 1e-19;
+        chain.ess = 1e-19;
+        chain.early = 1e-19;
+        chain.tail = 1e-19;
+        chain.split = [1e-19, -1e-19];
+        chain.hp.z1 = [1e-19, -1e-19];
+        for _ in 0..100 {
+            let mut block = SILENCE;
+            chain.run(&c, &mut block, &SILENCE)?;
+        }
+        assert_eq!(chain.gate, 0.);
+        assert_eq!(chain.exp, 0.);
+        assert_eq!(chain.ess, 0.);
+        assert_eq!(chain.early, 0.);
+        assert_eq!(chain.tail, 0.);
+        assert_eq!(chain.split, [0.; 2]);
+        assert_eq!(chain.hp.z1, [0.; 2]);
+        assert_eq!(chain.hp.z2, [0.; 2]);
+        Ok(())
+    }
+    #[test]
+    fn reverb_feedback_preserves_quiet_audio_then_stops() -> Result<()> {
+        let c = channel(Reverb);
+        let mut chain = Chain::new(&c)?;
+        let mut impulse = SILENCE;
+        impulse[0] = [1e-9; 2];
+        chain.run(&c, &mut impulse, &SILENCE)?;
+        // Allow 40 trips through the longer feedback path at 45% feedback.
+        for i in 1..=40 * 4093 / N {
+            let mut echoes = SILENCE;
+            chain.run(&c, &mut echoes, &SILENCE)?;
+            if i == 6 {
+                assert!((echoes[3017 - 6 * N][0] - 1.8e-10).abs() < 1e-16);
+            }
+        }
+        assert!(chain.room.frames.iter().all(|f| *f == [0.; 2]));
+        Ok(())
     }
     #[test]
     fn gate_hold_and_release() {
