@@ -41,6 +41,17 @@ fn coeff(ms: f32) -> f32 {
 fn smooth(x: &mut f32, target: f32, k: f32) {
     *x += k * (target - *x)
 }
+fn finite_or_zero(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0. }
+}
+fn mono_sample([left, right]: Frame, gain: f32) -> f32 {
+    // A bad channel must not erase its healthy partner in the downmix.
+    finite_or_zero((finite_or_zero(left) + finite_or_zero(right)) * 0.5 * gain)
+}
+fn blend_insert(mut dry: f32, sample: f32, wet: f32) -> f32 {
+    smooth(&mut dry, finite_or_zero(sample), wet);
+    finite_or_zero(dry)
+}
 // Stop recursive tails at -400 dBFS, well before subnormal rounding can
 // stall decay. Clean state once per block except for delay-line writes.
 const STATE_FLOOR: f32 = 1e-20;
@@ -151,7 +162,7 @@ impl Insert {
         self.plugin.process_audio(&mut self.audio)?;
         for (i, f) in b.iter_mut().enumerate() {
             for (j, x) in f.iter_mut().enumerate() {
-                smooth(x, self.audio.outputs[j][i], wet)
+                *x = blend_insert(*x, self.audio.outputs[j][i], wet)
             }
         }
         Ok(())
@@ -174,7 +185,7 @@ fn enhance(
     reference: Option<(&Block, i32)>,
 ) -> Result<()> {
     if let Some((r, delay)) = reference {
-        let far = r.map(|f| (f[0] + f[1]) * 0.5);
+        let far = r.map(|f| mono_sample(f, 1.));
         ap.process_render_f32(&[&far], &mut [&mut [0.; N]])?;
         ap.set_stream_delay_ms(delay)?;
     }
@@ -273,6 +284,13 @@ impl<const LEN: usize> History<LEN> {
         self.head = 0;
         self.valid = 0;
     }
+    fn take_cleared(&mut self) -> Self {
+        self.clear();
+        Self {
+            frames: std::mem::take(&mut self.frames),
+            ..*self
+        }
+    }
     fn read(&self, index: usize) -> Frame {
         if index < self.valid {
             self.frames[index]
@@ -337,7 +355,7 @@ impl Chain {
     }
     pub fn new(c: &Channel) -> Result<Self> {
         let insert = c.active(Plugin).then(|| Insert::open(c)).transpose()?;
-        Ok(Self::fresh(c, insert))
+        Ok(Self::fresh(c, insert, None))
     }
     pub fn update_preview(&mut self, before: &Channel, after: &Channel) -> Result<()> {
         // Keep changes only A/B metadata. Switching sounds must clear every
@@ -350,9 +368,17 @@ impl Chain {
     pub fn reset_capture(&mut self, c: &Channel) {
         // Reset Faderbird's delay lines and envelopes without reloading a VST
         // binary or losing the plug-in's live parameter state on a mic swap.
-        *self = Self::fresh(c, self.insert.take());
+        *self = Self::fresh(c, self.insert.take(), Some(self));
     }
-    fn fresh(c: &Channel, insert: Option<Insert>) -> Self {
+    fn fresh(c: &Channel, insert: Option<Insert>, reuse: Option<&mut Self>) -> Self {
+        let (delay, room, pitch) = match reuse {
+            Some(old) => (
+                old.delay.take_cleared(),
+                old.room.take_cleared(),
+                old.pitch.take_cleared(),
+            ),
+            None => (History::new(), History::new(), History::new()),
+        };
         let mut chain = Self {
             levels: StageLevels::default(),
             hp: Default::default(),
@@ -372,9 +398,9 @@ impl Chain {
             tail: 0.,
             early: 0.,
             output: Output::Live,
-            delay: History::new(),
-            room: History::new(),
-            pitch: History::new(),
+            delay,
+            room,
+            pitch,
             phase: 0.,
             noise: None,
             echo: None,
@@ -429,12 +455,11 @@ impl Chain {
     ) -> Result<()> {
         let gain = amp(c.gain);
         for f in &mut *b {
-            if c.mono {
-                *f = [(f[0] + f[1]) * 0.5; 2]
-            }
-            for x in f {
-                *x *= gain
-            }
+            *f = if c.mono {
+                [mono_sample(*f, gain); 2]
+            } else {
+                f.map(|x| finite_or_zero(x * gain))
+            };
         }
         // Measure in signal order, before downstream effects, mute and sends.
         // Index by effect so reordering cannot move the meter to another stage.
@@ -446,6 +471,14 @@ impl Chain {
             meter.reduction_db = 0.;
             if !fx.on || (matches!(fx.kind, Pitch | Reverb) && fx.values[0] == 0.) {
                 match fx.kind {
+                    HighPass => self.hp = Biquad::default(),
+                    LowPass => self.lp = Biquad::default(),
+                    Eq => self.eq.fill(Biquad::default()),
+                    DeEss => {
+                        self.sibilance = Biquad::default();
+                        self.split = [0.; 2];
+                        self.ess = 0.;
+                    }
                     Pitch => {
                         self.pitch.clear();
                         self.phase = 0.;
@@ -880,8 +913,98 @@ mod tests {
                 assert_eq!(tail > 0., mode == "active", "{kind:?} {mode}: {tail}");
             }
         }
+        for kind in [HighPass, LowPass, Eq, DeEss] {
+            let mut active = channel(kind);
+            active.delay = 0.;
+            active.mono = false;
+            let stage = active.stages.iter_mut().find(|s| s.kind == kind).unwrap();
+            match kind {
+                Eq => {
+                    let (bands, _) = stage.values.as_chunks_mut::<3>();
+                    for (band, gain) in bands.iter_mut().zip([6., -5., 4.]) {
+                        band[1] = gain;
+                    }
+                }
+                DeEss => stage.values[1] = -50.,
+                _ => {}
+            }
+            let mut off = active.clone();
+            off.stages.iter_mut().find(|s| s.kind == kind).unwrap().on = false;
+            let mut impulse = SILENCE;
+            impulse[N - 1] = [0.75, -0.5];
+            let mut chain = Chain::new(&active)?;
+            let mut input = impulse;
+            chain.run(&active, &mut input, &SILENCE)?;
+            let mut tail = SILENCE;
+            chain.run(&active, &mut tail, &SILENCE)?;
+            assert!(peak(&tail) > 0., "{kind:?} lost its uninterrupted tail");
+
+            // Probe immediately on reopening, before silence can drain the split.
+            let mut probe = SILENCE;
+            probe[0] = [-0.25, 0.125];
+            for mut expected in [SILENCE, probe] {
+                let mut input = impulse;
+                chain.run(&active, &mut input, &SILENCE)?;
+                let mut bypass = SILENCE;
+                chain.run(&off, &mut bypass, &SILENCE)?;
+                let mut reopened = expected;
+                chain.run(&active, &mut reopened, &SILENCE)?;
+                Chain::new(&active)?.run(&active, &mut expected, &SILENCE)?;
+                assert_eq!(reopened, expected, "{kind:?} retained bypassed history");
+            }
+        }
         Ok(())
     }
+    #[test]
+    fn downmix_and_insert_isolate_bad_samples() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(mono_sample([bad, 0.5], 1.), 0.25);
+            assert_eq!(mono_sample([-0.25, bad], 1.), -0.125);
+            assert_eq!(mono_sample([0.5, 0.25], bad), 0.);
+            assert_eq!(blend_insert(0.5, bad, 0.25), 0.375);
+            assert_eq!(blend_insert(0.5, bad, 1.), 0.);
+        }
+        assert_eq!(mono_sample([f32::MAX; 2], 1.), 0.);
+        assert_eq!(blend_insert(f32::MAX, -f32::MAX, 0.5), 0.);
+        let [left, right] = [0.7, -0.2];
+        assert_eq!(mono_sample([left, right], 1.3), (left + right) * 0.5 * 1.3);
+        assert_eq!(blend_insert(left, right, 0.3), left + 0.3 * (right - left));
+    }
+
+    #[test]
+    fn nonfinite_capture_recovers_without_poisoning_filters_or_meters() -> Result<()> {
+        let mut damaged = SILENCE;
+        damaged[N - 4] = [f32::MAX, 0.]; // Overflow after gain.
+        damaged[N - 3] = [f32::NAN, 0.125];
+        damaged[N - 2] = [-0.25, f32::INFINITY];
+        damaged[N - 1] = [f32::NEG_INFINITY, 0.5];
+        let mut clean = SILENCE;
+        clean[N - 3] = [0., 0.125];
+        clean[N - 2] = [-0.25, 0.];
+        clean[N - 1] = [0., 0.5];
+        let mut probe = SILENCE;
+        probe[0] = [0.25, -0.125];
+        for mono in [false, true] {
+            let mut c = channel(HighPass);
+            c.mono = mono;
+            c.gain = 12.;
+            let mut chain = Chain::new(&c)?;
+            let mut control = Chain::new(&c)?;
+            for (mut input, mut expected) in [(damaged, clean), (probe, probe)] {
+                chain.run(&c, &mut input, &SILENCE)?;
+                control.run(&c, &mut expected, &SILENCE)?;
+                assert!(peak(&expected) > 0.);
+                assert_eq!(input, expected, "mono={mono}");
+                assert!(chain.levels.iter().all(|level| {
+                    level.before.is_finite()
+                        && level.after.is_finite()
+                        && level.reduction_db.is_finite()
+                }));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the vst3-rs example gain binary in target/plugin-test"]
     fn plugin_gain() {
@@ -1136,6 +1259,11 @@ mod tests {
         c.delay = 10.;
         c.pan = -1.;
         let mut fx = Chain::new(&c).unwrap();
+        let storage = |chain: &Chain| {
+            [&chain.delay.frames, &chain.room.frames, &chain.pitch.frames]
+                .map(|frames| (frames.as_ptr(), frames.capacity()))
+        };
+        let original = storage(&fx);
         let mut b = [[0.4; 2]; N];
         fx.run(&c, &mut b, &SILENCE).unwrap();
         assert_eq!(b, SILENCE);
@@ -1143,7 +1271,47 @@ mod tests {
         assert_eq!(b, [[0.4, 0.]; N]);
         fx.run(&c, &mut b, &SILENCE).unwrap();
         fx.reset_capture(&c);
+        assert_eq!(storage(&fx), original);
         fx.run(&c, &mut b, &SILENCE).unwrap();
         assert_eq!(b, SILENCE, "previous mic leaked through the delay");
+
+        let mut c = channel(Pitch);
+        c.delay = 10.;
+        for stage in &mut c.stages {
+            stage.on = matches!(stage.kind, HighPass | Gate | DeEss | Pitch | Reverb);
+        }
+        let mut speech = c.clone();
+        for stage in &mut speech.stages {
+            stage.on |= matches!(stage.kind, Echo | Suppression);
+        }
+        let tone = std::array::from_fn(|i| [(TAU * i as f32 / 6.).sin() * 0.5; 2]);
+        for _ in 0..3 {
+            // Fill the pitch and room buffers, then swap during a mute.
+            for _ in 0..10 {
+                b = tone;
+                fx.run(&c, &mut b, &SILENCE).unwrap();
+            }
+            assert!(peak(&b) > 0.);
+            fx.prepare_speech(&speech);
+            fx.run_for_mix(&speech, &mut b, &SILENCE, false).unwrap();
+            fx.reset_capture(&speech);
+            assert_eq!(storage(&fx), original);
+            assert_eq!((fx.delay.valid, fx.room.valid, fx.pitch.valid), (0, 0, 0));
+            assert_eq!((fx.phase, fx.gate, fx.ess), (0., 0., 0.));
+            assert!(!fx.open && fx.output == Output::Live);
+            assert_eq!(fx.noise.as_ref().unwrap().meter_drain, 0);
+            assert_eq!(fx.echo.as_ref().unwrap().meter_drain, 0);
+            for level in fx.levels {
+                assert_eq!(
+                    (level.before, level.after, level.reduction_db),
+                    (0., 0., 0.)
+                );
+            }
+            for _ in 0..14 {
+                b = SILENCE;
+                fx.run(&c, &mut b, &SILENCE).unwrap();
+                assert_eq!(b, SILENCE, "previous mic leaked after a capture reset");
+            }
+        }
     }
 }
