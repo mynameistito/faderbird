@@ -1,4 +1,4 @@
-use crate::model::{Channel, Fx, Fx::*};
+use crate::model::{Channel, Fx, Fx::*, Stage};
 use anyhow::{Context, Result, ensure};
 use sonora::{AudioProcessing, Config, StreamConfig};
 use std::f32::consts::TAU;
@@ -87,6 +87,13 @@ impl Biquad {
                 self.z1[i] = (v * *x + 2. * cos * y) * norm + self.z2[i];
                 self.z2[i] = (w * *x - (1. - alpha / a) * y) * norm;
                 *x = y;
+                // The feedback products can overflow while y is still finite.
+                // Drop that sample before it can poison the next stage.
+                if !self.z1[i].is_finite() || !self.z2[i].is_finite() {
+                    self.z1[i] = 0.;
+                    self.z2[i] = 0.;
+                    *x = 0.;
+                }
             }
         }
         // Keep both state values of a ringing channel together.
@@ -310,6 +317,7 @@ impl<const LEN: usize> History<LEN> {
 
 pub struct Chain {
     pub levels: StageLevels,
+    bypassed: [bool; crate::model::ORDER.len()],
     hp: Biquad,
     lp: Biquad,
     eq: [Biquad; 3],
@@ -381,6 +389,7 @@ impl Chain {
         };
         let mut chain = Self {
             levels: StageLevels::default(),
+            bypassed: [true; crate::model::ORDER.len()],
             hp: Default::default(),
             lp: Default::default(),
             eq: [Biquad::default(); 3],
@@ -406,18 +415,58 @@ impl Chain {
             echo: None,
             insert,
         };
-        chain.prepare_speech(c);
+        chain.configure(c);
         chain
     }
     // Build the processors when the configuration changes, never on a
     // mute or push-key transition in the block processor.
-    pub(crate) fn prepare_speech(&mut self, c: &Channel) {
+    fn prepare_speech(&mut self, c: &Channel) {
         for (kind, state) in [(Suppression, &mut self.noise), (Echo, &mut self.echo)] {
             let enabled = c.active(kind);
             if enabled != state.is_some() {
                 *state = enabled.then(|| Speech::new(kind == Echo));
             }
         }
+    }
+    pub(crate) fn configure(&mut self, c: &Channel) {
+        self.prepare_speech(c);
+        // An entire off/on pair can arrive between two mixer blocks.
+        for fx in &c.stages {
+            self.update_bypass(fx);
+        }
+    }
+    fn update_bypass(&mut self, fx: &Stage) -> bool {
+        let bypassed = !fx.on || (matches!(fx.kind, Pitch | Reverb) && fx.values[0] == 0.);
+        // Both edits and renders observe this transition. Clear history only once.
+        let previous = &mut self.bypassed[fx.kind as usize];
+        if *previous == bypassed {
+            return bypassed;
+        }
+        *previous = bypassed;
+        if bypassed {
+            match fx.kind {
+                HighPass => self.hp = Biquad::default(),
+                LowPass => self.lp = Biquad::default(),
+                Eq => self.eq.fill(Biquad::default()),
+                DeEss => {
+                    self.sibilance = Biquad::default();
+                    self.split = [0.; 2];
+                    self.ess = 0.;
+                }
+                Gate => {
+                    self.open = false;
+                    self.hold = 0;
+                    self.gate = 0.;
+                }
+                Pitch => {
+                    self.pitch.clear();
+                    self.phase = 0.;
+                }
+                Reverb => self.room.clear(),
+                _ => {}
+            }
+        }
+        bypassed
     }
     fn update_output(&mut self, audible: bool, input_peak: f32) {
         if self.output == Output::MeterOnly && audible {
@@ -466,26 +515,11 @@ impl Chain {
         let mut before = peak(b);
         self.update_output(audible, before);
         for fx in &c.stages {
+            let bypassed = self.update_bypass(fx);
             let meter = &mut self.levels[fx.kind as usize];
             meter.before = before;
             meter.reduction_db = 0.;
-            if !fx.on || (matches!(fx.kind, Pitch | Reverb) && fx.values[0] == 0.) {
-                match fx.kind {
-                    HighPass => self.hp = Biquad::default(),
-                    LowPass => self.lp = Biquad::default(),
-                    Eq => self.eq.fill(Biquad::default()),
-                    DeEss => {
-                        self.sibilance = Biquad::default();
-                        self.split = [0.; 2];
-                        self.ess = 0.;
-                    }
-                    Pitch => {
-                        self.pitch.clear();
-                        self.phase = 0.;
-                    }
-                    Reverb => self.room.clear(),
-                    _ => {}
-                }
+            if bypassed {
                 meter.after = before;
                 continue;
             }
@@ -956,6 +990,109 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn queued_bypass_discards_history_without_an_intervening_block() -> Result<()> {
+        let mut stale = Vec::new();
+        for (kind, zero) in [
+            (HighPass, false),
+            (LowPass, false),
+            (Eq, false),
+            (DeEss, false),
+            (Gate, false),
+            (Pitch, false),
+            (Pitch, true),
+            (Reverb, false),
+            (Reverb, true),
+        ] {
+            let mut active = channel(kind);
+            active.mono = false;
+            if kind == Eq {
+                active.stages.iter_mut().find(|s| s.on).unwrap().values[4] = 6.;
+            }
+            let mut middle = active.clone();
+            let stage = middle.stages.iter_mut().find(|s| s.on).unwrap();
+            if zero {
+                stage.values[0] = 0.;
+            } else {
+                stage.on = false;
+            }
+            let mut probe = SILENCE;
+            probe[0] = [0.004, -0.002]; // Below a fresh gate's opening threshold.
+            for first in [SILENCE, probe] {
+                let mut chain = Chain::new(&active)?;
+                let mut fresh = Chain::new(&active)?;
+                let mut impulse = SILENCE;
+                impulse[N - 1] = [0.75, -0.5];
+                chain.run_for_mix(&active, &mut impulse, &SILENCE, true)?;
+                chain.configure(&middle);
+                chain.configure(&active);
+
+                // Cover both reverb taps as well as the first reopened sample.
+                for i in 0..10 {
+                    let mut block = if i == 0 { first } else { SILENCE };
+                    let mut expected = block;
+                    chain.run_for_mix(&active, &mut block, &SILENCE, true)?;
+                    fresh.run_for_mix(&active, &mut expected, &SILENCE, true)?;
+                    if kind == Gate {
+                        assert!(!fresh.open && !chain.open);
+                    }
+                    if block != expected {
+                        stale.push((kind, zero, peak(&first), i));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            stale.is_empty(),
+            "stale (effect, zero, probe, block): {stale:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_gate_bypass_keeps_active_reverb() -> Result<()> {
+        let mut active = channel(Gate);
+        active
+            .stages
+            .iter_mut()
+            .find(|s| s.kind == Reverb)
+            .unwrap()
+            .on = true;
+        let mut middle = active.clone();
+        for stage in &mut middle.stages {
+            match stage.kind {
+                Gate => stage.on = false,
+                Reverb => stage.values[0] = 30.,
+                _ => {}
+            }
+        }
+        let mut chain = Chain::new(&active)?;
+        let mut uninterrupted = Chain::new(&active)?;
+        for fx in [&mut chain, &mut uninterrupted] {
+            let mut impulse = SILENCE;
+            impulse[N - 1] = [0.75; 2];
+            fx.run_for_mix(&active, &mut impulse, &SILENCE, true)?;
+            assert!(fx.open);
+        }
+        chain.configure(&middle);
+        chain.configure(&active);
+
+        // A closed gate feeds silence into the still-ringing room.
+        let mut heard = false;
+        for _ in 0..10 {
+            let mut block = [[0.004; 2]; N];
+            let mut expected = SILENCE;
+            chain.run_for_mix(&active, &mut block, &SILENCE, true)?;
+            uninterrupted.run_for_mix(&active, &mut expected, &SILENCE, true)?;
+            assert_eq!((chain.open, chain.hold, chain.gate), (false, 0, 0.));
+            assert!(block == expected);
+            heard |= peak(&expected) > 0.;
+        }
+        assert!(heard);
+        Ok(())
+    }
+
+    #[test]
     fn downmix_and_insert_isolate_bad_samples() {
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(mono_sample([bad, 0.5], 1.), 0.25);
@@ -1002,6 +1139,66 @@ mod tests {
                 }));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn high_pass_overflow_does_not_poison_either_channel_or_later_stages() -> Result<()> {
+        let mut c = channel(HighPass);
+        c.mono = false;
+        for stage in &mut c.stages {
+            stage.on |= matches!(stage.kind, DeEss | LowPass | Reverb);
+        }
+        for bad in [f32::MAX, -f32::MAX] {
+            for (lane, index) in [(0, N / 2), (1, N - 1)] {
+                let mut chain = Chain::new(&c)?;
+                let mut control = Chain::new(&c)?;
+                let mut clean = SILENCE;
+                clean[index - 1][1 - lane] = -0.25;
+                clean[index][1 - lane] = 0.5;
+                if index + 1 < N {
+                    clean[index + 1] = [0.25, -0.125];
+                }
+                let mut damaged = clean;
+                damaged[index][lane] = bad;
+                let mut probe = SILENCE;
+                probe[0] = [0.125, -0.25];
+                for i in 0..12 {
+                    let (mut input, mut expected) = match i {
+                        0 => (damaged, clean),
+                        1 => (probe, probe),
+                        _ => (SILENCE, SILENCE),
+                    };
+                    chain.run(&c, &mut input, &SILENCE)?;
+                    control.run(&c, &mut expected, &SILENCE)?;
+                    assert!(chain.hp.z1[lane].is_finite() && chain.hp.z2[lane].is_finite());
+                    assert!(chain.levels.iter().all(|level| {
+                        level.before.is_finite()
+                            && level.after.is_finite()
+                            && level.reduction_db.is_finite()
+                    }));
+                    assert!(input.iter().flatten().all(|x| x.is_finite()));
+                    assert!(input == expected, "bad={bad}, lane={lane}, block {i}");
+                    if i == 1 {
+                        assert_ne!(input[0][lane], 0.);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn high_pass_preserves_large_finite_signals() -> Result<()> {
+        let mut c = channel(HighPass);
+        c.mono = false;
+        let scale = |b: Block| b.map(|f| f.map(|x| x * 2f32.powi(127)));
+        let mut normal = SILENCE;
+        normal[0] = [0.75, -0.5];
+        let mut large = scale(normal);
+        Chain::new(&c)?.run(&c, &mut normal, &SILENCE)?;
+        Chain::new(&c)?.run(&c, &mut large, &SILENCE)?;
+        assert!(large == scale(normal));
         Ok(())
     }
 
@@ -1128,6 +1325,38 @@ mod tests {
             }
         }
         assert!(chain.room.frames.iter().all(|f| *f == [0.; 2]));
+        Ok(())
+    }
+    #[test]
+    fn gate_bypass_reopens_like_a_fresh_gate() -> Result<()> {
+        let active = channel(Gate);
+        let mut off = active.clone();
+        off.stages.iter_mut().find(|s| s.kind == Gate).unwrap().on = false;
+        let mut chain = Chain::new(&active)?;
+        let mut loud = [[0.1; 2]; N];
+        chain.run(&active, &mut loud, &SILENCE)?;
+        assert!(chain.open && chain.hold > 0 && chain.gate > 0.);
+
+        // Between the default thresholds, an open gate stays open past its hold.
+        let probe = [[0.004; 2]; N];
+        for _ in 0..10 {
+            let mut quiet = probe;
+            chain.run(&active, &mut quiet, &SILENCE)?;
+            assert!(chain.open && peak(&quiet) > 0.);
+        }
+        let mut silence = SILENCE;
+        chain.run(&off, &mut silence, &SILENCE)?;
+        let mut reopened = probe;
+        chain.run(&active, &mut reopened, &SILENCE)?;
+        let mut fresh = Chain::new(&active)?;
+        let mut expected = probe;
+        fresh.run(&active, &mut expected, &SILENCE)?;
+        assert_eq!(expected, SILENCE);
+        assert_eq!(
+            (chain.open, chain.hold, chain.gate),
+            (fresh.open, fresh.hold, fresh.gate)
+        );
+        assert_eq!(reopened, expected);
         Ok(())
     }
     #[test]
@@ -1292,7 +1521,7 @@ mod tests {
                 fx.run(&c, &mut b, &SILENCE).unwrap();
             }
             assert!(peak(&b) > 0.);
-            fx.prepare_speech(&speech);
+            fx.configure(&speech);
             fx.run_for_mix(&speech, &mut b, &SILENCE, false).unwrap();
             fx.reset_capture(&speech);
             assert_eq!(storage(&fx), original);

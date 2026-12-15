@@ -968,7 +968,7 @@ fn run(
                             stats.reset_input_levels(i);
                         }
                         for (input, ch) in inputs.iter_mut().zip(&next.inputs) {
-                            input.fx.prepare_speech(ch);
+                            input.fx.configure(ch);
                         }
                         stats.setup = next.clone();
                         s = next;
