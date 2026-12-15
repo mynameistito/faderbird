@@ -2,9 +2,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys;print(json.load(sys.stdin)["packages"][0]["version"])')
-[[ $(target/release/faderbird-cli --version) == "faderbird $version" ]]
+cli_version=$(target/release/faderbird-cli --version)
+[[ $cli_version == "faderbird $version" ]] || { echo "CLI version mismatch" >&2; exit 1; }
+# The desktop forwards --version to the CLI, but runs --self-test itself.
+desktop_report=$(target/release/faderbird --self-test)
+grep -Fxq "Desktop version: $version" <<<"$desktop_report" || {
+    echo "Desktop version mismatch" >&2
+    exit 1
+}
 mkdir -p dist target
 work=$(mktemp -d "$PWD/target/package.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
 stage="$work/root"
 case "$(uname -s)" in
     Darwin)
