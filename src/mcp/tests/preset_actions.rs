@@ -411,7 +411,7 @@ fn preset_actions_confirm_preset_delete_survives_only_unrelated_or_failed_saves(
             .apply(&mut s.session.inputs[0], Some("Busy room"))?;
         s.set_tab(ui::TUNE);
         s.set_inspector(crate::Inspector::Presets);
-        let mut rt = rune::Runtime::new(s, ui::view, (1220., 810.), rune::Env::new(true, 1.));
+        let mut rt = action_runtime(s);
         rt.click("deletePreset0");
 
         assert!(save(&mut rt.state, "  éCHO  ", false).is_err());
@@ -462,7 +462,7 @@ fn preset_actions_confirm_profile_delete_and_overwrite_recheck_the_saved_target(
             let original = s.session.clone();
             s.session.inputs[0].gain = -6.;
             s.open_profiles();
-            let mut rt = rune::Runtime::new(s, ui::view, (1220., 810.), rune::Env::new(true, 1.));
+            let mut rt = action_runtime(s);
             rt.click("selectProfile0");
             if key == "confirmDeleteProfile" {
                 rt.click("deleteProfile0");

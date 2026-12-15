@@ -69,7 +69,9 @@ impl Launch {
         #[cfg(windows)]
         let error = match upgrade {
             Ok(()) => String::new(),
-            Err(e) => format!("Faderbird updated. Use Reinstall CLI to refresh your command. {e}"),
+            Err(e) => {
+                format!("Faderbird could not refresh the CLI. Use Reinstall CLI to try again. {e}")
+            }
         };
         #[cfg(not(windows))]
         let error = String::new();
