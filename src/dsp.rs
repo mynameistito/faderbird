@@ -19,7 +19,21 @@ pub fn readout_db(x: f32) -> Option<f32> {
     (x >= LEVEL_READOUT_MIN).then(|| db(x))
 }
 pub fn peak(x: &Block) -> f32 {
-    x.iter().flatten().fold(0f32, |p, s| p.max(s.abs()))
+    // Independent lanes let the compiler vectorize the comparisons. Starting
+    // at +0 and selecting only larger magnitudes keeps NaNs out of each lane.
+    const LANES: usize = 16;
+    let (chunks, tail) = x.as_flattened().as_chunks::<LANES>();
+    let mut peaks = [0f32; LANES];
+    for chunk in chunks {
+        for (p, s) in peaks.iter_mut().zip(chunk) {
+            let sample = s.abs();
+            *p = if sample > *p { sample } else { *p };
+        }
+    }
+    peaks
+        .into_iter()
+        .chain(tail.iter().map(|s| s.abs()))
+        .fold(0., f32::max)
 }
 fn coeff(ms: f32) -> f32 {
     1. - (-1. / (48. * ms)).exp()
@@ -495,7 +509,8 @@ impl Chain {
                     for f in &mut *b {
                         let x = level(*f).max(1e-7) / threshold;
                         let target = match fx.kind {
-                            Compress => x.max(1.).powf(1. / p[1] - 1.),
+                            Compress if x > 1. => x.powf(1. / p[1] - 1.),
+                            Compress => 1.,
                             Expand => flush_tiny(x.min(1.).powf(p[1] - 1.)),
                             _ => x.max(1.).recip(),
                         };
@@ -517,7 +532,7 @@ impl Chain {
                             amp(p[1]),
                         )
                     } else {
-                        (peak(b), &mut self.norm, 4.)
+                        (before, &mut self.norm, 4.)
                     };
                     if meter > 0.003 {
                         let target = (amp(p[0]) / meter).min(max);
@@ -675,6 +690,135 @@ mod tests {
             }
             times.sort_unstable();
             eprintln!("{name}: {} ns/block", times[4]);
+        }
+        Ok(())
+    }
+
+    fn scalar_peak(b: &Block) -> f32 {
+        b.iter().flatten().fold(0f32, |p, s| p.max(s.abs()))
+    }
+
+    #[test]
+    fn peak_matches_scalar_bits() {
+        let check = |b: &Block| assert_eq!(peak(b).to_bits(), scalar_peak(b).to_bits());
+        check(&SILENCE);
+        check(&[[-0.; 2]; N]);
+        check(&[[f32::NAN; 2]; N]);
+        let mut stereo = std::array::from_fn(|i| {
+            let t = i as f32 * 0.1;
+            [0.75 * t.sin(), -t.cos()]
+        });
+        check(&stereo);
+        stereo[0] = [f32::NEG_INFINITY, f32::NAN];
+        check(&stereo);
+        stereo[0] = [f32::NAN, 0.];
+        stereo[N - 1][1] = f32::INFINITY;
+        check(&stereo);
+        // Cover every lane and both block edges, including NaNs after the peak.
+        for i in 0..2 * N {
+            let mut block = [[f32::NAN; 2]; N];
+            block.as_flattened_mut()[i] = -0.75;
+            assert_eq!(peak(&block).to_bits(), scalar_peak(&block).to_bits(), "{i}");
+        }
+    }
+
+    fn scalar_stage(kind: Fx, p: &[f32], b: &mut Block, env: &mut f32) -> StageLevel {
+        let before = scalar_peak(b);
+        let mut reduction_db = 0.;
+        if kind == Normalize {
+            if before > 0.003 {
+                let target = (amp(p[0]) / before).min(4.);
+                smooth(env, target, if target < *env { 0.35 } else { 0.012 });
+            }
+            for x in b.iter_mut().flatten() {
+                *x *= *env;
+            }
+        } else {
+            let attack = coeff(p[2]);
+            let (release, makeup) = match kind {
+                Compress => (coeff(p[3]), amp(p[4])),
+                Expand => (coeff(2.), 1.),
+                _ => unreachable!(),
+            };
+            let threshold = amp(p[0]);
+            let mut min_gain = 1f32;
+            for f in &mut *b {
+                let x = level(*f).max(1e-7) / threshold;
+                let target = if kind == Compress {
+                    x.max(1.).powf(1. / p[1] - 1.)
+                } else {
+                    flush_tiny(x.min(1.).powf(p[1] - 1.))
+                };
+                smooth(env, target, if target < *env { attack } else { release });
+                min_gain = min_gain.min(*env);
+                for x in f {
+                    *x *= *env * makeup;
+                }
+            }
+            *env = flush_tiny(*env);
+            reduction_db = -db(min_gain);
+        }
+        StageLevel {
+            before,
+            after: scalar_peak(b),
+            reduction_db,
+        }
+    }
+
+    #[test]
+    fn dynamics_match_scalar_bits_across_mute() -> Result<()> {
+        for kind in [Normalize, Compress, Expand] {
+            let mut c = channel(kind);
+            c.mono = false;
+            let p = &c.stages.iter().find(|s| s.kind == kind).unwrap().values;
+            let threshold = if kind == Normalize { 0.003 } else { amp(p[0]) };
+            let mut chain = Chain::new(&c)?;
+            let mut env = 1.;
+            for (amplitude, output) in [
+                (0.001, Output::Live),
+                (threshold, Output::Live),
+                (0.04, Output::Live),
+                (0.95, Output::Live),
+                (0.0001, Output::MeterOnly),
+                (0.75, Output::MeterOnly),
+                (0., Output::AwaitingInput),
+                (0.02, Output::Live),
+                (threshold, Output::Live),
+            ] {
+                let mut block = std::array::from_fn(|i| {
+                    let t = i as f32 / (N - 1) as f32;
+                    [amplitude * t, amplitude * (t - 1.) * 0.5]
+                });
+                let mut expected = block;
+                let reference = scalar_stage(kind, p, &mut expected, &mut env);
+                chain.run_for_mix(&c, &mut block, &SILENCE, output != Output::MeterOnly)?;
+                assert!(chain.output == output);
+                for (i, (f, want)) in block.iter().zip(expected).enumerate() {
+                    assert_eq!(
+                        f.map(f32::to_bits),
+                        want.map(f32::to_bits),
+                        "{kind:?} amplitude {amplitude} frame {i}"
+                    );
+                }
+                let actual = match kind {
+                    Normalize => chain.norm,
+                    Compress => chain.comp,
+                    Expand => chain.exp,
+                    _ => unreachable!(),
+                };
+                let meter = chain.levels[kind as usize];
+                assert_eq!(
+                    [actual, meter.before, meter.after, meter.reduction_db].map(f32::to_bits),
+                    [
+                        env,
+                        reference.before,
+                        reference.after,
+                        reference.reduction_db
+                    ]
+                    .map(f32::to_bits),
+                    "{kind:?} amplitude {amplitude}"
+                );
+            }
         }
         Ok(())
     }
