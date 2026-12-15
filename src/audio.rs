@@ -423,7 +423,8 @@ fn mono([left, right]: Frame) -> f32 {
 }
 
 fn add_send(out: &mut Block, block: &Block, scale: f32) {
-    for (y, x) in out.iter_mut().flatten().zip(block.iter().flatten()) {
+    // Contiguous slices let the compiler vectorize across stereo frames.
+    for (y, x) in out.as_flattened_mut().iter_mut().zip(block.as_flattened()) {
         *y += x * scale
     }
 }
@@ -1360,6 +1361,48 @@ mod tests {
         assert!((swapped[N - 1][0] - 0.494).abs() < 1e-6);
         assert!((swapped[N - 1][1] - 0.988).abs() < 1e-6);
     }
+    #[test]
+    fn sends_preserve_stereo_and_accumulation_order() {
+        let mut out = [[0.1, -0.2]; N];
+        let mut expected = out;
+        let block = std::array::from_fn(|i| [i as f32 / N as f32, -(i as f32) / 777.]);
+        for gain in [0.5, 0., amp(-3.), amp(6.)] {
+            add_send(&mut out, &block, gain);
+            for (frame, input) in expected.iter_mut().zip(block) {
+                frame[0] += input[0] * gain;
+                frame[1] += input[1] * gain;
+            }
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "timing only, run in release mode with --ignored --nocapture"]
+    fn benchmark_mixer_sends() {
+        use std::hint::black_box;
+        let blocks: [Block; 32] = std::array::from_fn(|j| {
+            std::array::from_fn(|i| {
+                let x = ((i + j) as f32 * 0.1).sin() * 0.05;
+                [x, -0.5 * x]
+            })
+        });
+        let bus = Bus::default();
+        for count in [1, 8, 32] {
+            let mut ceiling = Ceiling::default();
+            let mut times = [0; 9];
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..2000 {
+                    let sources = black_box(&blocks[..count]).iter().map(|b| (b, -3.));
+                    black_box(ceiling.mix(black_box(&bus), sources));
+                }
+                *time = start.elapsed().as_nanos() / 2000;
+            }
+            times.sort_unstable();
+            eprintln!("{count} sends including limiter: {} ns/block", times[4]);
+        }
+    }
+
     #[test]
     fn sum_and_ceiling() {
         let a = [[0.8, -0.1]; N];
