@@ -167,6 +167,25 @@ def upload_issue(matches, installer):
     return None
 
 
+def listed_release(tag):
+    # The by-tag endpoint omits drafts. Writers can see them in the release list.
+    page = 1
+    per_page = 100
+    while True:
+        releases = api(f"releases?per_page={per_page}&page={page}")
+        if not isinstance(releases, list):
+            raise ValueError(f"Malformed release list for {tag}")
+        for release in releases:
+            name = release.get("tag_name") if isinstance(release, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"Malformed release tag in list for {tag}")
+            if name == tag:
+                return release
+        if len(releases) < per_page:
+            return None
+        page += 1
+
+
 def publication_issue(previous):
     version_tuple(previous)
     tag = f"v{previous}"
@@ -185,9 +204,11 @@ def publication_issue(previous):
             details = json.loads(error.stdout or "null")
         except json.JSONDecodeError:
             details = None
-        if isinstance(details, dict) and details.get("status") in ("404", 404):
+        if not isinstance(details, dict) or str(details.get("status")) != "404":
+            raise
+        release = listed_release(tag)
+        if release is None:
             return pending
-        raise
 
     if not isinstance(release, dict) or release.get("tag_name") != tag:
         raise ValueError(f"Expected a release for {tag}")

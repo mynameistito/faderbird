@@ -152,14 +152,14 @@ class DesktopRelease(unittest.TestCase):
         return dict(tag_name=f"v{version}", draft=False, prerelease=False,
                     published_at="2026-12-15T00:00:00Z", assets=assets)
 
-    def assert_waits(self, response, *expected, local="v0.3.0"):
+    def assert_waits(self, response, *expected, local="v0.3.0", pages=()):
         for bump in ("", "patch"):
             with (
                 self.subTest(bump=bump, expected=expected),
                 patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo", BUMP=bump),
                 patch("release.version_info", return_value="0.3.0"),
                 patch("release.command", side_effect=[local]) as command,
-                patch("release.api", side_effect=[response]) as api,
+                patch("release.api", side_effect=[response, *pages]) as api,
                 patch("release.render") as render_files,
                 patch("builtins.print") as output,
             ):
@@ -178,7 +178,9 @@ class DesktopRelease(unittest.TestCase):
                 command.assert_called_once_with("git", "tag", "--list", "v0.3.0")
                 if local:
                     self.assertNotIn("push", message)
-                    api.assert_called_once_with("releases/tags/v0.3.0")
+                    calls = [call("releases/tags/v0.3.0")]
+                    calls.extend(call(f"releases?per_page=100&page={i}") for i in range(1, len(pages) + 1))
+                    self.assertEqual(api.call_args_list, calls)
                 else:
                     api.assert_not_called()
                 render_files.assert_not_called()
@@ -187,11 +189,50 @@ class DesktopRelease(unittest.TestCase):
         release = self.published_release()
         missing = subprocess.CalledProcessError(1, "gh", output='{"status":"404","message":"Not Found"}')
         self.assert_waits(None, "Tag v0.3.0 is missing", "manually push v0.3.0", "Never move", local="")
-        self.assert_waits(missing, "Tag v0.3.0 is awaiting publication")
-        self.assert_waits(dict(release, draft=True, published_at=None), "is a draft", "publish it")
+        self.assert_waits(missing, "Tag v0.3.0 is awaiting publication", pages=([],))
+        draft = dict(release, draft=True, published_at=None)
+        self.assert_waits(draft, "is a draft", "publish it")
+        self.assert_waits(missing, "v0.3.0 is a draft", "publish it", pages=([draft],))
         self.assert_waits(dict(release, prerelease=True), "is a prerelease", "mark the release as stable")
         for timestamp in (None, "", " "):
             self.assert_waits(dict(release, published_at=timestamp), "is awaiting publication")
+
+    def test_prepare_stops_at_the_exact_tag_and_checks_draft_uploads(self):
+        missing = subprocess.CalledProcessError(1, "gh", output='{"status":404}')
+        other = self.published_release("0.3.0-rc1")
+        self.assert_waits(missing, "Tag v0.3.0 is awaiting publication", pages=([other],))
+        first = [{"tag_name": f"v0.4.{i}"} for i in range(100)]
+        self.assert_waits(missing, "Tag v0.3.0 is awaiting publication", pages=(first, []))
+        draft = dict(self.published_release(), draft=True, published_at=None)
+        installer = draft["assets"][0]
+        installer["digest"] = None
+        second = [other, draft, *first[2:]]
+        self.assert_waits(missing, "v0.3.0 is a draft", "publish it",
+                          f"{installer['name']} (invalid SHA-256 digest)", pages=(first, second))
+
+    @patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo")
+    @patch("release.version_info", return_value="0.3.0")
+    def test_prepare_propagates_release_list_errors(self, version_info):
+        missing = subprocess.CalledProcessError(1, "gh", output='{"status":"404"}')
+        failures = [subprocess.CalledProcessError(1, "gh", output=body)
+                    for body in ('{"status":404}', '{"status":503}')]
+        invalid = [None, {}, [None], [{}], [{"tag_name": 3}], [{"tag_name": " "}], [{"tag_name": "v0.3.0"}]]
+        for page in invalid + failures:
+            with (
+                self.subTest(page=page),
+                patch("release.command", side_effect=["v0.3.0"]) as command,
+                patch("release.api", side_effect=[missing, page]) as api,
+                patch("release.render") as render_files,
+            ):
+                with self.assertRaises(type(page) if isinstance(page, Exception) else ValueError) as error:
+                    prepare()
+                if isinstance(page, Exception):
+                    self.assertIs(error.exception, page)
+                command.assert_called_once_with("git", "tag", "--list", "v0.3.0")
+                self.assertEqual(api.call_args_list, [
+                    call("releases/tags/v0.3.0"), call("releases?per_page=100&page=1"),
+                ])
+                render_files.assert_not_called()
 
     def test_prepare_names_incomplete_uploads_on_the_existing_release(self):
         release = self.published_release()
@@ -239,7 +280,8 @@ class DesktopRelease(unittest.TestCase):
         ]
         invalid.extend({k: v for k, v in release.items() if k != field} for field in release)
         failures = [subprocess.CalledProcessError(1, "gh", output=output)
-                    for output in ('{"status":"403"}', '{"status":500}', 'error 404', '')]
+                    for output in ('{"status":"403"}', '{"status":500}', '{"status":404.0}',
+                                   '{"message":"404"}', 'error 404', '')]
         for response in invalid + failures:
             with (
                 self.subTest(response=response),
@@ -262,15 +304,18 @@ class DesktopRelease(unittest.TestCase):
         restored.update(id=1, size=1024, digest="sha256:" + "ABCDEF09" * 8)
         release["assets"][0].update(id=2**64 - 1, size=512 * 1024 * 1024)
         release["assets"].extend([restored, dict(name="extra", id=99, size=20, state="uploaded", digest=None)])
-        with (
-            patch("release.command", side_effect=["v0.3.0", "", "", "base"]),
-            patch("release.api", side_effect=[release, [], {"object": {"sha": "base"}}]),
-            patch("release.render") as render_files,
-            patch("builtins.print") as output,
-        ):
-            prepare()
-            output.assert_called_once_with("No release needed")
-            render_files.assert_not_called()
+        missing = subprocess.CalledProcessError(1, "gh", output='{"status":404}')
+        for lookup in ([release], [missing, [release]]):
+            with (
+                self.subTest(via_list=len(lookup) == 2),
+                patch("release.command", side_effect=["v0.3.0", "", "", "base"]),
+                patch("release.api", side_effect=[*lookup, [], {"object": {"sha": "base"}}]),
+                patch("release.render") as render_files,
+                patch("builtins.print") as output,
+            ):
+                prepare()
+                output.assert_called_once_with("No release needed")
+                render_files.assert_not_called()
 
     @patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo")
     def test_prepare_rechecks_the_new_release_after_refreshing_main(self):
