@@ -535,12 +535,14 @@ impl Chain {
         audible: bool,
     ) -> Result<()> {
         let gain = amp(c.gain);
-        for f in &mut *b {
-            *f = if c.mono {
-                [mono_sample(*f, gain); 2]
-            } else {
-                f.map(|x| finite_or_zero(x * gain))
-            };
+        if c.mono {
+            for f in &mut *b {
+                *f = [mono_sample(*f, gain); 2];
+            }
+        } else {
+            for x in b.as_flattened_mut() {
+                *x = finite_or_zero(*x * gain);
+            }
         }
         // Measure in signal order, before downstream effects, mute and sends.
         // Index by effect so reordering cannot move the meter to another stage.
@@ -808,6 +810,75 @@ mod tests {
 
     fn scalar_peak(b: &Block) -> f32 {
         b.iter().flatten().fold(0f32, |p, s| p.max(s.abs()))
+    }
+
+    #[test]
+    fn input_gain_matches_scalar_samples_and_meters() -> Result<()> {
+        let tiny = f32::from_bits(1);
+        let frames = [
+            [0., -0.],
+            [-0.; 2],
+            [tiny, -tiny],
+            [f32::MIN_POSITIVE, -tiny],
+            [f32::NAN, 0.25],
+            [-0.5, f32::NAN],
+            [f32::INFINITY, -0.125],
+            [0.375, f32::NEG_INFINITY],
+            [f32::MAX, 0.25],
+            [-0.5, -f32::MAX],
+            [f32::MAX; 2],
+            [1., -1.],
+            [-1.; 2],
+            [0.75, -1e-20],
+            [0.7, -0.2],
+        ];
+        let mixed: Block = std::array::from_fn(|i| frames[i % frames.len()]);
+        let mut c = Channel::new(Device::default(), 1);
+        for stage in &mut c.stages {
+            stage.on = false;
+        }
+        let mut chain = Chain::new(&c)?;
+        let clean = |x: f32| if x.is_finite() { x } else { 0. };
+        for mono in [false, true] {
+            c.mono = mono;
+            for (gain_db, mut block) in [
+                (0., [[-0.; 2]; N]),
+                (0., [[tiny, 3. * tiny]; N]),
+                (-6., mixed),
+                (0., mixed),
+                (12., mixed),
+                (f32::NAN, mixed),
+                (f32::INFINITY, mixed),
+                (f32::NEG_INFINITY, mixed),
+            ] {
+                c.gain = gain_db;
+                let gain = amp(gain_db);
+                let expected = block.map(|[l, r]| {
+                    if mono {
+                        [clean((clean(l) + clean(r)) * 0.5 * gain); 2]
+                    } else {
+                        [clean(l * gain), clean(r * gain)]
+                    }
+                });
+                let peak = scalar_peak(&expected);
+                chain.run_for_mix(&c, &mut block, &SILENCE, true)?;
+                for (i, (got, want)) in block.iter().zip(expected).enumerate() {
+                    assert_eq!(
+                        got.map(f32::to_bits),
+                        want.map(f32::to_bits),
+                        "mono={mono} gain={gain_db} frame {i}"
+                    );
+                }
+                for meter in chain.levels {
+                    assert_eq!(
+                        [meter.before, meter.after, meter.reduction_db].map(f32::to_bits),
+                        [peak, peak, 0.].map(f32::to_bits),
+                        "mono={mono} gain={gain_db}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
