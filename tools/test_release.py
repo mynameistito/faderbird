@@ -31,7 +31,12 @@ class DesktopRelease(unittest.TestCase):
             api.side_effect = [{"workflow_runs": [run]}, {"jobs": jobs}]
             return verified_merge("owner/repo", "merge", [item])
 
+        self.assertFalse(reuse())  # Native jobs alone cannot replace preflight.
+        preflight = dict(name="Preflight", conclusion="success")
+        jobs.append(preflight)
         self.assertTrue(reuse())
+        with patch.dict(preflight, conclusion="skipped"):
+            self.assertFalse(reuse())
         self.assertFalse(reuse(parents="base"))
         self.assertFalse(reuse(parents="other head"))
         self.assertFalse(reuse(changed="src/audio.rs"))
@@ -44,7 +49,7 @@ class DesktopRelease(unittest.TestCase):
             self.assertFalse(reuse())
         with patch.dict(jobs[0]["steps"][0], name="Warm cache for PR 7 on old"):
             self.assertFalse(reuse())
-        jobs.pop()
+        jobs.pop(0)
         self.assertFalse(reuse())
 
     def test_highest_bump_and_hidden_changes(self):
