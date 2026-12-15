@@ -72,8 +72,29 @@ impl Biquad {
         let (sin, cos) = (TAU * hz / 48000.).sin_cos();
         (cos, sin / (2. * q), amp(gain * 0.5))
     }
-    // Audio EQ Cookbook, transposed direct form II.
     fn filter(&mut self, b: &mut Block, kind: Fx, hz: f32, q: f32, gain: f32) {
+        let start = *self;
+        let input = *b;
+        self.process::<false>(b, kind, hz, q, gain);
+        // A non-finite y reaches z1 immediately. A bad z2 reaches it on the
+        // next sample. Since z1 stays non-finite until reset, we can check
+        // once per block and replay only damaged blocks.
+        if self.z1.iter().chain(&self.z2).any(|x| !x.is_finite()) {
+            *self = start;
+            *b = input;
+            self.process::<true>(b, kind, hz, q, gain);
+        }
+        self.flush_tiny_state();
+    }
+    // Audio EQ Cookbook, transposed direct form II.
+    fn process<const CHECKED: bool>(
+        &mut self,
+        b: &mut Block,
+        kind: Fx,
+        hz: f32,
+        q: f32,
+        gain: f32,
+    ) {
         let (cos, alpha, a) = Self::design(hz, q, gain);
         let (u, v, w) = match kind {
             HighPass => ((1. + cos) * 0.5, -(1. + cos), (1. + cos) * 0.5),
@@ -89,13 +110,15 @@ impl Biquad {
                 *x = y;
                 // The feedback products can overflow while y is still finite.
                 // Drop that sample before it can poison the next stage.
-                if !self.z1[i].is_finite() || !self.z2[i].is_finite() {
+                if CHECKED && (!self.z1[i].is_finite() || !self.z2[i].is_finite()) {
                     self.z1[i] = 0.;
                     self.z2[i] = 0.;
                     *x = 0.;
                 }
             }
         }
+    }
+    fn flush_tiny_state(&mut self) {
         // Keep both state values of a ringing channel together.
         for (a, b) in self.z1.iter_mut().zip(&mut self.z2) {
             if a.abs() < STATE_FLOOR && b.abs() < STATE_FLOOR {
@@ -1140,6 +1163,67 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn biquad_replay_matches_checked_output_and_state() {
+        for (kind, hz, q, gain) in [
+            (HighPass, 80., 0.707, 0.),
+            (LowPass, 15500., 0.707, 0.),
+            (Eq, 1200., 1., 6.),
+            (Eq, 1200., 1., -6.),
+            // At a quarter of the sample rate only z2 overflows on the bad sample.
+            (Eq, 12000., 0.2, -15.),
+        ] {
+            let mut filter = Biquad::default();
+            let mut checked = filter;
+            let mut compare = |mut block: Block| {
+                let mut expected = block;
+                checked.process::<true>(&mut expected, kind, hz, q, gain);
+                checked.flush_tiny_state();
+                filter.filter(&mut block, kind, hz, q, gain);
+                let bits = |f: Frame| f.map(f32::to_bits);
+                for (i, (&f, &e)) in block.iter().zip(&expected).enumerate() {
+                    assert_eq!(bits(f), bits(e), "{kind:?} gain={gain} frame {i}");
+                }
+                assert_eq!(bits(filter.z1), bits(checked.z1), "{kind:?} z1");
+                assert_eq!(bits(filter.z2), bits(checked.z2), "{kind:?} z2");
+                (block, filter)
+            };
+            let mut t = 0f32;
+            let mut signal = || {
+                std::array::from_fn(|_| {
+                    t += 1.;
+                    [0.5 * (0.13 * t).sin(), 0.25 * (0.37 * t).cos()]
+                })
+            };
+            for at in [0, N / 2, N - 1] {
+                for lanes in [[true, false], [false, true], [true, true]] {
+                    // Carry both channels' history through alternating clean and damaged blocks.
+                    let (_, prior) = compare(signal());
+                    assert!(
+                        prior
+                            .z1
+                            .into_iter()
+                            .chain(prior.z2)
+                            .all(|x| x.is_finite() && x != 0.)
+                    );
+                    let mut damaged = signal();
+                    for (i, bad) in lanes.into_iter().enumerate() {
+                        if bad {
+                            damaged[at][i] = [f32::MAX, -f32::MAX][i];
+                        }
+                    }
+                    let (recovered, _) = compare(damaged);
+                    for (bad, x) in lanes.into_iter().zip(recovered[at]) {
+                        if bad {
+                            assert_eq!(x, 0., "{kind:?} did not overflow at {at}");
+                        }
+                    }
+                }
+            }
+            compare(signal());
+        }
     }
 
     #[test]
