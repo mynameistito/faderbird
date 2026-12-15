@@ -2,10 +2,11 @@
 use crate::{
     audio::Devices,
     model::{Channel, OutputMode, Session},
+    storage::{read_optional, write_atomic},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::PathBuf};
+use std::path::PathBuf;
 
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -242,11 +243,9 @@ pub fn review(profile: &Profile, devices: &Devices, mic_connected: bool) -> Revi
     }
 }
 
-impl Profile {
-    pub fn matches(&self, session: &Session) -> bool {
-        let (snap, _, _) = sanitize(session);
-        self.session == snap
-    }
+pub(crate) fn matches_session(session: &Session) -> impl Fn(&Profile) -> bool {
+    let snap = sanitize(session).0;
+    move |profile| profile.session == snap
 }
 
 #[derive(Default)]
@@ -263,10 +262,10 @@ impl Library {
             ..Self::default()
         };
         let load = |lib: &mut Self| -> Result<()> {
-            if !lib.path.try_exists()? {
+            let Some(bytes) = read_optional(&lib.path)? else {
                 return Ok(());
-            }
-            let store: Store = serde_json::from_slice(&fs::read(&lib.path)?)?;
+            };
+            let store: Store = serde_json::from_slice(&bytes)?;
             ensure!(
                 store.version == FORMAT_VERSION,
                 "Unsupported profiles.json version {} (expected {}).",
@@ -345,11 +344,12 @@ impl Library {
         })
     }
 
-    pub fn remove(&mut self, name: &str) -> Result<()> {
+    pub fn remove(&mut self, name: &str) -> Result<String> {
         let old = self.find(name).context("Unknown profile.")?.name.clone();
         let mut saved = self.saved.clone();
         saved.retain(|p| p.name != old);
-        self.commit(saved)
+        self.commit(saved)?;
+        Ok(old)
     }
 
     pub fn prepare_recall(&self, name: &str) -> Result<Session> {
@@ -369,27 +369,11 @@ impl Library {
             self.problem.is_none(),
             "Repair or remove profiles.json and reopen Faderbird before saving profiles."
         );
-        let nonce = getrandom::u64().unwrap_or(0);
-        let tmp = self
-            .path
-            .with_extension(format!("{}.{nonce:016x}.tmp", std::process::id()));
-        fs::create_dir_all(self.path.parent().context("Invalid profiles path")?)?;
-        let mut file = fs::File::create_new(&tmp)?;
         let store = Store {
             version: FORMAT_VERSION,
             profiles: saved,
         };
-        let result = (|| -> Result<()> {
-            file.write_all(&serde_json::to_vec_pretty(&store)?)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &self.path)?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(tmp);
-            return Err(e);
-        }
+        write_atomic(&self.path, &serde_json::to_vec_pretty(&store)?)?;
         self.saved = store.profiles;
         Ok(())
     }
@@ -399,6 +383,7 @@ impl Library {
 mod tests {
     use super::*;
     use crate::model::{Device, Fx, Stage};
+    use std::fs;
 
     fn sample_session() -> Session {
         let mut s = Session::default();
@@ -517,7 +502,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("profiles.json");
         let mut library = Library::open(path.clone());
+        assert!(library.problem.is_none());
         assert!(library.is_empty());
+        assert!(!path.exists());
 
         let mut session = sample_session();
         session.outputs[0].mode = OutputMode::Swap;
@@ -538,11 +525,13 @@ mod tests {
 
         // Reopen from disk and prepare recall.
         let mut reopened = Library::open(path.clone());
+        assert!(reopened.problem.is_none());
         assert_eq!(reopened.len(), 1);
         let profile = reopened.find("streaming").unwrap();
-        assert!(profile.matches(&session));
+        assert!(matches_session(&session)(profile));
 
         let recalled = reopened.prepare_recall("STREAMING")?;
+        assert!(matches_session(&recalled)(profile));
         assert!(!recalled.broadcast_mix);
         assert_eq!(recalled.outputs.len(), 2);
         assert_eq!(recalled.outputs[0].mode, OutputMode::Swap);
@@ -581,6 +570,57 @@ mod tests {
         assert!(replaced.replaced);
         reopened.remove("streaming")?;
         assert!(Library::open(path).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn matching_profiles_ignore_only_ephemeral_mix_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut library = Library::open(dir.path().join("profiles.json"));
+        let mut session = sample_session();
+        session.inputs[0].fallback = None;
+        library.save(&session, "Streaming", false)?;
+        let recalled = library.prepare_recall("Streaming")?;
+        library.save(&recalled, "Podcast", false)?;
+        let mut quiet = session.clone();
+        quiet.inputs[0].gain = -12.0;
+        library.save(&quiet, "Quiet", false)?;
+
+        let matching_names = |live: &Session| {
+            let matches = matches_session(live);
+            library
+                .iter()
+                .filter(|profile| matches(profile))
+                .map(|profile| profile.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        let equivalents = ["Podcast", "Streaming"];
+        assert_eq!(matching_names(&session), equivalents);
+        assert_eq!(matching_names(&recalled), equivalents);
+
+        let mut without_app = session.clone();
+        without_app.inputs.remove(1);
+        assert_eq!(matching_names(&without_app), equivalents);
+
+        let mut app_fallback = session.clone();
+        app_fallback.inputs[0].fallback = Some(session.inputs[1].source.clone());
+        assert_eq!(matching_names(&app_fallback), equivalents);
+
+        let mut bypassed = session.clone();
+        assert!(bypassed.inputs[0].disable_plugin());
+        assert_eq!(matching_names(&bypassed), equivalents);
+
+        let mut without_broadcast = session.clone();
+        without_broadcast.broadcast_mix = false;
+        assert_eq!(matching_names(&without_broadcast), equivalents);
+
+        let mut without_alternate = session.clone();
+        without_alternate.inputs[0].alternate = None;
+        assert_eq!(matching_names(&without_alternate), equivalents);
+
+        assert_eq!(matching_names(&quiet), ["Quiet"]);
+        session.outputs[0].mode = OutputMode::Mono;
+        assert!(matching_names(&session).is_empty());
         Ok(())
     }
 
@@ -644,6 +684,54 @@ mod tests {
         );
         assert!(incompatible.save(&valid, "Clean", false).is_err());
         assert_eq!(fs::read(&path)?, future);
+
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        let mut unreadable = Library::open(path.clone());
+        assert!(unreadable.problem.is_some());
+        assert!(unreadable.save(&valid, "Clean", false).is_err());
+        assert!(unreadable.is_empty());
+        assert!(path.is_dir());
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn dangling_link_blocks_profile_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profiles.json");
+        if !crate::storage::try_dangling_link(&path)? {
+            return Ok(());
+        }
+        let mut library = Library::open(path.clone());
+        assert!(library.problem.is_some());
+        assert!(library.save(&sample_session(), "Desk", false).is_err());
+        assert!(library.is_empty());
+        assert_eq!(fs::read_link(&path)?, PathBuf::from("missing.json"));
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_rename_preserves_profiles_and_cleans_up() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profiles.json");
+        let original = dir.path().join("original.json");
+        let session = sample_session();
+        Library::open(path.clone()).save(&session, "Desk", false)?;
+        let bytes = fs::read(&path)?;
+        let mut library = Library::open(path.clone());
+        assert!(library.problem.is_none());
+        assert_eq!(library.len(), 1);
+        let saved = library.saved.clone();
+
+        fs::rename(&path, &original)?;
+        fs::create_dir(&path)?;
+        assert!(library.save(&session, "New", false).is_err());
+        assert!(library.saved == saved);
+        assert!(path.is_dir());
+        assert_eq!(fs::read(original)?, bytes);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
         Ok(())
     }
 

@@ -15,18 +15,45 @@ fn save(s: &mut State, replace: bool) {
     }
 }
 
+fn replacement_revision(s: &State) -> Option<u64> {
+    s.presets
+        .find(&s.preset_name.text)
+        .filter(|p| !p.built_in())
+        .map(|p| p.revision)
+}
+
+fn save_button(s: &State, ch: &Channel) -> El {
+    let source = ch.source.id.clone();
+    let tuning = s.preset_tuning_revision;
+    let draft = s.preset_name.text.clone();
+    let target = replacement_revision(s);
+    let label = if target.is_some() { "Replace" } else { "Save" };
+    // Rune resolves a held press by path after a redraw. Change the button's
+    // path with the displayed choice, leaving the text field's focus intact.
+    let key = format!("presetSave{target:?}|{tuning}|{source:?}|{draft:?}");
+    let action = button(label, false, move |s| {
+        if s.tab == TUNE
+            && s.inspector == Inspector::Presets
+            && s.preset_tuning_revision == tuning
+            && s.session
+                .inputs
+                .get(s.selected)
+                .is_some_and(|ch| ch.source.id == source)
+            && s.preset_name.text == draft
+            && replacement_revision(s) == target
+        {
+            save(s, target.is_some());
+        }
+    });
+    bar().key(key).child(action.key("savePreset"))
+}
+
 fn apply(s: &mut State, name: Option<&str>) {
     let Some(ch) = s.session.inputs.get_mut(s.selected) else {
         return;
     };
     match s.presets.apply(ch, name) {
-        Ok(()) => {
-            s.preset_preview = None;
-            s.remove_preset = None;
-            s.history.fill(Default::default());
-            s.error.clear();
-            s.changed();
-        }
+        Ok(()) => s.preset_applied(),
         Err(e) => {
             s.error = format!("{e:#}");
             s.sync_preset_preview();
@@ -58,6 +85,14 @@ pub(super) fn view(s: &State, ch: &Channel) -> El {
         )
         .child(fine("Gain, routing, echo cancellation and VST3 stay with this input.").wrap());
     if let Some(name) = previewing {
+        let revision = s.preset_preview_revision;
+        let finish = move |action: fn(&mut State)| {
+            move |s: &mut State| {
+                if s.preset_preview_revision == revision && s.active_preset_preview().is_some() {
+                    action(s);
+                }
+            }
+        };
         let hint = if s.engine.is_some() {
             "Auditioning live."
         } else {
@@ -66,6 +101,7 @@ pub(super) fn view(s: &State, ch: &Channel) -> El {
         panel = panel.child(
             col()
                 .key("presetPreviewCard")
+                .instant_changes()
                 .padding(10.)
                 .gap(6.)
                 .fill(c(WINE))
@@ -78,15 +114,16 @@ pub(super) fn view(s: &State, ch: &Channel) -> El {
                 )
                 .child(
                     bar()
+                        .key(format!("previewActions{revision}"))
                         .gap(6.)
                         .child(fine(hint).grow(1.).wrap())
                         .child(
-                            button("Keep", true, State::keep_preset_preview)
+                            button("Keep", true, finish(State::keep_preset_preview))
                                 .label(format!("Keep {name}"))
                                 .key("keepPresetPreview"),
                         )
                         .child(
-                            button("Revert", false, State::cancel_preset_preview)
+                            button("Revert", false, finish(State::cancel_preset_preview))
                                 .label("Revert preview")
                                 .key("revertPresetPreview"),
                         ),
@@ -124,17 +161,12 @@ pub(super) fn view(s: &State, ch: &Channel) -> El {
         .color(c(WHITE))
         .on_edit(|s: &mut State| &mut s.preset_name)
         .on_submit(|s: &mut State, _| save(s, false));
-    let replace = s
-        .presets
-        .find(&s.preset_name.text)
-        .is_some_and(|p| !p.built_in());
     panel = panel.child(
-        bar().child(field).child(
-            button(if replace { "Replace" } else { "Save" }, false, move |s| {
-                save(s, replace)
-            })
-            .key("savePreset"),
-        ),
+        bar()
+            .key("presetSaveRow")
+            .instant_changes()
+            .child(field)
+            .child(save_button(s, ch)),
     );
     let mut list = scroll("presets");
     if let Some(err) = &s.presets.problem {
@@ -177,6 +209,9 @@ pub(super) fn view(s: &State, ch: &Channel) -> El {
                 .child(button("Cancel", false, |s| s.remove_preset = None))
                 .child(
                     button("Delete", true, move |s| {
+                        if s.remove_preset.as_ref() != Some(&target) {
+                            return;
+                        }
                         s.remove_preset = None;
                         match s.presets.remove(&target) {
                             Ok(()) => {

@@ -3,7 +3,7 @@ use crate::{
     Fx, State,
     audio::{InputMeter, Meters},
     dsp::{Block, db, readout_db as level},
-    model::{CaptureReview, CaptureState, OutputMode},
+    model::{CaptureReview, CaptureState, OutputMode, Session},
     ui::{MicrophoneStatus, why_silent_summary},
 };
 use anyhow::Result;
@@ -92,8 +92,16 @@ pub(crate) const FLOOR: f32 = 0.0001;
 pub(crate) const MONO_QUIET: &str = "Mono quiet";
 pub(crate) const DUCK_QUIET: &str = "Media ducked";
 
-pub(crate) fn input_meters_fresh(s: &State, i: usize) -> bool {
-    Routes::new(s).input_fresh(i)
+#[cfg(test)]
+thread_local! {
+    static TOPOLOGY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn count_topology_checks<T>(pass: impl FnOnce() -> T) -> (T, usize) {
+    TOPOLOGY_CHECKS.set(0);
+    let result = pass();
+    (result, TOPOLOGY_CHECKS.get())
 }
 
 /// Share session-wide checks only while borrowing the same immutable state.
@@ -114,19 +122,42 @@ impl<'a> Routes<'a> {
         }
     }
 
+    pub(crate) fn state(&self) -> &'a State {
+        self.state
+    }
+
     fn meters_current(&self) -> bool {
         let s = self.state;
         *self.current.get_or_init(|| {
-            s.engine.is_some() && s.meters.frames > 0 && s.meters.matches(&s.session)
+            if s.engine.is_none() || s.meters.frames == 0 {
+                return false;
+            }
+            #[cfg(test)]
+            TOPOLOGY_CHECKS.set(TOPOLOGY_CHECKS.get() + 1);
+            s.meters.matches(&s.session)
         })
     }
 
-    fn input_fresh(&self, i: usize) -> bool {
+    // A full queue can leave a matching topology and preview on screen after
+    // the worker has switched microphones. Recheck its revision on every use.
+    fn capture_current(&self, i: usize) -> bool {
         let s = self.state;
         self.meters_current()
             && i < s.meters.inputs.len()
             && (s.meters.audition_input() == Some(i))
                 == (s.selected == i && s.active_preset_preview().is_some())
+            && s.engine
+                .as_ref()
+                .is_some_and(|engine| engine.capture_current(&s.meters, i))
+    }
+
+    pub(crate) fn meters_fresh(&self, i: usize, j: usize) -> bool {
+        self.capture_current(i) && j < self.state.meters.outputs.len()
+    }
+
+    pub(crate) fn live_input(&self, i: usize) -> Option<&'a InputMeter> {
+        self.capture_current(i)
+            .then(|| &self.state.meters.inputs[i])
     }
 }
 
@@ -146,50 +177,79 @@ pub(crate) fn live_capture(meters: &Meters, i: usize) -> CaptureState {
 }
 
 pub(crate) fn capture_review(s: &State, i: usize) -> Option<CaptureReview> {
-    let input = s.session.inputs.get(i)?;
-    let fallback = input.fallback.as_ref()?;
-    let state = if s.engine.is_none() {
-        CaptureState::Standby
-    } else if !input_meters_fresh(s, i) {
-        CaptureState::Starting
-    } else {
-        live_capture(&s.meters, i)
-    };
-    Some(CaptureReview {
-        fallback_id: fallback.id.clone(),
-        state,
-        revision: s
-            .capture_revisions
-            .get(&input.source.id)
-            .copied()
-            .unwrap_or_default(),
-    })
+    Routes::new(s).capture_review(i)
 }
 
-pub(crate) fn first_quiet_effect(s: &State, i: usize) -> Option<Fx> {
-    quiet_effect(&Routes::new(s), i)
+// A missing report is still a configured backup. Even an exact copy of a
+// "starting" review must wait for a current worker snapshot before enabling.
+pub(crate) fn validate_live_sends(s: &State, next: &Session) -> Result<()> {
+    if s.engine.is_none() {
+        return Ok(());
+    }
+    let routes = Routes::new(s);
+    for (i, (old, new)) in s.session.inputs.iter().zip(&next.inputs).enumerate() {
+        if old.fallback.is_some()
+            && old
+                .sends
+                .iter()
+                .zip(&new.sends)
+                .any(|(&was, &now)| !was && now)
+        {
+            anyhow::ensure!(
+                routes.capture_current(i),
+                "Wait for current microphone capture and review the primary and backup again."
+            );
+        }
+    }
+    Ok(())
 }
 
-fn quiet_effect(routes: &Routes<'_>, i: usize) -> Option<Fx> {
-    let s = routes.state;
-    if !routes.input_fresh(i) || s.meters.audition_input() == Some(i) {
-        return None;
+impl Routes<'_> {
+    pub(crate) fn capture_review(&self, i: usize) -> Option<CaptureReview> {
+        let s = self.state;
+        let input = s.session.inputs.get(i)?;
+        let fallback = input.fallback.as_ref()?;
+        let state = if s.engine.is_none() {
+            CaptureState::Standby
+        } else if !self.capture_current(i) {
+            CaptureState::Starting
+        } else {
+            live_capture(&s.meters, i)
+        };
+        Some(CaptureReview {
+            fallback_id: fallback.id.clone(),
+            state,
+            revision: s
+                .capture_revisions
+                .get(&input.source.id)
+                .copied()
+                .unwrap_or_default(),
+        })
     }
-    let meter = &s.meters.inputs[i];
-    if meter.offline || !meter.audible || meter.raw < FLOOR || meter.peak >= FLOOR {
-        return None;
+
+    pub(crate) fn first_quiet_effect(&self, i: usize) -> Option<Fx> {
+        let s = self.state;
+        let meter = self.live_input(i)?;
+        if s.meters.audition_input() == Some(i)
+            || meter.offline
+            || !meter.audible
+            || meter.raw < FLOOR
+            || meter.peak >= FLOOR
+        {
+            return None;
+        }
+        s.session.inputs[i].stages.iter().find_map(|stage| {
+            let level = meter.levels[stage.kind as usize];
+            (stage.on && level.before >= FLOOR && level.after < FLOOR).then_some(stage.kind)
+        })
     }
-    s.session.inputs[i].stages.iter().find_map(|stage| {
-        let level = meter.levels[stage.kind as usize];
-        (stage.on && level.before >= FLOOR && level.after < FLOOR).then_some(stage.kind)
-    })
 }
 
 // A gate may close because an earlier effect has already silenced its input.
 fn gate_blocked(routes: &Routes<'_>, i: usize, meter: &InputMeter) -> bool {
     !meter.gate_open
         && routes.state.session.inputs[i].active(Fx::Gate)
-        && quiet_effect(routes, i).is_none_or(|fx| fx == Fx::Gate)
+        && routes.first_quiet_effect(i).is_none_or(|fx| fx == Fx::Gate)
 }
 
 #[derive(Clone, Copy)]
@@ -199,6 +259,18 @@ pub struct Route {
     pub signal_present: bool,
     pub contribution: f32,
     pub duck_reduction_db: f32,
+}
+
+impl Route {
+    fn blocked(label: &'static str) -> Self {
+        Self {
+            label,
+            passing: false,
+            signal_present: false,
+            contribution: 0.,
+            duck_reduction_db: 0.,
+        }
+    }
 }
 
 fn ducking_current(routes: &Routes<'_>, j: usize) -> bool {
@@ -213,16 +285,8 @@ fn ducking_current(routes: &Routes<'_>, j: usize) -> bool {
         && s.meters.output_error(j).is_none()
 }
 
-pub fn duck_reduction_db(s: &State, j: usize) -> f32 {
-    Routes::new(s).duck_reduction_db(j)
-}
-
 fn measured_reduction(s: &State, j: usize) -> f32 {
     s.meters.loudness.get(j).map_or(0., |m| m.duck_reduction_db)
-}
-
-pub(crate) fn live_input(s: &State, i: usize) -> Option<&InputMeter> {
-    input_meters_fresh(s, i).then(|| &s.meters.inputs[i])
 }
 
 // The primary ID remains the address for controls during failover.
@@ -247,11 +311,18 @@ pub fn offline_app_solo(s: &State) -> Option<usize> {
         .position(|(ch, m)| ch.solo && ch.source.app().is_some() && m.offline)
 }
 
+#[cfg(test)]
 pub fn route(s: &State, i: usize, j: usize) -> Route {
     Routes::new(s).route(i, j)
 }
 
 impl Routes<'_> {
+    pub(crate) fn any_solo(&self) -> bool {
+        *self
+            .solo
+            .get_or_init(|| self.state.session.inputs.iter().any(|ch| ch.solo))
+    }
+
     pub(crate) fn duck_reduction_db(&self, j: usize) -> f32 {
         if !ducking_current(self, j) {
             return 0.;
@@ -263,11 +334,43 @@ impl Routes<'_> {
         self.state.session.inputs[i].sends[j]
     }
 
+    pub(crate) fn main_diagnosis(&self, i: usize, mic: &MicrophoneStatus<'_>) -> Value {
+        let target = self
+            .state
+            .session
+            .main_output()
+            .map(|j| (j, self.route(i, j)));
+        why_silent_summary(self, i, target, mic)
+    }
+
     pub(crate) fn route(&self, i: usize, j: usize) -> Route {
+        let meter = self.state.meters.inputs.get(i).cloned().unwrap_or_default();
+        self.route_with_meter(i, j, meter)
+    }
+
+    // Use the same blockers, output mode and gain as the displayed route.
+    // Only a primary microphone has a verification window.
+    pub(crate) fn first_call_route(&self, i: usize, j: usize) -> Route {
+        let s = self.state;
+        let mut meter = s.meters.inputs.get(i).cloned().unwrap_or_default();
+        if !meter.backup && !s.session.inputs[i].source.media() {
+            meter.raw = meter.window.raw;
+            meter.peak = meter.window.stereo;
+            meter.mono_peak = meter.window.mono;
+        }
+        let route = self.route_with_meter(i, j, meter);
+        // Recovery clears the live error immediately, but a partial window
+        // cannot prove that its peak reached this output. Keep real blockers.
+        if route.passing && !s.meters.window_delivered(j) {
+            return Route::blocked("Updating meters");
+        }
+        route
+    }
+
+    fn route_with_meter(&self, i: usize, j: usize, meter: InputMeter) -> Route {
         let s = self.state;
         let ch = &s.session.inputs[i];
         let bus = &s.session.outputs[j];
-        let meter = s.meters.inputs.get(i).cloned().unwrap_or_default();
         let paused = s.refreshing()
             && State::broadcast_input(ch)
             && self
@@ -293,15 +396,11 @@ impl Routes<'_> {
             Some("Refreshing")
         } else if ch.mute {
             Some("Input muted")
-        } else if !ch.solo
-            && *self
-                .solo
-                .get_or_init(|| s.session.inputs.iter().any(|other| other.solo))
-        {
+        } else if !ch.solo && self.any_solo() {
             Some("Solo blocked")
         } else if s.meters.frames == 0 || s.meters.inputs.get(i).is_none() {
             Some("Starting")
-        } else if !self.input_fresh(i) || j >= s.meters.outputs.len() {
+        } else if !self.meters_fresh(i, j) {
             Some("Updating meters")
         } else if s.meters.output_error(j).is_some() {
             Some("Output offline")
@@ -323,13 +422,7 @@ impl Routes<'_> {
             None
         };
         if let Some(label) = blocked {
-            return Route {
-                label,
-                passing: false,
-                signal_present: false,
-                contribution: 0.,
-                duck_reduction_db: 0.,
-            };
+            return Route::blocked(label);
         }
         // Estimate this source alone before summing and bus limiting. A loud
         // second input must not make an otherwise silent mic appear healthy.
@@ -373,12 +466,18 @@ impl Routes<'_> {
 pub(crate) const DRY_PLUGIN_NOTE: &str =
     "VST3 receives silence. The insert and downstream meters use the dry signal.";
 
+#[cfg(test)]
 pub fn notes(s: &State, i: usize) -> Vec<&str> {
-    if s.engine.is_some() && !input_meters_fresh(s, i) {
+    route_notes(&Routes::new(s), i)
+}
+
+pub(crate) fn route_notes<'a>(routes: &Routes<'a>, i: usize) -> Vec<&'a str> {
+    let s = routes.state;
+    let meter = routes.live_input(i);
+    if s.engine.is_some() && meter.is_none() {
         return vec!["Waiting for updated meter readings."];
     }
     let ch = &s.session.inputs[i];
-    let meter = live_input(s, i);
     let m = meter.cloned().unwrap_or_default();
     let mut notes = vec![];
     if s.retiring.is_some() {
@@ -427,7 +526,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
     }
     if ch.mute {
         notes.push("Input muted. Meters before mute still show processing.")
-    } else if !ch.solo && s.session.inputs.iter().any(|c| c.solo) {
+    } else if !ch.solo && routes.any_solo() {
         notes.push(if offline_app_solo(s).is_some() {
             "An offline app still has Solo on. Clear all solos in Mixer to hear blocked inputs."
         } else {
@@ -463,7 +562,6 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         let mut mono_quiet = false;
         let mut duck_quiet = false;
         let mut signal_present = false;
-        let routes = Routes::new(s);
         for j in 0..s.session.outputs.len() {
             let path = routes.route(i, j);
             signal_present |= path.signal_present;
@@ -486,7 +584,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         } else if !signal_present && !duck_quiet && m.peak < FLOOR {
             if s.meters.audition_input() == Some(i) {
                 notes.push("Finish the preset preview to check the saved chain.");
-            } else if gate_blocked(&routes, i, &m) {
+            } else if gate_blocked(routes, i, &m) {
                 notes.push("Gate closed. Check the threshold while speaking.");
             } else {
                 notes.push("The raw signal is present. Check gain and the first quiet effect in the chain.");
@@ -540,27 +638,22 @@ pub(crate) fn with_readiness(s: &State, mic: &MicrophoneStatus<'_>, mut data: Va
     data
 }
 
-pub(crate) fn main_diagnosis(s: &State, i: usize, mic: &MicrophoneStatus<'_>) -> Value {
-    let target = s.session.main_output().map(|j| (j, route(s, i, j)));
-    why_silent_summary(s, i, target, mic)
-}
-
 pub fn report(s: &State, i: usize) -> Value {
     let ch = &s.session.inputs[i];
     let mic = MicrophoneStatus::from_state(s);
-    let meter = live_input(s, i);
+    let routes = Routes::new(s);
+    let meter = routes.live_input(i);
     let m = meter.cloned().unwrap_or_default();
     let active_source = active_source(ch, meter);
     let backup_note = active_source
         .filter(|_| m.backup)
         .map(|device| format!("Live levels come from {}.", device.name));
-    let mut notes = notes(s, i);
+    let mut notes = route_notes(&routes, i);
     notes.extend(backup_note.as_deref());
-    let routes = Routes::new(s);
     let paths:Vec<_>=s.session.outputs.iter().enumerate().map(|(j,b)|{
         let path = routes.route(i,j);
         json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,"mode":b.mode,
-        "why_silent":why_silent_summary(s, i, Some((j, path)), &mic),
+        "why_silent":why_silent_summary(&routes, i, Some((j, path)), &mic),
         "duck_db":b.duck_db,"duck_reduction_db":path.duck_reduction_db,
         "output_error":s.meters.output_error(j),"send_gain_db":ch.send_gain[j],"output_gain_db":b.gain,"passing":path.passing,
         "status":path.label,"signal_present":path.signal_present,"contribution_peak_db":level(path.contribution),
@@ -570,12 +663,12 @@ pub fn report(s: &State, i: usize) -> Value {
         .session
         .main_output()
         .map(|j| paths[j]["why_silent"].clone())
-        .unwrap_or_else(|| why_silent_summary(s, i, None, &mic));
+        .unwrap_or_else(|| why_silent_summary(&routes, i, None, &mic));
     with_readiness(
         s,
         &mic,
         json!({"input":ch.source.id,"name":ch.source.name,"active_source":active_source,"raw_peak_db":level(m.raw),
-        "why_silent":why_silent,"first_quiet_effect":first_quiet_effect(s, i),
+        "why_silent":why_silent,"first_quiet_effect":routes.first_quiet_effect(i),
         "plugin_meter_dry":m.plugin_meter_dry,
         "processed_stereo":stereo(m.stereo),"processed_peak_db":level(m.processed),"post_mute_peak_db":level(m.peak),"audible":m.audible,
         "echo_reference_error":s.meters.reference_error.as_deref(),"offline":m.offline,"capture_error":m.capture_error.as_deref(),"using_fallback":m.backup,
@@ -602,7 +695,7 @@ mod tests {
         });
         s.session.inputs.push(ch);
         s.meters = crate::audio::Meters::for_session(&s.session);
-        s.meters.inputs[0].backup = true;
+        s.meters.test_backup(0, true);
         s.meters.frames = N as u64;
         assert!(report(&s, 0)["active_source"].is_null());
         s.engine = Some(crate::audio::test_engine());
@@ -610,13 +703,11 @@ mod tests {
         assert_eq!(active["active_source"]["id"], "backup");
         assert!(active["notes"].to_string().contains("Headset"));
 
-        s.meters.inputs[0] = InputMeter {
-            offline: true,
-            ..Default::default()
-        };
+        s.meters.test_backup(0, false);
+        s.meters.inputs[0].offline = true;
         assert!(report(&s, 0)["active_source"].is_null());
-        s.meters.inputs[0].offline = false;
-        s.meters.inputs[0].backup = true;
+        assert_eq!(report(&s, 0)["offline"], true);
+        s.meters.test_backup(0, true);
         s.session.inputs[0].fallback.as_mut().unwrap().id = "replacement".into();
         let stale = report(&s, 0);
         assert!(stale["active_source"].is_null());

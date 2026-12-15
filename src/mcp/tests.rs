@@ -4,10 +4,21 @@ use serde_json::json;
 use std::time::Duration;
 
 fn call_tool(s: &mut State, name: &str, args: Value) -> Result<Value> {
+    assert_ne!(
+        name, "list_devices",
+        "use list_devices::dispatch and finish"
+    );
     let (tx, rx) = oneshot::channel();
     tools::Tool::parse(name, args)?.dispatch(s, tx);
+    // A deferred start would wait forever here without the application poll loop.
+    assert!(s.mcp.start_reply.is_none(), "unexpected pending mix start");
     rx.blocking_recv()?
 }
+
+mod capture_review;
+mod list_devices;
+mod persistence;
+mod preset_actions;
 
 fn live_reports(s: &mut State) -> std::sync::mpsc::Sender<Result<crate::audio::Meters>> {
     let (reports, rx) = std::sync::mpsc::channel();
@@ -25,10 +36,8 @@ fn pending_capture_reports_precede_diagnostic_and_edit_responses() -> Result<()>
         name: "Headset".into(),
     });
     let reports = live_reports(&mut s);
-    let mut primary = crate::audio::Meters::for_session(&s.session);
-    primary.frames = 480;
-    let mut backup = primary.clone();
-    backup.inputs[0].backup = true;
+    let mut worker = crate::audio::Meters::for_session(&s.session);
+    worker.frames = 480;
     for (name, args) in [
         ("get_status", json!({})),
         ("check_signal", json!({"input":"mic"})),
@@ -39,8 +48,10 @@ fn pending_capture_reports_precede_diagnostic_and_edit_responses() -> Result<()>
             json!({"input":"mic", "output":"phones", "enabled":false}),
         ),
     ] {
-        s.meters = primary.clone();
-        reports.send(Ok(backup.clone()))?;
+        worker.test_backup(0, false);
+        s.meters = worker.clone();
+        worker.test_backup(0, true);
+        reports.send(Ok(worker.clone()))?;
         let response = call_tool(&mut s, name, args)?;
         let result = if name == "check_signal" {
             &response
@@ -70,6 +81,28 @@ fn diagnostic_state() -> State {
     s
 }
 
+#[test]
+fn mix_install_set_mix_rejects_start_but_allows_stop() -> Result<()> {
+    let mut s = diagnostic_state();
+    s.install_driver();
+    s.start_when_ready = true;
+    let error = call_tool(&mut s, "set_mix", json!({"running": true})).unwrap_err();
+    assert!(error.to_string().contains("driver installation"));
+    assert_eq!(error.to_string(), s.error);
+    assert!(s.engine.is_none());
+    assert!(!s.start_when_ready);
+    assert!(s.installing && s.attaching.is_some());
+
+    let _reports = live_reports(&mut s);
+    let stopped = call_tool(&mut s, "set_mix", json!({"running": false}))?;
+    assert_eq!(stopped["running"], false);
+    assert_eq!(stopped["stopping"], true);
+    assert_eq!(stopped["microphone"]["installing"], true);
+    assert!(s.engine.is_none() && s.retiring.is_some());
+    assert!(s.error.is_empty());
+    Ok(())
+}
+
 fn reports(s: &mut State) -> Result<Value> {
     let status = call_tool(s, "get_status", json!({}))?;
     let signal = call_tool(s, "check_signal", json!({"input":"mic"}))?;
@@ -83,6 +116,59 @@ fn reports(s: &mut State) -> Result<Value> {
         assert_eq!(signal["routes"][j]["why_silent"], signal["why_silent"]);
     }
     Ok(signal)
+}
+
+#[test]
+fn route_cache_get_status() -> Result<()> {
+    fn check(s: &mut State, diagnosis: &str, capture: &str) -> Result<Value> {
+        let count = s.session.inputs.len();
+        let expected = usize::from(s.engine.is_some());
+        let mut read = |name: &str, args| {
+            let (response, checks) =
+                crate::signal::count_topology_checks(|| call_tool(s, name, args));
+            println!("{name}, {count} inputs, {capture}: {checks} topology checks");
+            assert_eq!(checks, expected);
+            response
+        };
+        let status = read("get_status", json!({}))?;
+        let signal = read("check_signal", json!({"input":"mic0"}))?;
+        assert_eq!(status["inputs"].as_array().unwrap().len(), count);
+        let first = &status["inputs"][0];
+        assert_eq!(first["why_silent"]["status"], diagnosis);
+        for key in ["why_silent", "first_quiet_effect", "active_source"] {
+            assert_eq!(first[key], signal[key], "{key}");
+        }
+        assert_eq!(signal["routes"][0]["why_silent"], first["why_silent"]);
+        assert_eq!(
+            first["capture_review"],
+            json!({"fallback_id":"backup","state":capture,"revision":7})
+        );
+        Ok(status)
+    }
+
+    for count in [1, 64] {
+        let mut s = ui::route_cache_state(count);
+        let _reports = live_reports(&mut s);
+        let current = check(&mut s, "Chain quiet", "backup")?;
+        assert_eq!(current["inputs"][0]["first_quiet_effect"], "Compress");
+        assert_eq!(current["inputs"][0]["active_source"]["id"], "backup");
+        assert_eq!(current["outputs"][0]["duck_reduction_db"], 6.);
+
+        s.session.inputs[count - 1].source.name.push('!');
+        let stale = check(&mut s, "Updating meters", "starting")?;
+        assert!(stale["inputs"].as_array().unwrap().iter().all(|input| {
+            input["why_silent"]["status"] == "Updating meters"
+                && input["active_source"].is_null()
+                && input["first_quiet_effect"].is_null()
+        }));
+        assert_eq!(stale["outputs"][0]["duck_reduction_db"], 0.);
+
+        s.engine = None;
+        let standby = check(&mut s, "Standby", "standby")?;
+        assert!(standby["inputs"][0]["active_source"].is_null());
+        assert_eq!(standby["outputs"][0]["duck_reduction_db"], 0.);
+    }
+    Ok(())
 }
 
 #[test]
@@ -464,12 +550,13 @@ fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<
         {"input":"mic","output":"phones","expected_enabled":false,"enabled":true}
     ]});
     assert!(call_tool(&mut s, "set_sends", batch.clone()).is_err());
-    let mut backup = s.meters.clone();
-    backup.inputs[0].backup = true;
+    let mut worker = s.meters.clone();
     // MCP can run before the next UI poll. Even a complete round trip
     // through the fallback invalidates the original approval.
-    reports.send(Ok(backup.clone()))?;
-    reports.send(Ok(s.meters.clone()))?;
+    worker.test_backup(0, true);
+    reports.send(Ok(worker.clone()))?;
+    worker.test_backup(0, false);
+    reports.send(Ok(worker.clone()))?;
     batch["patches"][1]["expected_capture"] = primary.clone();
     assert!(call_tool(&mut s, "set_sends", batch.clone()).is_err());
     assert!(s.session == before && updates.try_recv().is_err() && s.save.is_none());
@@ -478,7 +565,8 @@ fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<
     assert_eq!(recovered["state"], "primary");
     assert_ne!(recovered, primary);
 
-    reports.send(Ok(backup))?;
+    worker.test_backup(0, true);
+    reports.send(Ok(worker.clone()))?;
     for invalid in [
         recovered.clone(),
         json!({"fallback_id":"old","state":"backup","revision":3}),
@@ -499,9 +587,8 @@ fn send_batch_requires_the_reviewed_backup_identity_and_live_source() -> Result<
     );
     batch["patches"][1]["expected_capture"] = current["inputs"][0]["capture_review"].clone();
     // A switch on another mic must not invalidate this review.
-    let mut unrelated = s.meters.clone();
-    unrelated.inputs[2].backup = true;
-    reports.send(Ok(unrelated))?;
+    worker.test_backup(2, true);
+    reports.send(Ok(worker))?;
     call_tool(&mut s, "set_sends", batch)?;
     assert!(s.meters.inputs[2].backup);
     assert_eq!(s.session.inputs[0].sends, [false, true]);
@@ -531,9 +618,9 @@ fn backup_review_follows_the_mic_when_an_earlier_row_is_removed() -> Result<()> 
           "expected_capture":approval}
     ]});
 
-    let mut backup = primary.clone();
-    backup.inputs[1].backup = true;
-    reports.send(Ok(backup))?;
+    primary.test_backup(1, true);
+    reports.send(Ok(primary.clone()))?;
+    primary.test_backup(1, false);
     reports.send(Ok(primary))?;
     assert!(s.drain_reports());
     s.session.inputs.remove(0);
@@ -803,7 +890,11 @@ fn output_ducking_patches_are_atomic_and_signalreports_follow_the_active_source(
         assert_eq!(report["routes"][1]["duck_reduction_db"], 0.);
         assert_eq!(report["routes"][1]["contribution_peak_db"], -20.);
     }
-    s.meters.inputs[1].backup = true;
+    s.meters.test_backup(1, true);
+    s.meters.inputs[1].audible = true;
+    s.meters.inputs[1].raw = 0.1;
+    s.meters.inputs[1].peak = 0.1;
+    assert!(crate::signal::route(&s, 1, 0).signal_present);
     assert_eq!(crate::signal::route(&s, 1, 0).duck_reduction_db, 0.);
     s.meters.inputs[2].peak = crate::dsp::amp(-65.);
     s.meters.media[2] = reduced(-65.);
@@ -860,6 +951,487 @@ fn output_ducking_patches_are_atomic_and_signalreports_follow_the_active_source(
     assert_eq!(unmuted["outputs"][0]["duck_reduction_db"], 0.);
     assert!(s.session.inputs == expected.inputs);
     s.save = None;
+    Ok(())
+}
+
+fn plugin_effect(s: &mut State, input: &str, enabled: bool) -> Result<()> {
+    call_tool(
+        s,
+        "set_effect",
+        json!({"input":input,"effect":"Plugin","enabled":enabled}),
+    )?;
+    Ok(())
+}
+
+fn check_plugin_enable_after_failed_scan(enable: impl Fn(&mut State) -> Result<()>) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("installed");
+    let other = dir.path().join("optional");
+    std::fs::create_dir(&root)?;
+    let file = root.join("File.vst3");
+    let bundle = root.join("Bundle.vst3");
+    std::fs::write(&file, b"")?;
+    std::fs::create_dir(&bundle)?;
+    let mut s = diagnostic_state();
+    s.discovery = crate::discovery::Discovery::with_plugin_roots([root, other.clone()]);
+    let scan = |s: &mut State| {
+        let rx = list_devices::dispatch(s, "list_devices");
+        list_devices::finish(s, rx)
+    };
+    scan(&mut s)?;
+    let catalog = vec![bundle.clone(), file.clone()];
+    assert_eq!(s.plugins, catalog);
+    s.session.inputs[0].select_plugin(Some(file.clone()))?;
+    s.session.inputs[0].controls.insert(7, 0.25);
+    let mut live = s.session.inputs[0].clone();
+    live.source.id = "live".into();
+    s.session.inputs.push(live);
+    plugin_effect(&mut s, "live", true)?;
+    s.save = None;
+    let _reports = live_reports(&mut s);
+    call_tool(
+        &mut s,
+        "preview_preset",
+        json!({"input":"mic","name":"Busy room"}),
+    )?;
+    let preview = s.active_preset_preview().unwrap().clone();
+    let before = s.session.clone();
+    let edit = s.engine.as_ref().unwrap().edit;
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+
+    std::fs::remove_file(&file)?;
+    std::fs::write(&other, b"not a directory")?;
+    let error = scan(&mut s).unwrap_err().to_string();
+    assert!(error.contains(&other.display().to_string()));
+    let reject = |s: &mut State| {
+        let rejected = enable(s).expect_err("enabled a deleted VST3");
+        assert!(rejected.to_string().contains("Rescan"), "{rejected}");
+        assert_eq!(s.plugins, catalog);
+        assert!(s.session == before && s.save.is_none());
+        assert!(s.active_preset_preview() == Some(&preview));
+        assert!(updates.try_recv().is_err());
+        assert_eq!(s.engine.as_ref().unwrap().edit, edit);
+    };
+    reject(&mut s);
+    assert_eq!(s.discovery.plugins_error(), Some(error.as_str()));
+    // A retry clears the scan error before replacing the retained choices.
+    let retry = list_devices::dispatch(&mut s, "list_devices");
+    assert!(s.discovery.plugins_scanning() && s.discovery.plugins_error().is_none());
+    reject(&mut s);
+    assert_eq!(
+        list_devices::finish(&mut s, retry).unwrap_err().to_string(),
+        error
+    );
+
+    // Existing inserts can stay on or be bypassed, even if their file disappeared.
+    plugin_effect(&mut s, "live", true)?;
+    assert!(updates.try_recv().is_err() && s.save.is_none());
+    plugin_effect(&mut s, "live", false)?;
+    assert!(!updates.try_recv()?.inputs[1].active(Fx::Plugin));
+    assert_eq!(s.session.inputs[1].controls[&7], 0.25);
+    assert!(s.save.take().is_some());
+
+    // The broken root must not veto a valid bundle from the retained catalog.
+    call_tool(&mut s, "set_plugin", json!({"input":"live","path":bundle}))?;
+    plugin_effect(&mut s, "live", true)?;
+    assert!(s.session.inputs[1].active(Fx::Plugin));
+    assert_eq!(s.discovery.plugins_error(), Some(error.as_str()));
+
+    // Once removed from the catalog, the restored file needs a successful rescan.
+    std::fs::remove_file(&other)?;
+    scan(&mut s)?;
+    assert!(s.discovery.plugins_error().is_none());
+    assert_eq!(s.plugins, [bundle]);
+    std::fs::write(&file, b"")?;
+    assert!(enable(&mut s).is_err());
+    assert!(!s.session.inputs[0].active(Fx::Plugin));
+    scan(&mut s)?;
+    enable(&mut s)?;
+    assert!(s.session.inputs[0].active(Fx::Plugin));
+    assert_eq!(s.session.inputs[0].controls[&7], 0.25);
+    Ok(())
+}
+
+#[test]
+fn plugin_enable_checks_the_retained_selection_in_tune() -> Result<()> {
+    check_plugin_enable_after_failed_scan(|s| {
+        s.toggle_stage("mic", Fx::Plugin);
+        ensure!(s.error.is_empty(), "{}", s.error);
+        Ok(())
+    })
+}
+
+#[test]
+fn plugin_enable_checks_the_retained_selection_in_set_effect() -> Result<()> {
+    check_plugin_enable_after_failed_scan(|s| plugin_effect(s, "mic", true))
+}
+
+fn check_missing_active_plugin(retained: bool) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("installed");
+    let other = dir.path().join("optional");
+    std::fs::create_dir(&root)?;
+    let file = root.join("Active.vst3");
+    std::fs::write(&file, b"")?;
+    let mut s = diagnostic_state();
+    s.discovery = crate::discovery::Discovery::with_plugin_roots([root, other.clone()]);
+    let rx = list_devices::dispatch(&mut s, "list_devices");
+    list_devices::finish(&mut s, rx)?;
+    call_tool(&mut s, "set_plugin", json!({"input":"mic","path":file}))?;
+    let patch = |s: &mut State, mut args: Value| {
+        args["input"] = json!("mic");
+        args["effect"] = json!("Plugin");
+        call_tool(s, "set_effect", args)
+    };
+    plugin_effect(&mut s, "mic", true)?;
+    patch(&mut s, json!({"parameters":{"Wet":75}}))?;
+    s.save = None;
+    let _reports = live_reports(&mut s);
+    call_tool(
+        &mut s,
+        "preview_preset",
+        json!({"input":"mic","name":"Busy room"}),
+    )?;
+    let preview = s.active_preset_preview().unwrap().clone();
+    let before = s.session.clone();
+    let edit = s.engine.as_ref().unwrap().edit;
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+
+    std::fs::remove_file(&file)?;
+    if retained {
+        std::fs::write(other, b"not a directory")?;
+    }
+    let rx = list_devices::dispatch(&mut s, "list_devices");
+    assert_eq!(list_devices::finish(&mut s, rx).is_err(), retained);
+    assert_eq!(s.plugins.contains(&file), retained);
+
+    // Validate the final patch. Even a reset can leave the active stage unchanged.
+    plugin_effect(&mut s, "mic", true)?;
+    patch(
+        &mut s,
+        json!({"enabled":true,"reset":true,"parameters":{"Wet":75}}),
+    )?;
+    assert!(s.active_preset_preview() == Some(&preview));
+    assert!(s.save.is_none() && updates.try_recv().is_err());
+    for args in [
+        json!({"enabled":true,"parameters":{"Wet":50}}),
+        json!({"parameters":{"Wet":50}}),
+        json!({"enabled":true,"reset":true}),
+        json!({"reset":true}),
+        json!({"enabled":true,"reset":true,"parameters":{"Wet":25}}),
+    ] {
+        let error = patch(&mut s, args).expect_err("edited a missing active insert");
+        assert!(error.to_string().contains("VST3"), "{error}");
+        assert!(s.session == before && s.save.is_none());
+        assert!(s.active_preset_preview() == Some(&preview));
+        assert_eq!(s.engine.as_ref().unwrap().edit, edit);
+        assert!(updates.try_recv().is_err());
+    }
+    patch(&mut s, json!({"enabled":false,"reset":true}))?;
+    assert!(!updates.try_recv()?.inputs[0].active(Fx::Plugin));
+    assert!(s.save.is_some() && updates.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn active_plugin_edits_reject_deleted_files_in_the_retained_catalog() -> Result<()> {
+    check_missing_active_plugin(true)
+}
+
+#[test]
+fn active_plugin_edits_reject_paths_dropped_by_a_successful_scan() -> Result<()> {
+    check_missing_active_plugin(false)
+}
+
+#[test]
+fn control_values_path_preserves_only_the_same_scanned_insert() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let one = dir.path().join("one/Mock.vst3");
+    let two = dir.path().join("two/Mock.vst3");
+    for path in [&one, &two] {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, b"")?;
+    }
+    let mut s = diagnostic_state();
+    s.plugins = vec![one.clone(), two.clone()];
+    let (one, two) = (one.to_str().unwrap(), two.to_str().unwrap());
+    s.meters.controls = vec![vec![(7, "Drive".into(), 0.5)].into()];
+    let select =
+        |s: &mut State, path: &str| call_tool(s, "set_plugin", json!({"input":"mic","path":path}));
+    let automate = |s: &mut State| {
+        plugin_effect(s, "mic", true)?;
+        call_tool(
+            s,
+            "set_plugin",
+            json!({"input":"mic","controls":{"7":0.25}}),
+        )
+    };
+    select(&mut s, one)?;
+    automate(&mut s)?;
+    let result = select(&mut s, one)?;
+    assert_eq!(result["plugin"], one);
+    assert_eq!(result["controls"][0]["value"], 0.25);
+    assert!(!s.session.inputs[0].active(Fx::Plugin));
+
+    automate(&mut s)?;
+    let result = select(&mut s, two)?;
+    assert_eq!(result["plugin"], two);
+    assert!(s.session.inputs[0].controls.is_empty());
+    assert!(!s.session.inputs[0].active(Fx::Plugin));
+
+    automate(&mut s)?;
+    select(&mut s, "none")?;
+    assert!(s.session.inputs[0].plugin.is_none());
+    assert!(s.session.inputs[0].controls.is_empty());
+    assert!(!s.session.inputs[0].active(Fx::Plugin));
+
+    s.session.inputs[0].controls.insert(7, 0.25);
+    select(&mut s, "none")?;
+    assert!(s.session.inputs[0].controls.is_empty());
+    s.save = None;
+    Ok(())
+}
+
+#[test]
+fn control_values_path_rejects_unscanned_or_combined_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("Mock.vst3");
+    std::fs::write(&file, b"")?;
+    let mut s = diagnostic_state();
+    s.plugins = vec![file.clone()];
+    s.session.inputs[0].plugin = Some(s.plugins[0].clone());
+    s.session.inputs[0].controls.insert(7, 0.25);
+    s.meters.controls = vec![vec![(7, "Drive".into(), 0.5)].into()];
+    s.toggle_stage("mic", Fx::Plugin);
+    assert!(s.session.inputs[0].active(Fx::Plugin));
+    s.save = None;
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+    let before = s.session.clone();
+    for args in [
+        json!({"input":"mic","path":"unscanned.vst3"}),
+        json!({"input":"mic","path":file,"controls":{"7":0.75}}),
+        json!({"input":"mic","path":"none","controls":{"7":0.75}}),
+    ] {
+        assert!(call_tool(&mut s, "set_plugin", args).is_err());
+        assert!(s.session == before && s.save.is_none());
+        assert!(updates.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn control_values_param_rejects_duplicate_indices_atomically() -> Result<()> {
+    let mut s = diagnostic_state();
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+    call_tool(
+        &mut s,
+        "set_effect",
+        json!({"input":"mic","effect":"Expand",
+               "parameters":{"threshold":-42,"Ratio":3,"rEleAse":137.5}}),
+    )?;
+    let before = s.session.clone();
+    let expand = before.inputs[0]
+        .stages
+        .iter()
+        .find(|stage| stage.kind == Fx::Expand)
+        .unwrap();
+    assert!(!expand.on);
+    assert_eq!(expand.values, [-42., 3., 137.5]);
+    assert!(s.save.take().is_some());
+    assert!(updates.try_recv()? == before);
+
+    let error = call_tool(
+        &mut s,
+        "set_effect",
+        json!({"input":"mic","effect":"Expand","enabled":true,"reset":true,
+               "parameters":{"Threshold":-51,"release":240,"Release":130}}),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Duplicate parameter"));
+    assert!(s.session == before && s.save.is_none());
+    assert!(updates.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn playback_selection_lists_all_endpoints_but_adds_only_eligible_devices() -> Result<()> {
+    let mut s = diagnostic_state();
+    s.session.outputs[0].device.name = "Saved output (16CH)".into();
+    s.session.inputs[0].send_gain[0] = -6.;
+    let device = |id: &str, name: &str| Device {
+        id: id.into(),
+        name: name.into(),
+    };
+    let speakers = device("speakers", "Speakers");
+    let cable = device("cable", "CABLE Input");
+    let mut outputs = vec![
+        speakers.clone(),
+        cable.clone(),
+        device("lower", "Speakers (16ch)"),
+        device("upper", "CABLE Input (16CH)"),
+        device("mixed", "USB 16cH"),
+    ];
+    let playback = json!(outputs);
+    outputs.extend([
+        device("voxarc:mic", "Duplicate mic"),
+        device("blood:mic", "Legacy mic"),
+    ]);
+    s.discovery = crate::discovery::Discovery::with_scanners(
+        move || {
+            let mut scan = crate::discovery::DeviceScan::default();
+            scan.devices.outputs = outputs.clone();
+            Ok(scan)
+        },
+        || Ok(Vec::new()),
+    );
+    let rx = list_devices::dispatch(&mut s, "list_devices");
+    let listed = list_devices::finish(&mut s, rx)?;
+    assert_eq!(listed["playback"], playback);
+    assert_eq!(
+        listed["virtual_microphone"],
+        json!(cfg!(windows).then(Device::virtual_mic))
+    );
+    let loopback = cfg!(all(windows, not(feature = "portable")));
+    if loopback {
+        assert_eq!(listed["loopbacks"], json!([speakers.loopback()]));
+    } else {
+        assert_eq!(listed["loopbacks"], json!([]));
+    }
+
+    for id in ["speakers", "cable"] {
+        call_tool(&mut s, "add_output", json!({"output":id}))?;
+    }
+    assert_eq!(s.session.outputs[0].device.name, "Saved output (16CH)");
+    assert_eq!(s.session.outputs[1].device, speakers);
+    assert_eq!(s.session.outputs[2].device, cable);
+    assert_eq!(s.session.inputs[0].sends, [true, false, false]);
+    assert_eq!(s.session.inputs[0].send_gain, [-6., 0., 0.]);
+    let input = json!({"input":"loopback:speakers"});
+    let reference = json!({"output":"speakers"});
+    if loopback {
+        call_tool(&mut s, "add_input", input)?;
+        assert_eq!(s.session.inputs[1].source, speakers.loopback());
+        assert_eq!(s.session.inputs[1].sends, [false; 3]);
+        call_tool(&mut s, "set_echo_reference", reference)?;
+        assert_eq!(s.session.reference.as_ref(), Some(&speakers));
+    } else {
+        let before = s.session.clone();
+        assert!(call_tool(&mut s, "add_input", input).is_err());
+        assert!(call_tool(&mut s, "set_echo_reference", reference).is_err());
+        assert!(s.session == before);
+    }
+
+    let before = s.session.clone();
+    for id in ["lower", "upper", "mixed"] {
+        assert!(call_tool(&mut s, "add_output", json!({"output":id})).is_err());
+        assert!(s.session == before);
+    }
+    for id in [
+        "lower",
+        "upper",
+        "mixed",
+        "cable",
+        "voxarc:mic",
+        "blood:mic",
+    ] {
+        let input = json!({"input":format!("loopback:{id}")});
+        assert!(call_tool(&mut s, "add_input", input).is_err());
+        assert!(s.session == before);
+        assert!(call_tool(&mut s, "set_echo_reference", json!({"output":id})).is_err());
+        assert!(s.session == before);
+    }
+    if loopback {
+        let echo = |enabled: bool| json!({"input":"mic","effect":"Echo","enabled":enabled});
+        call_tool(&mut s, "set_effect", echo(true))?;
+        let active = s.session.clone();
+        assert!(call_tool(&mut s, "set_echo_reference", json!({"output":"none"})).is_err());
+        assert!(s.session == active);
+        call_tool(&mut s, "set_effect", echo(false))?;
+    }
+    call_tool(&mut s, "set_echo_reference", json!({"output":"none"}))?;
+    assert!(s.session.reference.is_none());
+    Ok(())
+}
+
+#[test]
+fn playback_volume_includes_16ch_headphones_without_allowing_new_routes() -> Result<()> {
+    let mut s = diagnostic_state();
+    let before = s.session.clone();
+    let wide = "{0.0.0.00000000}.{12345678-abcd-4321-9876-0123456789ab}";
+    s.discovery = crate::discovery::Discovery::with_scanners(
+        move || {
+            let mut scan = crate::discovery::DeviceScan::default();
+            for (id, name) in [("usb", "Headphones (USB)"), (wide, "Headphones (USB 16CH)")] {
+                scan.devices.outputs.push(Device {
+                    id: id.into(),
+                    name: name.into(),
+                });
+                scan.devices.volumes.insert(
+                    id.into(),
+                    crate::audio::Volume {
+                        percent: 75.,
+                        mute: false,
+                    },
+                );
+            }
+            Ok(scan)
+        },
+        || Ok(vec![]),
+    );
+    let rx = list_devices::dispatch(&mut s, "list_devices");
+    let listed = list_devices::finish(&mut s, rx)?;
+    assert_eq!(
+        listed["playback"],
+        json!([
+            {"id":"usb","name":"Headphones (USB)"},
+            {"id":wide,"name":"Headphones (USB 16CH)"}
+        ])
+    );
+    assert_eq!(listed["volumes"][wide]["percent"], 75.);
+    for tool in ["add_output", "set_echo_reference"] {
+        assert!(call_tool(&mut s, tool, json!({"output":wide})).is_err());
+    }
+    let input = json!({"input":format!("loopback:{wide}")});
+    assert!(call_tool(&mut s, "add_input", input).is_err());
+    assert!(s.volume_calls.as_ref().unwrap().is_empty());
+    call_tool(
+        &mut s,
+        "set_playback_volume",
+        json!({"output":wide,"percent":40}),
+    )?;
+    assert_eq!(
+        s.volume_calls.as_deref().unwrap(),
+        [(wide.to_owned(), Some(40.), None)]
+    );
+    assert_eq!(s.devices.volumes[wide].percent, 40.);
+    assert_eq!(s.devices.volumes["usb"].percent, 75.);
+    assert!(s.session == before && s.save.is_none());
+    Ok(())
+}
+
+#[test]
+fn playback_selection_keeps_virtual_mic_ids_on_the_dedicated_path() -> Result<()> {
+    for id in ["voxarc:mic", "blood:mic"] {
+        let mut s = diagnostic_state();
+        s.devices.outputs.push(Device {
+            id: id.into(),
+            name: "Duplicate mic".into(),
+        });
+        let before = s.session.clone();
+        let added = call_tool(&mut s, "add_output", json!({"output":id}));
+        if cfg!(windows) {
+            added?;
+            assert_eq!(s.session.outputs[1].device, Device::virtual_mic());
+            assert_eq!(s.session.inputs[0].sends, [true, false]);
+        } else {
+            assert!(added.is_err());
+            assert!(s.session == before);
+        }
+    }
     Ok(())
 }
 
@@ -1346,6 +1918,165 @@ fn remote_eq_preserves_history_and_reports_narrow_peaks() -> Result<()> {
     Ok(())
 }
 
+fn run_confirmation_test(test: fn() -> Result<()>) -> Result<()> {
+    thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(test)?
+        .join()
+        .unwrap()
+}
+
+fn action_runtime(s: State) -> rune::Runtime<State> {
+    let mut rt = rune::Runtime::new(s, ui::view, (1220., 810.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    rt
+}
+
+fn guide_shows(rt: &rune::Runtime<State>, text: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|el| el.text.as_deref() == Some(text))
+}
+
+#[test]
+fn first_call_mcp_route_changes_require_an_explicit_new_selection() -> Result<()> {
+    run_confirmation_test(|| {
+        for change in ["replace_input", "remove_input", "remove_output"] {
+            let mut s = diagnostic_state();
+            let replacement = Device {
+                id: "new".into(),
+                name: "Studio".into(),
+            };
+            s.devices.inputs.push(replacement.clone());
+            if change == "remove_input" {
+                s.session.inputs.push(Channel::new(replacement, 1));
+            }
+            let (step, choose, row) = if change == "remove_output" {
+                s.session.add_bus(Device {
+                    id: "monitor".into(),
+                    name: "Monitor".into(),
+                });
+                s.session.inputs[0].sends[1] = true;
+                ("guideStep1", "guideChooseOutput", "guidePickOutputmonitor")
+            } else {
+                ("guideStep0", "guideChooseMic", "guidePickExistingnew")
+            };
+            s.devices.outputs = s.session.outputs.iter().map(|b| b.device.clone()).collect();
+            let mut rt = action_runtime(s);
+            rt.click("deskFirstCall");
+            rt.click(step);
+            assert!(guide_shows(&rt, "SELECTED"));
+            let args = match change {
+                "replace_input" => {
+                    let reviewed = call_tool(&mut rt.state, "get_status", json!({}))?;
+                    json!({
+                        "input":"mic", "replacement":"new", "restore_sends":true,
+                        "expected_sends":reviewed["inputs"][0]["sends"]
+                    })
+                }
+                "remove_input" => json!({"input":"mic"}),
+                _ => json!({"output":"phones"}),
+            };
+            rt.update(|s, _| {
+                call_tool(s, change, args).unwrap();
+                assert!(s.engine.is_none() && s.session.inputs[0].sends[0]);
+            });
+            rt.frame(0.5);
+            let mix = rt.state.session.clone();
+            let save = rt.state.save;
+            assert!(rt.find(row).is_some());
+            let selected = guide_shows(&rt, "SELECTED");
+            rt.click("guideStep2");
+            let editable = rt.find("guideSendSwitch").is_some();
+            rt.click("guideStep4");
+            let reports = live_reports(&mut rt.state);
+            let mut speech = crate::audio::Meters::for_session(&mix);
+            speech.frames = 4 * crate::dsp::N as u64;
+            speech.inputs[0].audible = true;
+            speech.inputs[0].window = crate::audio::WindowPeaks {
+                raw: 0.4,
+                stereo: 0.3,
+                mono: 0.3,
+            };
+            reports.send(Ok(speech.clone()))?;
+            rt.update(|s, _| assert!(s.drain_reports()));
+            rt.frame(0.5);
+            assert!(
+                crate::signal::Routes::new(&rt.state)
+                    .first_call_route(0, 0)
+                    .signal_present
+            );
+            let waiting = guide_shows(&rt, "Updating meters");
+            assert!(
+                !selected && !editable && !waiting,
+                "{change}: selected={selected}, editable={editable}, updating meters={waiting}"
+            );
+            assert!(rt.find("guideVerifiedBanner").is_none());
+            assert!(rt.find("guideVerifyRoute").is_none());
+            let mut quiet = speech.clone();
+            quiet.frames *= 2;
+            quiet.inputs[0].window = Default::default();
+            reports.send(Ok(quiet))?;
+            rt.update(|s, _| assert!(s.drain_reports()));
+            rt.click(choose);
+            assert!(rt.find(row).is_some() && !guide_shows(&rt, "SELECTED"));
+            rt.click(row);
+            assert!(guide_shows(&rt, "SELECTED"));
+            rt.click("guideStep4");
+            assert!(rt.find("guideVerifyRoute").is_some());
+            assert!(rt.find("guideVerifiedBanner").is_none());
+            speech.frames *= 3;
+            reports.send(Ok(speech))?;
+            rt.update(|s, _| assert!(s.drain_reports()));
+            rt.frame(0.5);
+            assert!(rt.find("guideVerifiedBanner").is_some());
+            assert!(rt.state.session == mix && rt.state.save == save);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn first_call_mcp_additions_do_not_select_rows_in_an_open_guide() -> Result<()> {
+    run_confirmation_test(|| {
+        let mut s = diagnostic_state();
+        s.devices.outputs.push(s.session.outputs[0].device.clone());
+        s.session = Session::default();
+        let mut rt = action_runtime(s);
+        rt.click("deskFirstCall");
+        rt.update(|s, _| {
+            call_tool(s, "add_input", json!({"input":"mic"})).unwrap();
+            call_tool(s, "add_output", json!({"output":"phones"})).unwrap();
+        });
+        rt.frame(0.5);
+        let mix = rt.state.session.clone();
+        let save = rt.state.save;
+        assert!(rt.find("guidePickExistingmic").is_some() && !guide_shows(&rt, "SELECTED"));
+        rt.click("guideNext");
+        assert!(rt.find("guidePickOutputphones").is_some() && !guide_shows(&rt, "SELECTED"));
+        for step in 2..=5 {
+            rt.click("guideSkip");
+            assert!(rt.find("guideChooseMic").is_some() && rt.find("guideChooseOutput").is_some());
+            assert_eq!(rt.find("guideFinish").is_some(), step == 5);
+        }
+        rt.click("guideBack");
+        rt.click("guideChooseMic");
+        rt.click("guidePickExistingmic");
+        rt.click("guideStep4");
+        assert!(rt.find("guideChooseMic").is_none() && rt.find("guideChooseOutput").is_some());
+        rt.click("guideClose");
+        rt.click("deskFirstCall");
+        assert!(guide_shows(&rt, "SELECTED"));
+        rt.click("guideNext");
+        assert!(guide_shows(&rt, "SELECTED"));
+        rt.click("guideNext");
+        assert!(rt.find("guideSendSwitch").is_some());
+        assert!(!mix.inputs[0].sends[0] && rt.state.engine.is_none());
+        assert!(rt.state.session == mix && rt.state.save == save);
+        Ok(())
+    })
+}
+
 #[test]
 fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1440,8 +2171,104 @@ fn profile_replacement_preview_and_stereo_commands_share_mixer_state() -> anyhow
 }
 
 #[test]
-fn replacement_requires_the_exact_reviewed_active_destinations() -> Result<()> {
+fn source_identity_edit_follows_the_audition_and_clears_retired_selection() -> Result<()> {
+    for (command, args, first) in [
+        ("remove_input", json!({"input":"mic"}), "second"),
+        (
+            "replace_input",
+            json!({"input":"mic","replacement":"new"}),
+            "new",
+        ),
+    ] {
+        for selected in [0, 1] {
+            let mut s = diagnostic_state();
+            let device = |id: &str| Device {
+                id: id.into(),
+                name: id.into(),
+            };
+            s.session.inputs.push(Channel::new(device("second"), 1));
+            s.devices.inputs.push(device("new"));
+            s.tab = ui::TUNE;
+            s.select(selected);
+            s.set_inspector(crate::Inspector::Presets);
+            s.start_preset_preview("Busy room");
+            s.preset_name = TextEdit::new("Draft");
+            s.remove_preset = Some("Pending".into());
+            s.history[0].before = 0.5;
+            let original = s.session.inputs[selected].clone();
+            let preview = s.live_session(false);
+            assert_eq!(preview.audition, Some(selected));
+            let (tx, updates) = std::sync::mpsc::channel();
+            s.live_sink = Some(tx);
+
+            let result = call_tool(&mut s, command, args.clone())?;
+            assert_eq!(s.session.inputs[0].source.id, first);
+            assert!(s.save.is_some() && s.session.audition.is_none());
+            let published = updates.try_recv()?;
+            assert!(updates.try_recv().is_err());
+            if selected == 1 {
+                // The audition follows the second input, even if it shifted to row zero.
+                let index = s.session.inputs.len() - 1;
+                assert_eq!(s.selected, index);
+                assert!(s.session.inputs[index] == original);
+                assert!(s.inspector == crate::Inspector::Presets);
+                assert_eq!(s.preset_name.text, "Draft");
+                assert_eq!(s.remove_preset.as_deref(), Some("Pending"));
+                assert_eq!(s.history[0].before, 0.5);
+                assert_eq!(result["preset_preview"]["input"], "second");
+                assert_eq!(published.audition, Some(index));
+                assert!(published.inputs[index] == preview.inputs[selected]);
+            } else {
+                // A different ID now owns row zero, even though selected is still zero.
+                assert_eq!(s.selected, 0);
+                assert!(s.inspector == crate::Inspector::Effect);
+                assert!(s.preset_name.text.is_empty() && s.remove_preset.is_none());
+                assert_eq!(s.history[0].before, 0.);
+                assert!(result["preset_preview"].is_null() && s.preset_preview.is_none());
+                assert!(published.audition.is_none() && published == s.session);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn source_identity_edit_rejections_leave_the_live_audition_untouched() {
+    let mut s = diagnostic_state();
+    s.devices.inputs.push(Device {
+        id: "new".into(),
+        name: "New".into(),
+    });
+    s.tab = ui::TUNE;
+    s.set_inspector(crate::Inspector::Presets);
+    s.start_preset_preview("Busy room");
+    let _reports = live_reports(&mut s);
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
+    let session = s.session.clone();
+    let preview = s.preset_preview.clone();
+    assert!(preview.is_some());
+    for (command, args, message) in [
+        ("remove_input", json!({"input":"mic"}), "last input"),
+        (
+            "replace_input",
+            json!({"input":"mic","replacement":"new"}),
+            "Stop the mix",
+        ),
+    ] {
+        let error = call_tool(&mut s, command, args).unwrap_err();
+        assert!(error.to_string().contains(message));
+        assert!(s.session == session && s.save.is_none());
+        assert!(s.preset_preview == preview && s.active_preset_preview().is_some());
+        assert!(updates.try_recv().is_err());
+    }
+}
+
+#[test]
+fn source_identity_review_requires_exact_destinations_only_for_restoration() -> Result<()> {
     let mut s = State::test_state();
+    let (tx, updates) = std::sync::mpsc::channel();
+    s.live_sink = Some(tx);
     let device = |id: &str| Device {
         id: id.into(),
         name: id.into(),
@@ -1456,12 +2283,15 @@ fn replacement_requires_the_exact_reviewed_active_destinations() -> Result<()> {
     s.devices.inputs.push(device("new"));
 
     let mut args = json!({"input":"old","replacement":"new","restore_sends":true});
+    let before = s.session.clone();
     assert!(
         call_tool(&mut s, "replace_input", args.clone())
             .unwrap_err()
             .to_string()
             .contains("expected_sends")
     );
+    assert!(s.session == before && s.save.is_none());
+    assert!(updates.try_recv().is_err());
     let reviewed = call_tool(&mut s, "get_status", json!({}))?;
     args["expected_sends"] = reviewed["inputs"][0]["sends"].clone();
     assert_eq!(args["expected_sends"], json!(["phones"]));
@@ -1474,11 +2304,15 @@ fn replacement_requires_the_exact_reviewed_active_destinations() -> Result<()> {
         assert!(error.to_string().contains("Send destinations changed"));
         assert!(s.session == before);
         assert!(s.save.is_none());
+        assert!(updates.try_recv().is_err());
     }
 
     s.session.inputs[0].sends = vec![true, true, false];
     args["expected_sends"] = json!(["phones", "phones"]);
+    let before = s.session.clone();
     assert!(call_tool(&mut s, "replace_input", args.clone()).is_err());
+    assert!(s.session == before && s.save.is_none());
+    assert!(updates.try_recv().is_err());
     let reviewed = call_tool(&mut s, "get_status", json!({}))?;
     args["expected_sends"] = reviewed["inputs"][0]["sends"].clone();
     args["expected_sends"].as_array_mut().unwrap().reverse();
@@ -1490,5 +2324,21 @@ fn replacement_requires_the_exact_reviewed_active_destinations() -> Result<()> {
     );
     assert_eq!(s.session.inputs[0].send_gain, [-2., -4., -8.]);
     assert!(s.engine.is_none());
+    assert!(s.save.take().is_some());
+    assert!(updates.try_recv()? == s.session);
+    assert!(updates.try_recv().is_err());
+
+    s.devices.inputs.push(device("old"));
+    let result = call_tool(
+        &mut s,
+        "replace_input",
+        json!({"input":"new","replacement":"old"}),
+    )?;
+    assert_eq!(result["inputs"][0]["id"], "old");
+    assert_eq!(result["inputs"][0]["sends"], json!([]));
+    assert_eq!(s.session.inputs[0].send_gain, [-2., -4., -8.]);
+    assert!(s.save.is_some());
+    assert!(updates.try_recv()? == s.session);
+    assert!(updates.try_recv().is_err());
     Ok(())
 }

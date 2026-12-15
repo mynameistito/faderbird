@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -159,6 +159,12 @@ impl Device {
     pub fn is_mixer(&self) -> bool {
         self.id == "voxarc:mic"
     }
+    fn is_mixer_or_legacy(&self) -> bool {
+        self.is_mixer() || self.id == "blood:mic"
+    }
+    pub fn playback_output(&self) -> bool {
+        !self.is_mixer_or_legacy() && !self.name.to_ascii_lowercase().contains("16ch")
+    }
     pub fn cable(&self) -> bool {
         let n = self.name.to_lowercase();
         n.contains("cable") && !n.contains("16ch")
@@ -269,6 +275,19 @@ impl Channel {
         Self::PUSH_KEYS
             .into_iter()
             .find_map(|(key, name)| (self.key == key).then_some(name))
+    }
+    pub(crate) fn select_plugin(&mut self, path: Option<PathBuf>) -> Result<()> {
+        let insert = self
+            .stages
+            .iter_mut()
+            .find(|stage| stage.kind == Plugin)
+            .context("Missing insert")?;
+        if path.is_none() || self.plugin != path {
+            self.controls.clear();
+        }
+        self.plugin = path;
+        insert.on = false;
+        Ok(())
     }
     pub fn disable_plugin(&mut self) -> bool {
         let mut disabled = false;
@@ -389,7 +408,7 @@ pub struct Session {
 impl Session {
     pub(crate) fn refresh_virtual_mic(&mut self) {
         for bus in &mut self.outputs {
-            if bus.device.is_mixer() || bus.device.id == "blood:mic" {
+            if bus.device.is_mixer_or_legacy() {
                 bus.device = Device::virtual_mic();
             }
         }
@@ -406,7 +425,7 @@ impl Session {
         if let Some(bus) = self
             .outputs
             .iter_mut()
-            .find(|b| b.device.is_mixer() || b.device.id == "blood:mic")
+            .find(|b| b.device.is_mixer_or_legacy())
         {
             let changed = bus.device != Device::virtual_mic();
             bus.device = Device::virtual_mic();
@@ -566,16 +585,12 @@ impl Session {
                 "Sync delay out of range for '{}'.",
                 ch.source.name
             );
-            if let Some(fb) = &ch.fallback {
-                ensure!(
-                    !fb.id.trim().is_empty()
-                        && !fb.media()
-                        && !fb.is_mixer()
-                        && fb.id != "blood:mic"
-                        && fb.id != ch.source.id,
-                    "Invalid fallback microphone."
-                );
-            }
+            ensure!(
+                ch.controls
+                    .values()
+                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+                "Plugin control value out of range."
+            );
             ensure!(
                 ch.push_key_name().is_some(),
                 "Invalid push key binding for '{}'.",
@@ -584,14 +599,16 @@ impl Session {
         }
         Ok(())
     }
-    pub fn validate_snapshot(&self) -> Result<()> {
-        self.validate_mixer_settings()?;
+    fn validate_endpoints(&self) -> Result<()> {
+        let valid_reference_or_fallback = |device: &Device| {
+            !device.id.trim().is_empty() && !device.media() && !device.is_mixer_or_legacy()
+        };
         let mut seen_outputs = HashSet::with_capacity(self.outputs.len());
         for bus in &self.outputs {
             let id = bus.device.id.as_str();
             ensure!(!id.trim().is_empty(), "Output device is missing an ID.");
             ensure!(
-                bus.device.app().is_none() && bus.device.playback_id().is_none(),
+                !bus.device.media(),
                 "Output device {} is not a valid destination.",
                 bus.device.name
             );
@@ -600,11 +617,7 @@ impl Session {
         }
         if let Some(ref_dev) = &self.reference {
             ensure!(
-                !ref_dev.id.trim().is_empty()
-                    && ref_dev.app().is_none()
-                    && ref_dev.playback_id().is_none()
-                    && !ref_dev.is_mixer()
-                    && ref_dev.id != "blood:mic",
+                valid_reference_or_fallback(ref_dev),
                 "Invalid echo reference device."
             );
         }
@@ -614,10 +627,10 @@ impl Session {
             ensure!(!id.trim().is_empty(), "Input source is missing an ID.");
             ensure!(
                 ch.source.app().is_none(),
-                "Session-only app channels cannot be stored in a profile."
+                "Session-only app channels cannot be saved."
             );
             ensure!(
-                !ch.source.is_mixer() && id != "blood:mic",
+                !ch.source.is_mixer_or_legacy(),
                 "Invalid input source ID: {id}"
             );
             if let Some(playback) = ch.source.playback_id() {
@@ -627,6 +640,19 @@ impl Session {
                 );
             }
             ensure!(seen_inputs.insert(id), "Duplicate input device ID: {id}");
+            if let Some(fb) = &ch.fallback {
+                ensure!(
+                    valid_reference_or_fallback(fb) && fb.id != ch.source.id,
+                    "Invalid fallback microphone."
+                );
+            }
+        }
+        Ok(())
+    }
+    pub fn validate_snapshot(&self) -> Result<()> {
+        self.validate_endpoints()?;
+        self.validate_mixer_settings()?;
+        for ch in &self.inputs {
             ensure!(
                 ch.sends.len() == self.outputs.len() && ch.send_gain.len() == self.outputs.len(),
                 "Channel sends do not match output count."
@@ -636,12 +662,6 @@ impl Session {
                     .iter()
                     .all(|g| g.is_finite() && (-60.0..=12.0).contains(g)),
                 "Send gain out of range."
-            );
-            ensure!(
-                ch.controls
-                    .values()
-                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
-                "Plugin control value out of range."
             );
             ch.validate_stages()?;
         }
@@ -666,20 +686,11 @@ impl Session {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
             .join("VoxArc/session.json")
     }
-    pub(crate) fn validate_and_normalize(&mut self) -> anyhow::Result<()> {
-        let mut inputs = std::collections::HashSet::new();
+    pub(crate) fn validate_and_normalize(&mut self) -> Result<()> {
+        self.validate_endpoints()?;
+        self.validate_mixer_settings()?;
         for ch in &mut self.inputs {
-            anyhow::ensure!(
-                inputs.insert(&ch.source.id),
-                "Duplicate input device ID: {}",
-                ch.source.id
-            );
-            anyhow::ensure!(
-                ch.source.app().is_none(),
-                "Session contains a session-only application input ({})",
-                ch.source.name
-            );
-            anyhow::ensure!(
+            ensure!(
                 ch.stages.len() == ORDER.len(),
                 "Input '{}' has {} effects (expected {})",
                 ch.source.name,
@@ -689,7 +700,7 @@ impl Session {
             ch.sends.resize(self.outputs.len(), false);
             ch.send_gain.resize(self.outputs.len(), 0.);
             for gain in &mut ch.send_gain {
-                anyhow::ensure!(
+                ensure!(
                     gain.is_finite(),
                     "Input '{}' has non-finite send gain",
                     ch.source.name
@@ -700,14 +711,14 @@ impl Session {
                 let stage = ch.stages.iter_mut().find(|x| x.kind == fx).ok_or_else(|| {
                     anyhow::anyhow!("Input '{}' is missing effect {}", ch.source.name, fx.name())
                 })?;
-                anyhow::ensure!(
+                ensure!(
                     stage.values.len() == fx.params().len(),
                     "Input '{}' has invalid parameter count for {}",
                     ch.source.name,
                     fx.name()
                 );
                 for (v, p) in stage.values.iter_mut().zip(fx.params()) {
-                    anyhow::ensure!(
+                    ensure!(
                         v.is_finite(),
                         "Input '{}' has non-finite {} parameter",
                         ch.source.name,
@@ -721,21 +732,84 @@ impl Session {
             }
         }
         self.refresh_virtual_mic();
-        let mut outputs = std::collections::HashSet::new();
-        for bus in &self.outputs {
-            anyhow::ensure!(
-                outputs.insert(&bus.device.id),
-                "Duplicate output device ID: {}",
-                bus.device.id
-            );
-        }
-        self.validate_mixer_settings()
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(id: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: id.into(),
+        }
+    }
+
+    #[test]
+    fn plugin_controls_must_be_finite_and_normalized_in_sessions_and_profiles() -> Result<()> {
+        let mut session = Session::default();
+        session.add_bus(Device::virtual_mic());
+        let mut mic = Channel::new(device("mic"), 1);
+        mic.controls.extend([(7, 0.0), (8, 1.0)]);
+        session.inputs.push(mic);
+        session.validate_snapshot()?;
+        session.validate_and_normalize()?;
+        assert_eq!(session.inputs[0].controls[&7], 0.0);
+        assert_eq!(session.inputs[0].controls[&8], 1.0);
+
+        for invalid in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            session.inputs[0].controls.insert(9, invalid);
+            assert!(session.validate_snapshot().is_err(), "{invalid}");
+            assert!(session.validate_and_normalize().is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offline_endpoints_survive_session_and_profile_validation() -> Result<()> {
+        let mut session = Session::default();
+        session.add_bus(device("offline-phones"));
+        let mut mic = Channel::new(device("offline-mic"), 1);
+        mic.fallback = Some(device("offline-backup"));
+        session.inputs.push(mic);
+        session
+            .inputs
+            .push(Channel::new(device("offline-speakers").loopback(), 1));
+        session.reference = Some(device("offline-reference"));
+
+        let original = session.clone();
+        session.validate_snapshot()?;
+        session.validate_and_normalize()?;
+        assert!(session == original);
+        Ok(())
+    }
+
+    #[test]
+    fn sessions_allow_incomplete_sends_and_echo_setup() -> Result<()> {
+        let mut session = Session::default();
+        session.add_bus(device("phones"));
+        session.inputs.push(Channel::new(device("mic"), 0));
+        assert!(session.validate_snapshot().is_err());
+        session.validate_and_normalize()?;
+        assert_eq!(session.inputs[0].sends, [false]);
+        assert_eq!(session.inputs[0].send_gain, [0.0]);
+        session.validate_snapshot()?;
+
+        session.inputs[0]
+            .stages
+            .iter_mut()
+            .find(|s| s.kind == Echo)
+            .unwrap()
+            .on = true;
+        assert!(session.validate_snapshot().is_err());
+        session.validate_and_normalize()?;
+        assert!(session.inputs[0].active(Echo));
+        assert!(session.reference.is_none());
+        Ok(())
+    }
+
     #[test]
     fn output_modes_default_to_stereo_and_round_trip() -> Result<()> {
         let mut session: Session = serde_json::from_value(serde_json::json!({
@@ -873,7 +947,11 @@ mod tests {
         s.inputs[0].sends[1] = true;
         s.inputs[0].send_gain[1] = -8.;
         assert!(!s.playback_cycle());
+        s.validate_snapshot().unwrap();
         s.inputs[1].sends[0] = true;
+        assert!(s.playback_cycle());
+        assert!(s.validate_snapshot().is_err());
+        s.validate_and_normalize().unwrap();
         assert!(s.playback_cycle());
         s.inputs[1].sends[0] = false;
         s.inputs[0].sends[0] = true;

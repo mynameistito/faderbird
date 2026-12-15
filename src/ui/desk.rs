@@ -336,15 +336,11 @@ fn picker_panel(s: &State, kind: Picker) -> El {
     .child(fine("New channels start with all sends off.").wrap())
 }
 
-fn playback_output(d: &Device) -> bool {
-    !d.is_mixer() && d.id != "blood:mic" && !d.name.to_ascii_lowercase().contains("16ch")
-}
-
 fn pick_output(s: &mut State, id: &str, tx: &mut rune::Tx) {
     s.error.clear();
     if output_index(s, id).is_none() {
         let mic = Device::virtual_mic();
-        let device = if id == mic.id {
+        if id == mic.id {
             if !route_status::VirtualMicFacts::availability(s).0 {
                 s.error = "Faderbird Mic is available on Windows.".into();
                 return;
@@ -353,20 +349,11 @@ fn pick_output(s: &mut State, id: &str, tx: &mut rune::Tx) {
                 s.error = e.to_string();
                 return;
             }
-            mic
-        } else if let Some(d) = s
-            .devices
-            .outputs
-            .iter()
-            .find(|d| d.id == id && playback_output(d))
-        {
-            d.clone()
-        } else {
-            s.error = "That output is no longer available. Refresh devices and try again.".into();
+            s.session.add_bus(mic);
+            s.changed();
+        } else if !add_playback_output(s, id) {
             return;
-        };
-        s.session.add_bus(device);
-        s.changed();
+        }
     }
     s.desk.select_destination(id.into());
     s.desk.close_picker();
@@ -385,9 +372,7 @@ fn output_picker(s: &State) -> El {
     let virtual_mic = supported.then(Device::virtual_mic);
     for d in virtual_mic.iter().chain(
         s.devices
-            .outputs
-            .iter()
-            .filter(|d| playback_output(d))
+            .playback_outputs()
             .filter(|d| shown.insert(d.id.as_str())),
     ) {
         let id = d.id.clone();
@@ -923,6 +908,11 @@ mod tests {
     #[test]
     fn ducking_edits_only_the_selected_output_and_fits_the_minimum_window() {
         let mut s = State::test_state();
+        s.desk.test_virtual_mic = Some(route_status::VirtualMicProbe {
+            supported: true,
+            driver_installed: true,
+            connected: true,
+        });
         s.session.add_bus(Device::virtual_mic());
         s.session
             .add_bus(device("phones", "Headphones (USB Audio Device)"));
@@ -985,12 +975,22 @@ mod tests {
         check_layout(&rt);
         rt.click("cancelNumber");
         rt.click("deskDuckphones");
-        rt.key(rune::Key::Text("12.5".into()).into());
+        rt.key(rune::Key::Text("12.4".into()).into());
         rt.click("applyNumber");
         let mut expected = before;
-        expected.outputs[1].duck_db = 12.5;
+        expected.outputs[1].duck_db = 12.4;
         assert!(rt.state.session == expected);
         assert!(rx.try_recv().unwrap() == expected);
+        assert!(rt.state.save.take().is_some());
+        assert!(rt.accessibility_action(
+            "deskDuckphonesTrack",
+            rune::accesskit::Action::SetValue,
+            Some(rune::accesskit::ActionData::NumericValue(12.4))
+        ));
+        rt.frame(0.02);
+        assert!(rt.state.session == expected);
+        assert!(rt.state.save.is_none());
+        assert!(rx.try_recv().is_err());
         rt.update(|s, _| {
             s.engine = Some(crate::audio::test_engine());
             s.meters = crate::audio::Meters::for_session(&s.session);
@@ -1012,7 +1012,10 @@ mod tests {
                 .any(|el| el.key.as_deref() == Some("deskDuckLivevoxarc:mic")
                     && el.text.as_deref() == Some("Off"))
         );
-        assert!(!output_ducking("phones".into())(&mut rt.state, 6.));
+        assert_eq!(
+            output_ducking("phones".into())(&mut rt.state, 6.),
+            FaderEdit::Rejected
+        );
         assert!(rt.state.session == expected);
     }
 
@@ -1029,14 +1032,23 @@ mod tests {
             speakers,
             phones.clone(),
             phones,
-            device("excluded", "CABLE Input (16CH)"),
+            device("cable", "CABLE Input"),
+            device("lower", "Speakers (16ch)"),
+            device("upper", "CABLE Input (16CH)"),
+            device("mixed", "USB 16Ch"),
+            device("blood:mic", "Legacy mic"),
+            device("voxarc:mic", "Duplicate mic"),
         ];
         let mut rt = mixer(s);
 
         rt.click("deskAddOutput");
         assert_eq!(rt.state.tab, 0);
         assert!(rt.find("deskScanStatus").is_some());
-        assert!(rt.find("deskPickOutputexcluded").is_none());
+        assert!(rt.find("deskPickOutputcable").is_some());
+        for id in ["lower", "upper", "mixed", "blood:mic"] {
+            assert!(rt.find(&format!("deskPickOutput{id}")).is_none());
+        }
+        assert!(rt.find_all_by_role("button", "Duplicate mic").is_empty());
         assert_eq!(
             rt.find_all_by_role("button", "Headphones (USB Audio Device)")
                 .len(),
@@ -1085,6 +1097,12 @@ mod tests {
         rt.click("confirmRemoveOutputphones");
         assert_eq!(rt.state.session.inputs[0].sends, [true]);
         assert_eq!(rt.state.session.inputs[0].send_gain, [-7.5]);
+
+        rt.click("deskAddOutput");
+        rt.click("deskPickOutputcable");
+        assert_eq!(rt.state.session.outputs[1].device.id, "cable");
+        assert_eq!(rt.state.session.inputs[0].sends, [true, false]);
+        assert_eq!(rt.state.session.inputs[0].send_gain, [-7.5, 0.]);
     }
 
     #[test]
@@ -1101,14 +1119,18 @@ mod tests {
         assert!(rt.state.error.contains("no longer available"));
         assert!(rt.find("deskOutputPicker").is_some());
 
-        click_while_changing(&mut rt, "deskPickOutputreused", |s| {
-            s.devices.outputs[0].name = "CABLE Input (16ch)".into();
-        });
-        assert!(rt.state.session.outputs.is_empty());
-        assert!(rt.find("deskPickOutputreused").is_none());
+        for name in ["CABLE Input (16ch)", "Speakers (16CH)", "USB 16cH"] {
+            click_while_changing(&mut rt, "deskPickOutputreused", |s| {
+                s.devices.outputs[0].name = name.into();
+            });
+            assert!(rt.state.session.outputs.is_empty());
+            assert!(rt.state.error.contains("no longer available"));
+            assert!(rt.find("deskPickOutputreused").is_none());
 
-        rt.update(|s, _| s.devices.outputs[0].name = "USB output".into());
-        rt.frame(0.02);
+            rt.update(|s, _| s.devices.outputs[0].name = "USB output".into());
+            rt.frame(0.02);
+        }
+
         click_while_changing(&mut rt, "deskPickOutputreused", |s| {
             s.session.add_bus(device("reused", "USB output"));
             s.session.outputs[0].gain = -6.;
@@ -1118,6 +1140,411 @@ mod tests {
         assert_eq!(rt.state.desk.selected(&rt.state.session), Some(0));
         assert!(rt.state.error.is_empty());
         assert_eq!(rt.state.tab, 0);
+    }
+
+    const ROUTING_SIZES: [(f32, f32); 2] = [(1070., 650.), (1440., 900.)];
+    const CONFERENCE_MIC: &str =
+        "Microphone (Conference Room USB Audio Interface – Channels 1 and 2)";
+    const PLAYER: &str = "Música de São Paulo – Écoute au casque 🎧 · Студийный монитор";
+
+    fn routing_picker(size: (f32, f32), extra: usize) -> rune::Runtime<State> {
+        let mut s = State::test_state();
+        s.tab = 1;
+        s.desk.test_virtual_mic = Some(route_status::VirtualMicProbe {
+            supported: cfg!(windows),
+            driver_installed: true,
+            connected: false,
+        });
+        s.desk.routing_paused = true;
+        for i in 0..extra {
+            s.devices.inputs.push(device(&format!("mic{i}"), "Mic"));
+            s.devices.outputs.push(device(&format!("out{i}"), "Output"));
+        }
+        let mic = device("conference", CONFERENCE_MIC);
+        s.session.inputs.push(Channel::new(mic.clone(), 0));
+        s.devices.inputs.extend([mic, device("desk", "Desk mic")]);
+        s.devices.apps.push(device("music", PLAYER));
+        s.devices
+            .paused_apps
+            .push(device("paused", &"LongAppName".repeat(30)));
+        s.devices.outputs.extend([
+            device(
+                "display",
+                "Conference Room Display Audio (Digital High Definition Audio)",
+            ),
+            device("phones", "Headphones"),
+            device(
+                "usb",
+                "ÉcouteursUSBStudioMonitorStreamingAudioInterfaceChannel42",
+            ),
+        ]);
+        let mut rt = rune::Runtime::new(s, super::super::view, size, rune::Env::new(true, 1.));
+        rt.frame(0.);
+        rt
+    }
+
+    fn routing_row<'a>(
+        elements: &'a [rune::ElementInfo],
+        key: &str,
+    ) -> (&'a rune::ElementInfo, &'a rune::ElementInfo) {
+        let (i, row) = elements
+            .iter()
+            .enumerate()
+            .find(|(_, e)| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} missing"));
+        let text = elements
+            .iter()
+            .find(|e| e.parent == Some(i) && e.text.is_some())
+            .unwrap_or_else(|| panic!("{key} missing label"));
+        (row, text)
+    }
+
+    #[test]
+    fn routing_labels_fit_their_buttons() {
+        for size in ROUTING_SIZES {
+            let mut rt = routing_picker(size, 0);
+            let frame = rt.frame_snapshot(0.02).snapshot;
+            let elements = rt.elements();
+            let check = |key: &str, expected: &str| {
+                let (row, text) = routing_row(&elements, key);
+                let [x, y, w, h] = row.rect;
+                let [left, top, right, bottom] = row.inset;
+                let [tx, ty, tw, th] = text.rect;
+                let [width, height] = text.text_size.unwrap();
+                // text_cut misses a centered label clipped by the picker at both ends.
+                assert!(
+                    tx >= x + left
+                        && tx + tw <= x + w - right
+                        && ty >= y + top
+                        && ty + th <= y + h - bottom,
+                    "{key}: {:?} in {:?} inset {:?}",
+                    text.rect,
+                    row.rect,
+                    row.inset
+                );
+                assert!(
+                    width <= tw && height <= th,
+                    "{key}: {width}×{height} in {tw}×{th}"
+                );
+                assert_eq!(row.role, "button");
+                assert!(row.focusable && !row.disabled && !row.inert);
+                assert_eq!(row.accessible_name.as_deref(), Some(expected));
+                assert_eq!(text.text, row.accessible_name);
+                assert_eq!(text.text_cut, key == "routingSource-paused", "{key}");
+                let selected = expected.starts_with('✓');
+                assert_eq!(text.text_color, Some(c(if selected { RED } else { WHITE })));
+                if key == "routingSource-desk" || key.ends_with("phones") {
+                    assert_eq!(h, 32.);
+                    assert!((tx + tw / 2. - (x + w / 2.)).abs() < 0.5);
+                } else {
+                    assert!(h > 32. && h <= 64., "{key}: {h}");
+                }
+                if matches!(
+                    key,
+                    "routingSource-conference" | "routingSource-paused" | "routingAddOutputdisplay"
+                ) {
+                    assert_eq!(text.visible, text.rect, "{key}");
+                }
+            };
+            check("routingSource-conference", &format!("✓  {CONFERENCE_MIC}"));
+            check("routingSource-desk", "+  Desk mic");
+            check("routingSource-music", &format!("+  {PLAYER}"));
+            let paused = &rt.state.devices.paused_apps[0].name;
+            check("routingSource-paused", &format!("+  {paused} · Paused"));
+            for Device { id, name } in &rt.state.devices.outputs {
+                check(&format!("routingAddOutput{id}"), &format!("+   {name}"));
+                if cfg!(windows) {
+                    check(&format!("routingEcho{id}"), name);
+                }
+                if cfg!(all(windows, not(feature = "portable"))) {
+                    check(
+                        &format!("routingSource-loopback:{id}"),
+                        &format!("+  {name}"),
+                    );
+                }
+            }
+
+            // ElementInfo.text keeps the full value even when the painted text is elided.
+            assert!(frame.commands.iter().any(|cmd| {
+                let rune::PaintCommand::Text(run) = cmd else {
+                    return false;
+                };
+                run.line_index == 0
+                    && run.display[run.bytes.clone()].contains("LongApp")
+                    && run.display.starts_with("+  ")
+                    && run.display.contains('…')
+                    && run.display.ends_with(" · Paused")
+            }));
+            for picker in ["source-picker", "bus-picker"] {
+                let i = elements
+                    .iter()
+                    .position(|e| e.key.as_deref() == Some(picker))
+                    .unwrap();
+                let mut bottom = 0.;
+                for row in elements.iter().filter(|e| e.parent == Some(i)) {
+                    assert!(row.rect[1] >= bottom, "{} overlaps previous row", row.path);
+                    bottom = row.rect[1] + row.rect[3];
+                }
+            }
+        }
+    }
+
+    fn press_wrapped_row(rt: &mut rune::Runtime<State>, picker: &str, key: &str, next: &str) {
+        let (x, y) = rt.find(picker).unwrap();
+        let before = rt.scroll_offset_f64(picker).unwrap().1;
+        rt.wheel_began();
+        rt.wheel(x, y, y - rt.find(key).unwrap().1);
+        rt.wheel_ended();
+        rt.frame(0.3);
+        rt.settle_all();
+        rt.frame(0.02);
+        assert!(rt.scroll_offset_f64(picker).unwrap().1 > before, "{key}");
+
+        let elements = rt.elements();
+        let (row, text) = routing_row(&elements, key);
+        assert_eq!(row.rect, row.visible, "{key}");
+        let [x, y, w, h] = row.rect;
+        let [tx, ty, _, th] = text.rect;
+        let line = text.text_style.as_ref().unwrap().line_height;
+        assert!(th >= 1.5 * line, "{key} did not wrap");
+        let second = (tx + 8., ty + 1.5 * line);
+        for ((px, py), expected) in [
+            ((x + 4., y + 4.), key),
+            ((x + w - 4., y + h - 4.), key),
+            (second, key),
+            (rt.find(next).unwrap(), next),
+        ] {
+            let hit = rt
+                .element_at_with(px, py, rune::Pick::new().interactive(true))
+                .unwrap();
+            assert_eq!(hit.key(), Some(expected));
+        }
+        rt.pointer_down(second.0, second.1);
+        rt.pointer_up(second.0, second.1);
+        rt.frame(0.02);
+    }
+
+    #[test]
+    fn routing_labels_select_sources_after_scrolling() {
+        for size in ROUTING_SIZES {
+            let mut rt = routing_picker(size, 16);
+            press_wrapped_row(
+                &mut rt,
+                "source-picker",
+                "routingSource-music",
+                "routingSource-paused",
+            );
+            assert_eq!(rt.state.session.inputs[1].source.id, "music");
+            rt.focus_by_role("button", &format!("✓  {PLAYER}"));
+            rt.key(rune::Key::Tab.into());
+            rt.frame(0.02);
+            assert_eq!(rt.presented_focus_key(), Some("routingSource-paused"));
+            rt.key(rune::Key::Text(" ".into()).into());
+            rt.frame(0.02);
+            assert_eq!(rt.state.session.inputs[2].source.id, "paused");
+
+            if cfg!(all(windows, not(feature = "portable"))) {
+                press_wrapped_row(
+                    &mut rt,
+                    "source-picker",
+                    "routingSource-loopback:display",
+                    "routingSource-loopback:phones",
+                );
+                assert_eq!(rt.state.session.inputs[3].source.id, "loopback:display");
+            }
+        }
+    }
+
+    #[test]
+    fn routing_labels_select_destinations_after_scrolling() {
+        for size in ROUTING_SIZES {
+            let mut rt = routing_picker(size, 16);
+            press_wrapped_row(
+                &mut rt,
+                "bus-picker",
+                "routingAddOutputdisplay",
+                "routingAddOutputphones",
+            );
+            assert_eq!(rt.state.session.outputs[0].device.id, "display");
+            rt.click("routingAddOutputphones");
+            assert_eq!(rt.state.session.outputs[1].device.id, "phones");
+            if cfg!(windows) {
+                press_wrapped_row(
+                    &mut rt,
+                    "bus-picker",
+                    "routingEchodisplay",
+                    "routingEchophones",
+                );
+                assert_eq!(rt.state.session.reference.as_ref().unwrap().id, "display");
+            }
+        }
+    }
+
+    #[test]
+    fn routing_labels_keep_output_mixes_reachable() {
+        for size in ROUTING_SIZES {
+            let mut rt = routing_picker(size, 0);
+            let devices = rt.presented("bus-picker").unwrap().0;
+            assert!(devices[0] + devices[2] <= size.0);
+            rt.click("routingSource-paused");
+            let app = "LongAppName".repeat(30);
+            assert_eq!(rt.state.session.inputs[1].source.name, app);
+            for id in ["display", "phones", "usb"] {
+                rt.click(&format!("routingAddOutput{id}"));
+                assert_eq!(rt.state.session.outputs.last().unwrap().device.id, id);
+            }
+            rt.settle_all();
+            rt.frame(0.02);
+            assert_eq!(rt.presented("bus-picker").unwrap().0, devices);
+
+            let send = "routingSendpaused|usb";
+            let (x, y) = rt.find("buses").unwrap();
+            rt.wheel_began();
+            rt.wheel(x, y, y - rt.find(send).unwrap().1);
+            rt.wheel_ended();
+            rt.frame(0.3);
+            rt.settle_all();
+            rt.frame(0.02);
+            assert!(rt.scroll_offset_f64("buses").unwrap().1 > 0.);
+
+            let elements = rt.elements();
+            let [left, _, width, _] = rt.presented("buses").unwrap().0;
+            let check_name = |key: &str, name: &str| {
+                let action = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap();
+                let text = elements
+                    .iter()
+                    .find(|e| e.parent == action.parent && e.text.as_deref() == Some(name))
+                    .unwrap_or_else(|| panic!("Missing name beside {key}"));
+                let [tx, _, tw, th] = text.rect;
+                let [ax, _, aw, _] = action.rect;
+                let [w, h] = text.text_size.unwrap();
+                assert!(
+                    tx >= left && tx + tw <= ax && ax + aw <= left + width,
+                    "{key}: {:?} beside {:?}",
+                    text.rect,
+                    action.rect
+                );
+                assert!(w <= tw && h <= th, "{key}: {w}×{h} in {tw}×{th}");
+                assert_eq!(text.accessible_name.as_deref(), Some(name));
+                (text, action)
+            };
+            for bus in &rt.state.session.outputs {
+                let Device { id, name } = &bus.device;
+                let (title, _) = check_name(&format!("removeOutput{id}"), name);
+                assert!(!title.text_cut, "{id}");
+                if id == "phones" {
+                    assert_eq!(
+                        title.rect[3],
+                        title.text_style.as_ref().unwrap().line_height
+                    );
+                }
+            }
+            let (mic, _) = check_name("routingSendconference|usb", CONFERENCE_MIC);
+            assert!(!mic.text_cut);
+            let (text, switch) = check_name(send, &app);
+            let line = text.text_style.as_ref().unwrap().line_height;
+            assert!(text.text_cut && text.rect[3] <= (3. * line).ceil());
+            assert_eq!(text.visible, text.rect);
+            assert_eq!(switch.visible, switch.rect);
+            let usb = &rt.state.session.outputs[2].device.name;
+            assert_eq!(switch.accessible_name, Some(format!("Send {app} to {usb}")));
+            let (x, y) = rt.find(send).unwrap();
+            let hit = rt
+                .element_at_with(x, y, rune::Pick::new().interactive(true))
+                .unwrap();
+            assert_eq!(hit.key(), Some(send));
+            rt.click(send);
+            assert_eq!(rt.state.session.inputs[0].sends, [false; 3]);
+            assert_eq!(rt.state.session.inputs[1].sends, [false, false, true]);
+        }
+    }
+
+    fn playback_picker(tab: usize) -> rune::Runtime<State> {
+        let mut s = State::test_state();
+        s.tab = tab;
+        s.desk.test_virtual_mic = Some(route_status::VirtualMicProbe {
+            supported: cfg!(windows),
+            driver_installed: true,
+            connected: false,
+        });
+        s.session.add_bus(device("saved", "Saved output (16CH)"));
+        let mut mic = Channel::new(device("mic", "Microphone"), 1);
+        mic.send_gain[0] = -6.;
+        s.session.inputs.push(mic);
+        s.devices.outputs = vec![
+            device("speakers", "Speakers"),
+            device("cable", "CABLE Input"),
+            device("lower", "Speakers (16ch)"),
+            device("upper", "CABLE Input (16CH)"),
+            device("voxarc:mic", "Duplicate mic"),
+            device("blood:mic", "Legacy mic"),
+        ];
+        let mut rt = rune::Runtime::new(
+            s,
+            super::super::view,
+            (1220., 1200.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        rt
+    }
+
+    #[test]
+    fn playback_selection_rechecks_routing_and_guide_outputs() {
+        for (tab, prefix) in [(1, "routingAddOutput"), (guide::TAB, "guideAddOutput")] {
+            let mut rt = playback_picker(tab);
+            if tab == guide::TAB {
+                rt.click("guideStep1");
+                assert!(rt.find("guidePickOutputsaved").is_some());
+            } else {
+                assert!(rt.find("busCardsaved").is_some());
+            }
+            for id in ["lower", "upper", "voxarc:mic", "blood:mic"] {
+                assert!(rt.find(&format!("{prefix}{id}")).is_none());
+            }
+            let before = rt.state.session.clone();
+            click_while_changing(&mut rt, &format!("{prefix}speakers"), |s| {
+                s.devices.outputs[0].name = "Speakers (16CH)".into();
+            });
+            assert!(rt.state.session == before);
+            assert!(rt.state.error.contains("no longer available"));
+            assert!(rt.find(&format!("{prefix}speakers")).is_none());
+
+            rt.click(&format!("{prefix}cable"));
+            assert_eq!(rt.state.session.outputs[1].device.id, "cable");
+            assert_eq!(rt.state.session.inputs[0].sends, [true, false]);
+            assert_eq!(rt.state.session.inputs[0].send_gain, [-6., 0.]);
+        }
+    }
+
+    #[cfg(all(windows, not(feature = "portable")))]
+    #[test]
+    fn playback_selection_rechecks_routing_loopbacks_and_echo() {
+        let mut rt = playback_picker(1);
+        for prefix in ["routingSource-loopback:", "routingEcho"] {
+            for id in ["cable", "lower", "upper", "voxarc:mic", "blood:mic"] {
+                assert!(rt.find(&format!("{prefix}{id}")).is_none());
+            }
+            let before = rt.state.session.clone();
+            let key = format!("{prefix}speakers");
+            click_while_changing(&mut rt, &key, |s| {
+                s.devices.outputs[0].name = "CABLE Input".into();
+            });
+            assert!(rt.state.session == before);
+            assert!(rt.find(&key).is_none());
+            rt.update(|s, _| s.devices.outputs[0].name = "Speakers".into());
+            rt.frame(0.02);
+            rt.click(&key);
+        }
+        assert_eq!(rt.state.session.inputs[1].source.id, "loopback:speakers");
+        assert_eq!(rt.state.session.inputs[1].sends, [false]);
+        assert_eq!(
+            rt.state.session.reference.as_ref(),
+            Some(&rt.state.devices.outputs[0])
+        );
     }
 
     #[test]

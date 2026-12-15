@@ -182,6 +182,9 @@ pub struct Control {
     pub calls: u64,
     pub nv_reply: Option<Reply>,
     pub start_reply: Option<Reply>,
+    // Calls arriving after either scan started need a fresh pair of scans.
+    device_replies: Vec<Reply>,
+    next_device_replies: Vec<Reply>,
 }
 impl Default for Control {
     fn default() -> Self {
@@ -203,6 +206,8 @@ impl Default for Control {
             calls: 0,
             nv_reply: None,
             start_reply: None,
+            device_replies: Vec::new(),
+            next_device_replies: Vec::new(),
         }
     }
 }

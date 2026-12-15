@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     sync::mpsc::{self, Receiver, Sender, SyncSender},
     thread,
     time::Instant,
@@ -17,6 +18,8 @@ mod backend;
 #[cfg(any(not(windows), feature = "portable"))]
 #[path = "audio/portable.rs"]
 mod backend;
+#[cfg(test)]
+mod benchmark;
 mod capture;
 pub mod compare;
 pub mod self_test;
@@ -54,6 +57,7 @@ pub(crate) fn test_engine() -> Engine {
 pub(crate) fn test_engine_for(session: &Session) -> Engine {
     Engine {
         submitted: Arc::new(session.clone()),
+        capture_generation: Arc::default(),
         edit: 0,
         duck_edits: Vec::new(),
         taps: mpsc::channel().0,
@@ -78,6 +82,12 @@ pub(crate) fn check_app(device: &Device) -> Result<()> {
     Ok(())
 }
 impl Devices {
+    pub fn playback_outputs(&self) -> impl Iterator<Item = &Device> {
+        self.outputs.iter().filter(|d| d.playback_output())
+    }
+    pub fn physical_playback(&self) -> impl Iterator<Item = &Device> {
+        self.playback_outputs().filter(|d| !d.cable())
+    }
     pub fn new_channel(&self, device: Device, outputs: usize) -> Result<Channel> {
         if device.app().is_some() {
             ensure!(
@@ -97,13 +107,18 @@ impl Devices {
         if !cfg!(all(windows, not(feature = "portable"))) {
             return vec![];
         }
-        self.outputs
-            .iter()
-            .filter(|d| !d.cable() && !d.name.contains("16ch"))
-            .map(Device::loopback)
-            .collect()
+        self.physical_playback().map(Device::loopback).collect()
     }
 }
+
+// A successful write can still discard older audio. Only the local queue
+// is observable here. Playback at the device remains unconfirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteStatus {
+    Continuous,
+    EvictedOldest,
+}
+
 enum Destination {
     Playback(Sink),
     #[cfg(windows)]
@@ -126,13 +141,13 @@ impl Destination {
             Ok(Self::Playback(Sink::new(d)?))
         }
     }
-    fn write(&mut self, block: &Block, master_period: usize) -> Result<()> {
+    fn write(&mut self, block: &Block, master_period: usize) -> Result<WriteStatus> {
         match self {
             Self::Playback(sink) => sink.write(block, master_period),
             #[cfg(windows)]
             Self::Virtual(writer) => {
                 writer.write(block);
-                Ok(())
+                Ok(WriteStatus::Continuous)
             }
         }
     }
@@ -145,12 +160,12 @@ fn write_output<S>(
     now: Instant,
     open: impl FnOnce(&Device) -> Result<S>,
     render: impl FnOnce() -> Block,
-    write: impl FnOnce(&mut S, &Block) -> Result<()>,
-) -> Result<Option<Block>> {
+    write: impl FnOnce(&mut S, &Block) -> Result<WriteStatus>,
+) -> Result<Option<(Block, WriteStatus)>> {
     let write_block = |stream: &mut S| {
         let block = render();
-        write(stream, &block)?;
-        Ok(block)
+        let status = write(stream, &block)?;
+        Ok((block, status))
     };
     if master {
         let stream = sink.stream.as_mut().context("Main output unavailable")?;
@@ -292,6 +307,8 @@ impl Input {
         solo: bool,
         reference: Option<&Block>,
         tap: &mut Option<compare::LiveTap>,
+        meter: &mut InputMeter,
+        capture_revision: &AtomicU64,
     ) -> Result<bool> {
         let before = self.capture.path;
         let pressed = backend::pressed(c.key);
@@ -308,6 +325,7 @@ impl Input {
                     p.raw
                 }))
             });
+        meter.set_path(self.capture.path, capture_revision);
         // Do not mistake the mixer's clock padding for a microphone packet.
         compare::LiveTap::offer(
             tap,
@@ -623,6 +641,15 @@ impl StereoMeter {
     }
 }
 
+// First Call needs the primary's actual peaks since the last report or edit.
+// Display levels can keep decaying across both boundaries.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WindowPeaks {
+    pub raw: f32,
+    pub stereo: f32,
+    pub mono: f32,
+}
+
 #[derive(Default, Clone)]
 pub struct InputMeter {
     pub capture_error: Option<Arc<str>>,
@@ -631,6 +658,7 @@ pub struct InputMeter {
     pub stereo: StereoMeter,
     pub peak: f32,
     pub mono_peak: f32,
+    pub(crate) window: WindowPeaks,
     pub gate_open: bool,
     pub backup: bool,
     pub offline: bool,
@@ -650,17 +678,31 @@ impl InputMeter {
             ..Default::default()
         };
     }
-    fn set_path(&mut self, path: Path) {
+    fn set_path(&mut self, path: Path, latest: &AtomicU64) {
         let offline = path == Path::Offline;
         let backup = path == Path::Backup;
         if (self.offline, self.backup) != (offline, backup) {
-            // Preserve short switches even when a full report queue skips a block.
+            // Publish before DSP or a possibly dropped report. The worker is
+            // the only writer, and the report copies this exact revision.
+            let capture_changes = self.capture_changes.wrapping_add(1);
+            latest.store(capture_changes, Ordering::Release);
             *self = Self {
                 offline,
                 backup,
-                capture_changes: self.capture_changes.wrapping_add(1),
+                capture_changes,
                 ..Default::default()
             };
+        }
+    }
+    fn update_block(&mut self, raw: f32, peaks: BlockPeaks, audible: bool) {
+        self.raw = raw.max(self.raw * 0.94);
+        self.update_peaks(peaks, audible);
+        if !self.backup && !self.offline {
+            self.window.raw = self.window.raw.max(raw);
+            if audible {
+                self.window.stereo = self.window.stereo.max(peaks.stereo[0]).max(peaks.stereo[1]);
+                self.window.mono = self.window.mono.max(peaks.mono);
+            }
         }
     }
     fn update_peaks(&mut self, peaks: BlockPeaks, audible: bool) {
@@ -686,6 +728,14 @@ pub struct Meters {
     // Share the session that produced the report, including live route edits.
     // The worker never has to copy the full session for a meter update.
     setup: Arc<Session>,
+    // Input indices identify the same primaries for this stream generation.
+    // All its reports share the latest revisions, even when the queue fills.
+    capture_generation: u64,
+    capture_revisions: Arc<[AtomicU64]>,
+    // A missed write or queue eviction invalidates First Call's input
+    // peaks for only the affected destination.
+    window_start: u64,
+    last_missed_frame: Arc<[AtomicU64]>,
     pub controls: Vec<std::sync::Arc<[(u32, String, f32)]>>,
     pub inputs: Vec<InputMeter>,
     pub outputs: Vec<f32>,
@@ -700,15 +750,52 @@ pub struct Meters {
 }
 impl Meters {
     pub(crate) fn for_session(s: &Session) -> Self {
-        Self {
+        let mut meters = Self {
             setup: Arc::new(s.clone()),
+            capture_revisions: s.inputs.iter().map(|_| AtomicU64::new(0)).collect(),
             inputs: vec![InputMeter::default(); s.inputs.len()],
-            outputs: vec![0.; s.outputs.len()],
-            stereo_outputs: vec![StereoMeter::default(); s.outputs.len()],
-            output_errors: vec![None; s.outputs.len()],
-            loudness: vec![Default::default(); s.outputs.len()],
-            media: vec![None; s.outputs.len() * s.inputs.len()],
             ..Default::default()
+        };
+        meters.resize_outputs();
+        meters
+    }
+    fn resize_outputs(&mut self) {
+        let count = self.setup.outputs.len();
+        self.outputs.resize(count, 0.);
+        self.stereo_outputs.resize(count, StereoMeter::default());
+        self.loudness.resize(count, Default::default());
+        self.media.resize(count * self.inputs.len(), None);
+        self.output_errors.resize(count, None);
+        // Appending outputs also starts a new edit, retiring previous proof.
+        self.last_missed_frame = (0..count).map(|_| AtomicU64::new(0)).collect();
+    }
+    pub(crate) fn delivered_since(&self, j: usize, frame: u64) -> bool {
+        self.last_missed_frame
+            .get(j)
+            .is_some_and(|last| last.load(Ordering::Acquire) <= frame)
+    }
+    pub(crate) fn window_delivered(&self, j: usize) -> bool {
+        self.delivered_since(j, self.window_start)
+    }
+    fn begin_edit(&mut self, revision: u64) {
+        // No part of a measurement may be attributed to a later revision,
+        // including an off/on pair drained before the next block.
+        self.edit = revision;
+        self.window_start = self.frames;
+        for input in &mut self.inputs {
+            input.window = WindowPeaks::default();
+        }
+    }
+    fn finish_block(&mut self, tx: &SyncSender<Result<Meters>>) {
+        self.frames += N as u64;
+        if self.frames.is_multiple_of(4 * N as u64) {
+            let _ = tx.try_send(Ok(self.clone()));
+            // A full queue drops this window, never carry it into the next one.
+            self.window_start = self.frames;
+            for input in &mut self.inputs {
+                input.window = WindowPeaks::default();
+                input.levels = StageLevels::default();
+            }
         }
     }
     // The end-of-block reduction cannot be applied to a decaying input peak.
@@ -765,13 +852,18 @@ impl Meters {
     fn update_output(
         &mut self,
         i: usize,
-        block: Option<&Block>,
+        written: Option<&(Block, WriteStatus)>,
         error: Option<&Arc<str>>,
         ceiling: &mut Ceiling,
         meter: &mut Analyzer,
         new_meter: impl FnOnce() -> Result<Analyzer>,
     ) -> Result<()> {
-        let Some(block) = block else {
+        if !matches!(written, Some((_, WriteStatus::Continuous))) {
+            // Invalidate the current window and any queued readings even
+            // if the report containing the discontinuity is dropped.
+            self.last_missed_frame[i].store(self.frames + N as u64, Ordering::Release);
+        }
+        let Some((block, _)) = written else {
             self.outputs[i] = 0.;
             self.stereo_outputs[i] = StereoMeter::default();
             self.loudness[i] = Default::default();
@@ -794,11 +886,20 @@ impl Meters {
     pub(crate) fn media_peak(&self, i: usize, j: usize) -> Option<MediaPeak> {
         self.media.get(j * self.inputs.len() + i).copied().flatten()
     }
-    pub(crate) fn capture_identity(&self, i: usize) -> Option<(bool, bool, u64)> {
-        self.inputs
-            .get(i)
-            .filter(|_| self.frames > 0)
-            .map(|m| (m.offline, m.backup, m.capture_changes))
+    pub(crate) fn capture_identity(&self, i: usize) -> Option<(bool, bool, u64, u64)> {
+        self.inputs.get(i).filter(|_| self.frames > 0).map(|m| {
+            (
+                m.offline,
+                m.backup,
+                self.capture_generation,
+                m.capture_changes,
+            )
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn test_backup(&mut self, i: usize, backup: bool) {
+        let path = if backup { Path::Backup } else { Path::Primary };
+        self.inputs[i].set_path(path, &self.capture_revisions[i]);
     }
     pub fn output_error(&self, i: usize) -> Option<&str> {
         self.output_errors.get(i).and_then(Option::as_deref)
@@ -815,6 +916,7 @@ impl Meters {
 pub(crate) type Update = (Arc<Session>, Option<Arc<Feed>>, u64);
 pub struct Engine {
     submitted: Arc<Session>,
+    capture_generation: Arc<AtomicU64>,
     pub(crate) edit: u64,
     duck_edits: Vec<u64>,
     taps: Sender<compare::LiveTap>,
@@ -842,6 +944,15 @@ impl Engine {
             .get(j)
             .is_none_or(|edit| meters.edit >= *edit)
     }
+    pub(crate) fn capture_current(&self, meters: &Meters, i: usize) -> bool {
+        let Some((_, _, generation, revision)) = meters.capture_identity(i) else {
+            return false;
+        };
+        meters.capture_revisions.get(i).is_some_and(|latest| {
+            latest.load(Ordering::Acquire) == revision
+                && self.capture_generation.load(Ordering::Acquire) == generation
+        })
+    }
     // Dropping both channels requests shutdown and releases blocked sends.
     // The UI only polls completion; device teardown can block indefinitely.
     pub fn retire(self) -> thread::JoinHandle<()> {
@@ -854,17 +965,21 @@ pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
     let (tx, report) = mpsc::sync_channel(4);
     let submitted = Arc::new(session);
     let initial = submitted.clone();
+    let capture_generation = Arc::new(AtomicU64::new(0));
+    let generation = capture_generation.clone();
     let worker = thread::Builder::new()
         .name("Faderbird mixer".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            if let Err(e) = run(initial, rx, &tx, feed, requests) {
+            if let Err(e) = run(initial, rx, &tx, feed, requests, &generation) {
+                generation.fetch_add(1, Ordering::Release);
                 let _ = tx.send(Err(e));
             }
         })
         .expect("audio worker");
     Engine {
         submitted,
+        capture_generation,
         edit: 0,
         duck_edits: Vec::new(),
         taps,
@@ -938,6 +1053,7 @@ fn run(
     tx: &SyncSender<Result<Meters>>,
     mut feed: Option<Arc<Feed>>,
     requests: Receiver<compare::LiveTap>,
+    generation: &AtomicU64,
 ) -> Result<()> {
     backend::init()?;
     let mut tap = None;
@@ -970,6 +1086,7 @@ fn run(
         let mut ceilings: Vec<Ceiling> = Vec::new();
         let mut stats = Meters {
             edit,
+            capture_generation: edit,
             controls: inputs.iter().map(|i| i.fx.controls().into()).collect(),
             ..Meters::for_session(&s)
         };
@@ -978,9 +1095,12 @@ fn run(
                 match rx.try_recv() {
                     Ok((next, next_feed, revision)) => {
                         edit = revision;
-                        stats.edit = revision;
+                        stats.begin_edit(revision);
                         feed = next_feed;
                         if !can_keep_streams(&s, &next) {
+                            // A rebuilt stream can reuse both the row and its
+                            // initial path counter. Retire all old stamps first.
+                            generation.store(edit, Ordering::Release);
                             s = next;
                             continue 'setup;
                         }
@@ -1025,13 +1145,7 @@ fn run(
                     ceilings.push(Ceiling::default());
                 }
                 if stats.outputs.len() != sinks.len() {
-                    stats.outputs.resize(sinks.len(), 0.);
-                    stats
-                        .stereo_outputs
-                        .resize(sinks.len(), StereoMeter::default());
-                    stats.loudness.resize(sinks.len(), Default::default());
-                    stats.media.resize(sinks.len() * inputs.len(), None);
-                    stats.output_errors.resize(sinks.len(), None);
+                    stats.resize_outputs();
                 }
             }
             let master_period = match sinks[master]
@@ -1076,11 +1190,17 @@ fn run(
             }
             let solo = s.inputs.iter().any(|c| c.solo);
             for (i, (input, c)) in inputs.iter_mut().zip(&s.inputs).enumerate() {
-                let audible = input
-                    .tick(c, solo, far.as_ref(), &mut tap)
-                    .with_context(|| c.source.name.clone())?;
                 let m = &mut stats.inputs[i];
-                m.set_path(input.capture.path);
+                let audible = input
+                    .tick(
+                        c,
+                        solo,
+                        far.as_ref(),
+                        &mut tap,
+                        m,
+                        &stats.capture_revisions[i],
+                    )
+                    .with_context(|| c.source.name.clone())?;
                 m.capture_error = input.capture.error().cloned();
                 if m.offline {
                     continue;
@@ -1091,8 +1211,7 @@ fn run(
                 }
                 let m = &mut stats.inputs[i];
                 m.plugin_meter_dry = dry;
-                m.raw = input.raw.max(m.raw * 0.94);
-                m.update_peaks(input.processed, audible);
+                m.update_block(input.raw, input.processed, audible);
                 m.gate_open = c.active(Fx::Gate) && input.fx.open;
                 for (window, block) in m.levels.iter_mut().zip(&input.fx.levels) {
                     window.before = window.before.max(block.before);
@@ -1101,7 +1220,7 @@ fn run(
                 }
             }
             for (i, (sink, bus)) in sinks.iter_mut().zip(&s.outputs).enumerate() {
-                let block = write_output(
+                let written = write_output(
                     sink,
                     &bus.device,
                     i == master,
@@ -1121,23 +1240,78 @@ fn run(
                 )?;
                 stats.update_output(
                     i,
-                    block.as_ref(),
+                    written.as_ref(),
                     sink.error.as_ref(),
                     &mut ceilings[i],
                     &mut meters[i],
                     Analyzer::new,
                 )?;
             }
-            stats.frames += N as u64;
-            if stats.frames.is_multiple_of(4 * N as u64) {
-                let _ = tx.try_send(Ok(stats.clone()));
-                for input in &mut stats.inputs {
-                    input.levels = StageLevels::default()
-                }
-            }
+            stats.finish_block(tx);
         }
     }
 }
+
+// Drive the real secondary retry and reporting paths without audio devices.
+// Advance the clock to the retry deadline between blocks two and three.
+#[cfg(test)]
+pub(crate) fn test_output_worker(
+    session: Session,
+    tx: SyncSender<Result<Meters>>,
+    mut write_secondary: impl FnMut(&Block) -> Result<WriteStatus>,
+) -> impl FnMut([f32; 4], bool) {
+    use std::time::Duration;
+
+    let mut stats = Meters::for_session(&session);
+    let mut now = Instant::now();
+    let mut sinks = [Slot::idle(now), Slot::idle(now)];
+    sinks[0].stream = Some(());
+    let mut ceilings = [Ceiling::default(), Ceiling::default()];
+    let mut analyzers = [Analyzer::new().unwrap(), Analyzer::new().unwrap()];
+    move |levels, fail_secondary| {
+        for (tick, level) in levels.into_iter().enumerate() {
+            let block = [[level; 2]; N];
+            stats.inputs[0].update_block(level, BlockPeaks::measure(&block), true);
+            for (j, sink) in sinks.iter_mut().enumerate() {
+                let written = write_output(
+                    sink,
+                    &session.outputs[j].device,
+                    j == 0,
+                    now,
+                    |_| Ok(()),
+                    || block,
+                    |_, samples| {
+                        assert_eq!(samples, &block);
+                        if j == 0 {
+                            return Ok(WriteStatus::Continuous);
+                        }
+                        ensure!(!(fail_secondary && tick == 0), "detached");
+                        write_secondary(samples)
+                    },
+                )
+                .unwrap();
+                assert_eq!(written.is_none(), fail_secondary && j == 1 && tick < 2);
+                if written.is_some() {
+                    assert!(sink.stream.is_some() && sink.error.is_none());
+                }
+                stats
+                    .update_output(
+                        j,
+                        written.as_ref(),
+                        sink.error.as_ref(),
+                        &mut ceilings[j],
+                        &mut analyzers[j],
+                        Analyzer::new,
+                    )
+                    .unwrap();
+            }
+            stats.finish_block(&tx);
+            let delay = if fail_secondary && tick == 1 { 990 } else { 10 };
+            now += Duration::from_millis(delay);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1176,7 +1350,7 @@ mod tests {
                         assert_eq!(id, &devices[i].id);
                         assert_eq!(block[0], [tick as f32; 2]);
                         writes[i] += 1;
-                        Ok(())
+                        Ok(WriteStatus::Continuous)
                     },
                 )?;
                 assert_eq!(block.is_some(), i != 0);
@@ -1269,7 +1443,13 @@ mod tests {
                     assert_eq!(id, "phones");
                     ensure!(tick != 0, "detached");
                     assert_eq!(block, &music);
-                    Ok(())
+                    // Evicting queued audio after recovery must keep the
+                    // stream, media levels and four-block analyzer history.
+                    Ok(if tick == 102 {
+                        WriteStatus::EvictedOldest
+                    } else {
+                        WriteStatus::Continuous
+                    })
                 },
             )?;
             if tick == 0 {
@@ -1344,6 +1524,142 @@ mod tests {
     }
 
     #[test]
+    fn first_call_window_reports_early_peaks_and_discards_dropped_windows() {
+        let mut meters = Meters::default();
+        meters.inputs.push(InputMeter::default());
+        let (tx, rx) = mpsc::sync_channel(1);
+        let loud = BlockPeaks::measure(&[[-0.25, 0.75]; N]);
+        let quiet = BlockPeaks::default();
+        for peaks in [loud, quiet, quiet, quiet] {
+            meters.inputs[0].update_block(peaks.stereo[1], peaks, true);
+            meters.finish_block(&tx);
+        }
+        assert_eq!(meters.inputs[0].window, WindowPeaks::default());
+        assert!(meters.inputs[0].peak > 0.);
+
+        // Leave the first report queued so the next one is dropped.
+        for _ in 0..4 {
+            meters.inputs[0].update_block(1., loud, true);
+            meters.finish_block(&tx);
+        }
+        let first = rx.try_recv().unwrap().unwrap();
+        assert_eq!(first.frames, 4 * N as u64);
+        assert_eq!(
+            first.inputs[0].window,
+            WindowPeaks {
+                raw: 0.75,
+                stereo: 0.75,
+                mono: 0.25,
+            }
+        );
+        for _ in 0..4 {
+            meters.inputs[0].update_block(0., quiet, true);
+            meters.finish_block(&tx);
+        }
+        let last = rx.try_recv().unwrap().unwrap();
+        assert_eq!(last.frames, 12 * N as u64);
+        let input = &last.inputs[0];
+        assert_eq!(input.window, WindowPeaks::default());
+        assert!(input.raw > 0. && input.peak > 0. && input.mono_peak > 0.);
+    }
+
+    #[test]
+    fn first_call_delivery_restarts_with_the_input_window_on_edit() -> Result<()> {
+        let mut session = Session::default();
+        session.add_bus(Device::default());
+        session.add_bus(Device::virtual_mic());
+        session.inputs.push(Channel::new(Device::default(), 2));
+        let mut meters = Meters::for_session(&session);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut analyzer = Analyzer::new()?;
+        let mut ceiling = Ceiling::default();
+        let error = Arc::from("offline");
+        let speech = [[0.5; 2]; N];
+
+        // A missed write precedes the edit. Only the following three blocks
+        // can contribute to the new revision's first verification window.
+        meters.inputs[0].update_block(0.5, BlockPeaks::measure(&speech), true);
+        meters.update_output(
+            0,
+            None,
+            Some(&error),
+            &mut ceiling,
+            &mut analyzer,
+            Analyzer::new,
+        )?;
+        meters.finish_block(&tx);
+        assert!(!meters.window_delivered(0));
+        meters.begin_edit(1);
+        for _ in 0..3 {
+            meters.inputs[0].update_block(0., BlockPeaks::default(), true);
+            meters.update_output(
+                0,
+                Some(&(SILENCE, WriteStatus::Continuous)),
+                None,
+                &mut ceiling,
+                &mut analyzer,
+                Analyzer::new,
+            )?;
+            meters.finish_block(&tx);
+        }
+        let report = rx.try_recv()??;
+        assert_eq!(report.edit, 1);
+        assert!(report.window_delivered(0));
+        assert!(report.output_error(0).is_none());
+        assert_eq!(report.inputs[0].window, WindowPeaks::default());
+        assert!(report.inputs[0].peak > 0.);
+
+        // Appended destinations get their own delivery history.
+        meters.begin_edit(2);
+        session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        meters.setup = Arc::new(session);
+        meters.resize_outputs();
+        assert!(meters.window_delivered(2));
+        meters.update_output(
+            2,
+            None,
+            Some(&error),
+            &mut ceiling,
+            &mut analyzer,
+            Analyzer::new,
+        )?;
+        assert!(meters.window_delivered(0));
+        assert!(!meters.window_delivered(2));
+        Ok(())
+    }
+
+    #[test]
+    fn first_call_window_is_per_primary_and_resets_on_each_queued_edit() {
+        let mut meters = Meters::default();
+        meters.inputs.resize(2, InputMeter::default());
+        let opposite = BlockPeaks::measure(&[[0.5, -0.5]; N]);
+        let centered = BlockPeaks::measure(&[[0.25; 2]; N]);
+        meters.inputs[0].update_block(0.75, opposite, true);
+        meters.inputs[1].update_block(0.5, centered, false);
+        assert_eq!(meters.inputs[0].window.stereo, 0.5);
+        assert_eq!(meters.inputs[0].window.mono, 0.);
+        assert_eq!(meters.inputs[1].window.raw, 0.5);
+        assert_eq!(meters.inputs[1].window.stereo, 0.);
+        assert_eq!(meters.inputs[1].window.mono, 0.);
+
+        for revision in [1, 2] {
+            meters.inputs[0].update_block(0.75, centered, true);
+            assert_eq!(meters.inputs[0].window.mono, 0.25);
+            let displayed = meters.inputs[0].peak;
+            meters.begin_edit(revision);
+            assert_eq!(meters.edit, revision);
+            for input in &meters.inputs {
+                assert_eq!(input.window, WindowPeaks::default());
+            }
+            assert_eq!(meters.inputs[0].raw, 0.75);
+            assert_eq!(meters.inputs[0].peak, displayed);
+        }
+    }
+
+    #[test]
     fn capture_peak_allows_raw_meter_to_decay_on_the_next_block() {
         let mut block = SILENCE;
         block[0] = [f32::NAN, -0.5];
@@ -1356,25 +1672,65 @@ mod tests {
     }
 
     #[test]
+    fn first_call_window_does_not_survive_a_capture_round_trip() {
+        let mut input = InputMeter::default();
+        let latest = AtomicU64::new(0);
+        let speech = BlockPeaks::measure(&[[0.5; 2]; N]);
+        for path in [Path::Backup, Path::Offline] {
+            input.update_block(0.75, speech, true);
+            input.set_path(Path::Primary, &latest);
+            assert_eq!(input.window.mono, 0.5);
+            input.set_path(path, &latest);
+            assert_eq!(input.window, WindowPeaks::default());
+            if path == Path::Backup {
+                input.update_block(0.75, speech, true);
+                assert_eq!(input.window, WindowPeaks::default());
+            }
+            input.set_path(Path::Primary, &latest);
+            assert_eq!(input.window, WindowPeaks::default());
+        }
+    }
+
+    #[test]
     fn backup_round_trip_survives_a_dropped_meter_report() {
         let mut m = InputMeter::default();
-        m.set_path(Path::Primary);
+        let latest = AtomicU64::new(0);
+        m.set_path(Path::Primary, &latest);
         m.peak = 0.7;
-        m.set_path(Path::Primary);
+        m.set_path(Path::Primary, &latest);
         assert_eq!(m.peak, 0.7);
-        m.set_path(Path::Backup);
-        m.set_path(Path::Primary);
+        m.set_path(Path::Backup, &latest);
+        m.set_path(Path::Primary, &latest);
         assert_eq!(m.capture_changes, 2);
+        assert_eq!(latest.load(Ordering::Acquire), 2);
         assert_eq!(m.peak, 0.);
-        m.set_path(Path::Offline);
-        m.set_path(Path::Offline);
+        m.set_path(Path::Offline, &latest);
+        m.set_path(Path::Offline, &latest);
         assert_eq!(m.capture_changes, 3);
+        assert_eq!(latest.load(Ordering::Acquire), 3);
+    }
+    #[test]
+    fn backup_report_from_a_retired_generation_cannot_match_a_rebuilt_stream() {
+        let mut session = Session::default();
+        session.inputs.push(Channel::new(Device::default(), 0));
+        let engine = test_engine_for(&session);
+        let mut old = Meters::for_session(&session);
+        old.frames = N as u64;
+        assert!(engine.capture_current(&old, 0));
+        engine.capture_generation.store(2, Ordering::Release);
+        assert!(!engine.capture_current(&old, 0));
+        let mut rebuilt = Meters::for_session(&session);
+        rebuilt.capture_generation = 2;
+        rebuilt.frames = N as u64;
+        assert!(engine.capture_current(&rebuilt, 0));
+        assert_ne!(old.capture_identity(0), rebuilt.capture_identity(0));
     }
     #[test]
     fn preview_resets_levels_without_changing_backup_review() {
         let mut input = InputMeter::default();
+        let latest = AtomicU64::new(0);
         for path in [Path::Backup, Path::Primary, Path::Offline] {
-            input.set_path(path);
+            input.set_path(path, &latest);
             let identity = (input.offline, input.backup, input.capture_changes);
             input.peak = 0.5;
             input.reset_levels();
@@ -2024,6 +2380,7 @@ fn stop_retires_writer_before_restart() {
     });
     let retiring = Engine {
         submitted: Arc::default(),
+        capture_generation: Arc::default(),
         edit: 0,
         duck_edits: Vec::new(),
         taps: mpsc::channel().0,
@@ -2243,7 +2600,7 @@ fn meter_reports_follow_devices_across_live_routing_edits() {
     };
     s.session.inputs[0].fallback = backup("backup-a");
     let mut fresh = Meters::for_session(&s.session);
-    fresh.inputs[0].backup = true;
+    fresh.test_backup(0, true);
     fresh.inputs[0].audible = true;
     fresh.inputs[0].peak = 0.1;
     fresh.outputs[0] = 0.8;

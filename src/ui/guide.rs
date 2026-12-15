@@ -1,6 +1,7 @@
 //! Optional "First call" guided checklist and contextual "Why silent?" diagnosis.
 use super::*;
-use crate::signal::{FLOOR, Route, first_quiet_effect};
+use crate::audio::Meters;
+use crate::signal::{FLOOR, Route, Routes};
 
 pub(super) const TAB: usize = 8;
 
@@ -69,13 +70,21 @@ impl Step {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Verification {
+    input_id: String,
+    output_id: String,
+    edit: u64,
+    frame: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Guide {
     step: Step,
     input_id: Option<String>,
     output_id: Option<String>,
     skipped: [bool; 6],
-    verified: Option<(String, String)>,
+    verified: Option<Verification>,
     signal_output: Option<String>,
     confirmed_endpoint: Option<String>,
 }
@@ -86,7 +95,11 @@ impl Guide {
     }
 
     pub(crate) fn capture_changed(&mut self, id: &str) {
-        if self.verified.as_ref().is_some_and(|(input, _)| input == id) {
+        if self
+            .verified
+            .as_ref()
+            .is_some_and(|proof| proof.input_id == id)
+        {
             self.clear_verified();
         }
     }
@@ -103,27 +116,33 @@ impl Guide {
             .or_else(|| session.main_output())
     }
 
-    fn selected_input(&self, session: &crate::model::Session, fallback: usize) -> Option<usize> {
-        session
-            .inputs
-            .iter()
-            .position(|ch| Some(ch.source.id.as_str()) == self.input_id.as_deref())
-            .or_else(|| (fallback < session.inputs.len()).then_some(fallback))
-            .or_else(|| (!session.inputs.is_empty()).then_some(0))
+    fn selected_input(&self, session: &crate::model::Session) -> Option<usize> {
+        let id = self.input_id.as_deref()?;
+        session.inputs.iter().position(|ch| ch.source.id == id)
     }
 
     fn selected_output(&self, session: &crate::model::Session) -> Option<usize> {
-        session
-            .outputs
-            .iter()
-            .position(|b| Some(b.device.id.as_str()) == self.output_id.as_deref())
-            .or_else(|| session.main_output())
+        let id = self.output_id.as_deref()?;
+        session.outputs.iter().position(|b| b.device.id == id)
     }
 
-    fn is_latched(&self, input_id: &str, output_id: &str) -> bool {
-        self.verified
-            .as_ref()
-            .is_some_and(|(i, o)| i == input_id && o == output_id)
+    fn is_latched(&self, input_id: &str, output_id: &str, meters: &Meters, j: usize) -> bool {
+        self.verified.as_ref().is_some_and(|proof| {
+            proof.input_id == input_id
+                && proof.output_id == output_id
+                && proof.edit == meters.edit
+                && meters.delivered_since(j, proof.frame)
+        })
+    }
+}
+
+impl State {
+    pub(crate) fn reset_guide_after_session_load(&mut self) {
+        self.guide = Guide::default();
+        if self.tab == TAB {
+            // Bind the new defaults once. Ordinary route edits must keep the selected IDs.
+            open(self);
+        }
     }
 }
 
@@ -146,29 +165,30 @@ fn open_at(s: &mut State, step: Step, input_id: Option<String>, output_id: Optio
     s.desk.close_picker();
     s.guide.confirmed_endpoint = None;
     s.guide.step = step;
-    if input_id.is_some() {
-        s.guide.input_id = input_id;
+    if s.guide.input_id != input_id || s.guide.output_id != output_id {
+        s.guide.clear_verified();
     }
-    if output_id.is_some() {
-        s.guide.output_id = output_id;
-    }
+    s.guide.input_id = input_id;
+    s.guide.output_id = output_id;
     s.tab = TAB;
 }
 
-/// Returns true only when live meters exist and match the current session topology.
-pub(crate) fn meters_fresh(s: &State, i: usize, j: usize) -> bool {
-    crate::signal::input_meters_fresh(s, i) && j < s.meters.outputs.len()
-}
-
-fn can_verify_primary(s: &State, i: usize, j: usize) -> bool {
-    meters_fresh(s, i, j)
+fn first_call_current(routes: &Routes<'_>, i: usize, j: usize) -> bool {
+    let s = routes.state();
+    routes.meters_fresh(i, j)
+        && s.engine.as_ref().is_some_and(|e| e.edit == s.meters.edit)
         && s.meters.audition_input().is_none()
-        && !s.meters.inputs[i].offline
-        && !s.meters.inputs[i].backup
+        // The guide can verify only the two IDs the user is reviewing.
+        && s.guide.input_id.as_deref() == Some(s.session.inputs[i].source.id.as_str())
+        && s.guide.output_id.as_deref() == Some(s.session.outputs[j].device.id.as_str())
 }
 
 pub(crate) fn observe(s: &mut State) {
-    let Some(i) = s.guide.selected_input(&s.session, s.selected) else {
+    let verifying = s.tab == TAB && s.guide.step == Step::VerifySignal;
+    if !verifying && s.guide.verified.is_none() {
+        return;
+    }
+    let Some(i) = s.guide.selected_input(&s.session) else {
         s.guide.clear_verified();
         return;
     };
@@ -176,25 +196,20 @@ pub(crate) fn observe(s: &mut State) {
         s.guide.clear_verified();
         return;
     };
-    // A switch away from the primary invalidates earlier verification even
-    // if the user has already moved on to the call app step.
-    if !can_verify_primary(s, i, j) {
+    // Keep checking a latched route even on the call app step.
+    if !signal_verified(&Routes::new(s), i, j).2 {
         s.guide.clear_verified();
         return;
     }
-    if s.tab != TAB || s.guide.step != Step::VerifySignal {
-        return;
-    }
-    let route = crate::signal::route(s, i, j);
-    if !route.passing {
-        s.guide.clear_verified();
-        return;
-    }
-    let raw_present = s.meters.inputs[i].raw >= FLOOR;
-    if raw_present && route.signal_present {
-        let in_id = s.session.inputs[i].source.id.clone();
-        let out_id = s.session.outputs[j].device.id.clone();
-        s.guide.verified = Some((in_id, out_id));
+    let in_id = &s.session.inputs[i].source.id;
+    let out_id = &s.session.outputs[j].device.id;
+    if !s.guide.is_latched(in_id, out_id, &s.meters, j) {
+        s.guide.verified = verifying.then(|| Verification {
+            input_id: in_id.clone(),
+            output_id: out_id.clone(),
+            edit: s.meters.edit,
+            frame: s.meters.frames,
+        });
     }
 }
 
@@ -210,20 +225,20 @@ fn short_name(d: &Device) -> &str {
         .unwrap_or(name)
 }
 
-fn backup_name(s: &State, i: usize) -> Option<&str> {
-    let meter = crate::signal::live_input(s, i)?;
+fn backup_name<'a>(routes: &Routes<'a>, i: usize) -> Option<&'a str> {
+    let meter = routes.live_input(i)?;
     (meter.backup && !meter.offline).then(|| {
-        s.session.inputs[i]
+        routes.state().session.inputs[i]
             .fallback
             .as_ref()
             .map_or("Backup microphone", short_name)
     })
 }
 
-fn capture_name(s: &State, i: usize) -> String {
-    match backup_name(s, i) {
+fn capture_name(routes: &Routes<'_>, i: usize) -> String {
+    match backup_name(routes, i) {
         Some(name) => format!("{name} (backup)"),
-        None => short_name(&s.session.inputs[i].source).into(),
+        None => short_name(&routes.state().session.inputs[i].source).into(),
     }
 }
 
@@ -310,18 +325,28 @@ fn no_output() -> Diagnosis {
     }
 }
 
+fn waiting_for_meters() -> Diagnosis {
+    Diagnosis {
+        kind: DiagnosisKind::WaitingForMeters,
+        status: "Updating meters",
+        color: MUTED,
+        summary: "Waiting for fresh live readings matching the current routing. Hold on before judging silence.".into(),
+        action: None,
+    }
+}
+
 pub(crate) fn why_silent_summary(
-    s: &State,
+    routes: &Routes<'_>,
     i: usize,
     target: Option<(usize, Route)>,
     mic: &MicrophoneStatus<'_>,
 ) -> Value {
     let diagnosis = match target {
-        Some((j, route)) => diagnose_route(s, i, j, route, Some(mic)),
+        Some((j, route)) => diagnose_route(routes, i, j, route, Some(mic)),
         None => no_output(),
     };
     json!({
-        "output": target.map(|(j, _)| &s.session.outputs[j].device.id),
+        "output": target.map(|(j, _)| &routes.state().session.outputs[j].device.id),
         "status": diagnosis.status,
         "summary": diagnosis.summary,
         "action": diagnosis.action.map(|(label, _)| label),
@@ -330,27 +355,29 @@ pub(crate) fn why_silent_summary(
 
 #[cfg(test)]
 fn diagnose(s: &State, i: usize, j: usize) -> Diagnosis {
+    let status = ViewStatus::new(s);
     diagnose_route(
-        s,
+        &status.routes,
         i,
         j,
-        crate::signal::route(s, i, j),
-        ViewStatus::new(s).configured_microphone(),
+        status.routes.route(i, j),
+        status.configured_microphone(),
     )
 }
 
 fn diagnose_route(
-    s: &State,
+    routes: &Routes<'_>,
     i: usize,
     j: usize,
     route: Route,
     mic: Option<&MicrophoneStatus<'_>>,
 ) -> Diagnosis {
+    let s = routes.state();
     let ch = &s.session.inputs[i];
     let bus = &s.session.outputs[j];
     let in_id = ch.source.id.clone();
     let out_id = bus.device.id.clone();
-    let in_name = capture_name(s, i);
+    let in_name = capture_name(routes, i);
     let out_name = short_name(&bus.device);
 
     // Static session / engine checks do not depend on live meter frames.
@@ -428,7 +455,7 @@ fn diagnose_route(
                     )),
                 };
             }
-            if !ch.solo && s.session.inputs.iter().any(|other| other.solo) {
+            if !ch.solo && routes.any_solo() {
                 return Diagnosis {
                     kind: DiagnosisKind::StandbySoloBlocked,
                     status: "Standby · Solo",
@@ -529,14 +556,8 @@ fn diagnose_route(
     }
 
     // Never make quiet, gate, offline, or passing claims from stale or uninitialized meters.
-    if !meters_fresh(s, i, j) || matches!(route.label, "Starting" | "Updating meters") {
-        return Diagnosis {
-            kind: DiagnosisKind::WaitingForMeters,
-            status: "Updating meters",
-            color: MUTED,
-            summary: "Waiting for fresh live readings matching the current routing. Hold on before judging silence.".into(),
-            action: None,
-        };
+    if !routes.meters_fresh(i, j) || matches!(route.label, "Starting" | "Updating meters") {
+        return waiting_for_meters();
     }
 
     match route.label {
@@ -674,7 +695,7 @@ fn diagnose_route(
             action: Some(("Tune Noise gate".into(), FixAction::TuneEffect(Fx::Gate))),
         },
         "Chain quiet" => {
-            if let Some(fx) = first_quiet_effect(s, i) {
+            if let Some(fx) = routes.first_quiet_effect(i) {
                 Diagnosis {
                     kind: DiagnosisKind::ChainQuiet,
                     status: "Chain quiet",
@@ -836,7 +857,7 @@ pub(super) fn why_silent(s: &State, status: &ViewStatus<'_>) -> El {
     let selected_bus = s.guide.selected_signal_output(&s.session);
     let diagnosis = match selected_bus {
         Some(j) => diagnose_route(
-            s,
+            &status.routes,
             s.selected,
             j,
             status.routes.route(s.selected, j),
@@ -847,7 +868,10 @@ pub(super) fn why_silent(s: &State, status: &ViewStatus<'_>) -> El {
 
     let destination =
         selected_bus.map_or("No output", |j| short_name(&s.session.outputs[j].device));
-    let target_line = format!("{}  →  {destination}", capture_name(s, s.selected));
+    let target_line = format!(
+        "{}  →  {destination}",
+        capture_name(&status.routes, s.selected)
+    );
 
     let mut card = col()
         .key("whySilentCard")
@@ -945,47 +969,61 @@ fn output_ready(s: &State, j: usize) -> bool {
     }
 }
 
-fn routing_ready(s: &State, i: usize, j: usize) -> bool {
+fn routing_ready(routes: &Routes<'_>, i: usize, j: usize) -> bool {
+    let s = routes.state();
     let Some(ch) = s.session.inputs.get(i) else {
         return false;
     };
     let Some(bus) = s.session.outputs.get(j) else {
         return false;
     };
-    let solo_blocked = !ch.solo && s.session.inputs.iter().any(|other| other.solo);
+    let solo_blocked = !ch.solo && routes.any_solo();
     ch.sends[j] && !ch.mute && !bus.mute && !solo_blocked
 }
 
-fn signal_verified(s: &State, i: usize, j: usize) -> (bool, bool, bool) {
-    if !can_verify_primary(s, i, j) {
+fn signal_verified(routes: &Routes<'_>, i: usize, j: usize) -> (bool, bool, bool) {
+    if !first_call_current(routes, i, j) {
         return (false, false, false);
     }
-    let route = crate::signal::route(s, i, j);
-    let raw_present = s.meters.inputs[i].raw >= FLOOR;
+    verify_current_route(routes.state(), i, j, routes.first_call_route(i, j))
+}
+
+fn verify_current_route(s: &State, i: usize, j: usize, route: Route) -> (bool, bool, bool) {
+    let meter = &s.meters.inputs[i];
+    if s.session.inputs[i].source.media() || meter.offline || meter.backup {
+        return (false, false, false);
+    }
+    let raw_present = meter.window.raw >= FLOOR;
     let route_present = route.passing && route.signal_present;
     let in_id = s.session.inputs[i].source.id.as_str();
     let out_id = s.session.outputs[j].device.id.as_str();
-    let verified =
-        (raw_present && route_present) || (route.passing && s.guide.is_latched(in_id, out_id));
+    let verified = (raw_present && route_present)
+        || (route.passing && s.guide.is_latched(in_id, out_id, &s.meters, j));
     (raw_present, route_present, verified)
 }
 
-fn step_ready(s: &State, step: Step, input: Option<usize>, output: Option<usize>) -> bool {
+fn step_ready(
+    routes: &Routes<'_>,
+    step: Step,
+    input: Option<usize>,
+    output: Option<usize>,
+) -> bool {
+    let s = routes.state();
     match step {
         Step::ChooseMic => input.is_some_and(|i| {
             let ch = &s.session.inputs[i];
             !ch.source.media()
                 && !missing_mic(s, ch)
-                && !crate::signal::live_input(s, i).is_some_and(|m| m.offline || m.backup)
+                && !routes.live_input(i).is_some_and(|m| m.offline || m.backup)
         }),
         Step::ConnectOutput => output.is_some_and(|j| output_ready(s, j)),
         Step::ReviewRouting => match (input, output) {
-            (Some(i), Some(j)) => routing_ready(s, i, j),
+            (Some(i), Some(j)) => routing_ready(routes, i, j),
             _ => false,
         },
-        Step::StartMix => s.engine.is_some(),
+        Step::StartMix => input.is_some() && output.is_some() && s.engine.is_some(),
         Step::VerifySignal => match (input, output) {
-            (Some(i), Some(j)) => signal_verified(s, i, j).2,
+            (Some(i), Some(j)) => signal_verified(routes, i, j).2,
             _ => false,
         },
         Step::SelectInCallApp => match (input, output) {
@@ -994,7 +1032,7 @@ fn step_ready(s: &State, step: Step, input: Option<usize>, output: Option<usize>
                 (device.is_mixer()
                     || device.cable()
                     || s.guide.confirmed_endpoint.as_deref() == Some(device.id.as_str()))
-                    && signal_verified(s, i, j).2
+                    && signal_verified(routes, i, j).2
                     && output_ready(s, j)
             }
             _ => false,
@@ -1002,7 +1040,8 @@ fn step_ready(s: &State, step: Step, input: Option<usize>, output: Option<usize>
     }
 }
 
-fn step_choose_mic(s: &State, selected_input: Option<usize>) -> El {
+fn step_choose_mic(routes: &Routes<'_>, selected_input: Option<usize>) -> El {
+    let s = routes.state();
     let mut content = col().gap(12.).child(
         fine("Pick the microphone you will speak into. Adding a mic keeps all sends off until you turn them on in Step 3.")
             .wrap(),
@@ -1013,7 +1052,7 @@ fn step_choose_mic(s: &State, selected_input: Option<usize>) -> El {
         for (i, ch) in s.session.inputs.iter().enumerate() {
             let active = selected_input == Some(i);
             let id = ch.source.id.clone();
-            let meter = crate::signal::live_input(s, i);
+            let meter = routes.live_input(i);
             let badge = if meter.is_some_and(|m| m.backup && !m.offline) {
                 ("BACKUP MIC", AMBER)
             } else if missing_mic(s, ch) || meter.is_some_and(|m| m.offline) {
@@ -1038,6 +1077,9 @@ fn step_choose_mic(s: &State, selected_input: Option<usize>) -> El {
                     .label(short_name(&ch.source))
                     .focusable(true)
                     .on_press(move |s: &mut State| {
+                        let Some(i) = input_index(s, &id) else {
+                            return;
+                        };
                         s.select(i);
                         s.guide.input_id = Some(id.clone());
                         s.guide.skipped[Step::ChooseMic.index()] = false;
@@ -1189,6 +1231,9 @@ fn step_connect_output(s: &State, status: &ViewStatus<'_>, selected_output: Opti
     }
 
     if !s.session.outputs.is_empty() {
+        if selected_output.is_none() {
+            content = content.child(fine("Pick an output below to check your mix.").wrap());
+        }
         content = content.child(cap("CONFIGURED OUTPUTS"));
         for (j, bus) in s.session.outputs.iter().enumerate() {
             let active = selected_output == Some(j);
@@ -1214,6 +1259,9 @@ fn step_connect_output(s: &State, status: &ViewStatus<'_>, selected_output: Opti
                     .label(&bus.device.name)
                     .focusable(true)
                     .on_press(move |s: &mut State| {
+                        if output_index(s, &id).is_none() {
+                            return;
+                        }
                         s.guide.output_id = Some(id.clone());
                         s.guide.set_signal_output(id.clone());
                         s.desk.select_destination(id.clone());
@@ -1242,11 +1290,8 @@ fn step_connect_output(s: &State, status: &ViewStatus<'_>, selected_output: Opti
 
     let available: Vec<_> = s
         .devices
-        .outputs
-        .iter()
-        .filter(|d| {
-            !d.name.contains("16ch") && !s.session.outputs.iter().any(|b| b.device.id == d.id)
-        })
+        .playback_outputs()
+        .filter(|d| output_index(s, &d.id).is_none())
         .collect();
 
     content = content
@@ -1259,7 +1304,6 @@ fn step_connect_output(s: &State, status: &ViewStatus<'_>, selected_output: Opti
         );
     } else {
         for dev in available {
-            let device = dev.clone();
             let id = dev.id.clone();
             content = content.child(
                 bar()
@@ -1274,13 +1318,13 @@ fn step_connect_output(s: &State, status: &ViewStatus<'_>, selected_output: Opti
                     .label(format!("Add {}", dev.name))
                     .focusable(true)
                     .on_press(move |s: &mut State| {
-                        let id = device.id.clone();
-                        s.session.add_bus(device.clone());
+                        if !add_playback_output(s, &id) {
+                            return;
+                        }
                         s.guide.output_id = Some(id.clone());
                         s.guide.set_signal_output(id.clone());
-                        s.desk.select_destination(id);
+                        s.desk.select_destination(id.clone());
                         s.guide.skipped[Step::ConnectOutput.index()] = false;
-                        s.changed();
                     })
                     .child(body(&dev.name).grow(1.).wrap())
                     .child(mono("+ ADD", WHITE)),
@@ -1297,35 +1341,50 @@ fn step_connect_output(s: &State, status: &ViewStatus<'_>, selected_output: Opti
     )
 }
 
-fn step_review_routing(s: &State, input: Option<usize>, output: Option<usize>) -> El {
-    let (Some(i), Some(j)) = (input, output) else {
-        return col()
-            .gap(12.)
-            .child(
-                label(
-                    "Choose both a microphone (Step 1) and an output (Step 2) before reviewing sends and mute.",
-                    13.,
-                    500.,
-                    AMBER,
-                )
-                .wrap(),
-            )
-            .child(
-                bar()
-                    .child(button("Go to Step 1", false, |s| {
-                        s.guide.step = Step::ChooseMic
-                    }))
-                    .child(button("Go to Step 2", false, |s| {
-                        s.guide.step = Step::ConnectOutput
-                    })),
-            );
-    };
+fn missing_selection(guide: &Guide, input: Option<usize>, output: Option<usize>) -> El {
+    let mut content = col().gap(12.);
+    if input.is_none() {
+        let message = if guide.input_id.is_some() {
+            "Your selected microphone is no longer in the mix."
+        } else {
+            "Choose the microphone you want to check."
+        };
+        content = content.child(
+            bar().child(body(message).grow(1.).wrap()).child(
+                button("Step 1 · Choose mic", true, |s| {
+                    s.guide.step = Step::ChooseMic;
+                })
+                .key("guideChooseMic"),
+            ),
+        );
+    }
+    if output.is_none() {
+        let message = if guide.output_id.is_some() {
+            "Your selected output is no longer in the mix."
+        } else {
+            "Choose where to send the mix."
+        };
+        content = content.child(
+            bar().child(body(message).grow(1.).wrap()).child(
+                button("Step 2 · Choose output", true, |s| {
+                    s.guide.step = Step::ConnectOutput;
+                })
+                .key("guideChooseOutput"),
+            ),
+        );
+    }
+    content
+}
 
+fn step_review_routing(s: &State, i: usize, j: usize) -> El {
     let ch = &s.session.inputs[i];
     let bus = &s.session.outputs[j];
     let solo_blocked = !ch.solo && s.session.inputs.iter().any(|other| other.solo);
     let out_id = bus.device.id.clone();
     let in_id = ch.source.id.clone();
+    let device_label = |prefix: &str, device: &Device| {
+        body(format!("{prefix} {}", short_name(device))).wrap_anywhere()
+    };
 
     let mut content = col()
         .gap(12.)
@@ -1345,7 +1404,7 @@ fn step_review_routing(s: &State, input: Option<usize>, output: Option<usize>) -
                             col()
                                 .grow(1.)
                                 .gap(2.)
-                                .child(body(format!("Input mute · {}", short_name(&ch.source))))
+                                .child(device_label("Input mute ·", &ch.source))
                                 .child(fine(if ch.mute {
                                     "Muted — audio will not leave this channel."
                                 } else {
@@ -1372,7 +1431,7 @@ fn step_review_routing(s: &State, input: Option<usize>, output: Option<usize>) -
                             col()
                                 .grow(1.)
                                 .gap(2.)
-                                .child(body(format!("Send to {}", short_name(&bus.device))))
+                                .child(device_label("Send to", &bus.device))
                                 .child(fine(format!("Send level: {} dB", ch.send_gain[j]))),
                         )
                         .child(mono(
@@ -1388,7 +1447,7 @@ fn step_review_routing(s: &State, input: Option<usize>, output: Option<usize>) -
                             col()
                                 .grow(1.)
                                 .gap(2.)
-                                .child(body(format!("Output mute · {}", short_name(&bus.device))))
+                                .child(device_label("Output mute ·", &bus.device))
                                 .child(fine(format!("Output gain: {} dB", bus.gain))),
                         )
                         .child(mono(
@@ -1469,6 +1528,9 @@ fn step_review_routing(s: &State, input: Option<usize>, output: Option<usize>) -
                 )
                 .child(
                     button("Input settings", false, move |s| {
+                        let Some(i) = input_index(s, &in_id) else {
+                            return;
+                        };
                         s.select(i);
                         s.inspector = Inspector::Input;
                         s.tab = TUNE;
@@ -1499,19 +1561,17 @@ fn step_review_routing(s: &State, input: Option<usize>, output: Option<usize>) -
     content
 }
 
-fn step_start_mix(s: &State, input: Option<usize>, output: Option<usize>) -> El {
+fn step_start_mix(routes: &Routes<'_>, i: usize, j: usize) -> El {
+    let s = routes.state();
     let live = s.engine.is_some();
     let needs_mic =
         !live && s.mic.is_none() && s.session.outputs.iter().any(|b| b.device.is_mixer());
     let has_loop = s.session.playback_cycle() || s.feedback(&s.session);
-    let summary_route = match (input, output) {
-        (Some(i), Some(j)) => format!(
-            "{}  →  {}",
-            capture_name(s, i),
-            short_name(&s.session.outputs[j].device)
-        ),
-        _ => "Choose an input and output first".into(),
-    };
+    let summary_route = format!(
+        "{}  →  {}",
+        capture_name(routes, i),
+        short_name(&s.session.outputs[j].device)
+    );
 
     let mut content = col()
         .gap(12.)
@@ -1575,41 +1635,31 @@ fn step_start_mix(s: &State, input: Option<usize>, output: Option<usize>) -> El 
     content
 }
 
-fn step_verify_signal(
-    s: &State,
-    status: &ViewStatus<'_>,
-    input: Option<usize>,
-    output: Option<usize>,
-) -> El {
-    let (Some(i), Some(j)) = (input, output) else {
-        return col()
-            .gap(12.)
-            .child(
-                label(
-                    "Choose a microphone and output first to verify live audio.",
-                    13.,
-                    500.,
-                    AMBER,
-                )
-                .wrap(),
-            )
-            .child(button("Go to Step 1", false, |s| {
-                s.guide.step = Step::ChooseMic
-            }));
-    };
-
+fn step_verify_signal(s: &State, status: &ViewStatus<'_>, i: usize, j: usize) -> El {
     let ch = &s.session.inputs[i];
     let bus = &s.session.outputs[j];
-    let fresh = meters_fresh(s, i, j);
+    let fresh = first_call_current(&status.routes, i, j);
     let meter_in = if fresh {
         s.meters.inputs[i].clone()
     } else {
         Default::default()
     };
-    let route = status.routes.route(i, j);
-    let contribution = if fresh { route.contribution } else { 0. };
-    let (raw_present, route_present, verified) = signal_verified(s, i, j);
-    let diagnosis = diagnose_route(s, i, j, route, status.configured_microphone());
+    let route = status.routes.first_call_route(i, j);
+    let contribution = if fresh {
+        status.routes.route(i, j).contribution
+    } else {
+        0.
+    };
+    let (raw_present, route_present, verified) = if fresh {
+        verify_current_route(s, i, j, route)
+    } else {
+        (false, false, false)
+    };
+    let diagnosis = if !fresh && route.passing {
+        waiting_for_meters()
+    } else {
+        diagnose_route(&status.routes, i, j, route, status.configured_microphone())
+    };
 
     let (input_badge, input_color) = if !fresh {
         ("WAITING", MUTED)
@@ -1646,7 +1696,7 @@ fn step_verify_signal(
                 .fill(c(RAISED))
                 .child(
                     bar()
-                        .child(body(format!("1. Input capture · {}", capture_name(s, i))).grow(1.).wrap())
+                        .child(body(format!("1. Input capture · {}", capture_name(&status.routes, i))).grow(1.).wrap())
                         .child(mono(input_badge, input_color)),
                 )
                 .child(
@@ -1739,15 +1789,7 @@ fn step_verify_signal(
                 .key("guideVerifyFix"),
             );
         }
-        let out_id = bus.device.id.clone();
-        actions = actions.child(
-            button("Open Signal check", false, move |s| {
-                s.select(i);
-                s.guide.set_signal_output(out_id.clone());
-                s.tab = 4;
-            })
-            .key("guideOpenSignal"),
-        );
+        actions = actions.child(open_signal_button(s, i, j));
         help = help.child(actions);
         content = content.child(help);
     }
@@ -1755,35 +1797,47 @@ fn step_verify_signal(
     content
 }
 
-fn step_select_call_app(s: &State, input: Option<usize>, output: Option<usize>) -> El {
-    let device = output.map(|j| &s.session.outputs[j].device);
+fn open_signal_button(s: &State, i: usize, j: usize) -> El {
+    let source = s.session.inputs[i].source.id.clone();
+    let out_id = s.session.outputs[j].device.id.clone();
+    button("Open Signal check", false, move |s| {
+        let Some(i) = input_index(s, &source) else {
+            return;
+        };
+        if output_index(s, &out_id).is_none() {
+            return;
+        }
+        s.select(i);
+        s.guide.set_signal_output(out_id.clone());
+        s.tab = 4;
+    })
+    .key("guideOpenSignal")
+}
+
+fn step_select_call_app(s: &State, i: usize, j: usize) -> El {
+    let device = &s.session.outputs[j].device;
     let (heading, name, hint) = match device {
-        Some(d) if d.is_mixer() && s.nv.through_mix() => (
+        d if d.is_mixer() && s.nv.through_mix() => (
             "SELECT IN YOUR CALL APP",
             "Microphone (NVIDIA Broadcast)",
             "Faderbird Mic feeds NVIDIA Broadcast. Select its microphone in the call app.",
         ),
-        Some(d) if d.is_mixer() => (
+        d if d.is_mixer() => (
             "SELECT IN YOUR CALL APP",
             s.mic
                 .as_ref()
                 .map_or("Microphone (Faderbird Mic)", |m| m.endpoint.as_str()),
             "Choose this microphone in the call app. Keep Faderbird open and the mix running.",
         ),
-        Some(d) if d.cable() => (
+        d if d.cable() => (
             "VIRTUAL CABLE",
             d.name.as_str(),
             "Faderbird sends to this playback endpoint. Choose the cable’s matching recording endpoint as the microphone in your call app.",
         ),
-        Some(d) => (
+        d => (
             "PLAYBACK OUTPUT",
             d.name.as_str(),
             "Headphones and speakers are for listening only. For a virtual output, select its matching recording device as the microphone in your call app. Otherwise, return to Output setup and choose a virtual cable or Faderbird Mic on Windows.",
-        ),
-        None => (
-            "NO OUTPUT",
-            "Choose an output",
-            "Return to Output setup to choose where the mix goes.",
         ),
     };
     let mut content = col()
@@ -1801,8 +1855,8 @@ fn step_select_call_app(s: &State, input: Option<usize>, output: Option<usize>) 
         )
         .child(fine("Run your call app’s microphone test to confirm it receives the mix.").wrap());
 
-    if let Some(d) = device.filter(|d| !d.is_mixer() && !d.cable()) {
-        let id = d.id.clone();
+    if !device.is_mixer() && !device.cable() {
+        let id = device.id.clone();
         let confirmed = s.guide.confirmed_endpoint.as_ref() == Some(&id);
         content = content.child(
             bar().child(
@@ -1819,29 +1873,11 @@ fn step_select_call_app(s: &State, input: Option<usize>, output: Option<usize>) 
             ),
         );
     }
-    if let (Some(i), Some(j)) = (input, output) {
-        let out_id = s.session.outputs[j].device.id.clone();
-        let source = s.session.inputs[i].source.id.clone();
-        content = content.child(
-            bar().child(
-                button("Open Signal check", false, move |s| {
-                    let Some(i) = input_index(s, &source) else {
-                        return;
-                    };
-                    s.select(i);
-                    s.guide.set_signal_output(out_id.clone());
-                    s.tab = 4;
-                })
-                .key("guideOpenSignal"),
-            ),
-        );
-    }
-
-    content
+    content.child(bar().child(open_signal_button(s, i, j)))
 }
 
 pub(super) fn view(s: &State, status: &ViewStatus<'_>) -> El {
-    let input = s.guide.selected_input(&s.session, s.selected);
+    let input = s.guide.selected_input(&s.session);
     let output = s.guide.selected_output(&s.session);
     let current = s.guide.step;
 
@@ -1849,7 +1885,7 @@ pub(super) fn view(s: &State, status: &ViewStatus<'_>) -> El {
     for step in Step::ALL {
         let idx = step.index();
         let active = step == current;
-        let ready = step_ready(s, step, input, output);
+        let ready = step_ready(&status.routes, step, input, output);
         let skipped = s.guide.skipped[idx];
         let (status, color) = if ready {
             ("READY", GREEN)
@@ -1911,17 +1947,18 @@ pub(super) fn view(s: &State, status: &ViewStatus<'_>) -> El {
             .key("guideClose"),
         );
 
-    let ready = step_ready(s, current, input, output);
-    let mut body_content = match current {
-        Step::ChooseMic => step_choose_mic(s, input),
-        Step::ConnectOutput => step_connect_output(s, status, output),
-        Step::ReviewRouting => step_review_routing(s, input, output),
-        Step::StartMix => step_start_mix(s, input, output),
-        Step::VerifySignal => step_verify_signal(s, status, input, output),
-        Step::SelectInCallApp => step_select_call_app(s, input, output),
+    let ready = step_ready(&status.routes, current, input, output);
+    let mut body_content = match (current, input, output) {
+        (Step::ChooseMic, ..) => step_choose_mic(&status.routes, input),
+        (Step::ConnectOutput, ..) => step_connect_output(s, status, output),
+        (_, None, _) | (_, _, None) => missing_selection(&s.guide, input, output),
+        (Step::ReviewRouting, Some(i), Some(j)) => step_review_routing(s, i, j),
+        (Step::StartMix, Some(i), Some(j)) => step_start_mix(&status.routes, i, j),
+        (Step::VerifySignal, Some(i), Some(j)) => step_verify_signal(s, status, i, j),
+        (Step::SelectInCallApp, Some(i), Some(j)) => step_select_call_app(s, i, j),
     };
     if let Some(i) = input
-        && let Some(backup) = backup_name(s, i)
+        && let Some(backup) = backup_name(&status.routes, i)
     {
         let primary = short_name(&s.session.inputs[i].source);
         let warning = format!(
@@ -1997,8 +2034,13 @@ pub(super) fn view(s: &State, status: &ViewStatus<'_>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::Meters;
+    use crate::audio::{InputMeter, WindowPeaks, WriteStatus};
     use crate::dsp::N;
+    use crate::model::OutputMode;
+
+    fn step_ready(s: &State, step: Step, input: Option<usize>, output: Option<usize>) -> bool {
+        super::step_ready(&Routes::new(s), step, input, output)
+    }
 
     fn tap(rt: &mut rune::Runtime<State>, key: &str) {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
@@ -2020,6 +2062,183 @@ mod tests {
         );
         rt.frame(0.);
         rt
+    }
+
+    mod first_call_width {
+        use super::*;
+        use rune::{ElementInfo, Env, Pick, Runtime};
+
+        const SIZES: [(f32, f32); 2] = [(1070., 650.), (1440., 900.)];
+        const MIC: &str =
+            "Microphone (Ngā reo o te ao · 収録スタジオ · Émission spéciale · USB Audio Interface)";
+        const OUT: &str =
+            "Headphones (Te Whanganui-a-Tara · 音声インターフェース · Studio USB 48 kHz)";
+
+        fn review(mic: &str, output: &str) -> State {
+            let mut s = State::test_state();
+            s.desk.test_virtual_mic = Some(route_status::VirtualMicProbe {
+                supported: cfg!(windows),
+                driver_installed: false,
+                connected: false,
+            });
+            // The second input and output share names with the defaults but have distinct IDs.
+            let pair = |kind: &str, name: &str| {
+                ["a", "b"].map(|id| Device {
+                    id: format!("{kind}-{id}"),
+                    name: name.into(),
+                })
+            };
+            for device in pair("mic", mic) {
+                s.devices.inputs.push(device.clone());
+                s.session.inputs.push(Channel::new(device, 0));
+            }
+            for device in pair("out", output) {
+                s.devices.outputs.push(device.clone());
+                s.session.add_bus(device);
+            }
+            s.session.inputs[1].mute = true;
+            s.session.outputs[1].mute = true;
+            open_at(
+                &mut s,
+                Step::ReviewRouting,
+                Some("mic-b".into()),
+                Some("out-b".into()),
+            );
+            s
+        }
+
+        fn visible(rt: &Runtime<State>, e: &ElementInfo) {
+            let [x, y, w, h] = e.rect;
+            let (width, height) = rt.viewport();
+            let in_window = x >= 0. && y >= 0. && x + w <= width && y + h <= height;
+            let unclipped = w <= e.visible[2] + 0.01 && h <= e.visible[3] + 0.01;
+            assert!(
+                w > 0. && h > 0. && e.opacity > 0. && in_window && unclipped,
+                "{} clipped at {width}×{height}: {:?}, visible {:?}",
+                e.path,
+                e.rect,
+                e.visible
+            );
+        }
+
+        fn keyed<'a>(elements: &'a [ElementInfo], key: &str) -> &'a ElementInfo {
+            elements
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+        }
+
+        fn reachable(rt: &Runtime<State>, key: &str) {
+            let elements = rt.elements();
+            let e = keyed(&elements, key);
+            visible(rt, e);
+            let [x, y, w, h] = e.rect;
+            let (cx, cy) = (x + w / 2., y + h / 2.);
+            for (x, y) in [
+                (cx, cy),
+                (x + 1., cy),
+                (x + w - 1., cy),
+                (cx, y + 1.),
+                (cx, y + h - 1.),
+            ] {
+                let hit = rt.element_at_with(x, y, Pick::new().interactive(true));
+                assert_eq!(hit.as_ref().and_then(|e| e.key()), Some(key), "at {x}, {y}");
+            }
+        }
+
+        #[test]
+        fn review_controls_and_navigation() {
+            let token = "StudioUSB48kHz".repeat(32);
+            for size in SIZES {
+                for (mic, output) in [
+                    (MIC, "Phones"),
+                    ("Mic", OUT),
+                    (MIC, OUT),
+                    (&token, &token),
+                    ("Mic", "Phones"),
+                ] {
+                    let mut s = review(mic, output);
+                    let (tx, updates) = std::sync::mpsc::channel();
+                    s.live_sink = Some(tx);
+                    let mut expected = s.session.clone();
+                    let mut rt = Runtime::new(s, crate::ui::view, size, Env::new(true, 1.));
+                    rt.frame(0.);
+                    let input = short_name(&expected.inputs[1].source);
+                    for (key, label) in [
+                        ("guideToggleInputMute", format!("Input mute · {input}")),
+                        ("guideToggleOutputMute", format!("Output mute · {output}")),
+                        ("guideSendSwitch", format!("Send to {output}")),
+                    ] {
+                        rt.update(|_, tx| tx.scroll_into_view(key));
+                        rt.frame(0.02);
+                        rt.settle_all();
+                        rt.frame(0.02);
+                        reachable(&rt, key);
+                        let text = rt.find_by_role_in("guideContent2", "text", &label).unwrap();
+                        let [w, h] = text.text_size.unwrap();
+                        assert!(text.wrap && !text.text_cut);
+                        assert!(w <= text.rect[2] + 1. && h <= text.rect[3] + 1., "{label}");
+                        assert!(rt.state.session == expected && rt.state.save.is_none());
+                        assert!(rt.state.engine.is_none() && updates.try_recv().is_err());
+                    }
+                    for key in ["guideBack", "guideSkip", "guideNext", "footerRouting"] {
+                        reachable(&rt, key);
+                    }
+                    for on in [true, false] {
+                        rt.click("guideSendSwitch");
+                        expected.inputs[1].sends[1] = on;
+                        assert!(rt.state.session == expected && rt.state.save.take().is_some());
+                        assert!(
+                            updates.try_recv().unwrap() == expected && updates.try_recv().is_err()
+                        );
+                        assert!(rt.state.engine.is_none());
+                    }
+                    rt.click("guideNext");
+                    assert_eq!(rt.state.guide.step, Step::StartMix);
+                    assert!(rt.state.session == expected && rt.state.save.is_none());
+                    assert!(rt.state.engine.is_none() && updates.try_recv().is_err());
+                }
+            }
+        }
+
+        #[test]
+        fn footer_keeps_name_meter_status_mode_and_routing_in_view() {
+            let token = "USB".repeat(80);
+            for size in SIZES {
+                for output in [OUT, &token, "Phones"] {
+                    let mut s = review("Mic", output);
+                    s.session.outputs[0].mode = OutputMode::Swap;
+                    s.engine = Some(crate::audio::test_engine_for(&s.session));
+                    let mut rt = Runtime::new(s, crate::ui::view, size, Env::new(true, 1.));
+                    rt.frame(0.);
+                    reachable(&rt, "footerRouting");
+                    let elements = rt.elements();
+                    let prefix = format!("{}/", keyed(&elements, "footerBar").path);
+                    let mut footer = elements.iter().filter(|e| e.path.starts_with(&prefix));
+                    let name = footer.find(|e| e.text.as_deref() == Some(output)).unwrap();
+                    assert_eq!(name.accessible_name.as_deref(), Some(output));
+                    assert!(name.truncate && !name.wrap);
+                    if output != OUT {
+                        assert_eq!(name.text_cut, output == token);
+                    }
+                    let meter = footer
+                        .find(|e| e.label.as_deref().is_some_and(|s| s.starts_with("Left ")))
+                        .unwrap();
+                    let mut right = 0.;
+                    for item in [
+                        name,
+                        meter,
+                        keyed(&elements, "mainOutStatus"),
+                        keyed(&elements, "mainOutMode"),
+                        keyed(&elements, "footerRouting"),
+                    ] {
+                        visible(&rt, item);
+                        assert!(item.rect[0] >= right, "overlap at {}", item.path);
+                        right = item.rect[0] + item.rect[2];
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2158,7 +2377,7 @@ mod tests {
                     s.meters = stale;
                 });
                 rt.frame(0.02);
-                assert!(!meters_fresh(&rt.state, 0, 0));
+                assert!(!Routes::new(&rt.state).meters_fresh(0, 0));
                 assert!(rt.find("guideVerifiedBanner").is_none());
                 assert_eq!(
                     diagnose(&rt.state, 0, 0).kind,
@@ -2168,10 +2387,8 @@ mod tests {
                 // Step 5c: Fresh meters with loud bus mix from elsewhere, quiet selected mic -> NOT verified.
                 rt.update(|s, _| {
                     s.session.inputs[0].fallback = Some(s.devices.inputs[1].clone());
-                    let mut fresh = Meters::for_session(&s.session);
-                    fresh.frames = N as u64;
+                    let mut fresh = first_call_report(s, 0., 0.);
                     fresh.outputs[0] = 0.9;
-                    fresh.inputs[0].audible = true;
                     s.meters = fresh;
                 });
                 rt.frame(0.02);
@@ -2180,8 +2397,7 @@ mod tests {
 
                 // Step 5d: Raw mic present but gate closed -> input detected, route NOT verified.
                 rt.update(|s, _| {
-                    s.meters.inputs[0].raw = 0.25;
-                    s.meters.inputs[0].peak = 0.0;
+                    set_mic_levels(&mut s.meters.inputs[0], 0.25, 0.);
                     s.meters.inputs[0].gate_open = false;
                 });
                 rt.frame(0.02);
@@ -2191,7 +2407,7 @@ mod tests {
                 // Step 5e: Raw + peak present, but send gain too low -> route NOT verified.
                 rt.update(|s, _| {
                     s.meters.inputs[0].gate_open = true;
-                    s.meters.inputs[0].peak = 0.01;
+                    set_mic_levels(&mut s.meters.inputs[0], 0.25, 0.01);
                     s.session.inputs[0].send_gain[0] = -60.;
                 });
                 rt.frame(0.02);
@@ -2201,14 +2417,17 @@ mod tests {
                 // Step 5f: Both raw input AND route contribution present -> verified!
                 rt.update(|s, _| {
                     s.session.inputs[0].send_gain[0] = 0.;
-                    s.meters.inputs[0].raw = 0.25;
-                    s.meters.inputs[0].peak = 0.2;
+                    set_mic_levels(&mut s.meters.inputs[0], 0.25, 0.2);
                     s.meters.inputs[0].gate_open = true;
                     s.meters.inputs[0].audible = true;
                     observe(s);
                 });
                 rt.frame(0.02);
-                assert!(rt.state.guide.is_latched("mic-a", "phones"));
+                assert!(
+                    rt.state
+                        .guide
+                        .is_latched("mic-a", "phones", &rt.state.meters, 0)
+                );
                 assert!(rt.find("guideVerifiedBanner").is_some());
                 assert!(step_ready(&rt.state, Step::VerifySignal, Some(0), Some(0)));
 
@@ -2217,19 +2436,17 @@ mod tests {
                 rt.update(|s, _| {
                     let (tx, rx) = std::sync::mpsc::channel();
                     s.engine.as_mut().unwrap().report = rx;
-                    let mut backup = s.meters.clone();
-                    backup.inputs[0].backup = true;
-                    let mut quiet = s.meters.clone();
-                    quiet.inputs[0].raw = 0.;
-                    quiet.inputs[0].peak = 0.;
-                    tx.send(Ok(backup)).unwrap();
-                    tx.send(Ok(quiet)).unwrap();
+                    let mut worker = s.meters.clone();
+                    worker.test_backup(0, true);
+                    tx.send(Ok(worker.clone())).unwrap();
+                    worker.test_backup(0, false);
+                    worker.inputs[0].audible = true;
+                    tx.send(Ok(worker)).unwrap();
                     assert!(s.drain_reports());
-                    assert!(!signal_verified(s, 0, 0).2);
-                    s.meters.inputs[0].raw = 0.25;
-                    s.meters.inputs[0].peak = 0.2;
+                    assert!(!signal_verified(&Routes::new(s), 0, 0).2);
+                    set_mic_levels(&mut s.meters.inputs[0], 0.25, 0.2);
                     observe(s);
-                    assert!(s.guide.is_latched("mic-a", "phones"));
+                    assert!(s.guide.is_latched("mic-a", "phones", &s.meters, 0));
                 });
 
                 // Step 6: Select endpoint in call app, then finish back to Mixer.
@@ -2252,8 +2469,11 @@ mod tests {
 
                 // Failover on the final step must revoke even a latched success.
                 rt.update(|s, _| {
-                    s.meters.inputs[0].backup = true;
-                    assert!(!signal_verified(s, 0, 0).2);
+                    s.meters.test_backup(0, true);
+                    s.meters.inputs[0].audible = true;
+                    s.meters.inputs[0].raw = 0.25;
+                    s.meters.inputs[0].peak = 0.2;
+                    assert!(!signal_verified(&Routes::new(s), 0, 0).2);
                     observe(s);
                 });
                 rt.frame(0.02);
@@ -2282,9 +2502,8 @@ mod tests {
 
                 // The primary must contribute again before verification resumes.
                 rt.update(|s, _| {
-                    s.meters.inputs[0].backup = false;
-                    s.meters.inputs[0].raw = 0.;
-                    s.meters.inputs[0].peak = 0.;
+                    s.meters.test_backup(0, false);
+                    s.meters.inputs[0].audible = true;
                     observe(s);
                 });
                 rt.frame(0.02);
@@ -2295,13 +2514,16 @@ mod tests {
                 assert_eq!(report["using_fallback"], false);
                 assert_eq!(report["routes"][0]["signal_present"], false);
                 rt.update(|s, _| {
-                    s.meters.inputs[0].raw = 0.25;
-                    s.meters.inputs[0].peak = 0.2;
+                    set_mic_levels(&mut s.meters.inputs[0], 0.25, 0.2);
                     observe(s);
                 });
                 rt.frame(0.02);
                 assert!(rt.find("guideVerifiedBanner").is_some());
-                assert!(rt.state.guide.is_latched("mic-a", "phones"));
+                assert!(
+                    rt.state
+                        .guide
+                        .is_latched("mic-a", "phones", &rt.state.meters, 0)
+                );
                 tap(&mut rt, "guideNext");
                 tap(&mut rt, "guideConfirmEndpoint");
                 assert!(!step_ready(
@@ -2612,8 +2834,7 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn observe_latches_only_on_fresh_verified_route_and_clears_on_change() {
+    fn first_call_state() -> State {
         let mut s = State::test_state();
         s.session.add_bus(Device {
             id: "phones".into(),
@@ -2626,26 +2847,592 @@ mod tests {
             },
             1,
         ));
-        s.engine = Some(crate::audio::test_engine());
+        s.engine = Some(crate::audio::test_engine_for(&s.session));
+        open(&mut s);
+        s.guide.step = Step::VerifySignal;
+        s
+    }
+
+    fn set_mic_levels(input: &mut InputMeter, raw: f32, peak: f32) {
+        input.raw = raw;
+        input.peak = peak;
+        input.mono_peak = peak;
+        input.window = WindowPeaks {
+            raw,
+            stereo: peak,
+            mono: peak,
+        };
+    }
+
+    fn first_call_report(s: &State, raw: f32, peak: f32) -> Meters {
+        let mut report = Meters::for_session(&s.session);
+        report.edit = s.engine.as_ref().unwrap().edit;
+        report.frames = 4 * N as u64;
+        report.inputs[0].audible = true;
+        set_mic_levels(&mut report.inputs[0], raw, peak);
+        report
+    }
+
+    #[test]
+    fn first_call_session_retry_needs_fresh_speech_on_the_new_route() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, b"{broken")?;
+        let mut s = first_call_state();
+        s.session_store = crate::session_store::SessionStore::open(path.clone()).0;
+        assert!(s.session_store.is_blocked());
+        s.meters = first_call_report(&s, 0.4, 0.3);
+        observe(&mut s);
+        assert!(s.guide.verified.is_some());
+        s.guide.confirmed_endpoint = s.guide.output_id.clone();
+        s.engine = None;
+        s.retry_session_load();
+        assert!(s.session_store.is_blocked());
+        assert_eq!(s.guide.step, Step::VerifySignal);
+
+        let mut repaired = s.session.clone();
+        repaired.inputs[0].source.id = "new-mic".into();
+        repaired.outputs[0].device.id = "new-phones".into();
+        s.devices.inputs.push(repaired.inputs[0].source.clone());
+        s.devices.outputs.push(repaired.outputs[0].device.clone());
+        let bytes = serde_json::to_vec(&repaired)?;
+        std::fs::write(&path, &bytes)?;
+        s.retry_session_load();
+        assert!(!s.session_store.is_blocked() && s.session == repaired);
+        assert!(s.engine.is_none() && !s.start_when_ready && s.save.is_none());
+        assert_eq!(s.tab, TAB);
+        assert_eq!(s.guide.step, Step::ChooseMic);
+        assert!(s.guide.verified.is_none() && s.guide.confirmed_endpoint.is_none());
+        assert_eq!(s.meters.frames, 0);
+        let input = s.guide.selected_input(&s.session);
+        let output = s.guide.selected_output(&s.session);
+        assert_eq!((input, output), (Some(0), Some(0)));
+        assert!(step_ready(&s, Step::ChooseMic, input, output));
+        assert!(step_ready(&s, Step::ConnectOutput, input, output));
+
+        // Advance without reselecting either of the displayed rows.
+        s.engine = Some(crate::audio::test_engine_for(&s.session));
+        s.guide.step = Step::VerifySignal;
+        s.meters = first_call_report(&s, 0., 0.);
+        assert_unverified(&mut s);
+        s.meters = first_call_report(&s, 0.4, 0.3);
+        s.meters.frames *= 2;
+        assert!(Routes::new(&s).first_call_route(0, 0).signal_present);
+        observe(&mut s);
+        assert!(step_ready(&s, Step::VerifySignal, input, output));
+        assert!(s.guide.is_latched("new-mic", "new-phones", &s.meters, 0));
+        assert!(!step_ready(&s, Step::SelectInCallApp, input, output));
+        assert!(s.save.is_none());
+        drop(s);
+        assert_eq!(std::fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn first_call_session_retry_selects_defaults_only_in_the_open_guide() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        for tab in [4, TAB] {
+            std::fs::write(&path, b"{broken")?;
+            let mut s = first_call_state();
+            s.engine = None;
+            s.tab = tab;
+            s.session_store = crate::session_store::SessionStore::open(path.clone()).0;
+            s.desk.select_destination("phones".into());
+            // Both original IDs still exist, but neither is the displayed default.
+            let mut repaired = s.session.clone();
+            repaired.add_bus(Device::virtual_mic());
+            let mut mic = repaired.inputs[0].clone();
+            mic.source.id = "primary".into();
+            mic.sends[1] = true;
+            repaired.inputs[0].mute = true;
+            repaired.inputs.push(mic);
+            crate::session_store::save_to(&path, &repaired)?;
+
+            s.retry_session_load();
+            assert_eq!(s.tab, tab);
+            assert_eq!(s.selected, 1);
+            assert_eq!(s.session.main_output(), Some(1));
+            if tab == TAB {
+                assert_eq!(s.guide.input_id.as_deref(), Some("primary"));
+                assert_eq!(
+                    s.guide.output_id.as_ref(),
+                    Some(&s.session.outputs[1].device.id)
+                );
+            } else {
+                assert!(s.guide.input_id.is_none() && s.guide.output_id.is_none());
+            }
+            assert!(s.engine.is_none() && !s.start_when_ready && s.save.is_none());
+        }
+        Ok(())
+    }
+
+    fn first_call_outputs() -> (State, impl FnMut([f32; 4], bool)) {
+        first_call_outputs_with(|_| Ok(WriteStatus::Continuous))
+    }
+
+    fn first_call_outputs_with(
+        write_secondary: impl FnMut(&crate::dsp::Block) -> anyhow::Result<WriteStatus>,
+    ) -> (State, impl FnMut([f32; 4], bool)) {
+        let mut s = first_call_state();
+        s.session.add_bus(Device {
+            id: "monitor".into(),
+            name: "Monitor".into(),
+        });
+        s.session.inputs[0].sends[1] = true;
+        s.guide.output_id = Some("monitor".into());
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut engine = crate::audio::test_engine_for(&s.session);
+        engine.report = rx;
+        s.engine = Some(engine);
+        let window = crate::audio::test_output_worker(s.session.clone(), tx, write_secondary);
+        (s, window)
+    }
+
+    #[test]
+    fn first_call_playback_queue_eviction_requires_new_speech_only_on_the_affected_output() {
+        let next = std::cell::Cell::new(WriteStatus::Continuous);
+        let (mut s, mut window) =
+            first_call_outputs_with(|_| Ok(next.replace(WriteStatus::Continuous)));
+        window([0.4, 0., 0., 0.], false);
+        assert!(s.drain_reports());
+        assert!(s.guide.verified.is_some());
+
+        // Keep the speech report queued so the next report is dropped.
+        // The shared stamp must retire both observed and queued evidence.
+        window([0.3; 4], false);
+        next.set(WriteStatus::EvictedOldest);
+        window([0.; 4], false);
+        assert!(!signal_verified(&Routes::new(&s), 0, 1).2);
+        assert!(s.drain_reports());
+        assert_eq!(s.meters.frames, 8 * N as u64);
+        assert!(s.meters.inputs[0].window.raw > FLOOR);
+        assert!(!signal_verified(&Routes::new(&s), 0, 1).2);
+        assert!(s.guide.verified.is_none());
+
+        window([0.; 4], false);
+        assert!(s.drain_reports());
+        assert!(s.meters.window_delivered(1));
+        assert!(!signal_verified(&Routes::new(&s), 0, 1).2);
+
+        // The write succeeds and retains its meters, but the affected
+        // window cannot verify even if the following blocks contain speech.
+        next.set(WriteStatus::EvictedOldest);
+        window([0.4; 4], false);
+        assert!(s.drain_reports());
+        assert!(s.meters.output_error(1).is_none());
+        assert!(s.meters.outputs[1] > FLOOR);
+        assert!(!s.meters.window_delivered(1));
+        assert!(!signal_verified(&Routes::new(&s), 0, 1).2);
+        s.guide.output_id = Some("phones".into());
+        assert!(signal_verified(&Routes::new(&s), 0, 0).2);
+        s.guide.output_id = Some("monitor".into());
+
+        window([0.4, 0., 0., 0.], false);
+        assert!(s.drain_reports());
+        assert!(signal_verified(&Routes::new(&s), 0, 1).2);
+        assert!(s.guide.verified.is_some());
+    }
+
+    #[test]
+    fn first_call_requires_delivery_to_the_selected_output_throughout_the_window() {
+        let (mut s, mut window) = first_call_outputs();
+        // Speech coincides with a failed write and a retry delay. Both writes
+        // after reopening succeed, but carry only silence.
+        window([0.4, 0.3, 0., 0.], true);
+        assert!(s.drain_reports());
+        assert!(s.meters.output_error(1).is_none());
+        assert_eq!(s.meters.outputs[1], 0.);
+        assert!(s.meters.outputs[0] > FLOOR);
+        assert!(s.meters.inputs[0].window.stereo >= FLOOR);
+        assert!(Routes::new(&s).route(0, 1).signal_present);
+        assert_eq!(
+            Routes::new(&s).first_call_route(0, 1).label,
+            "Updating meters"
+        );
+        assert!(!signal_verified(&Routes::new(&s), 0, 1).2);
+        assert!(s.guide.verified.is_none());
+        s.guide.output_id = Some("phones".into());
+        assert!(signal_verified(&Routes::new(&s), 0, 0).2);
+        s.guide.output_id = Some("monitor".into());
+
+        window([0.; 4], false);
+        assert!(s.drain_reports());
+        assert!(Routes::new(&s).route(0, 1).signal_present);
+        assert_eq!(Routes::new(&s).first_call_route(0, 1).label, "Input quiet");
+        assert_eq!(
+            signal_verified(&Routes::new(&s), 0, 1),
+            (false, false, false)
+        );
+        assert!(s.guide.verified.is_none());
+
+        window([0.4, 0., 0., 0.], false);
+        assert!(s.drain_reports());
+        assert!(signal_verified(&Routes::new(&s), 0, 1).2);
+        assert!(s.guide.verified.is_some());
+
+        // A mixed window revokes even a latched success. The common input
+        // peaks cannot establish which blocks reached this particular output.
+        s.guide.step = Step::SelectInCallApp;
+        window([0.4; 4], true);
+        assert!(s.drain_reports());
+        assert!(s.meters.outputs[1] > FLOOR);
+        assert!(!signal_verified(&Routes::new(&s), 0, 1).2);
+        assert!(s.guide.verified.is_none());
+    }
+
+    #[test]
+    fn first_call_dropped_output_failure_invalidates_queued_speech_and_latch() {
+        let (mut s, mut window) = first_call_outputs();
+        window([0.3; 4], false);
+        assert!(s.drain_reports());
+        assert!(s.guide.verified.is_some());
+        window([0.3; 4], false);
+        window([0.3, 0.3, 0., 0.], true);
+        assert!(!signal_verified(&Routes::new(&s), 0, 1).2);
+        assert!(s.drain_reports());
+        assert_eq!(s.meters.frames, 8 * N as u64);
+        assert!(s.meters.inputs[0].window.raw > FLOOR);
+        assert!(!signal_verified(&Routes::new(&s), 0, 1).2);
+        assert!(s.guide.verified.is_none());
+
+        window([0.; 4], false);
+        assert!(s.drain_reports());
+        assert!(Routes::new(&s).first_call_route(0, 1).passing);
+        assert!(!signal_verified(&Routes::new(&s), 0, 1).2);
+        window([0.3; 4], false);
+        assert!(s.drain_reports());
+        assert!(signal_verified(&Routes::new(&s), 0, 1).2);
+        assert!(s.guide.verified.is_some());
+    }
+
+    #[test]
+    fn first_call_latch_requires_continuous_delivery_between_observed_reports() {
+        for (j, id) in [(0, "phones"), (1, "monitor")] {
+            let (mut s, mut window) = first_call_outputs();
+            s.guide.output_id = Some(id.into());
+            window([0.3; 4], false);
+            assert!(s.drain_reports());
+            assert!(s.guide.verified.is_some());
+            s.guide.step = Step::SelectInCallApp;
+
+            // Skip the entire interruption. The next observed window is
+            // silent and fully delivered on both destinations.
+            window([0.3, 0.3, 0., 0.], true);
+            s.engine
+                .as_ref()
+                .unwrap()
+                .report
+                .try_recv()
+                .unwrap()
+                .unwrap();
+            window([0.; 4], false);
+            assert!(s.drain_reports());
+            assert_eq!(s.meters.frames, 12 * N as u64);
+            assert!(Routes::new(&s).first_call_route(0, j).passing);
+            assert_eq!(signal_verified(&Routes::new(&s), 0, j).2, j == 0);
+            assert_eq!(s.guide.verified.is_some(), j == 0);
+        }
+    }
+
+    #[test]
+    fn first_call_silent_new_send_ignores_decaying_display_peaks() {
+        let mut s = first_call_state();
+        s.session.inputs[0].sends[0] = false;
+        s.changed();
+        s.meters = first_call_report(&s, 0.4, 0.3);
+        observe(&mut s);
+        assert!(s.guide.verified.is_none());
+
+        // Speech stopped before the send was enabled. Only the display tails
+        // remain in the first report for the new route.
+        s.session.inputs[0].sends[0] = true;
+        s.changed();
+        let mut quiet = first_call_report(&s, 0., 0.);
+        quiet.inputs[0].raw = s.meters.inputs[0].raw * 0.94;
+        quiet.inputs[0].peak = s.meters.inputs[0].peak * 0.94;
+        s.meters = quiet;
+        assert!(crate::signal::route(&s, 0, 0).signal_present);
+        assert!(
+            !signal_verified(&Routes::new(&s), 0, 0).2,
+            "silent send must be unverified"
+        );
+        observe(&mut s);
+        assert!(s.guide.verified.is_none());
+    }
+
+    #[test]
+    fn first_call_queued_speech_before_send_off_on_cannot_verify() {
+        let mut s = first_call_state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.engine.as_mut().unwrap().report = rx;
+        tx.send(Ok(first_call_report(&s, 0.4, 0.3))).unwrap();
+        for enabled in [false, true] {
+            s.session.inputs[0].sends[0] = enabled;
+            s.changed();
+        }
+        assert!(s.drain_reports());
+        assert!(
+            s.guide.verified.is_none(),
+            "an old report must stay unverified"
+        );
+        assert!(!signal_verified(&Routes::new(&s), 0, 0).2);
+
+        // Speech at the floor in the first block of the new revision counts
+        // even if three silent blocks have already lowered the display.
+        let mut fresh = first_call_report(&s, FLOOR, FLOOR);
+        assert!(fresh.edit > s.meters.edit);
+        fresh.inputs[0].raw *= 0.94_f32.powi(3);
+        fresh.inputs[0].peak *= 0.94_f32.powi(3);
+        tx.send(Ok(fresh)).unwrap();
+        assert!(s.drain_reports());
+        assert!(!crate::signal::route(&s, 0, 0).signal_present);
+        assert!(s.guide.is_latched("mic", "phones", &s.meters, 0));
+    }
+
+    #[test]
+    fn first_call_queued_speech_latches_through_silence_until_capture_changes() {
+        let mut s = first_call_state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.engine.as_mut().unwrap().report = rx;
+        let mut quiet = first_call_report(&s, 0., 0.);
+        quiet.frames *= 2;
+        tx.send(Ok(first_call_report(&s, 0.4, 0.3))).unwrap();
+        tx.send(Ok(quiet.clone())).unwrap();
+        assert!(s.drain_reports());
+        assert_eq!(
+            signal_verified(&Routes::new(&s), 0, 0),
+            (false, false, true)
+        );
+        assert_eq!(s.guide.step, Step::VerifySignal);
+
+        // Both switches took place between delivered reports.
+        s.guide.step = Step::SelectInCallApp;
+        quiet.test_backup(0, true);
+        quiet.test_backup(0, false);
+        quiet.inputs[0].audible = true;
+        assert_eq!(quiet.inputs[0].capture_changes, 2);
+        tx.send(Ok(quiet)).unwrap();
+        assert!(s.drain_reports());
+        assert!(first_call_current(&Routes::new(&s), 0, 0));
+        assert!(s.guide.verified.is_none());
+        assert!(!signal_verified(&Routes::new(&s), 0, 0).2);
+    }
+
+    #[test]
+    fn first_call_rejects_latched_and_queued_speech_after_dropped_backup_reports() {
+        use std::sync::mpsc::{self, TrySendError};
+
+        let mut s = first_call_state();
+        s.session.inputs[0].fallback = Some(Device {
+            id: "backup".into(),
+            name: "Backup".into(),
+        });
+        let (tx, rx) = mpsc::sync_channel(1);
+        s.engine.as_mut().unwrap().report = rx;
+        let mut worker = first_call_report(&s, 0.4, 0.3);
+        tx.try_send(Ok(worker.clone())).unwrap();
+        assert!(s.drain_reports());
+        worker.frames += 4 * N as u64;
+        set_mic_levels(&mut worker.inputs[0], 0., 0.);
+        tx.try_send(Ok(worker.clone())).unwrap();
+        assert!(s.drain_reports());
+        assert_eq!(
+            signal_verified(&Routes::new(&s), 0, 0),
+            (false, false, true)
+        );
+
+        // A speech window fills the queue before both path switches.
+        worker.frames += 4 * N as u64;
+        set_mic_levels(&mut worker.inputs[0], 0.4, 0.3);
+        tx.try_send(Ok(worker.clone())).unwrap();
+        for backup in [true, false] {
+            worker.test_backup(0, backup);
+            worker.frames += 4 * N as u64;
+            assert!(matches!(
+                tx.try_send(Ok(worker.clone())),
+                Err(TrySendError::Full(_))
+            ));
+        }
+        assert!(!signal_verified(&Routes::new(&s), 0, 0).2);
+        assert!(s.drain_reports());
+        assert!(s.meters.inputs[0].window.raw >= FLOOR);
+        assert_eq!(
+            signal_verified(&Routes::new(&s), 0, 0),
+            (false, false, false)
+        );
+        assert!(s.guide.verified.is_none());
+
+        worker.inputs[0].audible = true;
+        worker.frames += 4 * N as u64;
+        tx.try_send(Ok(worker.clone())).unwrap();
+        assert!(s.drain_reports());
+        assert!(first_call_current(&Routes::new(&s), 0, 0));
+        assert!(crate::signal::route(&s, 0, 0).passing);
+        assert!(!signal_verified(&Routes::new(&s), 0, 0).2);
+        assert!(s.guide.verified.is_none());
+
+        worker.frames += 4 * N as u64;
+        set_mic_levels(&mut worker.inputs[0], 0.4, 0.3);
+        tx.try_send(Ok(worker)).unwrap();
+        assert!(s.drain_reports());
+        assert_eq!(signal_verified(&Routes::new(&s), 0, 0), (true, true, true));
+        assert!(s.guide.is_latched("mic", "phones", &s.meters, 0));
+    }
+
+    #[test]
+    fn first_call_latch_cannot_cross_a_new_engine_revision() {
+        let mut s = first_call_state();
+        s.meters = first_call_report(&s, 0.4, 0.3);
+        observe(&mut s);
+        assert!(s.guide.verified.is_some());
+        // Temporary live updates can publish without going through changed().
+        s.update_live();
+        assert!(!signal_verified(&Routes::new(&s), 0, 0).2);
+        s.meters = first_call_report(&s, 0., 0.);
+        observe(&mut s);
+        assert!(s.guide.verified.is_none());
+    }
+
+    fn assert_unverified(s: &mut State) {
+        assert!(!signal_verified(&Routes::new(s), 0, 0).2);
+        observe(s);
+        assert!(s.guide.verified.is_none());
+    }
+
+    #[test]
+    fn first_call_requires_selected_ids_and_a_microphone() {
+        let mut s = first_call_state();
+        s.meters = first_call_report(&s, 0.4, 0.3);
+        observe(&mut s);
+        assert!(s.guide.verified.is_some());
+        s.tab = 0;
+        s.guide.input_id = Some("removed mic".into());
+        assert_unverified(&mut s);
+        open(&mut s);
+        s.guide.step = Step::VerifySignal;
+        observe(&mut s);
+        assert!(s.guide.verified.is_some());
+        s.guide.output_id = Some("removed output".into());
+        assert_unverified(&mut s);
+
+        for id in ["pid:42:123", "loopback:speakers"] {
+            s.session.inputs[0].source.id = id.into();
+            open(&mut s);
+            s.guide.step = Step::VerifySignal;
+            s.meters = first_call_report(&s, 0.4, 0.3);
+            assert!(crate::signal::route(&s, 0, 0).signal_present);
+            assert_unverified(&mut s);
+        }
+    }
+
+    #[test]
+    fn first_call_does_not_count_another_loud_source_or_a_preview() {
+        let mut s = first_call_state();
+        s.session.inputs.push(Channel::new(
+            Device {
+                id: "other".into(),
+                name: "Other microphone".into(),
+            },
+            1,
+        ));
+        s.meters = first_call_report(&s, 0., 0.);
+        s.meters.inputs[1].audible = true;
+        set_mic_levels(&mut s.meters.inputs[1], 0.9, 0.9);
+        s.meters.outputs[0] = 0.9;
+        assert!(crate::signal::route(&s, 1, 0).signal_present);
+        assert!(!signal_verified(&Routes::new(&s), 1, 0).2);
+        assert_unverified(&mut s);
+
+        let mut preview = s.session.clone();
+        preview.audition = Some(1);
+        s.meters = Meters::for_session(&preview);
+        s.meters.frames = 4 * N as u64;
+        s.meters.inputs[0].audible = true;
+        set_mic_levels(&mut s.meters.inputs[0], 0.4, 0.3);
+        assert!(Routes::new(&s).meters_fresh(0, 0));
+        assert_unverified(&mut s);
+    }
+
+    #[test]
+    fn first_call_requires_a_passing_primary_route_even_with_loud_peaks() {
+        let mut s = first_call_state();
+        s.meters = first_call_report(&s, 0.4, 0.3);
+        s.meters.test_backup(0, true);
+        s.meters.inputs[0].audible = true;
+        set_mic_levels(&mut s.meters.inputs[0], 0.4, 0.3);
+        assert_unverified(&mut s);
+        s.meters.test_backup(0, false);
+        s.meters.inputs[0].audible = true;
+        set_mic_levels(&mut s.meters.inputs[0], 0.4, 0.3);
+        s.meters.inputs[0].offline = true;
+        assert_unverified(&mut s);
+        s.meters.inputs[0].offline = false;
+        s.meters.inputs[0].audible = false;
+        assert_unverified(&mut s);
+        s.meters.inputs[0].audible = true;
+        s.session.inputs[0].mute = true;
+        assert_unverified(&mut s);
+        s.session.inputs[0].mute = false;
+        s.session.outputs[0].mute = true;
+        assert_unverified(&mut s);
+        s.session.outputs[0].mute = false;
+        observe(&mut s);
+        assert!(s.guide.verified.is_some());
+        s.meters.output_errors[0] = Some("offline".into());
+        assert_unverified(&mut s);
+    }
+
+    #[test]
+    fn first_call_uses_window_raw_and_post_gain_peaks_in_the_output_mode() {
+        let mut s = first_call_state();
+        s.meters = first_call_report(&s, 0.4, 0.3);
+        s.meters.inputs[0].window.raw = FLOOR / 2.;
+        assert_eq!(
+            signal_verified(&Routes::new(&s), 0, 0),
+            (false, true, false)
+        );
+        s.meters.inputs[0].window.raw = FLOOR;
+        s.meters.inputs[0].window.stereo = 0.01;
+        s.session.inputs[0].send_gain[0] = -24.;
+        s.session.outputs[0].gain = -24.;
+        assert_eq!(
+            signal_verified(&Routes::new(&s), 0, 0),
+            (true, false, false)
+        );
+        assert_unverified(&mut s);
+        s.session.inputs[0].send_gain[0] = 0.;
+        s.session.outputs[0].gain = 0.;
+
+        // Opposite phases cancel on the mono bus despite a loud display tail.
+        s.meters.inputs[0].window.mono = 0.;
+        s.session.outputs[0].mode = OutputMode::Mono;
+        assert_unverified(&mut s);
+        s.meters.inputs[0].window.stereo = FLOOR;
+        for mode in [OutputMode::Stereo, OutputMode::Swap] {
+            s.session.outputs[0].mode = mode;
+            assert_eq!(signal_verified(&Routes::new(&s), 0, 0), (true, true, true));
+        }
+        s.session.outputs[0].mode = OutputMode::Mono;
+        s.meters.inputs[0].window.mono = FLOOR;
+        observe(&mut s);
+        assert!(s.guide.verified.is_some());
+    }
+
+    #[test]
+    fn observe_latches_only_on_fresh_verified_route_and_clears_on_change() {
+        let mut s = first_call_state();
 
         // Stale meters never latch.
         s.meters.frames = N as u64;
-        s.meters.inputs.push(crate::audio::InputMeter {
-            raw: 0.4,
-            peak: 0.3,
-            audible: true,
-            ..Default::default()
-        });
+        let fresh = first_call_report(&s, 0.4, 0.3);
+        s.meters.inputs.clone_from(&fresh.inputs);
         s.meters.outputs.push(0.3);
         observe(&mut s);
         assert!(s.guide.verified.is_none());
 
         // Fresh meters with both input and route contribution latch verification.
-        let mut fresh = Meters::for_session(&s.session);
-        fresh.frames = N as u64;
-        fresh.inputs[0].raw = 0.4;
-        fresh.inputs[0].peak = 0.3;
-        fresh.inputs[0].audible = true;
+        s.tab = 0;
         s.meters = fresh.clone();
         observe(&mut s);
         assert!(s.guide.verified.is_none());
@@ -2657,26 +3444,30 @@ mod tests {
         s.meters.frames = fresh.frames;
         s.meters.inputs.clone_from(&fresh.inputs);
         observe(&mut s);
-        assert!(!signal_verified(&s, 0, 0).2);
+        assert!(!signal_verified(&Routes::new(&s), 0, 0).2);
         assert!(s.guide.verified.is_none());
         s.meters = fresh;
         observe(&mut s);
         assert_eq!(
             s.guide.verified,
-            Some(("mic".to_owned(), "phones".to_owned()))
+            Some(Verification {
+                input_id: "mic".to_owned(),
+                output_id: "phones".to_owned(),
+                edit: s.meters.edit,
+                frame: s.meters.frames,
+            })
         );
 
         // Pausing speech while still live and passing keeps the latch.
-        s.meters.inputs[0].raw = 0.0;
-        s.meters.inputs[0].peak = 0.0;
+        set_mic_levels(&mut s.meters.inputs[0], 0., 0.);
         observe(&mut s);
-        assert!(signal_verified(&s, 0, 0).2);
+        assert!(signal_verified(&Routes::new(&s), 0, 0).2);
 
         // Muting / changing routing immediately clears the latch.
         s.session.inputs[0].mute = true;
         s.changed();
         s.save = None;
         assert!(s.guide.verified.is_none());
-        assert!(!signal_verified(&s, 0, 0).2);
+        assert!(!signal_verified(&Routes::new(&s), 0, 0).2);
     }
 }

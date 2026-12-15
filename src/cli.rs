@@ -1,13 +1,27 @@
 use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+use std::path::Path;
 use std::{env, fs, path::PathBuf, process::Command};
 
-fn bundled() -> Result<PathBuf> {
-    let path = env::current_exe()?
+fn bundled_path() -> Result<PathBuf> {
+    Ok(env::current_exe()?
         .canonicalize()?
-        .with_file_name(format!("faderbird-cli{}", env::consts::EXE_SUFFIX));
+        .with_file_name(format!("faderbird-cli{}", env::consts::EXE_SUFFIX)))
+}
+fn bundled() -> Result<PathBuf> {
+    let path = bundled_path()?;
     ensure!(path.is_file(), "Reinstall Faderbird with the bundled CLI");
     Ok(path)
 }
+
+#[cfg(windows)]
+fn standard_desktop(current: &Path, standard: &Path) -> Result<bool> {
+    let current = current.canonicalize()?;
+    Ok(standard
+        .canonicalize()
+        .is_ok_and(|p| p.as_os_str().eq_ignore_ascii_case(current.as_os_str())))
+}
+
 fn installed() -> Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -16,11 +30,8 @@ fn installed() -> Result<PathBuf> {
         let standard =
             PathBuf::from(env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
                 .join(r"Programs\Faderbird\Faderbird.exe");
-        let current = env::current_exe()?.canonicalize()?;
         ensure!(
-            standard
-                .canonicalize()
-                .is_ok_and(|p| p.as_os_str().eq_ignore_ascii_case(current.as_os_str())),
+            standard_desktop(&env::current_exe()?, &standard)?,
             "Install the public command from the standard Windows installation. Use Open CLI in this copy."
         );
     }
@@ -49,11 +60,13 @@ pub fn available() -> bool {
     }
 }
 
+#[cfg(windows)]
 pub fn should_update() -> bool {
     available() || installed().is_ok_and(|p| legacy_cli(&p).is_some())
 }
 
 // Only migrate a recognizable copy of our own previous console command.
+#[cfg(any(windows, test))]
 fn legacy_cli(dest: &std::path::Path) -> Option<PathBuf> {
     let path = dest.with_file_name(format!("voxarcctl{}", env::consts::EXE_SUFFIX));
     let mark = "VoxArc CLI   •   voxarcctl <command> [options] [--json]".as_bytes();
@@ -97,6 +110,86 @@ fn owned_command(
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallMode {
+    AllowCreate,
+    ReplaceOnly,
+}
+
+#[cfg(windows)]
+pub fn refresh() -> Result<()> {
+    let Ok(dest) = installed() else { return Ok(()) };
+    refresh_command(&dest, &bundled_path()?, &receipt(), install_command)
+}
+
+#[cfg(windows)]
+fn refresh_command(
+    dest: &Path,
+    source: &Path,
+    receipt: &Path,
+    install: impl FnOnce(&Path, &[u8], &Path, InstallMode) -> Result<()>,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    // Setup may refresh an existing opt-in, but cannot establish ownership
+    // from a matching bundle or migrate a legacy command.
+    let Some(proof) = read_regular_file(receipt)? else {
+        return Ok(());
+    };
+    if proof.len() != 32 {
+        return Ok(());
+    }
+    let Some(old) = read_regular_file(dest)? else {
+        return Ok(());
+    };
+    if proof == Sha256::digest(&old)[..] {
+        let bytes = fs::read(source)?;
+        if bytes != old {
+            install(dest, &bytes, receipt, InstallMode::ReplaceOnly)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let mut file = match fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !single_regular_file(&file)? {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+#[cfg(windows)]
+fn single_regular_file(file: &fs::File) -> Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file and writable information buffer live through the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(info.nNumberOfLinks == 1
+        && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+}
+
+#[cfg(windows)]
 fn stage_command(dest: &std::path::Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let mut temp =
@@ -109,9 +202,11 @@ fn stage_command(dest: &std::path::Path, bytes: &[u8]) -> Result<tempfile::Named
 // replace-on-rename could overwrite a different program installed in between.
 #[cfg(windows)]
 fn retire_command(
-    dest: &std::path::Path,
-    receipt: &std::path::Path,
-) -> Result<tempfile::NamedTempFile> {
+    dest: &Path,
+    receipt: &Path,
+    bytes: &[u8],
+    mode: InstallMode,
+) -> Result<Option<tempfile::NamedTempFile>> {
     use sha2::{Digest, Sha256};
     use std::{
         io::Read,
@@ -121,21 +216,35 @@ fn retire_command(
         DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
         FileDispositionInfo, SetFileInformationByHandle,
     };
-    let mut file = fs::File::options()
+    let file = fs::File::options()
         .access_mode(FILE_GENERIC_READ | DELETE)
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dest)
-        .context("Close other Faderbird CLI sessions before updating")?;
+        .open(dest);
+    let mut file = match file {
+        Err(e) if mode == InstallMode::ReplaceOnly && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        result => result.context("Close other Faderbird CLI sessions before updating")?,
+    };
     ensure!(
-        file.metadata()?.is_file(),
+        file.metadata()?.is_file()
+            && (mode == InstallMode::AllowCreate || single_regular_file(&file)?),
         "Expected a regular file at {}",
         dest.display()
     );
     let mut old = Vec::new();
     file.read_to_end(&mut old)?;
+    // Another process may have finished the refresh while we staged the bundle.
+    if mode == InstallMode::ReplaceOnly && old == bytes {
+        return Ok(None);
+    }
+    let proof = match mode {
+        InstallMode::AllowCreate => fs::read(receipt).ok(),
+        InstallMode::ReplaceOnly => read_regular_file(receipt)?,
+    };
     ensure!(
-        fs::read(receipt).is_ok_and(|digest| digest == Sha256::digest(&old)[..]),
+        proof.is_some_and(|digest| digest == Sha256::digest(&old)[..]),
         "Another faderbird.exe exists at {}",
         dest.display()
     );
@@ -154,25 +263,31 @@ fn retire_command(
     if ok == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    Ok(backup)
+    Ok(Some(backup))
 }
 
 #[cfg(windows)]
-fn install_command(
-    dest: &std::path::Path,
-    source: &std::path::Path,
-    receipt: &std::path::Path,
-) -> Result<()> {
+fn install_bundle(dest: &Path, source: &Path, receipt: &Path) -> Result<()> {
+    install_command(dest, &fs::read(source)?, receipt, InstallMode::AllowCreate)
+}
+
+#[cfg(windows)]
+fn install_command(dest: &Path, bytes: &[u8], receipt: &Path, mode: InstallMode) -> Result<()> {
     use sha2::{Digest, Sha256};
-    let bytes = fs::read(source)?;
-    let dir = receipt.parent().context("Invalid receipt folder")?;
-    fs::create_dir_all(dir)?;
-    let proof = stage_command(receipt, &Sha256::digest(&bytes))?;
-    let temp = stage_command(dest, &bytes)?;
-    if !dest.try_exists()? {
+    if mode == InstallMode::AllowCreate {
+        fs::create_dir_all(receipt.parent().context("Invalid receipt folder")?)?;
+    }
+    let proof = stage_command(receipt, &Sha256::digest(bytes))?;
+    let temp = stage_command(dest, bytes)?;
+    if mode == InstallMode::AllowCreate && !dest.try_exists()? {
         temp.persist_noclobber(dest)?;
-    } else if !dest.symlink_metadata()?.is_file() || fs::read(dest)? != bytes {
-        let backup = retire_command(dest, receipt)?;
+    } else if mode == InstallMode::ReplaceOnly
+        || !dest.symlink_metadata()?.is_file()
+        || fs::read(dest)? != bytes
+    {
+        let Some(backup) = retire_command(dest, receipt, bytes, mode)? else {
+            return Ok(());
+        };
         publish_upgrade(dest, temp, backup)?;
     }
     proof.persist(receipt)?;
@@ -219,7 +334,7 @@ pub fn install() -> Result<String> {
     let folder = dest.parent().context("Invalid command folder")?;
     fs::create_dir_all(folder)?;
     #[cfg(windows)]
-    install_command(&dest, &source, &receipt())?;
+    install_bundle(&dest, &source, &receipt())?;
     #[cfg(unix)]
     {
         bundled()?;
@@ -324,15 +439,16 @@ mod tests {
         let source = dir.path().join("faderbird-cli.exe");
         let receipt = dir.path().join("cli.sha256");
         fs::write(&source, b"first")?;
-        install_command(&dest, &source, &receipt)?;
+        install_bundle(&dest, &source, &receipt)?;
         let staged = stage_command(&dest, b"upgrade")?;
         // Swapped after staging but before retiring the old file.
         fs::write(&dest, b"desktop")?;
-        assert!(retire_command(&dest, &receipt).is_err());
+        assert!(retire_command(&dest, &receipt, b"upgrade", InstallMode::AllowCreate).is_err());
         assert_eq!(fs::read(&dest)?, b"desktop");
         // Claimed between retirement and publication.
         fs::write(&dest, b"first")?;
-        let backup = retire_command(&dest, &receipt)?;
+        let backup =
+            retire_command(&dest, &receipt, b"upgrade", InstallMode::AllowCreate)?.unwrap();
         fs::write(&dest, b"desktop")?;
         let saved = backup.path().to_owned();
         assert!(publish_upgrade(&dest, staged, backup).is_err());
@@ -353,16 +469,117 @@ mod tests {
             &dest,
             "Faderbird CLI   •   faderbird <command> [options] [--json]",
         )?;
-        assert!(install_command(&dest, &source, &receipt).is_err());
+        assert!(install_bundle(&dest, &source, &receipt).is_err());
         fs::copy(&source, &dest)?;
-        install_command(&dest, &source, &receipt)?;
+        install_bundle(&dest, &source, &receipt)?;
         fs::write(&source, b"second")?;
-        install_command(&dest, &source, &receipt)?;
+        install_bundle(&dest, &source, &receipt)?;
         assert_eq!(fs::read(&dest)?, b"second");
         fs::write(&dest, b"unrelated")?;
         assert!(!owned_command(&dest, &source, &receipt)?);
-        assert!(install_command(&dest, &source, &receipt).is_err());
+        assert!(install_bundle(&dest, &source, &receipt).is_err());
         assert_eq!(fs::read(&dest)?, b"unrelated");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cli_upgrade_files() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let dir = tempfile::tempdir()?;
+        let desktop = dir.path().join("Faderbird.exe");
+        let custom = dir.path().join("custom.exe");
+        let source = dir.path().join("faderbird-cli.exe");
+        let dest = dir.path().join("bin/faderbird.exe");
+        let receipt = dir.path().join("cli.sha256");
+        let legacy = dest.with_file_name("voxarcctl.exe");
+        let link = dest.with_file_name("linked.exe");
+        fs::write(&desktop, b"desktop")?;
+        fs::copy(&desktop, &custom)?;
+        assert!(standard_desktop(&desktop, &desktop)?);
+        assert!(!standard_desktop(&custom, &desktop)?);
+
+        let skip = || {
+            refresh_command(&dest, &source, &receipt, |_, _, _, _| {
+                panic!("setup attempted an unexpected install")
+            })
+        };
+        fs::write(&source, b"new")?;
+        fs::write(&receipt, Sha256::digest(b"old"))?;
+        skip()?;
+        assert!(!dest.parent().unwrap().try_exists()?);
+        fs::create_dir(dest.parent().unwrap())?;
+        fs::write(
+            &legacy,
+            "VoxArc CLI   •   voxarcctl <command> [options] [--json]",
+        )?;
+        assert_eq!(legacy_cli(&dest), Some(legacy.clone()));
+        skip()?;
+        assert!(!dest.try_exists()?);
+        fs::remove_file(legacy)?;
+
+        fs::create_dir(&dest)?;
+        skip()?;
+        fs::remove_dir(&dest)?;
+        fs::write(&dest, b"foreign")?;
+        skip()?;
+        assert_eq!(fs::read(&dest)?, b"foreign");
+        fs::write(&dest, b"old")?;
+        fs::hard_link(&dest, &link)?;
+        skip()?;
+        fs::remove_file(&link)?;
+        fs::hard_link(&receipt, &link)?;
+        skip()?;
+        fs::remove_file(&link)?;
+        fs::write(&receipt, b"bad digest")?;
+        skip()?;
+        assert_eq!(fs::read(&receipt)?, b"bad digest");
+        fs::remove_file(&receipt)?;
+        skip()?;
+        fs::copy(&source, &dest)?;
+        skip()?;
+        assert!(!receipt.try_exists()?);
+
+        fs::write(&dest, b"old")?;
+        fs::write(&receipt, Sha256::digest(b"old"))?;
+        refresh_command(&dest, &source, &receipt, install_command)?;
+        assert_eq!(fs::read(&dest)?, b"new");
+        assert_eq!(fs::read(&receipt)?, Sha256::digest(b"new")[..]);
+        skip()?;
+
+        // A competing upgrade finished first. Hold its receipt open to catch a rewrite.
+        fs::write(&source, b"next")?;
+        refresh_command(&dest, &source, &receipt, |dest, bytes, receipt, mode| {
+            fs::write(dest, bytes)?;
+            fs::write(receipt, Sha256::digest(bytes))?;
+            let _guard = fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(receipt)?;
+            install_command(dest, bytes, receipt, mode)
+        })?;
+        assert_eq!(fs::read(&dest)?, b"next");
+
+        // Revalidate a command that changed after the eligibility check.
+        fs::write(&source, b"latest")?;
+        let result = refresh_command(&dest, &source, &receipt, |dest, bytes, receipt, mode| {
+            fs::write(dest, b"another program")?;
+            install_command(dest, bytes, receipt, mode)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&dest)?, b"another program");
+        assert_eq!(fs::read(&receipt)?, Sha256::digest(b"next")[..]);
+
+        // A removal between the eligibility check and installation is an opt-out.
+        fs::write(&dest, b"next")?;
+        refresh_command(&dest, &source, &receipt, |dest, bytes, receipt, mode| {
+            fs::remove_file(dest)?;
+            install_command(dest, bytes, receipt, mode)
+        })?;
+        assert!(!dest.try_exists()?);
+        assert_eq!(fs::read(&receipt)?, Sha256::digest(b"next")[..]);
         Ok(())
     }
 

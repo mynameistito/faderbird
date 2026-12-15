@@ -20,6 +20,7 @@ mod session_store;
 mod signal;
 #[cfg(windows)]
 mod startup;
+mod storage;
 #[cfg(windows)]
 mod tray;
 mod ui;
@@ -27,6 +28,7 @@ mod updates;
 
 use audio::{Devices, Engine, Meters};
 use broadcast::{Action, Broadcast};
+use launch::Startup;
 use microphone::Microphone;
 use model::{Channel, Device, Fx, Session};
 use rune::{AppSpec, Tx};
@@ -72,9 +74,20 @@ impl StartupFlags {
 
 #[cfg(test)]
 type VolumeCall = (String, Option<f32>, Option<bool>);
+#[cfg(test)]
+type TestVolume =
+    Box<dyn FnMut(&str, Option<f32>, Option<bool>) -> anyhow::Result<audio::Volume> + Send>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestWorkers {
+    attach: Option<mpsc::Sender<anyhow::Result<Microphone>>>,
+    reports: Option<mpsc::Sender<anyhow::Result<Meters>>>,
+    volume: Option<TestVolume>,
+}
 
 struct State {
-    loading: bool,
+    startup: Startup,
     #[cfg(windows)]
     desktop: desktop::Desktop,
     mcp: mcp::Control,
@@ -82,6 +95,8 @@ struct State {
     session_store: session_store::SessionStore,
     devices: Devices,
     discovery: discovery::Discovery,
+    #[cfg(test)]
+    test_workers: Option<TestWorkers>,
     engine: Option<Engine>,
     retiring: Option<thread::JoinHandle<()>>,
     mic: Option<Microphone>,
@@ -92,6 +107,7 @@ struct State {
     meters: Meters,
     // A mic keeps its revision if rows move or it is removed and re-added.
     capture_revisions: HashMap<String, u64>,
+    backup_ids: HashMap<String, Option<String>>,
     tab: usize,
     desk: ui::Desk,
     guide: ui::Guide,
@@ -107,10 +123,12 @@ struct State {
     eq_levels: bool,
     presets: presets::Library,
     preset_name: rune::TextEdit,
+    preset_tuning_revision: u64,
     remove_preset: Option<String>,
     profiles: profiles::Library,
     profiles_ui: ui::Profiles,
     preset_preview: Option<presets::Preview>,
+    preset_preview_revision: u64,
     #[cfg(test)]
     live_sink: Option<mpsc::Sender<Session>>,
     nv: Broadcast,
@@ -120,6 +138,7 @@ struct State {
     restore_broadcast: bool,
     refresh_after_attach: bool,
     pending_mic: Option<String>,
+    pending_mix_choice: Option<bool>,
     reads_mic: bool,
     section: usize,
     error: String,
@@ -198,6 +217,7 @@ impl State {
             session_store::SessionStore::ephemeral(),
         );
         state.discovery = discovery::Discovery::noop();
+        state.test_workers = Some(TestWorkers::default());
         state.volume_calls = Some(Vec::new());
         state
     }
@@ -211,12 +231,15 @@ impl State {
         Self {
             #[cfg(windows)]
             desktop: desktop::Desktop::default(),
-            loading: false,
+            startup: Startup::Ready,
             mcp: mcp::Control::default(),
+            backup_ids: Self::backup_ids(&session),
             session,
             session_store,
             devices,
             discovery: discovery::Discovery::new(),
+            #[cfg(test)]
+            test_workers: None,
             engine: None,
             retiring: None,
             mic: None,
@@ -241,10 +264,12 @@ impl State {
             eq_levels: false,
             presets: presets::Library::default(),
             preset_name: rune::TextEdit::new(String::new()),
+            preset_tuning_revision: 0,
             remove_preset: None,
             profiles: profiles::Library::default(),
             profiles_ui: ui::Profiles::default(),
             preset_preview: None,
+            preset_preview_revision: 0,
             #[cfg(test)]
             live_sink: None,
             nv: Broadcast::default(),
@@ -254,6 +279,7 @@ impl State {
             restore_broadcast: false,
             refresh_after_attach: false,
             pending_mic: None,
+            pending_mix_choice: None,
             reads_mic: false,
             section: 0,
             error: String::new(),
@@ -274,6 +300,12 @@ impl State {
             self.error = "Stop the mix before installing the USB driver.".into();
             return;
         }
+        if self.stopping() {
+            self.error =
+                "Audio devices are still closing. Try installing the driver again in a moment."
+                    .into();
+            return;
+        }
         self.connect(true)
     }
     fn connect(&mut self, install: bool) {
@@ -284,6 +316,11 @@ impl State {
         self.mic_error.clear();
         let (tx, rx) = mpsc::channel();
         self.attaching = Some(rx);
+        #[cfg(test)]
+        if let Some(workers) = &mut self.test_workers {
+            workers.attach = Some(tx);
+            return;
+        }
         thread::spawn(move || {
             let result = (|| {
                 if install && !microphone::installed() {
@@ -294,17 +331,67 @@ impl State {
             let _ = tx.send(result);
         });
     }
-    fn broadcast_mix(&self) -> anyhow::Result<Action> {
+    fn has_mix_output(&self) -> bool {
+        self.session.outputs.iter().any(|b| b.device.is_mixer())
+    }
+    fn validate_broadcast_mic(&self, id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.mic.is_some() && self.session.outputs.iter().any(|b| b.device.is_mixer()),
+            self.pending_mic.is_none(),
+            "Refresh Broadcast to confirm the previous microphone change first."
+        );
+        anyhow::ensure!(
+            !Self::session_feedback(&self.session, &self.nv, Some(id)),
+            "That microphone would feed Broadcast back into itself. Select a physical mic instead."
+        );
+        Ok(())
+    }
+    fn broadcast_mix(&self) -> anyhow::Result<Action> {
+        self.broadcast_mix_action(self.mic.is_some())
+    }
+    fn broadcast_mix_action(&self, mic_attached: bool) -> anyhow::Result<Action> {
+        anyhow::ensure!(
+            mic_attached && self.has_mix_output(),
             "Connect Faderbird Mic and add it in Routing first."
         );
         let id = self
             .nv
             .mix_device()
             .and_then(|d| d["id"].as_str())
+            .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("Refresh Broadcast to find Faderbird Mic."))?;
+        self.validate_broadcast_mic(id)?;
         Ok(Action::Device("microphone".into(), id.into()))
+    }
+    fn queue_broadcast_refresh(&mut self) {
+        self.refresh_after_attach = self.nv_detected;
+        self.restore_broadcast = self.refresh_after_attach
+            && self.session.broadcast_mix
+            && self.has_mix_output()
+            && self.pending_mic.is_none();
+    }
+    fn invalidate_broadcast_intent(&mut self) {
+        self.pending_mix_choice = None;
+        self.restore_broadcast = false;
+    }
+    fn endpoint_volume(
+        &mut self,
+        id: &str,
+        percent: Option<f32>,
+        mute: Option<bool>,
+    ) -> anyhow::Result<audio::Volume> {
+        #[cfg(test)]
+        if let Some(calls) = &mut self.volume_calls {
+            calls.push((id.to_owned(), percent, mute));
+            if let Some(volume) = self.test_workers.as_mut().and_then(|w| w.volume.as_mut()) {
+                return volume(id, percent, mute);
+            }
+            let current = self.devices.volumes[id];
+            return Ok(audio::Volume {
+                percent: percent.unwrap_or(current.percent).round(),
+                mute: mute.unwrap_or(current.mute),
+            });
+        }
+        audio::set_volume(id.to_owned(), percent, mute)
     }
     fn set_volume(
         &mut self,
@@ -312,26 +399,25 @@ impl State {
         percent: Option<f32>,
         mute: Option<bool>,
     ) -> anyhow::Result<audio::Volume> {
-        let current =
-            self.devices.volumes.get(&id).copied().ok_or_else(|| {
-                anyhow::anyhow!("Choose a Windows speaker or headphone endpoint.")
-            })?;
-        #[cfg(test)]
-        if let Some(calls) = &mut self.volume_calls {
-            calls.push((id.clone(), percent, mute));
-            let level = audio::Volume {
-                percent: percent.unwrap_or(current.percent).round(),
-                mute: mute.unwrap_or(current.mute),
-            };
-            self.discovery.volume_edited(&id, level);
+        anyhow::ensure!(
+            self.devices.volumes.contains_key(&id),
+            "Choose a Windows speaker or headphone endpoint."
+        );
+        let result = self.endpoint_volume(&id, percent, mute);
+        let observed = match &result {
+            Ok(level) => Some(*level),
+            Err(_) if percent.is_none() && mute.is_none() => return result,
+            // An earlier setter may have succeeded. With both fields absent the
+            // endpoint only reads its current state. Keep the original error.
+            Err(_) => self.endpoint_volume(&id, None, None).ok(),
+        };
+        self.discovery.volume_edited(&id, observed);
+        if let Some(level) = observed {
             self.devices.volumes.insert(id, level);
-            return Ok(level);
+        } else {
+            self.devices.volumes.remove(&id);
         }
-        let _ = current;
-        let level = audio::set_volume(id.clone(), percent, mute)?;
-        self.discovery.volume_edited(&id, level);
-        self.devices.volumes.insert(id, level);
-        Ok(level)
+        result
     }
     fn begin_refresh(&mut self) {
         // Invalidate before allowing any new routes or starts.
@@ -362,36 +448,47 @@ impl State {
         session.routes_to(|device| device.is_mixer() || device.cable())
     }
     fn nvidia(&mut self, action: Action) {
-        if self.waiting.is_some() {
+        let Some(tx) = self.begin_broadcast(&action) else {
             return;
-        }
-        if let Action::Device(kind, id) = &action
-            && kind == "microphone"
-        {
-            if self.pending_mic.is_some() {
-                self.error =
-                    "Refresh Broadcast to confirm the previous microphone change first.".into();
-                return;
-            }
-            if Self::session_feedback(&self.session, &self.nv, Some(id)) {
-                self.error="That microphone would feed Broadcast back into itself. Select a physical mic instead.".into();
-                return;
-            }
-            self.pending_mic = Some(id.clone());
-        }
-        let (tx, rx) = mpsc::channel();
-        self.reads_mic = matches!(&action, Action::Refresh)
-            || matches!(&action,Action::Device(kind,_) if kind=="microphone");
-        self.waiting = Some(rx);
-        self.error.clear();
-        if matches!(&action, Action::Refresh) {
-            self.begin_refresh();
-        }
+        };
         let nv = self.nv.clone();
-        self.nv_error.clear();
         thread::spawn(move || {
             let _ = tx.send(broadcast::request(nv, action));
         });
+    }
+    fn begin_broadcast(
+        &mut self,
+        action: &Action,
+    ) -> Option<mpsc::Sender<anyhow::Result<Broadcast>>> {
+        if self.waiting.is_some() {
+            return None;
+        }
+        if let Action::Device(kind, id) = action
+            && kind == "microphone"
+        {
+            if let Err(error) = self.validate_broadcast_mic(id) {
+                self.error = error.to_string();
+                return None;
+            }
+            self.restore_broadcast = false;
+            self.pending_mic = Some(id.clone());
+            // A later refresh may find a different device under the same ID.
+            self.pending_mix_choice = self.has_mix_output().then(|| {
+                self.nv
+                    .mix_device()
+                    .is_some_and(|mic| mic["id"] == id.as_str())
+            });
+        }
+        let (tx, rx) = mpsc::channel();
+        self.reads_mic = matches!(action, Action::Refresh)
+            || matches!(action, Action::Device(kind, _) if kind == "microphone");
+        self.waiting = Some(rx);
+        self.error.clear();
+        if matches!(action, Action::Refresh) {
+            self.begin_refresh();
+        }
+        self.nv_error.clear();
+        Some(tx)
     }
     // A friendly name can suggest a replacement, never authorize a route.
     fn mic_replacement(&self, ch: &Channel) -> Option<&Device> {
@@ -432,12 +529,15 @@ impl State {
             self.preset_name = rune::TextEdit::new(String::new());
             self.source_edit.clear_input();
         }
+        self.reset_selection(i);
+        self.sync_preset_preview();
+    }
+    fn reset_selection(&mut self, i: usize) {
         self.remove_preset = None;
         self.selected = i;
         self.history.fill(dsp::StageLevel::default());
         self.number = None;
         self.drag = None;
-        self.sync_preset_preview();
     }
     fn active_preset_preview(&self) -> Option<&presets::Preview> {
         if self.tab != ui::TUNE || self.inspector != Inspector::Presets {
@@ -462,6 +562,22 @@ impl State {
             return true;
         }
         false
+    }
+    #[cfg(windows)]
+    fn close_request(
+        &mut self,
+        hide_on_close: impl FnOnce(&desktop::Desktop) -> bool,
+    ) -> rune::CloseResponse {
+        // Hiding the only window would leave a failed startup running in the tray.
+        if matches!(self.startup, Startup::Failed(_)) {
+            return rune::CloseResponse::Close;
+        }
+        if hide_on_close(&self.desktop) {
+            self.on_tray_hide();
+            rune::CloseResponse::Defer
+        } else {
+            rune::CloseResponse::Close
+        }
     }
     #[cfg(windows)]
     fn on_tray_hide(&mut self) {
@@ -491,6 +607,7 @@ impl State {
                 self.remove_preset = None;
                 self.error.clear();
                 if self.preset_preview != next {
+                    self.preset_preview_revision = self.preset_preview_revision.wrapping_add(1);
                     self.preset_preview = next;
                     self.guide.clear_verified();
                     self.history.fill(dsp::StageLevel::default());
@@ -510,19 +627,21 @@ impl State {
             return;
         };
         match self.presets.commit_preview(ch, &preview) {
-            Ok(true) => {
-                self.preset_preview = None;
-                self.remove_preset = None;
-                self.history.fill(dsp::StageLevel::default());
-                self.error.clear();
-                self.changed();
-            }
+            Ok(true) => self.preset_applied(),
             Ok(false) => self.cancel_preset_preview(),
             Err(e) => {
                 self.error = format!("{e:#}");
                 self.sync_preset_preview();
             }
         }
+    }
+    fn preset_applied(&mut self) {
+        self.preset_tuning_revision = self.preset_tuning_revision.wrapping_add(1);
+        self.preset_preview = None;
+        self.remove_preset = None;
+        self.history.fill(dsp::StageLevel::default());
+        self.error.clear();
+        self.changed();
     }
     fn set_tab(&mut self, tab: usize) {
         if self.tab != tab {
@@ -584,11 +703,16 @@ impl State {
     fn recall_profile(&mut self, name: &str) -> anyhow::Result<()> {
         let stopping = self.stopping();
         Self::check_standby(self.engine.is_some(), stopping)?;
-        let mut next = self.profiles.prepare_recall(name)?;
+        let next = self.profiles.prepare_recall(name)?;
         anyhow::ensure!(
             !self.feedback(&next),
             "Feedback risk. Choose a physical mic in Broadcast and refresh devices before recalling this profile."
         );
+        self.apply_recalled_session(next);
+        Ok(())
+    }
+    fn apply_recalled_session(&mut self, mut next: Session) {
+        self.invalidate_broadcast_intent();
         next.broadcast_mix =
             self.session.broadcast_mix && next.outputs.iter().any(|b| b.device.is_mixer());
         self.session = next;
@@ -605,6 +729,18 @@ impl State {
         self.tab = 0;
         self.error.clear();
         self.changed();
+    }
+    fn check_plugin_enable(&self, selected: Option<&std::path::Path>) -> anyhow::Result<()> {
+        let Some(path) = self.plugins.iter().find(|p| Some(p.as_path()) == selected) else {
+            anyhow::bail!("Select an installed VST3 effect before enabling this insert.");
+        };
+        // Failed scans retain the last catalog, including during a retry.
+        // Check only the chosen file or bundle when turning the insert on.
+        anyhow::ensure!(
+            path.metadata().is_ok_and(|m| m.is_file() || m.is_dir()),
+            "VST3 effect unavailable at {}. Rescan VST3 folders or select another effect.",
+            path.display()
+        );
         Ok(())
     }
     fn toggle_stage(&mut self, source_id: &str, kind: Fx) {
@@ -631,12 +767,9 @@ impl State {
                 return;
             }
             if stage.kind == Fx::Plugin
-                && !ch
-                    .plugin
-                    .as_ref()
-                    .is_some_and(|path| self.plugins.contains(path))
+                && let Err(error) = self.check_plugin_enable(ch.plugin.as_deref())
             {
-                self.error = "Select an installed VST3 effect before enabling this insert.".into();
+                self.error = error.to_string();
                 return;
             }
         }
@@ -663,6 +796,23 @@ impl State {
         );
         Ok(())
     }
+    fn set_fallback(&mut self, source_id: &str, fallback: Option<&Device>) {
+        let Some(ch) = self.session.inputs.get(self.selected) else {
+            return;
+        };
+        if ch.source.id != source_id || ch.fallback.as_ref() == fallback {
+            return;
+        }
+        let mut next = self.session.clone();
+        next.inputs[self.selected].fallback = fallback.cloned();
+        if let Err(e) = self.validate_mix_edit(&next, false) {
+            self.error = format!("{e:#}");
+            return;
+        }
+        self.error.clear();
+        self.session = next;
+        self.changed();
+    }
     fn apply_sends(&mut self, patches: &[model::SendPatch]) -> anyhow::Result<()> {
         // Both a click and an MCP call can precede the next UI poll.
         if patches
@@ -678,6 +828,9 @@ impl State {
         // Only the complete graph may reach the worker or the session store.
         self.validate_mix_edit(&next, false)?;
         if next != self.session {
+            // Check as late as possible. A mic can still switch after this
+            // validation, including before the worker receives the edit.
+            signal::validate_live_sends(self, &next)?;
             self.session = next;
             self.changed();
         }
@@ -758,22 +911,19 @@ impl State {
             self.error = "Stop the mix before loading the saved session.".into();
             return;
         }
-        match self.session_store.retry_load() {
-            session_store::LoadOutcome::Loaded(session) => {
-                self.session = session;
-                self.desk.reset();
-                self.source_edit.clear();
-                self.guide = ui::Guide::default();
-                self.meters = Meters::default();
-                self.save = None;
-                self.select(Self::initial_selected(&self.session));
-                self.inspector = Inspector::Effect;
-                self.update_live();
-            }
-            session_store::LoadOutcome::Missing => {
-                self.save = None;
-            }
-            session_store::LoadOutcome::Failed(_) => {}
+        if let session_store::LoadOutcome::Loaded(session) =
+            self.session_store.retry_load(&mut self.save)
+        {
+            self.invalidate_broadcast_intent();
+            self.session = session;
+            self.track_backup_changes();
+            self.desk.reset();
+            self.source_edit.clear();
+            self.meters = Meters::default();
+            self.select(Self::initial_selected(&self.session));
+            self.reset_guide_after_session_load();
+            self.inspector = Inspector::Effect;
+            self.update_live();
         }
     }
     fn recover_session_with_backup(&mut self) {
@@ -786,7 +936,45 @@ impl State {
             let _ = self.session_store.flush_now(&mut self.save, &self.session);
         }
     }
+    fn backup_ids(session: &Session) -> HashMap<String, Option<String>> {
+        session
+            .inputs
+            .iter()
+            .map(|ch| {
+                (
+                    ch.source.id.clone(),
+                    ch.fallback.as_ref().map(|d| d.id.clone()),
+                )
+            })
+            .collect()
+    }
+    fn track_backup_changes(&mut self) {
+        // Fader moves and row reordering need no new map or ID copies.
+        if self.backup_ids.len() == self.session.inputs.len()
+            && self.session.inputs.iter().all(|ch| {
+                self.backup_ids
+                    .get(&ch.source.id)
+                    .is_some_and(|old| old.as_ref() == ch.fallback.as_ref().map(|d| &d.id))
+            })
+        {
+            return;
+        }
+        let next = Self::backup_ids(&self.session);
+        for (id, previous) in &self.backup_ids {
+            if next.get(id).and_then(Option::as_ref) != previous.as_ref() {
+                let revision = self.capture_revisions.entry(id.clone()).or_default();
+                *revision = revision.wrapping_add(1);
+            }
+        }
+        self.backup_ids = next;
+    }
     fn changed(&mut self) {
+        self.track_backup_changes();
+        // A late confirmation still matters for feedback, even if the original
+        // route is gone. Re-adding the output cannot revive the old choice.
+        if !self.has_mix_output() {
+            self.invalidate_broadcast_intent();
+        }
         self.desk.discard_pending_sends();
         self.number = None;
         self.guide.clear_verified();
@@ -875,6 +1063,11 @@ impl State {
             self.retire_engine();
             return;
         }
+        if self.installing {
+            self.error =
+                "Wait for the USB driver installation to finish before starting the mix.".into();
+            return;
+        }
         if self.stopping() {
             self.error = "Audio devices are still closing. Try starting again in a moment.".into();
             return;
@@ -897,6 +1090,15 @@ impl State {
             }
             let initial = self.start_session();
             self.desk.discard_pending_sends();
+            #[cfg(test)]
+            if let Some(workers) = &mut self.test_workers {
+                let mut engine = audio::test_engine_for(&initial);
+                let (tx, rx) = mpsc::channel();
+                workers.reports = Some(tx);
+                engine.report = rx;
+                self.engine = Some(engine);
+                return;
+            }
             self.engine = Some(audio::start(
                 initial,
                 self.mic.as_ref().map(|m| m.feed.clone()),
@@ -919,103 +1121,186 @@ impl State {
     fn refresh_plugins(&mut self) {
         self.discovery.request_plugins();
     }
-    fn refresh(&mut self) {
-        let mut error = None;
-        match self.discovery.scan_devices_sync() {
-            Ok(scan) => self.apply_devices(scan),
-            Err(e) => error = Some(e.to_string()),
-        }
-        match self.discovery.scan_plugins_sync() {
-            Ok(plugins) => self.plugins = plugins,
-            Err(e) if error.is_none() => error = Some(e.to_string()),
-            Err(_) => {}
-        }
-        match error {
-            Some(e) => self.error = e,
-            None => self.error.clear(),
-        }
-    }
     fn drain_reports(&mut self) -> bool {
         let mut draw = false;
-        let mut observed = false;
-        if let Some(e) = &self.engine {
-            let mut stopped = false;
-            loop {
-                match e.report.try_recv() {
-                    Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
-                    Ok(Ok(stats)) => {
-                        draw = true;
-                        let dry_insert = |meters: &Meters| {
-                            meters
-                                .inputs
-                                .get(self.selected)
-                                .is_some_and(|m| m.plugin_meter_dry)
-                        };
-                        if self.meters.capture_identity(self.selected)
-                            != stats.capture_identity(self.selected)
-                            || dry_insert(&self.meters) != dry_insert(&stats)
-                        {
-                            self.history.fill(Default::default());
-                        }
-                        // A fallback and recovery can both happen between draws.
-                        // Preserve every transition for pending UI and MCP approvals.
-                        for (i, input) in self.session.inputs.iter().enumerate() {
-                            if self.meters.capture_identity(i) == stats.capture_identity(i) {
-                                continue;
-                            }
-                            self.guide.capture_changed(&input.source.id);
-                            if input.fallback.is_some() {
-                                let revision = self
-                                    .capture_revisions
-                                    .entry(input.source.id.clone())
-                                    .or_default();
-                                *revision = revision.wrapping_add(1);
-                            }
-                        }
-                        self.meters = stats;
-                        observed = true;
-                        self.history.rotate_left(1);
-                        self.history[79] = self
-                            .meters
+        let mut stopped = false;
+        while let Some(e) = &self.engine {
+            match e.report.try_recv() {
+                Ok(Ok(stats)) if !stats.matches(&self.session) => continue,
+                Ok(Ok(stats)) => {
+                    draw = true;
+                    let dry_insert = |meters: &Meters| {
+                        meters
                             .inputs
                             .get(self.selected)
-                            .map(|m| m.levels[self.fx as usize])
-                            .unwrap_or_default()
+                            .is_some_and(|m| m.plugin_meter_dry)
+                    };
+                    if self.meters.capture_identity(self.selected)
+                        != stats.capture_identity(self.selected)
+                        || dry_insert(&self.meters) != dry_insert(&stats)
+                    {
+                        self.history.fill(Default::default());
                     }
-                    Ok(Err(e)) => {
-                        self.error = format!("{e:#}");
-                        stopped = true;
-                        break;
+                    // A fallback and recovery can both happen between draws.
+                    // Preserve every transition for pending UI and MCP approvals.
+                    for (i, input) in self.session.inputs.iter().enumerate() {
+                        if self.meters.capture_identity(i) == stats.capture_identity(i) {
+                            continue;
+                        }
+                        self.guide.capture_changed(&input.source.id);
+                        if input.fallback.is_some() {
+                            let revision = self
+                                .capture_revisions
+                                .entry(input.source.id.clone())
+                                .or_default();
+                            *revision = revision.wrapping_add(1);
+                        }
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.error = "Audio worker stopped".into();
-                        stopped = true;
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
+                    self.meters = stats;
+                    // Speech and the following silence can arrive in one draw.
+                    ui::observe_guide(self);
+                    self.history.rotate_left(1);
+                    self.history[79] = self
+                        .meters
+                        .inputs
+                        .get(self.selected)
+                        .map(|m| m.levels[self.fx as usize])
+                        .unwrap_or_default()
                 }
-            }
-            if stopped {
-                self.retire_engine();
-                self.refresh_devices();
-                self.meters = Meters::default();
-                self.history.fill(dsp::StageLevel::default());
-                self.guide.clear_verified();
-                observed = false;
-                draw = true
+                Ok(Err(e)) => {
+                    self.error = format!("{e:#}");
+                    stopped = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = "Audio worker stopped".into();
+                    stopped = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        if observed {
-            ui::observe_guide(self);
+        if stopped {
+            self.retire_engine();
+            self.refresh_devices();
+            self.meters = Meters::default();
+            self.history.fill(dsp::StageLevel::default());
+            self.guide.clear_verified();
+            draw = true
+        } else if draw {
             self.observe_send_review();
         }
         draw
     }
+    fn broadcast_failed(&mut self, error: String) {
+        self.nv.transport.clear();
+        if self.reads_mic {
+            self.nv.devices = serde_json::Value::Null;
+        }
+        self.nv_error = error;
+    }
+    fn confirmed_mic(&self) -> Option<&serde_json::Value> {
+        if !self.reads_mic || self.nv.transport.is_empty() {
+            return None;
+        }
+        self.nv.devices["microphones"]
+            .as_array()?
+            .iter()
+            .find(|m| m["active"] == true)
+    }
+    fn poll_broadcast(&mut self, detected: impl FnOnce() -> bool) -> bool {
+        let Some(rx) = &self.waiting else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(nv)) => {
+                self.nv_detected = true;
+                self.nv = nv;
+                // An HTTP error may follow a successful switch. Only a fresh device
+                // list with a confirmed active mic can retire the pending guard.
+                if let Some(active) = self.confirmed_mic()
+                    && let Some(id) = self.pending_mic.as_deref()
+                {
+                    let confirmed = active["id"] == id;
+                    self.pending_mic = None;
+                    if let Some(through_mix) = self.pending_mix_choice.take()
+                        && confirmed
+                        && self.has_mix_output()
+                        && self.nv.through_mix() == through_mix
+                        && self.session.broadcast_mix != through_mix
+                    {
+                        self.session.broadcast_mix = through_mix;
+                        self.schedule_save();
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                self.broadcast_failed(format!("Broadcast • {e:#}"));
+                self.nv_detected = detected();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.broadcast_failed("Broadcast worker stopped".into());
+            }
+            Err(mpsc::TryRecvError::Empty) => return false,
+        }
+        self.waiting = None;
+        self.update_live();
+        true
+    }
+    fn finish_requests(
+        &mut self,
+        detected: impl FnOnce() -> bool,
+        mic_attached: bool,
+        dispatch: impl FnOnce(&mut Self, Action),
+    ) -> bool {
+        let completed = self.poll_broadcast(detected);
+        let mut draw = completed | self.drain_reports();
+        // Only one Broadcast request can run at a time. Its MCP sender stays
+        // pending until finish, even when the client has dropped the receiver.
+        let broadcast_from_mcp = self.mcp.nv_reply.is_some();
+        // Reply with the completed request before a follow-up replaces its result.
+        mcp::finish(self);
+        // Manual requests dismiss old errors. Automatic work must keep startup
+        // warnings and errors just drained unless dispatch raises a new error.
+        let dispatch_follow_up = |s: &mut Self, action| {
+            let error = std::mem::take(&mut s.error);
+            dispatch(s, action);
+            if s.error.is_empty() {
+                s.error = error;
+            }
+        };
+        // Broadcast can switch to a physical mic while the virtual endpoint is absent.
+        // Refresh its device list after attachment and restore only an explicit mix choice.
+        if self.waiting.is_none() && self.refresh_after_attach {
+            self.refresh_after_attach = false;
+            dispatch_follow_up(self, Action::Refresh);
+        } else if completed && self.restore_broadcast && self.confirmed_mic().is_some() {
+            // get_broadcast can confirm a choice, but only a fresh automatic
+            // or UI refresh can initiate a switch.
+            if !self.session.broadcast_mix || !self.has_mix_output() || self.nv.through_mix() {
+                self.restore_broadcast = false;
+            } else if !broadcast_from_mcp
+                && let Ok(action) = self.broadcast_mix_action(mic_attached)
+            {
+                self.restore_broadcast = false;
+                dispatch_follow_up(self, action);
+            }
+        }
+        if self.start_when_ready && self.attaching.is_none() && self.waiting.is_none() {
+            self.start_when_ready = false;
+            if self.error.is_empty() && !self.session_store.is_blocked() {
+                self.toggle();
+            }
+            draw = true;
+        }
+        draw
+    }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
-        if self.loading {
+        if !matches!(self.startup, Startup::Ready) {
             return false;
         }
         let mut draw = self.retiring.is_some() && !self.stopping();
+        // Apply successful scans independently before mcp::finish replies to the batch.
         let (devices, devices_changed) = self.discovery.poll_devices();
         if let Some(scan) = devices {
             self.apply_devices(scan);
@@ -1033,7 +1318,7 @@ impl State {
                     match result {
                         Ok(mic) => {
                             self.mic = Some(mic);
-                            self.refresh_after_attach = self.nv_detected;
+                            self.queue_broadcast_refresh();
                         }
                         Err(e) => self.mic_error = format!("{e:#}"),
                     }
@@ -1048,62 +1333,7 @@ impl State {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.waiting
-            && let Ok(data) = rx.try_recv()
-        {
-            self.waiting = None;
-            draw = true;
-            match data {
-                Ok(nv) => {
-                    self.nv_detected = true;
-                    self.nv = nv;
-                    // An HTTP error may follow a successful switch. Only a fresh device
-                    // list with a confirmed active mic can retire the pending guard.
-                    if self.reads_mic
-                        && self.nv.devices["microphones"]
-                            .as_array()
-                            .is_some_and(|mics| mics.iter().any(|m| m["active"] == true))
-                        && self.pending_mic.take().is_some()
-                    {
-                        self.session.broadcast_mix = self.nv.through_mix();
-                        self.schedule_save();
-                    }
-                }
-                Err(e) => {
-                    self.nv.transport.clear();
-                    if self.reads_mic {
-                        self.nv.devices = serde_json::Value::Null;
-                    }
-                    self.nv_error = format!("Broadcast • {e:#}");
-                    self.nv_detected = broadcast::detected();
-                }
-            }
-            self.update_live();
-        }
-        // Broadcast can switch to a physical mic while the virtual endpoint is absent.
-        // Refresh its device list after attachment and restore only an explicit mix choice.
-        if self.waiting.is_none() && self.refresh_after_attach {
-            self.refresh_after_attach = false;
-            self.restore_broadcast = self.session.broadcast_mix;
-            self.nvidia(Action::Refresh);
-        } else if self.waiting.is_none() && self.restore_broadcast {
-            self.restore_broadcast = false;
-            if !self.nv.transport.is_empty()
-                && !self.nv.through_mix()
-                && let Ok(action) = self.broadcast_mix()
-            {
-                self.nvidia(action);
-            }
-        }
-        if self.start_when_ready && self.attaching.is_none() && self.waiting.is_none() {
-            self.start_when_ready = false;
-            if self.error.is_empty() && !self.session_store.is_blocked() {
-                self.toggle();
-            }
-            draw = true;
-        }
-        draw |= self.drain_reports();
-        mcp::finish(self);
+        draw |= self.finish_requests(broadcast::detected, self.mic.is_some(), Self::nvidia);
         #[cfg(windows)]
         if let Some(tray) = &self.desktop.tray {
             tray.set_live(self.engine.is_some());
@@ -1228,16 +1458,7 @@ fn main() {
     let handle = app.handle();
     #[cfg(windows)]
     let app = app.on_close_request(|s, _| {
-        if s.desktop
-            .tray
-            .as_ref()
-            .is_some_and(tray::Tray::hide_on_close)
-        {
-            s.on_tray_hide();
-            rune::CloseResponse::Defer
-        } else {
-            rune::CloseResponse::Close
-        }
+        s.close_request(|desktop| desktop.tray.as_ref().is_some_and(tray::Tray::hide_on_close))
     });
     app.on_ready(move |_window| {
         if rune::is_headless() {
@@ -1271,6 +1492,726 @@ mod tests {
         assert!(!StartupFlags::parse(["--start-mix", "--login"]).start_mix);
         let update = StartupFlags::parse(["--updated", "--start-mix"]);
         assert!(update.start_mix);
+    }
+
+    fn broadcast_mics(active: &str) -> Broadcast {
+        Broadcast {
+            transport: "HTTP".into(),
+            devices: serde_json::json!({"microphones": [
+                {"id": "physical", "name": "USB mic", "active": active == "physical"},
+                {"id": "mix", "name": microphone::NAME, "active": active == "mix"}
+            ]}),
+            ..Default::default()
+        }
+    }
+
+    fn broadcast_state() -> State {
+        let mut s = State::test_state();
+        s.session.add_bus(Device::virtual_mic());
+        s.session.inputs.push(Channel::new(
+            Device {
+                id: "physical".into(),
+                name: "USB mic".into(),
+            },
+            1,
+        ));
+        s.nv = broadcast_mics("physical");
+        s
+    }
+
+    fn broadcast_sender(s: &mut State, reads_mic: bool) -> mpsc::Sender<anyhow::Result<Broadcast>> {
+        let action = if reads_mic {
+            Action::Refresh
+        } else {
+            Action::Effect("studio_voice".into(), true, serde_json::Value::Null)
+        };
+        s.begin_broadcast(&action).unwrap()
+    }
+
+    fn choose_mic(s: &mut State, id: &str) -> mpsc::Sender<anyhow::Result<Broadcast>> {
+        s.begin_broadcast(&Action::Device("microphone".into(), id.into()))
+            .unwrap()
+    }
+
+    #[test]
+    fn broadcast_confirmation_waits_for_a_fresh_active_mic_to_release_the_guard() {
+        let mut s = broadcast_state();
+        drop(choose_mic(&mut s, "mix"));
+        assert!(s.poll_broadcast(|| unreachable!()));
+        for (reads_mic, active) in [(false, true), (true, false), (true, true)] {
+            let tx = broadcast_sender(&mut s, reads_mic);
+            assert!(!s.poll_broadcast(|| unreachable!()));
+            assert!(s.waiting.is_some());
+            assert_eq!(s.pending_mic.as_deref(), Some("mix"));
+            tx.send(Ok(broadcast_mics(if active { "mix" } else { "" })))
+                .unwrap();
+            assert!(s.poll_broadcast(|| unreachable!()));
+            assert!(s.waiting.is_none());
+            assert!(s.nv_detected && s.nv_error.is_empty());
+            assert_eq!(s.nv.transport, "HTTP");
+            let confirmed = reads_mic && active;
+            assert_eq!(s.pending_mic.is_none(), confirmed);
+            assert_eq!(s.session.broadcast_mix, confirmed);
+            assert_eq!(s.save.is_some(), confirmed);
+        }
+    }
+
+    #[test]
+    fn broadcast_confirmation_cannot_restore_a_removed_or_readded_mix() {
+        for readd in [false, true] {
+            let mut s = broadcast_state();
+            s.session.broadcast_mix = true;
+            let tx = choose_mic(&mut s, "mix");
+            s.session.remove_bus(0);
+            s.changed();
+            if readd {
+                s.session.add_bus(Device::virtual_mic());
+                s.changed();
+            }
+            assert!(!s.session.broadcast_mix && s.save.take().is_some());
+            assert_eq!(s.pending_mic.as_deref(), Some("mix"));
+            let (live, updates) = mpsc::channel();
+            s.live_sink = Some(live);
+            tx.send(Ok(broadcast_mics("mix"))).unwrap();
+            assert!(s.poll_broadcast(|| unreachable!()));
+            assert!(s.nv.through_mix() && s.nv_detected && s.pending_mic.is_none());
+            assert_eq!(s.nv.transport, "HTTP");
+            assert!(!s.session.broadcast_mix && s.save.is_none());
+            assert!(updates.try_recv().unwrap() == s.session);
+        }
+    }
+
+    #[test]
+    fn broadcast_confirmation_cannot_overwrite_a_recalled_session() {
+        for (saved, target) in [(false, "mix"), (true, "physical")] {
+            let mut s = broadcast_state();
+            s.session.broadcast_mix = saved;
+            let tx = choose_mic(&mut s, target);
+            s.apply_recalled_session(s.session.clone());
+            assert_eq!(s.pending_mic.as_deref(), Some(target));
+            assert!(s.save.take().is_some());
+            tx.send(Ok(broadcast_mics(target))).unwrap();
+            assert!(s.poll_broadcast(|| unreachable!()));
+            assert!(s.pending_mic.is_none() && s.save.is_none());
+            assert_eq!(s.session.broadcast_mix, saved);
+        }
+    }
+
+    fn blocked_broadcast_session(path: &std::path::Path) -> anyhow::Result<State> {
+        std::fs::write(path, b"{broken")?;
+        let mut s = session_with_test_mic(path);
+        assert!(s.session_store.is_blocked());
+        s.session.add_bus(Device::virtual_mic());
+        s.nv = broadcast_mics("physical");
+        Ok(s)
+    }
+
+    #[test]
+    fn session_retry_broadcast_confirmation_cannot_overwrite_repair() -> anyhow::Result<()> {
+        for (saved, target) in [(false, "mix"), (true, "physical")] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("session.json");
+            let mut s = blocked_broadcast_session(&path)?;
+            let tx = choose_mic(&mut s, target);
+
+            let mut repaired = s.session.clone();
+            repaired.inputs[0].gain = -3.;
+            repaired.broadcast_mix = saved;
+            let bytes = serde_json::to_vec(&repaired)?;
+            std::fs::write(&path, &bytes)?;
+            s.retry_session_load();
+            assert!(!s.session_store.is_blocked() && s.session == repaired);
+            assert_eq!(s.pending_mic.as_deref(), Some(target));
+            assert!(s.validate_broadcast_mic("physical").is_err());
+            assert!(s.save.is_none());
+
+            tx.send(Ok(broadcast_mics(target))).unwrap();
+            assert!(finish_without_dispatch(&mut s));
+            assert!(s.pending_mic.is_none());
+            assert_eq!(s.nv.through_mix(), target == "mix");
+            assert_eq!(s.session.broadcast_mix, saved);
+            assert!(s.save.is_none());
+            drop(s);
+            assert_eq!(std::fs::read(&path)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_retry_broadcast_restore_cannot_outlive_replaced_session() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut s = blocked_broadcast_session(&path)?;
+        s.session.broadcast_mix = true;
+        s.changed();
+        let refresh = queued_refresh(&mut s);
+        assert!(s.restore_broadcast && s.save.is_none());
+
+        // Both mixes prefer the virtual mic, so checking the new flag alone
+        // cannot distinguish this old attachment request from a fresh one.
+        let mut repaired = s.session.clone();
+        repaired.inputs[0].mute = true;
+        session_store::save_to(&path, &repaired)?;
+        s.retry_session_load();
+        assert!(!s.session_store.is_blocked() && s.session == repaired);
+        refresh.send(Ok(broadcast_mics("physical"))).unwrap();
+        assert!(finish_without_dispatch(&mut s));
+        assert!(!s.restore_broadcast && s.pending_mic.is_none());
+        assert!(s.session == repaired && s.save.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn session_retry_broadcast_choice_survives_when_the_mix_is_kept() -> anyhow::Result<()> {
+        for confirm_while_blocked in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("session.json");
+            let mut s = blocked_broadcast_session(&path)?;
+            let tx = choose_mic(&mut s, "mix");
+            s.retry_session_load();
+            assert!(s.session_store.is_blocked() && s.save.is_none());
+            if !confirm_while_blocked {
+                std::fs::remove_file(&path)?;
+                s.retry_session_load();
+                assert!(!s.session_store.is_blocked() && s.save.is_none());
+            }
+            tx.send(Ok(broadcast_mics("mix"))).unwrap();
+            assert!(finish_without_dispatch(&mut s));
+            assert!(s.session.broadcast_mix && s.pending_mic.is_none());
+            if confirm_while_blocked {
+                assert!(s.save.is_none());
+                assert_eq!(std::fs::read(&path)?, b"{broken");
+                std::fs::remove_file(&path)?;
+                s.retry_session_load();
+            }
+            assert!(s.save.is_some());
+            drop(s);
+            assert!(matches!(
+                session_store::load_from(&path),
+                session_store::LoadOutcome::Loaded(session) if session.broadcast_mix
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn broadcast_confirmation_of_another_mic_only_releases_the_guard() {
+        let mut s = broadcast_state();
+        choose_mic(&mut s, "physical")
+            .send(Err(anyhow::anyhow!("unconfirmed switch")))
+            .unwrap();
+        assert!(s.poll_broadcast(|| true));
+        assert_eq!(s.pending_mic.as_deref(), Some("physical"));
+        broadcast_sender(&mut s, true)
+            .send(Ok(broadcast_mics("mix")))
+            .unwrap();
+        assert!(s.poll_broadcast(|| unreachable!()));
+        assert!(s.pending_mic.is_none() && s.nv.through_mix());
+        assert!(!s.session.broadcast_mix && s.save.is_none());
+    }
+
+    #[test]
+    fn broadcast_confirmation_cannot_reverse_a_choice_when_an_id_is_reused() {
+        for (saved, target, active) in [(false, "physical", "mix"), (true, "mix", "physical")] {
+            let mut s = broadcast_state();
+            s.session.broadcast_mix = saved;
+            drop(choose_mic(&mut s, target));
+            assert!(s.poll_broadcast(|| unreachable!()));
+            let mut fresh = broadcast_mics(active);
+            fresh.devices["microphones"][0]["id"] = "mix".into();
+            fresh.devices["microphones"][1]["id"] = "physical".into();
+            broadcast_sender(&mut s, true).send(Ok(fresh)).unwrap();
+            assert!(s.poll_broadcast(|| unreachable!()));
+            assert!(s.pending_mic.is_none() && s.save.is_none());
+            assert_eq!(s.nv.through_mix(), !saved);
+            assert_eq!(s.session.broadcast_mix, saved);
+        }
+    }
+
+    #[test]
+    fn broadcast_request_error_rechecks_detection() {
+        let mut s = State::test_state();
+        s.nv.transport = "HTTP".into();
+        s.nv.devices = serde_json::json!({"microphones": []});
+        s.pending_mic = Some("mix".into());
+        broadcast_sender(&mut s, true)
+            .send(Err(anyhow::anyhow!("request failed")))
+            .unwrap();
+        assert!(s.poll_broadcast(|| true));
+        assert!(s.waiting.is_none() && s.nv.transport.is_empty());
+        assert!(s.nv.devices.is_null() && s.nv_detected);
+        assert_eq!(s.nv_error, "Broadcast • request failed");
+        assert_eq!(s.pending_mic.as_deref(), Some("mix"));
+    }
+
+    #[test]
+    fn broadcast_worker_disconnect_finishes_the_request() {
+        let devices = serde_json::json!({"microphones": [{"name": "USB mic", "active": true}]});
+        for reads_mic in [false, true] {
+            let mut s = State::test_state();
+            let (live, updates) = mpsc::channel();
+            s.live_sink = Some(live);
+            s.nv.transport = "HTTP".into();
+            s.nv.devices = devices.clone();
+            s.nv_detected = true;
+            s.pending_mic = Some("mix".into());
+            s.refresh_after_attach = true;
+            s.start_when_ready = true;
+            drop(broadcast_sender(&mut s, reads_mic));
+            if reads_mic {
+                assert!(updates.try_recv().unwrap() == s.session);
+            }
+
+            assert!(s.poll_broadcast(|| panic!("disconnect must not probe Broadcast")));
+            assert!(s.waiting.is_none() && s.nv.transport.is_empty());
+            assert_eq!(s.nv_error, "Broadcast worker stopped");
+            if reads_mic {
+                assert!(s.nv.devices.is_null());
+            } else {
+                assert_eq!(s.nv.devices, devices);
+            }
+            assert_eq!(s.pending_mic.as_deref(), Some("mix"));
+            assert!(s.nv_detected && s.refresh_after_attach && s.start_when_ready);
+            assert!(updates.try_recv().unwrap() == s.session);
+            assert!(!s.poll_broadcast(|| unreachable!()));
+            assert!(updates.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn broadcast_disconnect_does_not_resume_an_unconfirmed_return() {
+        let mut s = State::test_state();
+        s.session.add_bus(Device::virtual_mic());
+        s.session.inputs.push(Channel::new(
+            Device {
+                id: "nv".into(),
+                name: "NVIDIA Broadcast".into(),
+            },
+            1,
+        ));
+        let (live, updates) = mpsc::channel();
+        s.live_sink = Some(live);
+        let tx = broadcast_sender(&mut s, true);
+        assert!(!updates.try_recv().unwrap().inputs[0].sends[0]);
+
+        drop(tx);
+        assert!(s.poll_broadcast(|| unreachable!()));
+        assert!(s.error.contains("Feedback risk"));
+        assert!(updates.try_recv().is_err());
+        assert!(s.session.inputs[0].sends[0]);
+    }
+
+    #[test]
+    fn broadcast_reply_precedes_queued_refresh_and_auto_start_waits() {
+        for success in [false, true] {
+            let mut s = broadcast_state();
+            let (tx, mut reply) = tokio::sync::oneshot::channel();
+            s.mcp.nv_reply = Some(tx);
+            s.nv_detected = true;
+            s.session.broadcast_mix = true;
+            s.start_when_ready = true;
+            let worker = broadcast_sender(&mut s, true);
+            s.queue_broadcast_refresh();
+            assert!(!s.finish_requests(|| unreachable!(), true, |_, _| unreachable!()));
+            assert!(s.mcp.nv_reply.is_some() && s.refresh_after_attach);
+
+            let devices = serde_json::json!({"microphones": [{"name": "USB mic", "active": true}]});
+            if success {
+                worker
+                    .send(Ok(Broadcast {
+                        transport: "HTTP".into(),
+                        devices: devices.clone(),
+                        ..Default::default()
+                    }))
+                    .unwrap();
+            }
+            drop(worker);
+
+            let mut refresh = None;
+            assert!(s.finish_requests(
+                || unreachable!(),
+                true,
+                |s, action| {
+                    assert!(matches!(action, Action::Refresh));
+                    assert!(s.mcp.nv_reply.is_none());
+                    let result = reply.try_recv().unwrap();
+                    if success {
+                        assert_eq!(result.unwrap()["devices"], devices);
+                    } else {
+                        assert_eq!(result.unwrap_err().to_string(), "Broadcast worker stopped");
+                    }
+                    refresh = Some(broadcast_sender(s, true));
+                }
+            ));
+            assert!(refresh.is_some() && !s.refresh_after_attach);
+            assert!(s.restore_broadcast && s.start_when_ready);
+
+            refresh
+                .unwrap()
+                .send(Ok(broadcast_mics("physical")))
+                .unwrap();
+            let mut restore = None;
+            assert!(s.finish_requests(|| unreachable!(), true, |s, action| {
+                assert!(matches!(&action, Action::Device(kind, id) if kind == "microphone" && id == "mix"));
+                restore = s.begin_broadcast(&action);
+            }));
+            assert!(!s.restore_broadcast && s.start_when_ready);
+            // Keep the mock in standby when the last request completes.
+            s.error = "standby".into();
+            restore.unwrap().send(Ok(broadcast_mics("mix"))).unwrap();
+            assert!(finish_without_dispatch(&mut s));
+            assert!(!s.start_when_ready && s.engine.is_none());
+            assert!(s.nv.through_mix() && s.pending_mic.is_none() && s.save.is_none());
+        }
+    }
+
+    fn physical_mix() -> State {
+        let mut s = State::test_state();
+        s.session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        s.session.inputs.push(Channel::new(Device::default(), 1));
+        s
+    }
+
+    #[test]
+    fn mix_install_blocks_physical_start_until_setup_finishes() {
+        let mut s = physical_mix();
+        s.install_driver();
+        s.start_when_ready = true;
+        let mut rt = rune::Runtime::new(s, ui::view, (1070., 650.), rune::Env::new(true, 1.));
+        rt.update(|s, tx| {
+            s.poll(0., tx);
+        });
+        assert!(rt.state.start_when_ready);
+        assert!(rt.state.engine.is_none());
+
+        rt.click("headerAction");
+        assert!(rt.state.error.contains("driver installation"));
+        assert!(rt.state.installing && rt.state.attaching.is_some());
+        assert!(rt.state.engine.is_none());
+        assert!(!rt.state.start_when_ready);
+        assert_eq!(rt.state.tab, 0);
+
+        // Once setup ends, a physical mix can run even if the mic never connected.
+        rt.update(|s, tx| {
+            let worker = s.test_workers.as_mut().unwrap().attach.take().unwrap();
+            worker.send(Err(anyhow::anyhow!("No mic"))).unwrap();
+            s.poll(0., tx);
+        });
+        assert!(!rt.state.installing);
+        assert!(rt.state.engine.is_none());
+        rt.click("headerAction");
+        assert!(rt.state.engine.is_some());
+        assert!(rt.state.error.is_empty());
+    }
+
+    #[test]
+    fn mix_install_automatic_start_obeys_the_installation_flag() {
+        let mut s = physical_mix();
+        // Exercise the automatic start path independently of the attachment wait.
+        s.installing = true;
+        s.start_when_ready = true;
+        let mut rt = rune::Runtime::new(s, ui::view, (1070., 650.), rune::Env::new(true, 1.));
+        rt.update(|s, tx| {
+            s.poll(0., tx);
+        });
+        assert!(rt.state.error.contains("driver installation"));
+        assert!(rt.state.engine.is_none());
+        assert!(!rt.state.start_when_ready);
+    }
+
+    #[test]
+    fn mix_install_rejects_setup_but_allows_plain_attach_during_playback() {
+        let mut s = physical_mix();
+        s.engine = Some(audio::test_engine_for(&s.session));
+        s.install_driver();
+        assert!(s.error.contains("Stop the mix"));
+        assert!(s.engine.is_some());
+        assert!(!s.installing && s.attaching.is_none());
+
+        s.error.clear();
+        s.attach();
+        assert!(s.error.is_empty());
+        assert!(s.engine.is_some());
+        assert!(!s.installing && s.attaching.is_some());
+
+        s.toggle();
+        s.retiring.take().unwrap().join().unwrap();
+        s.toggle();
+        assert!(s.engine.is_some() && s.attaching.is_some());
+    }
+
+    #[test]
+    fn mix_install_waits_for_retirement() {
+        let mut s = physical_mix();
+        let (release, wait) = mpsc::channel::<()>();
+        s.retiring = Some(thread::spawn(move || {
+            let _ = wait.recv();
+        }));
+        s.install_driver();
+        assert!(s.error.contains("still closing"));
+        assert!(!s.installing && s.attaching.is_none());
+        assert!(s.stopping());
+
+        release.send(()).unwrap();
+        s.retiring.take().unwrap().join().unwrap();
+        s.install_driver();
+        assert!(s.installing && s.attaching.is_some());
+    }
+
+    fn finish_without_dispatch(s: &mut State) -> bool {
+        s.finish_requests(
+            || false,
+            true,
+            |_, _| panic!("unexpected Broadcast dispatch"),
+        )
+    }
+
+    fn queued_refresh(s: &mut State) -> mpsc::Sender<anyhow::Result<Broadcast>> {
+        s.nv_detected = true;
+        s.queue_broadcast_refresh();
+        let mut refresh = None;
+        s.finish_requests(
+            || unreachable!(),
+            true,
+            |s, action| {
+                assert!(matches!(action, Action::Refresh));
+                refresh = s.begin_broadcast(&action);
+            },
+        );
+        refresh.unwrap()
+    }
+
+    #[test]
+    fn broadcast_automatic_refresh_preserves_same_poll_speaker_failure() {
+        let mut s = broadcast_state();
+        s.session.outputs[0].device = Device {
+            id: "speakers".into(),
+            name: "Speakers".into(),
+        };
+        let (reports, rx) = mpsc::channel();
+        let mut engine = audio::test_engine_for(&s.session);
+        engine.report = rx;
+        s.engine = Some(engine);
+        reports
+            .send(Err(anyhow::anyhow!("Speaker output failed")))
+            .unwrap();
+
+        // Drain the report and initialize the attachment refresh in one poll.
+        let refresh = queued_refresh(&mut s);
+        assert!(s.engine.is_none() && s.waiting.is_some());
+        assert_eq!(s.error, "Speaker output failed");
+        refresh
+            .send(Err(anyhow::anyhow!("refresh failed")))
+            .unwrap();
+        assert!(finish_without_dispatch(&mut s));
+        assert_eq!(s.error, "Speaker output failed");
+        assert_eq!(s.nv_error, "Broadcast • refresh failed");
+
+        // An explicit retry still dismisses the old errors.
+        let _manual = broadcast_sender(&mut s, true);
+        assert!(s.error.is_empty() && s.nv_error.is_empty());
+    }
+
+    #[test]
+    fn broadcast_automatic_refresh_and_restore_preserve_the_startup_gate() {
+        let mut s = broadcast_state();
+        let warning = "Device discovery failed";
+        s.error = warning.into();
+        s.session.broadcast_mix = true;
+        s.start_when_ready = true;
+        let refresh = queued_refresh(&mut s);
+        let after_refresh = s.error.clone();
+        assert!(s.start_when_ready && s.waiting.is_some());
+        refresh.send(Ok(broadcast_mics("physical"))).unwrap();
+
+        let mut restore = None;
+        assert!(s.finish_requests(|| unreachable!(), true, |s, action| {
+            assert!(matches!(&action, Action::Device(kind, id) if kind == "microphone" && id == "mix"));
+            restore = s.begin_broadcast(&action);
+        }));
+        let after_restore = s.error.clone();
+        assert!(s.start_when_ready && s.waiting.is_some());
+        // Only dispatch sees a simulated attachment. Even a broken gate cannot
+        // start audio with the virtual output disconnected in the test state.
+        assert!(s.has_mix_output() && s.mic.is_none());
+        restore.unwrap().send(Ok(broadcast_mics("mix"))).unwrap();
+        assert!(finish_without_dispatch(&mut s));
+        assert!(!s.start_when_ready && s.engine.is_none());
+        assert_eq!(
+            [
+                after_refresh.as_str(),
+                after_restore.as_str(),
+                s.error.as_str()
+            ],
+            [warning; 3]
+        );
+        assert_eq!(s.tab, 0);
+    }
+
+    #[test]
+    fn broadcast_automatic_refresh_keeps_new_feedback_errors_visible() {
+        let mut s = broadcast_state();
+        s.error = "Device discovery failed".into();
+        s.session.inputs[0].source = s.session.outputs[0].device.loopback();
+        s.live_sink = Some(mpsc::channel().0);
+        let _refresh = queued_refresh(&mut s);
+        assert!(s.error.contains("Loop detected"));
+    }
+
+    #[test]
+    fn broadcast_restore_waits_for_fresh_complete_data_and_dispatches_once() {
+        let mut missing_mix = broadcast_mics("physical");
+        missing_mix.devices["microphones"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let mut missing_id = broadcast_mics("physical");
+        missing_id.devices["microphones"][1]["id"] = serde_json::Value::Null;
+        for result in [
+            None,
+            Some(Err(anyhow::anyhow!("refresh failed"))),
+            Some(Ok(broadcast_mics(""))),
+            Some(Ok(missing_mix)),
+            Some(Ok(missing_id)),
+        ] {
+            let mut s = broadcast_state();
+            s.session.broadcast_mix = true;
+            let refresh = queued_refresh(&mut s);
+            if let Some(result) = result {
+                refresh.send(result).unwrap();
+            }
+            drop(refresh);
+            assert!(finish_without_dispatch(&mut s));
+            assert!(s.restore_broadcast && s.waiting.is_none());
+            assert!(!finish_without_dispatch(&mut s));
+
+            // An effect response can carry the old, apparently complete device list.
+            broadcast_sender(&mut s, false)
+                .send(Ok(broadcast_mics("physical")))
+                .unwrap();
+            assert!(finish_without_dispatch(&mut s));
+            assert!(!finish_without_dispatch(&mut s));
+            assert!(s.restore_broadcast && s.save.is_none());
+
+            // A get_broadcast read cannot authorize a write, even if the client left.
+            for connected in [true, false] {
+                let query = broadcast_sender(&mut s, true);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                s.mcp.nv_reply = Some(tx);
+                let reply = connected.then_some(rx);
+                assert!(!finish_without_dispatch(&mut s));
+                let mut snapshot = broadcast_mics("physical");
+                snapshot.devices["microphones"][1]["id"] = "query-only".into();
+                query.send(Ok(snapshot.clone())).unwrap();
+                assert!(finish_without_dispatch(&mut s));
+                if let Some(mut reply) = reply {
+                    let result = reply.try_recv().unwrap().unwrap();
+                    assert_eq!(result["devices"], snapshot.devices);
+                    assert_eq!(result["mix_input"], false);
+                }
+                assert!(s.mcp.nv_reply.is_none() && s.waiting.is_none());
+                assert!(s.restore_broadcast && s.pending_mic.is_none());
+                assert!(s.session.broadcast_mix && s.save.is_none());
+                assert!(!finish_without_dispatch(&mut s));
+            }
+
+            // Only an independent refresh can restore, using its own device list.
+            let mut fresh = broadcast_mics("physical");
+            fresh.devices["microphones"][1]["id"] = "reconnected".into();
+            broadcast_sender(&mut s, true)
+                .send(Ok(fresh.clone()))
+                .unwrap();
+            let mut restore = None;
+            assert!(s.finish_requests(|| unreachable!(), true, |s, action| {
+                assert!(matches!(&action, Action::Device(kind, id) if kind == "microphone" && id == "reconnected"));
+                restore = s.begin_broadcast(&action);
+            }));
+            assert!(!s.restore_broadcast && s.waiting.is_some());
+            assert!(!finish_without_dispatch(&mut s));
+            // Even an unconfirmed restore must never be replayed.
+            drop(restore.unwrap());
+            assert!(finish_without_dispatch(&mut s));
+            assert_eq!(s.pending_mic.as_deref(), Some("reconnected"));
+            // A canceled query still supplies fresh confirmation for the guard.
+            s.mcp.nv_reply = Some(tokio::sync::oneshot::channel().0);
+            broadcast_sender(&mut s, true).send(Ok(fresh)).unwrap();
+            assert!(finish_without_dispatch(&mut s));
+            assert!(s.pending_mic.is_none() && !s.restore_broadcast);
+            assert!(!finish_without_dispatch(&mut s));
+        }
+    }
+
+    #[test]
+    fn broadcast_manual_mic_choice_cancels_restore_before_confirmation() {
+        for success in [false, true] {
+            let mut s = broadcast_state();
+            s.session.broadcast_mix = true;
+            queued_refresh(&mut s).send(Ok(broadcast_mics(""))).unwrap();
+            assert!(finish_without_dispatch(&mut s));
+            assert!(s.restore_broadcast);
+            let manual = choose_mic(&mut s, "physical");
+            assert!(!s.restore_broadcast && s.session.broadcast_mix);
+            if success {
+                manual.send(Ok(broadcast_mics("physical"))).unwrap();
+            }
+            drop(manual);
+            assert!(finish_without_dispatch(&mut s));
+            assert_eq!(s.session.broadcast_mix, !success);
+            assert_eq!(s.save.is_some(), success);
+            broadcast_sender(&mut s, true)
+                .send(Ok(broadcast_mics("physical")))
+                .unwrap();
+            assert!(finish_without_dispatch(&mut s));
+            assert!(!s.session.broadcast_mix && s.save.is_some());
+            assert!(s.pending_mic.is_none() && !s.restore_broadcast);
+        }
+    }
+
+    #[test]
+    fn broadcast_restore_requires_a_current_unsatisfied_preference() {
+        for (saved, active) in [(false, "physical"), (true, "mix")] {
+            let mut s = broadcast_state();
+            s.session.broadcast_mix = saved;
+            queued_refresh(&mut s)
+                .send(Ok(broadcast_mics(active)))
+                .unwrap();
+            assert!(finish_without_dispatch(&mut s));
+            assert!(!s.restore_broadcast && s.save.is_none());
+            broadcast_sender(&mut s, true)
+                .send(Ok(broadcast_mics("physical")))
+                .unwrap();
+            assert!(finish_without_dispatch(&mut s));
+            assert_eq!(s.session.broadcast_mix, saved);
+        }
+    }
+
+    #[test]
+    fn broadcast_restore_rechecks_attachment_and_routing() {
+        let mut s = broadcast_state();
+        s.session.broadcast_mix = true;
+        queued_refresh(&mut s)
+            .send(Ok(broadcast_mics("physical")))
+            .unwrap();
+        assert!(s.finish_requests(|| unreachable!(), false, |_, _| unreachable!()));
+        assert!(!finish_without_dispatch(&mut s));
+
+        s.session.inputs[0].source.name = "NVIDIA Broadcast".into();
+        broadcast_sender(&mut s, true)
+            .send(Ok(broadcast_mics("physical")))
+            .unwrap();
+        assert!(finish_without_dispatch(&mut s));
+        s.session.remove_bus(0);
+        s.changed();
+        s.session.add_bus(Device::virtual_mic());
+        s.changed();
+        assert!(!s.restore_broadcast && !s.session.broadcast_mix);
+        broadcast_sender(&mut s, true)
+            .send(Ok(broadcast_mics("physical")))
+            .unwrap();
+        assert!(finish_without_dispatch(&mut s));
     }
 
     #[test]
@@ -1335,6 +2276,72 @@ mod tests {
         assert_eq!(safe.inputs[1].sends, session.inputs[1].sends);
         assert!(session.inputs[0].sends[0]);
     }
+
+    fn check_fallback_feedback(pending: bool) {
+        for indirect in [false, true] {
+            let mut s = State::test_state();
+            s.session.add_bus(Device::virtual_mic());
+            s.session.add_bus(Device {
+                id: "phones".into(),
+                name: "Headphones".into(),
+            });
+            let mut primary = Channel::new(
+                Device {
+                    id: "primary".into(),
+                    name: "USB mic".into(),
+                },
+                2,
+            );
+            primary.sends = vec![!indirect, indirect];
+            s.session.inputs.push(primary);
+            if indirect {
+                let mut capture = Channel::new(s.session.outputs[1].device.loopback(), 2);
+                capture.sends[0] = true;
+                s.session.inputs.push(capture);
+            }
+            s.nv.devices = serde_json::json!({"microphones":[
+                {"id":"mix","name":microphone::NAME,"active":!pending},
+                {"id":"physical","name":"USB mic","active":pending}
+            ]});
+            s.pending_mic = pending.then(|| "mix".into());
+            s.engine = Some(audio::test_engine_for(&s.session));
+            s.tab = ui::TUNE;
+            s.inspector = Inspector::Presets;
+            s.start_preset_preview("Clear speech");
+            let preview = s.active_preset_preview().unwrap().clone();
+            let edit = s.engine.as_ref().unwrap().edit;
+            let before = s.session.clone();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            s.save = Some(deadline);
+            let (tx, updates) = mpsc::channel();
+            s.live_sink = Some(tx);
+
+            let backup = Device {
+                id: "nv".into(),
+                name: "Microphone (NVIDIA Broadcast)".into(),
+            };
+            s.set_fallback("primary", Some(&backup));
+
+            assert!(s.error.contains("Broadcast"), "{}", s.error);
+            assert!(s.session == before);
+            assert_eq!(s.engine.as_ref().unwrap().edit, edit);
+            assert!(s.retiring.is_none());
+            assert_eq!(s.save, Some(deadline));
+            assert!(s.active_preset_preview() == Some(&preview));
+            assert!(matches!(updates.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+    }
+
+    #[test]
+    fn fallback_feedback_rejects_active_broadcast_returns() {
+        check_fallback_feedback(false);
+    }
+
+    #[test]
+    fn fallback_feedback_rejects_pending_broadcast_returns() {
+        check_fallback_feedback(true);
+    }
+
     #[test]
     fn broadcast_return_is_never_sent_back_to_the_mix() {
         let mut session = Session::default();
@@ -1553,6 +2560,200 @@ mod tests {
         Ok(())
     }
 
+    fn session_with_test_mic(path: &std::path::Path) -> State {
+        let devices = Devices {
+            inputs: vec![Device {
+                id: "mic-1".into(),
+                name: "USB Mic".into(),
+            }],
+            ..Default::default()
+        };
+        State::init_from(
+            path.to_owned(),
+            devices,
+            StartupFlags::default(),
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn session_retry_missing_saves_blocked_edits_on_drop() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, b"{broken")?;
+        let mut state = session_with_test_mic(&path);
+        assert!(state.session_store.is_blocked());
+        assert!(!state.session.inputs[0].mute);
+        state.session.inputs[0].mute = true;
+        state.changed();
+        assert!(state.save.is_none());
+
+        std::fs::remove_file(&path)?;
+        state.retry_session_load();
+        assert!(!state.session_store.is_blocked());
+        assert!(state.session.inputs[0].mute);
+        assert!(state.save.is_some());
+        drop(state);
+
+        let saved = match session_store::load_from(&path) {
+            session_store::LoadOutcome::Loaded(session) => session,
+            other => panic!("expected saved session, got {other:?}"),
+        };
+        assert_eq!(saved.inputs[0].source.id, "mic-1");
+        assert!(saved.inputs[0].mute);
+        Ok(())
+    }
+
+    #[test]
+    fn session_retry_repeated_failures_keep_edits_without_inputs() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let corrupt = b"{broken";
+        std::fs::write(&path, corrupt)?;
+        let mut state = State::init_from(
+            path.clone(),
+            Devices::default(),
+            StartupFlags::default(),
+            String::new(),
+        );
+        assert!(state.session.inputs.is_empty());
+        state.session.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        state.changed();
+        for _ in 0..2 {
+            state.retry_session_load();
+            assert!(state.session_store.is_blocked() && state.save.is_none());
+            assert_eq!(std::fs::read(&path)?, corrupt);
+        }
+
+        std::fs::remove_file(&path)?;
+        state.retry_session_load();
+        assert!(!state.session_store.is_blocked() && state.save.is_some());
+        drop(state);
+        assert!(matches!(
+            session_store::load_from(&path),
+            session_store::LoadOutcome::Loaded(session)
+                if session.outputs.iter().any(|bus| bus.device.id == "phones")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn session_retry_keeps_edits_paused_during_playback_and_teardown() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, b"{broken")?;
+        let mut state = session_with_test_mic(&path);
+        state.session.inputs[0].mute = true;
+        state.changed();
+        std::fs::remove_file(&path)?;
+
+        state.engine = Some(audio::test_engine_for(&state.session));
+        state.retry_session_load();
+        assert!(state.session_store.is_blocked() && state.save.is_none());
+        state.engine = None;
+        let (release, wait) = mpsc::channel::<()>();
+        state.retiring = Some(thread::spawn(move || {
+            let _ = wait.recv();
+        }));
+        state.retry_session_load();
+        assert!(state.session_store.is_blocked() && state.save.is_none());
+        assert!(!path.try_exists()?);
+        release.send(()).unwrap();
+        state.retiring.take().unwrap().join().unwrap();
+
+        state.retry_session_load();
+        assert!(!state.session_store.is_blocked() && state.save.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn session_retry_repair_or_backup_clears_blocked_edits() -> anyhow::Result<()> {
+        for backup in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("session.json");
+            std::fs::write(&path, b"{broken")?;
+            let mut state = session_with_test_mic(&path);
+            state.session.inputs[0].mute = true;
+            state.changed();
+            assert!(state.session_store.is_blocked() && state.save.is_none());
+            if backup {
+                state.session_store.confirm_replace = true;
+                state.recover_session_with_backup();
+                assert_eq!(
+                    std::fs::read(dir.path().join("session.backup-1.json"))?,
+                    b"{broken"
+                );
+            } else {
+                let mut repaired = state.session.clone();
+                repaired.inputs[0].mute = false;
+                session_store::save_to(&path, &repaired)?;
+                state.retry_session_load();
+                assert!(state.session == repaired);
+            }
+            assert!(!state.session_store.is_blocked() && state.save.is_none());
+
+            // The next recovery has a mic but no edits of its own.
+            std::fs::write(&path, b"{broken again")?;
+            state.retry_session_load();
+            assert!(state.session_store.is_blocked());
+            std::fs::remove_file(&path)?;
+            state.retry_session_load();
+            assert!(!state.session_store.is_blocked() && state.save.is_none());
+            drop(state);
+            assert!(!path.try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_retry_controls_failed_then_repaired_load() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let corrupt = b"{corrupt session bytes\x00";
+        std::fs::write(&path, corrupt)?;
+        let mut state = session_with_test_mic(&path);
+        assert!(state.session_store.is_blocked());
+        state.session.inputs[0].gain = -6.;
+        state.changed();
+
+        state.retry_session_load();
+        assert!(state.session_store.is_blocked());
+        assert_eq!(state.session.inputs[0].gain, -6.);
+        assert!(state.save.is_none());
+        assert_eq!(std::fs::read(&path)?, corrupt);
+
+        let mut repaired = state.session.clone();
+        repaired.inputs[0].gain = -3.;
+        session_store::save_to(&path, &repaired)?;
+        let repaired_bytes = std::fs::read(&path)?;
+        state.retry_session_load();
+        assert!(!state.session_store.is_blocked());
+        assert_eq!(state.session.inputs[0].gain, -3.);
+        assert!(state.save.is_none());
+        drop(state);
+        assert_eq!(std::fs::read(&path)?, repaired_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn session_retry_controls_initially_missing_stays_clean() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let mut state = session_with_test_mic(&path);
+        assert!(!state.session_store.is_blocked());
+        assert!(state.save.is_none());
+        assert!(!path.try_exists()?);
+
+        state.retry_session_load();
+        assert!(state.save.is_none());
+        drop(state);
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
     #[test]
     fn footer_recovery_and_independent_autosave_warning_preserve_unrelated_errors() {
         thread::Builder::new()
@@ -1687,7 +2888,7 @@ mod tests {
             .unwrap()
     }
     #[test]
-    fn ui_refresh_decouples_plugins_keeps_cache_and_handles_failure_retry() {
+    fn ui_refresh_decouples_plugins_keeps_cache_and_handles_retry_and_list_devices() {
         use std::sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1801,9 +3002,9 @@ mod tests {
                     rt.pointer_up(x, y);
                     rt.frame(0.02);
                 };
-                let wait_idle = |rt: &mut rune::Runtime<State>| {
+                let wait_while = |rt: &mut rune::Runtime<State>, busy: fn(&State) -> bool| {
                     let deadline = Instant::now() + Duration::from_secs(3);
-                    while rt.state.discovery.active() {
+                    while busy(&rt.state) {
                         assert!(Instant::now() < deadline, "timed out waiting for discovery");
                         rt.update(|s, tx| {
                             s.poll(0., tx);
@@ -1811,6 +3012,9 @@ mod tests {
                         rt.frame(0.02);
                         thread::sleep(Duration::from_millis(5));
                     }
+                };
+                let wait_idle = |rt: &mut rune::Runtime<State>| {
+                    wait_while(rt, |s| s.discovery.active());
                 };
 
                 // 1. Opening Mixer + Mic picker scans devices off the UI thread,
@@ -1888,14 +3092,17 @@ mod tests {
                 assert_eq!(rt.state.plugins, vec![PathBuf::from("Fresh2.vst3")]);
                 assert_eq!(device_calls.load(Ordering::SeqCst), devices_before_vst3);
 
-                // 5. Synchronous full refresh (MCP list_devices) stays fresh and
-                // discards any older in-flight async device scan.
+                // 5. A full refresh finishes while an older UI scan is still blocked.
                 let (entered, release) = arm(&device_gate);
                 rt.update(|s, _| s.refresh_devices());
                 entered
                     .recv_timeout(Duration::from_secs(3))
                     .expect("refresh_devices should start device scan");
-                rt.update(|s, _| s.refresh());
+                rt.update(|s, _| assert!(s.discovery.start_refresh()));
+                wait_while(&mut rt, |s| {
+                    s.discovery.devices_scanning() || s.discovery.plugins_scanning()
+                });
+                assert!(rt.state.discovery.active(), "older UI scan is still gated");
                 let fresh_device = rt.state.devices.inputs[0].id.clone();
                 let fresh_plugins = rt.state.plugins.clone();
                 assert_eq!(fresh_device, "mic-6");
@@ -1905,6 +3112,7 @@ mod tests {
                 wait_idle(&mut rt);
                 assert_eq!(rt.state.devices.inputs[0].id, fresh_device);
                 assert_eq!(rt.state.plugins, fresh_plugins);
+                assert!(rt.state.error.is_empty());
             })
             .unwrap()
             .join()
