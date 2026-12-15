@@ -57,6 +57,7 @@ impl Report {
             self.passed_count(),
             self.checks.len()
         );
+        let _ = writeln!(out, "Desktop version: {}", env!("CARGO_PKG_VERSION"));
         let _ = writeln!(
             out,
             "Mode: deterministic in-memory DSP & bus mixing (48 kHz stereo, 10 ms blocks)"
@@ -1295,7 +1296,15 @@ mod tests {
         assert_eq!(first.failed_count(), 0);
         assert!(first.limitation.contains("physical microphones"));
         let text = first.format_text();
-        assert!(text.contains("PASS (9/9 checks passed)"));
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some("Faderbird native audio self-test: PASS (9/9 checks passed)")
+        );
+        assert_eq!(
+            lines.next(),
+            Some(concat!("Desktop version: ", env!("CARGO_PKG_VERSION")))
+        );
         assert!(text.contains("Limitation:"));
     }
 
@@ -1305,7 +1314,7 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert_eq!(write_cli(&pass_report, &mut out, &mut err), 0);
-        assert!(String::from_utf8(out).unwrap().contains("PASS"));
+        assert_eq!(out, pass_report.format_text().as_bytes());
         assert!(err.is_empty());
 
         let fail_report = run_with_tap(|probe, block| {
@@ -1319,6 +1328,7 @@ mod tests {
         assert_eq!(write_cli(&fail_report, &mut out, &mut err), 1);
         assert!(out.is_empty());
         let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(stderr, fail_report.format_text());
         assert!(stderr.contains("FAIL"));
         assert!(stderr.contains("[FAIL] Silence baseline"));
     }

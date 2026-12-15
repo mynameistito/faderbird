@@ -1,5 +1,6 @@
 """Prepare a single reviewable desktop release from merged pull requests."""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -8,7 +9,7 @@ import re
 import subprocess
 import sys
 
-from preflight import ROOT, version_info
+from preflight import PACKAGES, ROOT, version_info
 
 BRANCH = "automation/faderbird-release"
 LEVELS = ("none", "patch", "minor", "major")
@@ -135,7 +136,6 @@ def require_fresh(head, base):
 
 def prepare():
     # Recompute against a moving base before touching the generated branch.
-    # The queued push refresh inherits the override even if main moves again.
     for attempt in range(3):
         if prepare_once(attempt == 2):
             return
@@ -147,15 +147,113 @@ def require_open(pr):
                          "before requesting a new bump.")
 
 
+def upload_issue(matches, installer):
+    if not matches:
+        return "missing"
+    if installer and len(matches) != 1:
+        return "duplicate installer, keep one verified copy"
+    if not any(asset["state"] == "uploaded" for asset in matches):
+        return "upload pending"
+    if installer:
+        # Keep installer checks in sync with Release::offer in src/updates.rs.
+        asset = matches[0]
+        if type(asset.get("id")) is not int or not 0 < asset["id"] < 2**64:
+            return "invalid asset ID"
+        if type(asset.get("size")) is not int or not 1024 <= asset["size"] <= 512 * 1024 * 1024:
+            return "invalid size"
+        digest = asset.get("digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+            return "invalid SHA-256 digest"
+    return None
+
+
+def listed_release(tag):
+    # The by-tag endpoint omits drafts. Writers can see them in the release list.
+    page = 1
+    per_page = 100
+    while True:
+        releases = api(f"releases?per_page={per_page}&page={page}")
+        if not isinstance(releases, list):
+            raise ValueError(f"Malformed release list for {tag}")
+        for release in releases:
+            name = release.get("tag_name") if isinstance(release, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"Malformed release tag in list for {tag}")
+            if name == tag:
+                return release
+        if len(releases) < per_page:
+            return None
+        page += 1
+
+
+def publication_issue(previous):
+    version_tuple(previous)
+    tag = f"v{previous}"
+    local = command("git", "tag", "--list", tag)
+    if local == "":
+        return (f"Tag {tag} is missing. Check Desktop builds. If the tag is also absent on origin, "
+                f"manually push {tag} at the verified release commit. Never move an existing tag.")
+    if local != tag:
+        raise ValueError(f"Expected local tag {tag}, got {local!r}")
+    pending = f"Tag {tag} is awaiting publication. Check the release job in Desktop builds."
+    try:
+        release = api(f"releases/tags/{tag}")
+    except subprocess.CalledProcessError as error:
+        # Only an explicit 404 means the tag may be awaiting publication.
+        try:
+            details = json.loads(error.stdout or "null")
+        except json.JSONDecodeError:
+            details = None
+        if not isinstance(details, dict) or str(details.get("status")) != "404":
+            raise
+        release = listed_release(tag)
+        if release is None:
+            return pending
+
+    if not isinstance(release, dict) or release.get("tag_name") != tag:
+        raise ValueError(f"Expected a release for {tag}")
+    if (not all(isinstance(release.get(key), bool) for key in ("draft", "prerelease"))
+            or "published_at" not in release
+            or not isinstance(release["published_at"], str | None)
+            or not isinstance(release.get("assets"), list)):
+        raise ValueError(f"Malformed release for {tag}")
+    installers = {f"Faderbird-{previous}-{suffix}" for suffix, _ in PACKAGES.values()}
+    required = {name: [] for name in sorted(installers | {"SHA256SUMS", "THIRD-PARTY-NOTICES.txt"})}
+    for asset in release["assets"]:
+        if not isinstance(asset, dict) or not all(
+            isinstance(asset.get(key), str) and asset[key].strip() for key in ("name", "state")
+        ):
+            raise ValueError(f"Malformed release asset for {tag}")
+        if asset["name"] in required:
+            required[asset["name"]].append(asset)
+
+    problems = []
+    for name, matches in required.items():
+        if issue := upload_issue(matches, name in installers):
+            problems.append(f"{name} ({issue})")
+    guidance = []
+    if problems:
+        guidance.append(f"Check {', '.join(problems)}. Restore or complete verified uploads "
+                        f"on the existing release {tag} using files from the tagged build.")
+    if release["draft"]:
+        guidance.append(f"{tag} is a draft. Verify the files and publish it as a stable release.")
+    elif release["prerelease"]:
+        guidance.append(f"{tag} is a prerelease. Verify the files and mark the release as stable.")
+    elif not (release["published_at"] or "").strip():
+        guidance.append(pending)
+    return " ".join(guidance)
+
+
 def prepare_once(final_attempt):
     previous = version_info(ROOT)
     manual = os.environ.get("BUMP", "")
     repo = os.environ["GITHUB_REPOSITORY"]
     owner = repo.split("/")[0]
-    if not command("git", "tag", "--list", f"v{previous}"):
+    if issue := publication_issue(previous):
+        message = f"{issue} Then rerun Prepare release."
         if manual:
-            raise ValueError(f"Wait for v{previous} to publish before preparing another version")
-        print(f"Waiting for v{previous}")
+            raise ValueError(message)
+        print(f"Waiting for v{previous}. {message}")
         return True
     remote = command("git", "ls-remote", "--heads", "origin", f"refs/heads/{BRANCH}")
     old = remote.split()[0] if remote else ""
@@ -172,7 +270,9 @@ def prepare_once(final_attempt):
         if prs and match[1] == previous and not manual:
             override = match[2]
     result = plan(previous, merged_prs(previous), override)
-    if not final_attempt and api("git/ref/heads/main")["object"]["sha"] != command("git", "rev-parse", "HEAD"):
+    if command("git", "rev-parse", "HEAD") != api("git/ref/heads/main")["object"]["sha"]:
+        if final_attempt:
+            raise ValueError("main moved during all three attempts. Rerun Prepare release.")
         command("git", "fetch", "--tags", "origin", "main")
         command("git", "switch", "--detach", "FETCH_HEAD")
         return False
@@ -236,7 +336,8 @@ def verified_merge(repo, sha, prs):
         return False
     # Exercise production packaging and refresh main's dependency caches.
     if command("git", "diff", "--name-only", base, sha, "--", ".github", "packaging",
-               "Cargo.toml", "Cargo.lock", ".cargo", "tools"):
+               "Cargo.toml", "Cargo.lock", ".cargo", "tools", "build.rs", "Install.ps1",
+               "assets/faderbird.rc", "assets/brand"):
         return False
     runs = api(f"actions/workflows/build.yml/runs?event=pull_request&head_sha={head}&per_page=1")
     run = next(iter(runs["workflow_runs"]), None)
@@ -246,8 +347,21 @@ def verified_merge(repo, sha, prs):
     if not any(job["name"] == "Preflight" and job["conclusion"] == "success" for job in jobs):
         return False
     native = [job for job in jobs if job["name"].startswith(("Package ", "Lint and test "))]
+    names = Counter(job["name"] for job in native)
+    expected = Counter()
+    for platform in ("windows", "ubuntu", "macos"):
+        packages = [name for name in names if re.fullmatch(rf"Package {platform}-[\w.-]+", name)]
+        if len(packages) != 1:
+            return False
+        runner = packages[0].removeprefix("Package ")
+        expected[packages[0]] = 1
+        expected[f"Lint and test {runner} (default)"] = 1
+        if platform == "windows":
+            expected[f"Lint and test {runner} (portable)"] = 1
+    if names != expected:
+        return False
     marker = f"Warm cache for PR {pr['number']} on {base}"
-    return len(native) == 7 and all(
+    return all(
         job["conclusion"] == "success" and any(
             step["name"] == marker and step["conclusion"] == "success" for step in job["steps"]
         ) for job in native

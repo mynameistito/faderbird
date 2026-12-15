@@ -59,19 +59,37 @@ class ReleaseGate(unittest.TestCase):
     def test_missing_empty_and_wrong_format_packages_fail(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            fixtures = {
-                "Windows": b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0" + bytes(20),
-                "macOS": struct.pack(">4sHHQQI", b"xar!", 28, 1, 20, 80, 1) + bytes(48),
-                "Linux": b"!<arch>\n" + b"debian-binary".ljust(48) + b"4".ljust(10) + b"\x60\n2.0\ncontrol.tar",
-            }
             for platform, (suffix, signature) in PACKAGES.items():
                 with self.subTest(platform=platform):
                     path = root / f"Faderbird-1.2.3-{suffix}"
                     with self.assertRaises(FileNotFoundError):
                         package_path(root, "1.2.3", platform)
-                    for data in (b"", b"<html>Not found</html>", signature, signature + b"x", signature + bytes(128)):
+                    for data in (b"", signature, signature + b"x", b"<html>Not found</html>".ljust(1024),
+                                 signature.ljust(1024, b"\0")):
                         path.write_bytes(data)
                         with self.assertRaises(ValueError):
                             package_path(root, "1.2.3", platform)
-                    path.write_bytes(fixtures[platform])
+
+    def test_installer_size_limits_match_updater(self):
+        fixtures = {
+            "Windows": b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0" + bytes(20),
+            "macOS": struct.pack(">4sHHQQI", b"xar!", 28, 1, 20, 80, 1) + bytes(48),
+            "Linux": b"!<arch>\n" + b"debian-binary".ljust(48) + b"4".ljust(10) + b"\x60\n2.0\ncontrol.tar",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for platform, (suffix, _) in PACKAGES.items():
+                with self.subTest(platform=platform):
+                    path = root / f"Faderbird-1.2.3-{suffix}"
+                    data = fixtures[platform].ljust(1024, b"\0")
+                    path.write_bytes(data[:-1])
+                    with self.assertRaises(ValueError):
+                        package_path(root, "1.2.3", platform)
+                    path.write_bytes(data)
                     self.assertEqual(package_path(root, "1.2.3", platform), path)
+                    with patch("preflight.os.fstat") as fstat:
+                        fstat.return_value.st_size = 512 * 1024 * 1024
+                        self.assertEqual(package_path(root, "1.2.3", platform), path)
+                        fstat.return_value.st_size += 1
+                        with self.assertRaises(ValueError):
+                            package_path(root, "1.2.3", platform)

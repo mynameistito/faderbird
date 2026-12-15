@@ -34,11 +34,14 @@ def version_info(root, tag=None):
 
 
 def installer_header(stream, platform):
+    # Match the updater's release asset limits in src/updates.rs.
+    size = os.fstat(stream.fileno()).st_size
+    if not 1024 <= size <= 512 * 1024 * 1024:
+        return False
     # Fail on truncated headers even if the file has the expected magic bytes.
     header = stream.read(72)
     if len(header) < 72 or not header.startswith(PACKAGES[platform][1]):
         return False
-    size = os.fstat(stream.fileno()).st_size
     if platform == "Windows":
         offset = int.from_bytes(header[60:64], "little")
         if not 64 <= offset <= size - 24:
