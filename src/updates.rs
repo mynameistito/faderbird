@@ -340,14 +340,13 @@ pub struct Updates {
     pub visible: bool,
     pub screen: Screen,
     task: Option<Receiver<Result<Completed>>>,
+    #[cfg(test)]
+    fake_workers: Option<Vec<mpsc::Sender<Result<Completed>>>>,
 }
 
 impl Updates {
     pub fn show(&mut self) {
-        if matches!(
-            self.screen,
-            Screen::Idle | Screen::Error(_) | Screen::Current
-        ) {
+        if matches!(self.screen, Screen::Idle | Screen::Current) {
             self.check();
         } else {
             self.visible = true;
@@ -364,6 +363,11 @@ impl Updates {
         let (tx, rx) = mpsc::channel();
         self.task = Some(rx);
         self.screen = Screen::Busy(label);
+        #[cfg(test)]
+        if let Some(workers) = &mut self.fake_workers {
+            workers.push(tx);
+            return;
+        }
         thread::spawn(move || {
             let _ = tx.send(action());
         });
