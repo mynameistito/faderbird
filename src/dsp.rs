@@ -638,6 +638,47 @@ mod tests {
         }
         c
     }
+
+    #[test]
+    #[ignore = "timing only, run in release mode with --ignored --nocapture"]
+    fn benchmark_dsp_chain() -> Result<()> {
+        use std::{hint::black_box, time::Instant};
+        for (name, source, amplitude) in [
+            ("quiet voice", Device::default(), 0.001),
+            ("active voice", Device::default(), 0.6),
+            ("stereo media", Device::default().loopback(), 1.),
+        ] {
+            let c = Channel::new(source, 1);
+            let mut chain = Chain::new(&c)?;
+            // Both tones complete whole cycles in 20 blocks. Copy fresh input
+            // on each pass while keeping the filters and envelopes warm.
+            let blocks: [Block; 20] = std::array::from_fn(|j| {
+                std::array::from_fn(|i| {
+                    let t = TAU * (j * N + i) as f32 / 48000.;
+                    [amplitude * (215. * t).sin(), amplitude * (345. * t).sin()]
+                })
+            });
+            let mut run = |count| -> Result<()> {
+                for input in black_box(&blocks).iter().cycle().take(count) {
+                    let mut block = *input;
+                    chain.run_for_mix(black_box(&c), &mut block, &SILENCE, true)?;
+                    black_box((&block, &chain.levels));
+                }
+                Ok(())
+            };
+            run(200)?;
+            let mut times = [0; 9];
+            for time in &mut times {
+                let start = Instant::now();
+                run(2000)?;
+                *time = start.elapsed().as_nanos() / 2000;
+            }
+            times.sort_unstable();
+            eprintln!("{name}: {} ns/block", times[4]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn speech_meters_do_not_replay_a_previous_mute_interval() -> Result<()> {
         for echo in [true, false] {
