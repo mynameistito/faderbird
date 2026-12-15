@@ -458,7 +458,15 @@ fn process_input(
 }
 
 fn mono([left, right]: Frame) -> f32 {
-    (left + right) * 0.5
+    // Sum first to retain the original rounding, including subnormal samples.
+    let sum = left + right;
+    if sum.is_finite() {
+        return sum * 0.5;
+    }
+    // A damaged lane counts as silence. Two finite lanes can also overflow
+    // their sum even though the midpoint itself is representable.
+    let [left, right] = [left, right].map(|x| if x.is_finite() { x } else { 0. });
+    left.midpoint(right)
 }
 
 fn add_send(out: &mut Block, block: &Block, scale: f32) {
@@ -1664,7 +1672,10 @@ mod tests {
         for (i, (input, actual)) in block.into_iter().zip(out).enumerate() {
             let layout = match bus.mode {
                 OutputMode::Stereo => input,
-                OutputMode::Mono => [mono(input); 2],
+                OutputMode::Mono => {
+                    let [l, r] = input.map(|x| if x.is_finite() { f64::from(x) } else { 0. });
+                    [((l + r) * 0.5) as f32; 2]
+                }
                 OutputMode::Swap => [input[1], input[0]],
             };
             let frame = layout.map(|x| if x.is_finite() { x } else { 0. });
@@ -1773,17 +1784,108 @@ mod tests {
     }
 
     #[test]
+    fn mono_send_overflow_preserves_partner_and_recovery() {
+        let bus = Bus {
+            mode: OutputMode::Mono,
+            ..Default::default()
+        };
+        let scale = amp(12.);
+        assert!((f32::MAX * scale).is_infinite());
+        for bad in [
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            for lane in 0..2 {
+                let mut block = [[0.03125; 2]; N];
+                block[0][lane] = bad;
+                block[0][1 - lane] = -0.125;
+                block[2][lane] = bad;
+                block[2][1 - lane] = 1.;
+
+                let mut ceiling = Ceiling::default();
+                let out = ceiling.mix(&bus, [(&block, 12.)].into_iter());
+                assert_limited(&out);
+                assert_eq!(out[0], [-0.125 * scale * 0.5; 2], "lane {lane}, {bad}");
+                assert_eq!(out[1], [0.03125 * scale; 2]);
+                assert!((out[2][0] - 0.988).abs() < 1e-6);
+                assert!(0. < out[3][0] && out[3][0] < out[N - 1][0]);
+                assert_eq!(BlockPeaks::measure(&out).mono, out[2][0]);
+
+                // A missing lane contributes zero, even when its partner trips the limiter.
+                block[0][lane] = 0.;
+                block[2][lane] = 0.;
+                let mut control = Ceiling::default();
+                let expected = control.mix(&bus, [(&block, 12.)].into_iter());
+                assert_eq!(ceiling.gain.to_bits(), control.gain.to_bits());
+                for (frame, reference) in out.iter().zip(expected) {
+                    assert_eq!(frame.map(f32::to_bits), reference.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mono_average_preserves_ordinary_and_subnormal_bits() {
+        let tiny = f32::from_bits(1);
+        let frames = [
+            [-0.; 2],
+            [0., -0.],
+            [tiny; 2],
+            [-tiny, 0.],
+            [tiny, 2. * tiny],
+            [-tiny, -3. * tiny],
+            [f32::MIN_POSITIVE, -tiny],
+            [0.7, -0.2],
+            [f32::MAX, f32::MIN],
+        ];
+        let bus = Bus {
+            mode: OutputMode::Mono,
+            ..Default::default()
+        };
+        let block = std::array::from_fn(|i| frames[i % frames.len()]);
+        let out = Ceiling::default().limit(&bus, block);
+        for ([l, r], frame) in block.into_iter().zip(out) {
+            assert_eq!(frame.map(f32::to_bits), [((l + r) * 0.5).to_bits(); 2]);
+        }
+    }
+
+    #[test]
     fn output_overflow_during_mono_averaging() {
         let bus = Bus {
             mode: OutputMode::Mono,
             ..Default::default()
         };
-        let mut block = SILENCE;
-        block[0] = [f32::MAX; 2];
-        block[1] = [0.5, -0.25];
-        let out = Ceiling::default().mix(&bus, [(&block, 0.)].into_iter());
-        assert_limited(&out);
-        assert_eq!(out[1], [0.125; 2]);
+        let mut block = [[0.5, -0.25]; N];
+        let ordinary = Ceiling::default().mix(&bus, [(&block, 0.)].into_iter());
+        assert_eq!(ordinary, [[0.125; 2]; N]);
+
+        for (pair, average) in [
+            ([f32::MAX; 2], f32::MAX),
+            ([f32::MIN; 2], f32::MIN),
+            ([f32::MAX, f32::MAX * 0.5], f32::MAX * 0.75),
+        ] {
+            block[0] = pair;
+            let mut ceiling = Ceiling::default();
+            let out = ceiling.mix(&bus, [(&block, 0.)].into_iter());
+            assert_limited(&out);
+            assert!((out[0][0] - 0.988f32.copysign(average)).abs() < 1e-6);
+
+            // The finite average must drive the same attack and recovery as one
+            // channel carrying that level through the stereo limiter.
+            let mut single = [[0.125, 0.]; N];
+            single[0][0] = average;
+            let mut control = Ceiling::default();
+            let expected = control.limit(&Bus::default(), single);
+            assert_eq!(ceiling.gain.to_bits(), control.gain.to_bits());
+            assert!(0. < out[1][0] && out[1][0] < out[N - 1][0]);
+            for (frame, reference) in out.iter().zip(expected) {
+                assert_eq!(frame.map(f32::to_bits), [reference[0].to_bits(); 2]);
+            }
+            assert_eq!(BlockPeaks::measure(&block).mono, average.abs());
+        }
     }
 
     #[test]
