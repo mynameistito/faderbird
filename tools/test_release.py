@@ -141,51 +141,90 @@ class DesktopRelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             bump("0.3.65535", "patch")
 
-    def published_release(self):
-        names = [f"Faderbird-0.3.0-{suffix}" for suffix, _ in PACKAGES.values()]
-        names.extend(["SHA256SUMS", "THIRD-PARTY-NOTICES.txt"])
-        return dict(tag_name="v0.3.0", draft=False, published_at="2026-12-15T00:00:00Z",
-                    assets=[dict(name=name, state="uploaded") for name in names])
+    def published_release(self, version="0.3.0"):
+        assets = [dict(name=f"Faderbird-{version}-{suffix}", state="uploaded", id=i,
+                       size=8_000_000, digest="sha256:" + "0123456789abcdef" * 4)
+                  for i, (suffix, _) in enumerate(PACKAGES.values(), 101)]
+        assets.extend([
+            dict(name="SHA256SUMS", state="uploaded", id=201, size=306, digest=None),
+            dict(name="THIRD-PARTY-NOTICES.txt", state="uploaded", id=202, size=600_000, digest=None),
+        ])
+        return dict(tag_name=f"v{version}", draft=False, prerelease=False,
+                    published_at="2026-12-15T00:00:00Z", assets=assets)
 
-    @patch("release.version_info", return_value="0.3.0")
-    def test_prepare_waits_for_publication_and_explains_manual_recovery(self, version_info):
+    def assert_waits(self, response, *expected, local="v0.3.0"):
+        for bump in ("", "patch"):
+            with (
+                self.subTest(bump=bump, expected=expected),
+                patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo", BUMP=bump),
+                patch("release.version_info", return_value="0.3.0"),
+                patch("release.command", side_effect=[local]) as command,
+                patch("release.api", side_effect=[response]) as api,
+                patch("release.render") as render_files,
+                patch("builtins.print") as output,
+            ):
+                if bump:
+                    with self.assertRaises(ValueError) as error:
+                        prepare()
+                    message = str(error.exception)
+                else:
+                    prepare()
+                    output.assert_called_once()
+                    message = output.call_args.args[0]
+                    self.assertIn("Waiting for v0.3.0", message)
+                for text in (*expected, "rerun Prepare release"):
+                    self.assertIn(text, message)
+                self.assertNotIn("rerun the failed Desktop builds", message)
+                command.assert_called_once_with("git", "tag", "--list", "v0.3.0")
+                if local:
+                    self.assertNotIn("push", message)
+                    api.assert_called_once_with("releases/tags/v0.3.0")
+                else:
+                    api.assert_not_called()
+                render_files.assert_not_called()
+
+    def test_prepare_waits_for_publication_and_explains_manual_recovery(self):
         release = self.published_release()
-        tag = release["tag_name"]
         missing = subprocess.CalledProcessError(1, "gh", output='{"status":"404","message":"Not Found"}')
-        cases = [
-            ("no tag", "", None),
-            ("tag only", tag, missing),
-            ("draft", tag, dict(release, draft=True)),
-            ("unpublished", tag, dict(release, published_at=None)),
-            ("blank timestamp", tag, dict(release, published_at=" ")),
-        ]
+        self.assert_waits(None, "Tag v0.3.0 is missing", "manually push v0.3.0", "Never move", local="")
+        self.assert_waits(missing, "Tag v0.3.0 is awaiting publication")
+        self.assert_waits(dict(release, draft=True, published_at=None), "is a draft", "publish it")
+        self.assert_waits(dict(release, prerelease=True), "is a prerelease", "mark the release as stable")
+        for timestamp in (None, "", " "):
+            self.assert_waits(dict(release, published_at=timestamp), "is awaiting publication")
+
+    def test_prepare_names_incomplete_uploads_on_the_existing_release(self):
+        release = self.published_release()
+        guidance = "Restore or complete verified uploads on the existing release v0.3.0"
         for i, asset in enumerate(release["assets"]):
             others = release["assets"][:i] + release["assets"][i + 1:]
-            cases.append((asset["name"], tag, dict(release, assets=others)))
+            self.assert_waits(dict(release, assets=others), guidance, f"{asset['name']} (missing)")
             pending = dict(asset, state="starter")
-            cases.append((asset["name"] + " pending", tag, dict(release, assets=others + [pending])))
-        for reason, local, response in cases:
-            for bump in ("", "patch"):
-                with (
-                    self.subTest(reason=reason, bump=bump),
-                    patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo", BUMP=bump),
-                    patch("release.command", side_effect=[local]) as command,
-                    patch("release.api", side_effect=[response]) as api,
-                    patch("release.render") as render_files,
-                    patch("builtins.print") as output,
-                ):
-                    if bump:
-                        with self.assertRaisesRegex(ValueError, r"manually push v0\.3\.0.*Never move"):
-                            prepare()
-                    else:
-                        prepare()
-                        output.assert_called_once_with("Waiting for v0.3.0 to publish with all release assets")
-                    command.assert_called_once_with("git", "tag", "--list", tag)
-                    if local:
-                        api.assert_called_once_with(f"releases/tags/{tag}")
-                    else:
-                        api.assert_not_called()
-                    render_files.assert_not_called()
+            self.assert_waits(dict(release, assets=others + [pending]), guidance,
+                              f"{asset['name']} (upload pending)")
+        self.assert_waits(dict(release, assets=[]), guidance, *(asset["name"] for asset in release["assets"]))
+
+    def test_prepare_requires_one_updater_compatible_installer_per_platform(self):
+        release = self.published_release()
+        invalid = {
+            "id": (None, 0, -1, 2**64, True, 1.0, "1"),
+            "size": (None, 1023, 512 * 1024 * 1024 + 1, True, 1024.0, "1024"),
+            "digest": (None, 42, "sha256:" + "a" * 63, "sha256:" + "a" * 65,
+                       "SHA256:" + "a" * 64, "sha256:" + "g" * 64, "sha256:" + "\uff11" * 64),
+        }
+        for asset in release["assets"][:len(PACKAGES)]:
+            name = asset["name"]
+            for field, values in invalid.items():
+                with patch.dict(asset):
+                    del asset[field]
+                    self.assert_waits(release, f"{name} (invalid")
+                for value in values:
+                    with self.subTest(name=name, field=field, value=value), patch.dict(asset, {field: value}):
+                        self.assert_waits(release, f"{name} (invalid", "verified uploads on the existing release")
+            for state in ("uploaded", "starter"):
+                duplicate = dict(asset, id=999, state=state)
+                self.assert_waits(dict(release, assets=release["assets"] + [duplicate]),
+                                  f"{name} (duplicate installer", "keep one verified copy")
 
     @patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo")
     @patch("release.version_info", return_value="0.3.0")
@@ -193,6 +232,7 @@ class DesktopRelease(unittest.TestCase):
         release = self.published_release()
         invalid = [
             None, [], {}, dict(release, tag_name="v0.3.1"), dict(release, draft=0),
+            dict(release, prerelease=0), dict(release, prerelease="false"),
             dict(release, published_at=True), dict(release, assets={}),
             dict(release, assets=release["assets"] + [None]),
             dict(release, assets=release["assets"] + [{"name": "extra"}]),
@@ -215,9 +255,13 @@ class DesktopRelease(unittest.TestCase):
 
     @patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo")
     @patch("release.version_info", return_value="0.3.0")
-    def test_prepare_continues_after_all_assets_are_uploaded(self, version_info):
+    def test_prepare_resumes_after_restoring_an_installer_at_the_metadata_limits(self, version_info):
         release = self.published_release()
-        release["assets"].append(dict(name="extra", state="uploaded"))
+        restored = release["assets"].pop(0)
+        self.assert_waits(release, f"{restored['name']} (missing)")
+        restored.update(id=1, size=1024, digest="sha256:" + "ABCDEF09" * 8)
+        release["assets"][0].update(id=2**64 - 1, size=512 * 1024 * 1024)
+        release["assets"].extend([restored, dict(name="extra", id=99, size=20, state="uploaded", digest=None)])
         with (
             patch("release.command", side_effect=["v0.3.0", "", "", "base"]),
             patch("release.api", side_effect=[release, [], {"object": {"sha": "base"}}]),
@@ -226,6 +270,28 @@ class DesktopRelease(unittest.TestCase):
         ):
             prepare()
             output.assert_called_once_with("No release needed")
+            render_files.assert_not_called()
+
+    @patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo")
+    def test_prepare_rechecks_the_new_release_after_refreshing_main(self):
+        new = self.published_release("0.4.0")
+        new["assets"][0]["digest"] = None
+        responses = [self.published_release(), [], {"object": {"sha": "b"}}, new]
+        with (
+            patch("release.version_info", side_effect=["0.3.0", "0.4.0"]),
+            patch("release.command", side_effect=["v0.3.0", "", "", "a", "", "", "v0.4.0"]) as command,
+            patch("release.api", side_effect=responses) as api,
+            patch("release.render") as render_files,
+            patch("builtins.print") as output,
+        ):
+            prepare()
+            self.assertEqual(command.call_args_list[-3:], [
+                call("git", "fetch", "--tags", "origin", "main"),
+                call("git", "switch", "--detach", "FETCH_HEAD"),
+                call("git", "tag", "--list", "v0.4.0"),
+            ])
+            api.assert_called_with("releases/tags/v0.4.0")
+            self.assertIn(new["assets"][0]["name"], output.call_args.args[0])
             render_files.assert_not_called()
 
     def open_release_pr(self):

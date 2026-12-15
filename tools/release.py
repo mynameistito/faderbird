@@ -147,13 +147,36 @@ def require_open(pr):
                          "before requesting a new bump.")
 
 
-def published(previous):
+def upload_issue(matches, installer):
+    if not matches:
+        return "missing"
+    if installer and len(matches) != 1:
+        return "duplicate installer, keep one verified copy"
+    if not any(asset["state"] == "uploaded" for asset in matches):
+        return "upload pending"
+    if installer:
+        # Keep installer checks in sync with Release::offer in src/updates.rs.
+        asset = matches[0]
+        if type(asset.get("id")) is not int or not 0 < asset["id"] < 2**64:
+            return "invalid asset ID"
+        if type(asset.get("size")) is not int or not 1024 <= asset["size"] <= 512 * 1024 * 1024:
+            return "invalid size"
+        digest = asset.get("digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+            return "invalid SHA-256 digest"
+    return None
+
+
+def publication_issue(previous):
+    version_tuple(previous)
     tag = f"v{previous}"
     local = command("git", "tag", "--list", tag)
-    if not local:
-        return False
+    if local == "":
+        return (f"Tag {tag} is missing. Check Desktop builds. If the tag is also absent on origin, "
+                f"manually push {tag} at the verified release commit. Never move an existing tag.")
     if local != tag:
         raise ValueError(f"Expected local tag {tag}, got {local!r}")
+    pending = f"Tag {tag} is awaiting publication. Check the release job in Desktop builds."
     try:
         release = api(f"releases/tags/{tag}")
     except subprocess.CalledProcessError as error:
@@ -163,25 +186,41 @@ def published(previous):
         except json.JSONDecodeError:
             details = None
         if isinstance(details, dict) and details.get("status") in ("404", 404):
-            return False
+            return pending
         raise
 
     if not isinstance(release, dict) or release.get("tag_name") != tag:
         raise ValueError(f"Expected a release for {tag}")
-    if (not isinstance(release.get("draft"), bool) or "published_at" not in release
+    if (not all(isinstance(release.get(key), bool) for key in ("draft", "prerelease"))
+            or "published_at" not in release
             or not isinstance(release["published_at"], str | None)
             or not isinstance(release.get("assets"), list)):
         raise ValueError(f"Malformed release for {tag}")
-    required = {f"Faderbird-{previous}-{suffix}" for suffix, _ in PACKAGES.values()}
-    required.update({"SHA256SUMS", "THIRD-PARTY-NOTICES.txt"})
+    installers = {f"Faderbird-{previous}-{suffix}" for suffix, _ in PACKAGES.values()}
+    required = {name: [] for name in sorted(installers | {"SHA256SUMS", "THIRD-PARTY-NOTICES.txt"})}
     for asset in release["assets"]:
         if not isinstance(asset, dict) or not all(
             isinstance(asset.get(key), str) and asset[key].strip() for key in ("name", "state")
         ):
             raise ValueError(f"Malformed release asset for {tag}")
-        if asset["state"] == "uploaded":
-            required.discard(asset["name"])
-    return not release["draft"] and bool((release["published_at"] or "").strip()) and not required
+        if asset["name"] in required:
+            required[asset["name"]].append(asset)
+
+    problems = []
+    for name, matches in required.items():
+        if issue := upload_issue(matches, name in installers):
+            problems.append(f"{name} ({issue})")
+    guidance = []
+    if problems:
+        guidance.append(f"Check {', '.join(problems)}. Restore or complete verified uploads "
+                        f"on the existing release {tag} using files from the tagged build.")
+    if release["draft"]:
+        guidance.append(f"{tag} is a draft. Verify the files and publish it as a stable release.")
+    elif release["prerelease"]:
+        guidance.append(f"{tag} is a prerelease. Verify the files and mark the release as stable.")
+    elif not (release["published_at"] or "").strip():
+        guidance.append(pending)
+    return " ".join(guidance)
 
 
 def prepare_once(final_attempt):
@@ -189,12 +228,11 @@ def prepare_once(final_attempt):
     manual = os.environ.get("BUMP", "")
     repo = os.environ["GITHUB_REPOSITORY"]
     owner = repo.split("/")[0]
-    if not published(previous):
+    if issue := publication_issue(previous):
+        message = f"{issue} Then rerun Prepare release."
         if manual:
-            raise ValueError(f"Wait for v{previous} to publish with all release assets. "
-                             "For recovery, rerun the failed Desktop builds job or manually push "
-                             f"v{previous} at the release commit if missing. Never move an existing tag.")
-        print(f"Waiting for v{previous} to publish with all release assets")
+            raise ValueError(message)
+        print(f"Waiting for v{previous}. {message}")
         return True
     remote = command("git", "ls-remote", "--heads", "origin", f"refs/heads/{BRANCH}")
     old = remote.split()[0] if remote else ""
