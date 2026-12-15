@@ -86,7 +86,12 @@ Description: Native desktop mixer with per-source processing and local automatio
 EOF
     cat LICENSE THIRD-PARTY-NOTICES.txt > "$docs/copyright"
     output="dist/Faderbird-$version-linux-$arch.deb"
-    dpkg-deb --root-owner-group --build "$stage" "$output"
+    # PR artifacts are temporary. Leave published installers at distro defaults.
+    compression=()
+    if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+        compression=(-Zzstd -z3)
+    fi
+    dpkg-deb "${compression[@]}" --root-owner-group --build "$stage" "$output"
     dpkg-deb --info "$output"
     dpkg-deb --extract "$output" "$work/check"
     test -x "$work/check/usr/bin/faderbird"

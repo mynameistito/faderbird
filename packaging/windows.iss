@@ -24,7 +24,11 @@ SetupIconFile=..\assets\faderbird.ico
 UninstallDisplayIcon={app}\Faderbird.exe
 OutputDir=..\dist
 OutputBaseFilename=Faderbird-{#Version}-windows-x64-setup
+#if GetEnv("GITHUB_EVENT_NAME") == "pull_request"
+Compression=lzma2/fast
+#else
 Compression=lzma2
+#endif
 SolidCompression=yes
 ; Leave background stdio clients connected during a desktop upgrade.
 CloseApplications=no
