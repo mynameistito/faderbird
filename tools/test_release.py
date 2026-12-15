@@ -5,7 +5,7 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
-from release import BRANCH, FILES, ROOT, bump, plan, publication_tag, render
+from release import BRANCH, FILES, ROOT, bump, plan, publication_tag, render, verified_merge
 
 
 def pr(number, branch, *labels):
@@ -14,6 +14,39 @@ def pr(number, branch, *labels):
 
 
 class DesktopRelease(unittest.TestCase):
+    @patch.dict("os.environ", BEFORE="base")
+    @patch("release.command")
+    @patch("release.api")
+    def test_only_reuse_identical_green_merges_with_warm_caches(self, api, command):
+        item = pr(7, "fix/audio")
+        item.update(merged_at="today", merge_commit_sha="merge", base={"ref": "main"})
+        item["head"].update(sha="head", repo={"full_name": "owner/repo"})
+        run = dict(id=9, head_sha="head", conclusion="success")
+        jobs = [dict(name=f"Package {i}", conclusion="success",
+                     steps=[dict(name="Warm cache for PR 7 on base", conclusion="success")])
+                for i in range(7)]
+
+        def reuse(parents="base head", changed="", inputs=""):
+            command.side_effect = [parents, changed, inputs]
+            api.side_effect = [{"workflow_runs": [run]}, {"jobs": jobs}]
+            return verified_merge("owner/repo", "merge", [item])
+
+        self.assertTrue(reuse())
+        self.assertFalse(reuse(parents="base"))
+        self.assertFalse(reuse(parents="other head"))
+        self.assertFalse(reuse(changed="src/audio.rs"))
+        self.assertFalse(reuse(inputs="Cargo.lock"))
+        with patch.dict(run, conclusion="failure"):
+            self.assertFalse(reuse())
+        with patch.dict(jobs[0], conclusion="skipped"):
+            self.assertFalse(reuse())
+        with patch.dict(jobs[0]["steps"][0], conclusion="skipped"):
+            self.assertFalse(reuse())
+        with patch.dict(jobs[0]["steps"][0], name="Warm cache for PR 7 on old"):
+            self.assertFalse(reuse())
+        jobs.pop()
+        self.assertFalse(reuse())
+
     def test_highest_bump_and_hidden_changes(self):
         prs = [pr(1, "docs/install"), pr(2, "fix/mic"), pr(3, "feat/mixer"),
                pr(4, "ci/build"), pr(5, "fix/hidden", "skip-changelog")]
