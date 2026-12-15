@@ -68,12 +68,41 @@ pub(crate) const MONO_QUIET: &str = "Mono quiet";
 pub(crate) const DUCK_QUIET: &str = "Media ducked";
 
 pub(crate) fn input_meters_fresh(s: &State, i: usize) -> bool {
-    s.engine.is_some()
-        && s.meters.frames > 0
-        && s.meters.matches(&s.session)
-        && i < s.meters.inputs.len()
-        && (s.meters.audition_input() == Some(i))
-            == (s.selected == i && s.active_preset_preview().is_some())
+    Routes::new(s).input_fresh(i)
+}
+
+/// Share session-wide checks only while borrowing the same immutable state.
+pub(crate) struct Routes<'a> {
+    state: &'a State,
+    current: std::cell::OnceCell<bool>,
+    solo: std::cell::OnceCell<bool>,
+    returns: std::cell::OnceCell<Vec<bool>>,
+}
+
+impl<'a> Routes<'a> {
+    pub(crate) fn new(state: &'a State) -> Self {
+        Self {
+            state,
+            current: Default::default(),
+            solo: Default::default(),
+            returns: Default::default(),
+        }
+    }
+
+    fn meters_current(&self) -> bool {
+        let s = self.state;
+        *self.current.get_or_init(|| {
+            s.engine.is_some() && s.meters.frames > 0 && s.meters.matches(&s.session)
+        })
+    }
+
+    fn input_fresh(&self, i: usize) -> bool {
+        let s = self.state;
+        self.meters_current()
+            && i < s.meters.inputs.len()
+            && (s.meters.audition_input() == Some(i))
+                == (s.selected == i && s.active_preset_preview().is_some())
+    }
 }
 
 pub(crate) fn live_capture(meters: &Meters, i: usize) -> CaptureState {
@@ -113,7 +142,12 @@ pub(crate) fn capture_review(s: &State, i: usize) -> Option<CaptureReview> {
 }
 
 pub(crate) fn first_quiet_effect(s: &State, i: usize) -> Option<Fx> {
-    if !input_meters_fresh(s, i) || s.meters.audition_input() == Some(i) {
+    quiet_effect(&Routes::new(s), i)
+}
+
+fn quiet_effect(routes: &Routes<'_>, i: usize) -> Option<Fx> {
+    let s = routes.state;
+    if !routes.input_fresh(i) || s.meters.audition_input() == Some(i) {
         return None;
     }
     let meter = &s.meters.inputs[i];
@@ -127,10 +161,10 @@ pub(crate) fn first_quiet_effect(s: &State, i: usize) -> Option<Fx> {
 }
 
 // A gate may close because an earlier effect has already silenced its input.
-fn gate_blocked(s: &State, i: usize, meter: &InputMeter) -> bool {
+fn gate_blocked(routes: &Routes<'_>, i: usize, meter: &InputMeter) -> bool {
     !meter.gate_open
-        && s.session.inputs[i].active(Fx::Gate)
-        && first_quiet_effect(s, i).is_none_or(|fx| fx == Fx::Gate)
+        && routes.state.session.inputs[i].active(Fx::Gate)
+        && quiet_effect(routes, i).is_none_or(|fx| fx == Fx::Gate)
 }
 
 #[derive(Clone, Copy)]
@@ -142,22 +176,23 @@ pub struct Route {
     pub duck_reduction_db: f32,
 }
 
-fn ducking_current(s: &State, j: usize) -> bool {
+fn ducking_current(routes: &Routes<'_>, j: usize) -> bool {
+    let s = routes.state;
     let bus = &s.session.outputs[j];
     bus.duck_db > 0.
         && !bus.mute
         && s.engine
             .as_ref()
             .is_some_and(|engine| engine.media_current(&s.meters, j))
-        && s.meters.frames > 0
-        && s.meters.matches(&s.session)
+        && routes.meters_current()
         && s.meters.output_error(j).is_none()
 }
 
 pub fn duck_reduction_db(s: &State, j: usize) -> f32 {
-    if !ducking_current(s, j) {
-        return 0.;
-    }
+    Routes::new(s).duck_reduction_db(j)
+}
+
+fn measured_reduction(s: &State, j: usize) -> f32 {
     s.meters.loudness.get(j).map_or(0., |m| m.duck_reduction_db)
 }
 
@@ -188,99 +223,125 @@ pub fn offline_app_solo(s: &State) -> Option<usize> {
 }
 
 pub fn route(s: &State, i: usize, j: usize) -> Route {
-    let ch = &s.session.inputs[i];
-    let bus = &s.session.outputs[j];
-    let meter = s.meters.inputs.get(i).cloned().unwrap_or_default();
-    let paused =
-        s.refreshing() && State::broadcast_input(ch) && State::virtual_returns(&s.session)[j];
-    // A newly enabled media send needs its first post-duck measurement.
-    // Falling back to its input level can report audio the listener never heard.
-    let media = bus.duck_db > 0. && ch.source.media() && !meter.backup;
-    let peaks = if media && ducking_current(s, j) {
-        s.meters.media_peak(i, j)
-    } else {
-        None
-    };
-    let blocked = if !ch.sends[j] {
-        Some("Send off")
-    } else if bus.mute {
-        Some("Output muted")
-    } else if s.retiring.is_some() {
-        Some("Stopping")
-    } else if s.engine.is_none() {
-        Some("Standby")
-    } else if paused {
-        Some("Refreshing")
-    } else if ch.mute {
-        Some("Input muted")
-    } else if !ch.solo && s.session.inputs.iter().any(|other| other.solo) {
-        Some("Solo blocked")
-    } else if s.meters.frames == 0 || s.meters.inputs.get(i).is_none() {
-        Some("Starting")
-    } else if !input_meters_fresh(s, i) || j >= s.meters.outputs.len() {
-        Some("Updating meters")
-    } else if s.meters.output_error(j).is_some() {
-        Some("Output offline")
-    } else if meter.offline && ch.source.app().is_some() {
-        Some("Offline")
-    } else if meter.offline && s.mic_replacement(ch).is_some() {
-        Some("Check mic ID")
-    } else if meter.offline {
-        Some("Reconnecting")
-    } else if ch.active(Fx::Echo) && s.meters.reference_error.is_some() {
-        Some("Echo offline")
-    } else if ch.key != 0 && !meter.audible {
-        Some("Push key")
-    } else if !meter.audible {
-        Some("Blocked")
-    } else if media && peaks.is_none() {
-        Some("Updating meters")
-    } else {
-        None
-    };
-    if let Some(label) = blocked {
-        return Route {
-            label,
-            passing: false,
-            signal_present: false,
-            contribution: 0.,
-            duck_reduction_db: 0.,
-        };
+    Routes::new(s).route(i, j)
+}
+
+impl Routes<'_> {
+    pub(crate) fn duck_reduction_db(&self, j: usize) -> f32 {
+        if !ducking_current(self, j) {
+            return 0.;
+        }
+        measured_reduction(self.state, j)
     }
-    // Estimate this source alone before summing and bus limiting. A loud
-    // second input must not make an otherwise silent mic appear healthy.
-    let duck_reduction_db = if media { duck_reduction_db(s, j) } else { 0. };
-    let gain = crate::dsp::amp(ch.send_gain[j] + bus.gain);
-    let (peak, measured) = match bus.mode {
-        OutputMode::Mono => (meter.mono_peak, peaks.map(|m| m.mono)),
-        OutputMode::Stereo | OutputMode::Swap => (meter.peak, peaks.map(|m| m.stereo)),
-    };
-    let contribution = measured.unwrap_or(peak) * gain;
-    let signal_present = contribution >= FLOOR;
-    let label = if signal_present {
-        "Signal"
-    } else if bus.mode == OutputMode::Mono && peaks.map_or(meter.peak, |m| m.stereo) * gain >= FLOOR
-    {
-        MONO_QUIET
-    } else if duck_reduction_db > 0. && peak * gain >= FLOOR {
-        DUCK_QUIET
-    } else if meter.raw < FLOOR {
-        "Input quiet"
-    } else if meter.peak >= FLOOR {
-        "Low send"
-    } else if s.meters.audition_input() == Some(i) {
-        "Preview quiet"
-    } else if gate_blocked(s, i, &meter) {
-        "Gate closed"
-    } else {
-        "Chain quiet"
-    };
-    Route {
-        label,
-        passing: true,
-        signal_present,
-        contribution,
-        duck_reduction_db,
+
+    pub(crate) fn enabled(&self, i: usize, j: usize) -> bool {
+        self.state.session.inputs[i].sends[j]
+    }
+
+    pub(crate) fn route(&self, i: usize, j: usize) -> Route {
+        let s = self.state;
+        let ch = &s.session.inputs[i];
+        let bus = &s.session.outputs[j];
+        let meter = s.meters.inputs.get(i).cloned().unwrap_or_default();
+        let paused = s.refreshing()
+            && State::broadcast_input(ch)
+            && self
+                .returns
+                .get_or_init(|| State::virtual_returns(&s.session))[j];
+        // A newly enabled media send needs its first post-duck measurement.
+        // Falling back to its input level can report audio the listener never heard.
+        let media = bus.duck_db > 0. && ch.source.media() && !meter.backup;
+        let peaks = if media && ducking_current(self, j) {
+            s.meters.media_peak(i, j)
+        } else {
+            None
+        };
+        let blocked = if !ch.sends[j] {
+            Some("Send off")
+        } else if bus.mute {
+            Some("Output muted")
+        } else if s.retiring.is_some() {
+            Some("Stopping")
+        } else if s.engine.is_none() {
+            Some("Standby")
+        } else if paused {
+            Some("Refreshing")
+        } else if ch.mute {
+            Some("Input muted")
+        } else if !ch.solo
+            && *self
+                .solo
+                .get_or_init(|| s.session.inputs.iter().any(|other| other.solo))
+        {
+            Some("Solo blocked")
+        } else if s.meters.frames == 0 || s.meters.inputs.get(i).is_none() {
+            Some("Starting")
+        } else if !self.input_fresh(i) || j >= s.meters.outputs.len() {
+            Some("Updating meters")
+        } else if s.meters.output_error(j).is_some() {
+            Some("Output offline")
+        } else if meter.offline && ch.source.app().is_some() {
+            Some("Offline")
+        } else if meter.offline && s.mic_replacement(ch).is_some() {
+            Some("Check mic ID")
+        } else if meter.offline {
+            Some("Reconnecting")
+        } else if ch.active(Fx::Echo) && s.meters.reference_error.is_some() {
+            Some("Echo offline")
+        } else if ch.key != 0 && !meter.audible {
+            Some("Push key")
+        } else if !meter.audible {
+            Some("Blocked")
+        } else if media && peaks.is_none() {
+            Some("Updating meters")
+        } else {
+            None
+        };
+        if let Some(label) = blocked {
+            return Route {
+                label,
+                passing: false,
+                signal_present: false,
+                contribution: 0.,
+                duck_reduction_db: 0.,
+            };
+        }
+        // Estimate this source alone before summing and bus limiting. A loud
+        // second input must not make an otherwise silent mic appear healthy.
+        let duck_reduction_db = if media { measured_reduction(s, j) } else { 0. };
+        let gain = crate::dsp::amp(ch.send_gain[j] + bus.gain);
+        let (peak, measured) = match bus.mode {
+            OutputMode::Mono => (meter.mono_peak, peaks.map(|m| m.mono)),
+            OutputMode::Stereo | OutputMode::Swap => (meter.peak, peaks.map(|m| m.stereo)),
+        };
+        let contribution = measured.unwrap_or(peak) * gain;
+        let signal_present = contribution >= FLOOR;
+        let label = if signal_present {
+            "Signal"
+        } else if bus.mode == OutputMode::Mono
+            && peaks.map_or(meter.peak, |m| m.stereo) * gain >= FLOOR
+        {
+            MONO_QUIET
+        } else if duck_reduction_db > 0. && peak * gain >= FLOOR {
+            DUCK_QUIET
+        } else if meter.raw < FLOOR {
+            "Input quiet"
+        } else if meter.peak >= FLOOR {
+            "Low send"
+        } else if s.meters.audition_input() == Some(i) {
+            "Preview quiet"
+        } else if gate_blocked(self, i, &meter) {
+            "Gate closed"
+        } else {
+            "Chain quiet"
+        };
+        Route {
+            label,
+            passing: true,
+            signal_present,
+            contribution,
+            duck_reduction_db,
+        }
     }
 }
 
@@ -377,8 +438,9 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         let mut mono_quiet = false;
         let mut duck_quiet = false;
         let mut signal_present = false;
+        let routes = Routes::new(s);
         for j in 0..s.session.outputs.len() {
-            let path = route(s, i, j);
+            let path = routes.route(i, j);
             signal_present |= path.signal_present;
             match path.label {
                 MONO_QUIET => mono_quiet = true,
@@ -399,7 +461,7 @@ pub fn notes(s: &State, i: usize) -> Vec<&str> {
         } else if !signal_present && !duck_quiet && m.peak < FLOOR {
             if s.meters.audition_input() == Some(i) {
                 notes.push("Finish the preset preview to check the saved chain.");
-            } else if gate_blocked(s, i, &m) {
+            } else if gate_blocked(&routes, i, &m) {
                 notes.push("Gate closed. Check the threshold while speaking.");
             } else {
                 notes.push("The raw signal is present. Check gain and the first quiet effect in the chain.");
@@ -469,8 +531,9 @@ pub fn report(s: &State, i: usize) -> Value {
         .map(|device| format!("Live levels come from {}.", device.name));
     let mut notes = notes(s, i);
     notes.extend(backup_note.as_deref());
+    let routes = Routes::new(s);
     let paths:Vec<_>=s.session.outputs.iter().enumerate().map(|(j,b)|{
-        let path = route(s,i,j);
+        let path = routes.route(i,j);
         json!({"output":b.device.id,"name":b.device.name,"send":ch.sends[j],"mute":b.mute,"mode":b.mode,
         "why_silent":why_silent_summary(s, i, Some((j, path)), &mic),
         "duck_db":b.duck_db,"duck_reduction_db":path.duck_reduction_db,

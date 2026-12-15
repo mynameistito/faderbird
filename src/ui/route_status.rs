@@ -23,21 +23,27 @@ pub(super) struct VirtualMicFacts {
 }
 
 impl VirtualMicFacts {
-    pub(super) fn from_state(s: &State) -> Self {
+    pub(super) fn availability(s: &State) -> (bool, bool) {
         #[cfg(test)]
         if let Some(probe) = s.desk.test_virtual_mic {
-            return Self {
-                supported: probe.supported,
-                driver_installed: probe.driver_installed,
-                connected: probe.connected,
-                attaching: s.attaching.is_some(),
-                installing: s.installing,
-            };
+            return (probe.supported, probe.connected);
         }
+        (cfg!(windows), s.mic.is_some())
+    }
+
+    fn from_state(s: &State) -> Self {
+        let (supported, connected) = Self::availability(s);
+        let installed = || connected || crate::microphone::installed();
+        #[cfg(test)]
+        let installed = || {
+            s.desk
+                .test_virtual_mic
+                .map_or_else(installed, |probe| probe.driver_installed)
+        };
         Self {
-            supported: cfg!(windows),
-            driver_installed: s.mic.is_some() || crate::microphone::installed(),
-            connected: s.mic.is_some(),
+            supported,
+            driver_installed: installed(),
+            connected,
             attaching: s.attaching.is_some(),
             installing: s.installing,
         }
@@ -152,14 +158,14 @@ impl OutputStatus {
         stopping: bool,
         output_error: bool,
         peak: f32,
-        vmic: VirtualMicState,
+        vmic: Option<VirtualMicState>,
     ) -> Self {
-        let is_mic = bus.device.is_mixer();
+        let is_mic = vmic.is_some();
         if live {
             if output_error {
                 return Self::Offline;
             }
-            if is_mic && vmic == VirtualMicState::Unsupported {
+            if vmic == Some(VirtualMicState::Unsupported) {
                 return Self::Unavailable;
             }
             if bus.mute {
@@ -177,7 +183,9 @@ impl OutputStatus {
         if stopping {
             return Self::Stopping;
         }
-        if is_mic && vmic != VirtualMicState::Connected {
+        if let Some(vmic) = vmic
+            && vmic != VirtualMicState::Connected
+        {
             return Self::from_unavailable_mic(vmic);
         }
         if bus.mute {
@@ -248,22 +256,44 @@ impl OutputStatus {
     }
 }
 
-pub(super) fn output(s: &State, index: usize) -> OutputStatus {
-    let vmic = VirtualMicState::resolve(VirtualMicFacts::from_state(s));
-    output_with_vmic(s, index, vmic)
+/// Driver discovery is synchronous on Windows. Probe only on demand, once per view.
+pub(super) struct ViewStatus<'a> {
+    state: &'a State,
+    mic: std::cell::OnceCell<MicrophoneStatus<'a>>,
+    pub(super) routes: crate::signal::Routes<'a>,
 }
 
-fn output_with_vmic(s: &State, index: usize, vmic: VirtualMicState) -> OutputStatus {
-    let bus = &s.session.outputs[index];
-    let peak = s.meters.outputs.get(index).copied().unwrap_or_default();
-    OutputStatus::for_bus(
-        bus,
-        s.engine.is_some(),
-        s.retiring.is_some(),
-        s.meters.output_error(index).is_some(),
-        peak,
-        vmic,
-    )
+impl<'a> ViewStatus<'a> {
+    pub(super) fn new(state: &'a State) -> Self {
+        Self {
+            state,
+            mic: Default::default(),
+            routes: crate::signal::Routes::new(state),
+        }
+    }
+
+    pub(super) fn microphone(&self) -> &MicrophoneStatus<'a> {
+        self.mic
+            .get_or_init(|| MicrophoneStatus::from_state(self.state))
+    }
+
+    pub(super) fn driver_installed(&self) -> bool {
+        self.microphone().facts.driver_installed
+    }
+
+    pub(super) fn output(&self, index: usize) -> OutputStatus {
+        let s = self.state;
+        let bus = &s.session.outputs[index];
+        let peak = s.meters.outputs.get(index).copied().unwrap_or_default();
+        OutputStatus::for_bus(
+            bus,
+            s.engine.is_some(),
+            s.retiring.is_some(),
+            s.meters.output_error(index).is_some(),
+            peak,
+            bus.device.is_mixer().then(|| self.microphone().state),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,28 +313,29 @@ pub(super) struct HeaderStatus {
     pub action: HeaderAction,
 }
 
-pub(super) fn header(s: &State) -> HeaderStatus {
-    let mic = MicrophoneStatus::from_state(s);
-    let main_status = s
-        .session
-        .main_output()
-        .map(|i| output_with_vmic(s, i, mic.state));
-    header_from(
-        s.engine.is_some(),
-        s.retiring.is_some(),
-        s.session.outputs.is_empty(),
-        mic.configured,
-        mic.state,
-        main_status,
-    )
+impl ViewStatus<'_> {
+    pub(super) fn header(&self) -> HeaderStatus {
+        let s = self.state;
+        let main_status = s.session.main_output().map(|i| self.output(i));
+        header_from(
+            s.engine.is_some(),
+            s.retiring.is_some(),
+            s.session.outputs.is_empty(),
+            s.session
+                .outputs
+                .iter()
+                .any(|b| b.device.is_mixer())
+                .then(|| self.microphone().state),
+            main_status,
+        )
+    }
 }
 
 fn header_from(
     live: bool,
     stopping: bool,
     no_outputs: bool,
-    has_virtual_mic: bool,
-    vmic: VirtualMicState,
+    vmic: Option<VirtualMicState>,
     main_status: Option<OutputStatus>,
 ) -> HeaderStatus {
     if live {
@@ -345,7 +376,7 @@ fn header_from(
             action: HeaderAction::OpenRouting,
         };
     }
-    if has_virtual_mic {
+    if let Some(vmic) = vmic {
         let (cta, cta_label) = match vmic {
             VirtualMicState::SetupNeeded => ("Set up mic", "Set up Faderbird Mic"),
             VirtualMicState::Installing => (vmic.label(), "Setting up Faderbird Mic"),
@@ -402,10 +433,14 @@ pub(super) struct SendStatus {
 }
 
 impl SendStatus {
-    pub(super) fn for_route(s: &State, input: usize, output: usize) -> Self {
+    pub(super) fn for_route(
+        routes: &crate::signal::Routes<'_>,
+        input: usize,
+        output: usize,
+    ) -> Self {
         Self {
-            enabled: s.session.inputs[input].sends[output],
-            route: crate::signal::route(s, input, output),
+            enabled: routes.enabled(input, output),
+            route: routes.route(input, output),
         }
     }
 
@@ -716,6 +751,52 @@ mod tests {
     }
 
     #[test]
+    fn routing_rechecks_topology_between_views() {
+        let mut s = State::test_state();
+        for id in ["left", "right"] {
+            s.session.add_bus(Device {
+                id: id.into(),
+                name: id.into(),
+            });
+        }
+        let mut input = Channel::new(
+            Device {
+                id: "mic".into(),
+                name: "Mic".into(),
+            },
+            2,
+        );
+        input.sends.fill(true);
+        s.session.inputs.push(input);
+        let (engine, _updates) = mock_engine();
+        s.engine = Some(engine);
+        s.meters = Meters::for_session(&s.session);
+        s.meters.frames = N as u64;
+        s.meters.inputs[0].audible = true;
+
+        let routes = crate::signal::Routes::new(&s);
+        assert!(routes.route(0, 0).passing);
+        assert!(routes.route(0, 1).passing);
+        s.session.outputs[1].device.id = "replacement".into();
+        let routes = crate::signal::Routes::new(&s);
+        assert_eq!(routes.route(0, 0).label, "Updating meters");
+        assert_eq!(routes.route(0, 1).label, "Updating meters");
+    }
+
+    #[test]
+    fn playback_only_status_skips_driver_discovery() {
+        let mut s = State::test_state();
+        s.session.add_bus(Device {
+            id: "speaker".into(),
+            name: "Speakers".into(),
+        });
+        let view = ViewStatus::new(&s);
+        assert_eq!(view.header().status, "Standby");
+        assert_eq!(view.output(0), OutputStatus::Standby);
+        assert!(view.mic.get().is_none());
+    }
+
+    #[test]
     fn virtual_mic_report_and_standby_guidance_follow_the_header() {
         let mut s = State::test_state();
         s.session.add_bus(Device::virtual_mic());
@@ -740,7 +821,7 @@ mod tests {
             let status = if expected == "connected" {
                 "Standby"
             } else {
-                header(s).status
+                ViewStatus::new(s).header().status
             };
             assert_eq!(report["why_silent"]["status"], status);
         };

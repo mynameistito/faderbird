@@ -328,6 +328,7 @@ pub(crate) fn why_silent_summary(
     })
 }
 
+#[cfg(test)]
 fn diagnose(s: &State, i: usize, j: usize) -> Diagnosis {
     diagnose_route(
         s,
@@ -828,13 +829,19 @@ fn run_fix_action(action: FixAction, s: &mut State, tx: &mut rune::Tx) {
 }
 
 /// Contextual "Why silent?" diagnosis panel embedded at the top of Signal check's output panel.
-pub(super) fn why_silent(s: &State) -> El {
+pub(super) fn why_silent(s: &State, status: &ViewStatus<'_>) -> El {
     if s.selected >= s.session.inputs.len() {
         return el();
     }
     let selected_bus = s.guide.selected_signal_output(&s.session);
     let diagnosis = match selected_bus {
-        Some(j) => diagnose(s, s.selected, j),
+        Some(j) => diagnose_route(
+            s,
+            s.selected,
+            j,
+            status.routes.route(s.selected, j),
+            status.microphone(),
+        ),
         None => no_output(),
     };
 
@@ -1095,7 +1102,7 @@ fn step_choose_mic(s: &State, selected_input: Option<usize>) -> El {
     )
 }
 
-fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
+fn step_connect_output(s: &State, status: &ViewStatus<'_>, selected_output: Option<usize>) -> El {
     let mut content = col().gap(12.);
 
     if cfg!(windows) {
@@ -1131,7 +1138,7 @@ fn step_connect_output(s: &State, selected_output: Option<usize>) -> El {
                 })
                 .wrap(),
             );
-        } else if !crate::microphone::installed() {
+        } else if !status.driver_installed() {
             content = content
                 .child(
                     fine("Windows will ask for administrator approval. USB devices briefly reconnect. Finish calls and file transfers before installing the driver.")
@@ -1568,7 +1575,12 @@ fn step_start_mix(s: &State, input: Option<usize>, output: Option<usize>) -> El 
     content
 }
 
-fn step_verify_signal(s: &State, input: Option<usize>, output: Option<usize>) -> El {
+fn step_verify_signal(
+    s: &State,
+    status: &ViewStatus<'_>,
+    input: Option<usize>,
+    output: Option<usize>,
+) -> El {
     let (Some(i), Some(j)) = (input, output) else {
         return col()
             .gap(12.)
@@ -1594,10 +1606,10 @@ fn step_verify_signal(s: &State, input: Option<usize>, output: Option<usize>) ->
     } else {
         Default::default()
     };
-    let route = crate::signal::route(s, i, j);
+    let route = status.routes.route(i, j);
     let contribution = if fresh { route.contribution } else { 0. };
     let (raw_present, route_present, verified) = signal_verified(s, i, j);
-    let diagnosis = diagnose(s, i, j);
+    let diagnosis = diagnose_route(s, i, j, route, status.microphone());
 
     let (input_badge, input_color) = if !fresh {
         ("WAITING", MUTED)
@@ -1828,7 +1840,7 @@ fn step_select_call_app(s: &State, input: Option<usize>, output: Option<usize>) 
     content
 }
 
-pub(super) fn view(s: &State) -> El {
+pub(super) fn view(s: &State, status: &ViewStatus<'_>) -> El {
     let input = s.guide.selected_input(&s.session, s.selected);
     let output = s.guide.selected_output(&s.session);
     let current = s.guide.step;
@@ -1902,10 +1914,10 @@ pub(super) fn view(s: &State) -> El {
     let ready = step_ready(s, current, input, output);
     let mut body_content = match current {
         Step::ChooseMic => step_choose_mic(s, input),
-        Step::ConnectOutput => step_connect_output(s, output),
+        Step::ConnectOutput => step_connect_output(s, status, output),
         Step::ReviewRouting => step_review_routing(s, input, output),
         Step::StartMix => step_start_mix(s, input, output),
-        Step::VerifySignal => step_verify_signal(s, input, output),
+        Step::VerifySignal => step_verify_signal(s, status, input, output),
         Step::SelectInCallApp => step_select_call_app(s, input, output),
     };
     if let Some(i) = input
