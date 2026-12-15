@@ -21,10 +21,20 @@ pub struct Loudness {
     #[serde(skip)]
     pub duck_reduction_db: f32,
 }
+
+// Each report must cover exactly four 10 ms blocks at 48 kHz.
+const REPORT_BLOCKS: u64 = 4;
+const REPORT_MS: u32 = 40;
+const _: () = assert!(crate::dsp::N as u64 * REPORT_BLOCKS == 48 * REPORT_MS as u64);
+const MOMENTARY_REPORTS: u64 = 400 / REPORT_MS as u64;
+const SHORT_TERM_REPORTS: u64 = 3000 / REPORT_MS as u64;
+const LUFS_OFFSET: f64 = 0.691;
+
 pub struct Analyzer {
     meter: EbuR128,
     blocks: u64,
     peaks: [f32; 300],
+    energies: [f64; SHORT_TERM_REPORTS as usize],
     value: Loudness,
 }
 impl Analyzer {
@@ -33,6 +43,7 @@ impl Analyzer {
             meter: EbuR128::new(2, 48000, Mode::S | Mode::TRUE_PEAK)?,
             blocks: 0,
             peaks: [0.; 300],
+            energies: [0.; SHORT_TERM_REPORTS as usize],
             value: Loudness::default(),
         })
     }
@@ -45,19 +56,33 @@ impl Analyzer {
         self.peaks[self.blocks as usize % 300] = peak;
         self.blocks += 1;
         self.value.protection_db = (-db(protection)).max(self.value.protection_db * 0.96);
-        if self.blocks.is_multiple_of(4) {
+        if self.blocks.is_multiple_of(REPORT_BLOCKS) {
             let p = self.peaks.iter().copied().fold(0., f32::max);
             self.value.true_peak_dbtp = level(p);
-            if self.blocks >= 40 {
-                let m = self.meter.loudness_momentary()?;
-                self.value.momentary_lufs = m.is_finite().then_some(m as f32);
-            }
-            if self.blocks >= 300 {
-                let n = self.meter.loudness_shortterm()?;
-                self.value.short_term_lufs = n.is_finite().then_some(n as f32);
-            }
+
+            // The meter filters continuously. Read each nonoverlapping slice once.
+            let reports = self.blocks / REPORT_BLOCKS;
+            let lufs = self.meter.loudness_window(REPORT_MS)?;
+            self.energies[((reports - 1) % SHORT_TERM_REPORTS) as usize] =
+                if lufs == f64::NEG_INFINITY {
+                    0.
+                } else {
+                    10f64.powf((lufs + LUFS_OFFSET) / 10.)
+                };
+            self.value.momentary_lufs = self.window_lufs(reports, MOMENTARY_REPORTS);
+            self.value.short_term_lufs = self.window_lufs(reports, SHORT_TERM_REPORTS);
         }
         Ok(self.value)
+    }
+
+    fn window_lufs(&self, reports: u64, count: u64) -> Option<f32> {
+        let first = reports.checked_sub(count)?;
+        // Re-sum only the current window so expired loud slices leave no residual.
+        let mean = (first..reports)
+            .map(|i| self.energies[(i % SHORT_TERM_REPORTS) as usize])
+            .sum::<f64>()
+            / count as f64;
+        (mean > 0. && mean.is_finite()).then(|| (10. * mean.log10() - LUFS_OFFSET) as f32)
     }
 }
 
@@ -599,11 +624,17 @@ mod tests {
         assert!(!stale["notes"].to_string().contains("Headset"));
     }
 
+    fn tone(left: f32, right: f32) -> Block {
+        std::array::from_fn(|i| {
+            let x = (std::f32::consts::TAU * i as f32 / 48.).sin();
+            [left * x, right * x]
+        })
+    }
+
     #[test]
     fn calibrated_stereo_and_silence() {
         let mut a = Analyzer::new().unwrap();
-        let tone =
-            std::array::from_fn(|i| [(std::f32::consts::TAU * i as f32 / 48.).sin() * 0.1; 2]);
+        let tone = tone(0.1, 0.1);
         assert_eq!(tone.len(), N);
         for _ in 0..299 {
             assert!(a.push(&tone, 1.).unwrap().short_term_lufs.is_none());
@@ -617,5 +648,186 @@ mod tests {
         }
         assert!(a.value.true_peak_dbtp.is_none());
         assert!(a.value.short_term_lufs.is_none_or(|x| x < -80.));
+    }
+
+    // Keep the original full-window scans independent of the optimized analyzer.
+    struct ReferenceAnalyzer {
+        meter: EbuR128,
+        blocks: u64,
+        peaks: [f32; 300],
+        value: Loudness,
+    }
+
+    impl ReferenceAnalyzer {
+        fn new() -> Result<Self> {
+            Ok(Self {
+                meter: EbuR128::new(2, 48000, Mode::S | Mode::TRUE_PEAK)?,
+                blocks: 0,
+                peaks: [0.; 300],
+                value: Loudness::default(),
+            })
+        }
+
+        fn push(&mut self, b: &Block, protection: f32) -> Result<Loudness> {
+            self.meter.add_frames_f32(b.as_flattened())?;
+            let peak = self
+                .meter
+                .prev_true_peak(0)?
+                .max(self.meter.prev_true_peak(1)?) as f32;
+            self.peaks[self.blocks as usize % 300] = peak;
+            self.blocks += 1;
+            self.value.protection_db = (-db(protection)).max(self.value.protection_db * 0.96);
+            if self.blocks.is_multiple_of(4) {
+                let p = self.peaks.iter().copied().fold(0., f32::max);
+                self.value.true_peak_dbtp = level(p);
+                if self.blocks >= 40 {
+                    let m = self.meter.loudness_momentary()?;
+                    self.value.momentary_lufs = m.is_finite().then_some(m as f32);
+                }
+                if self.blocks >= 300 {
+                    let n = self.meter.loudness_shortterm()?;
+                    self.value.short_term_lufs = n.is_finite().then_some(n as f32);
+                }
+            }
+            Ok(self.value)
+        }
+    }
+
+    #[test]
+    fn loudness_parity() -> Result<()> {
+        let calibrated = tone(0.1, 0.1);
+        let asymmetric = tone(0.02, -0.7);
+        let quiet = tone(0.0001, 0.);
+        let mut impulse = SILENCE;
+        impulse[0][0] = 1.;
+        impulse[N - 1][1] = -0.9;
+
+        // Recreate both meters mid-report, as when an output reconnects.
+        for first in [&calibrated, &SILENCE] {
+            let mut analyzer = Analyzer::new()?;
+            let mut reference = ReferenceAnalyzer::new()?;
+            let segments = [
+                (first, 301),
+                (&impulse, 1),
+                (&asymmetric, 65),
+                (&quiet, 260),
+                (&impulse, 1),
+                (&SILENCE, 650),
+                (&calibrated, 47),
+            ];
+            let blocks = segments
+                .into_iter()
+                .flat_map(|(b, n)| std::iter::repeat_n(b, n));
+            for (i, block) in blocks.enumerate() {
+                let tick = i + 1;
+                let protection = if i.is_multiple_of(53) { 0.4 } else { 1. };
+                let actual = analyzer.push(block, protection)?;
+                let expected = reference.push(block, protection)?;
+                assert_eq!(
+                    actual.true_peak_dbtp, expected.true_peak_dbtp,
+                    "tick {tick}"
+                );
+                assert_eq!(actual.protection_db, expected.protection_db, "tick {tick}");
+                for (window, a, b) in [
+                    ("momentary", actual.momentary_lufs, expected.momentary_lufs),
+                    (
+                        "short-term",
+                        actual.short_term_lufs,
+                        expected.short_term_lufs,
+                    ),
+                ] {
+                    let matches = match (a, b) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => {
+                            x.is_finite()
+                                && y.is_finite()
+                                && ((x - y).abs() <= 1e-5 || x.to_bits().abs_diff(y.to_bits()) <= 1)
+                        }
+                        _ => false,
+                    };
+                    assert!(
+                        matches,
+                        "{window} at tick {tick}: got {a:?}, expected {b:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "timing only, run in release mode with --ignored --nocapture"]
+    fn benchmark_loudness_windows() -> Result<()> {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        const WARMUP: usize = 320;
+        const REPORTING: usize = 1000;
+        const ORDINARY: usize = 3000;
+
+        fn measure(
+            times: &mut Vec<Duration>,
+            push: impl FnOnce() -> Result<Loudness>,
+        ) -> Result<()> {
+            let start = Instant::now();
+            black_box(push()?);
+            times.push(start.elapsed());
+            Ok(())
+        }
+
+        fn report(label: &str, times: &mut [Duration], n: usize) {
+            assert_eq!(times.len(), n);
+            times.sort_unstable();
+            let median = (times[n / 2 - 1] + times[n / 2]) / 2;
+            let p95 = times[(n * 95).div_ceil(100) - 1];
+            eprintln!(
+                "{label} ({n} pushes): median {} ns, p95 {} ns",
+                median.as_nanos(),
+                p95.as_nanos()
+            );
+        }
+
+        let blocks: Vec<_> = (0..WARMUP + REPORTING + ORDINARY)
+            .map(|i| {
+                let amplitude = 0.02 + (i % 64) as f32 * 0.01;
+                tone(amplitude, -0.5 * amplitude)
+            })
+            .collect();
+        let (warmup, measured) = blocks.split_at(WARMUP);
+        let mut reference = ReferenceAnalyzer::new()?;
+        let mut analyzer = Analyzer::new()?;
+        for block in warmup {
+            black_box(reference.push(block, 1.)?);
+            black_box(analyzer.push(block, 1.)?);
+        }
+
+        let mut reference_reporting = Vec::with_capacity(REPORTING);
+        let mut optimized_reporting = Vec::with_capacity(REPORTING);
+        let mut reference_ordinary = Vec::with_capacity(ORDINARY);
+        let mut optimized_ordinary = Vec::with_capacity(ORDINARY);
+        for (i, block) in measured.iter().enumerate() {
+            let (before, after) = if (i + 1).is_multiple_of(4) {
+                (&mut reference_reporting, &mut optimized_reporting)
+            } else {
+                (&mut reference_ordinary, &mut optimized_ordinary)
+            };
+            let block = black_box(block);
+            let protection = black_box(1.);
+            let mut baseline = || measure(before, || reference.push(block, protection));
+            let mut optimized = || measure(after, || analyzer.push(block, protection));
+            // Swap every four ticks so each path goes first on half the reports.
+            if (i / 4).is_multiple_of(2) {
+                baseline()?;
+                optimized()?;
+            } else {
+                optimized()?;
+                baseline()?;
+            }
+        }
+        report("reference reporting", &mut reference_reporting, REPORTING);
+        report("optimized reporting", &mut optimized_reporting, REPORTING);
+        report("reference ordinary", &mut reference_ordinary, ORDINARY);
+        report("optimized ordinary", &mut optimized_ordinary, ORDINARY);
+        Ok(())
     }
 }
