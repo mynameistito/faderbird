@@ -529,8 +529,8 @@ impl Ceiling {
         self.limit(bus, out)
     }
     fn limit(&mut self, bus: &Bus, mut out: Block) -> Block {
+        const LIMIT: f32 = 0.988;
         let gain = amp(bus.gain);
-        let recovery = 1. - (-1f32 / (48. * 85.)).exp();
         // The linked limiter must see the final channel layout.
         match bus.mode {
             OutputMode::Stereo => {}
@@ -550,9 +550,20 @@ impl Ceiling {
         for sample in out.as_flattened_mut() {
             *sample = if sample.is_finite() { *sample } else { 0. };
         }
+        // At exact unity there is no recovery to advance. If the loudest
+        // sample fits, every frame needs only the bus gain.
+        if self.gain == 1. && peak(&out) * gain <= LIMIT {
+            if gain != 1. {
+                for sample in out.as_flattened_mut() {
+                    *sample *= gain;
+                }
+            }
+            return out;
+        }
+        let recovery = 1. - (-1f32 / (48. * 85.)).exp();
         for frame in &mut out {
             let peak = frame[0].abs().max(frame[1].abs()) * gain;
-            self.gain = (self.gain + recovery * (1. - self.gain)).min(0.988 / peak.max(0.988));
+            self.gain = (self.gain + recovery * (1. - self.gain)).min(LIMIT / peak.max(LIMIT));
             for y in frame {
                 *y *= gain * self.gain
             }
@@ -1642,6 +1653,75 @@ mod tests {
         let swapped = Ceiling::default().mix(&bus, [(&block, 0.)].into_iter());
         assert!((swapped[N - 1][0] - 0.494).abs() < 1e-6);
         assert!((swapped[N - 1][1] - 0.988).abs() < 1e-6);
+    }
+
+    fn check_limiter_bits(bus: &Bus, ceiling: &mut Ceiling, block: Block) {
+        // Keep the protected scalar calculation independent of the block shortcut.
+        let mut linked = ceiling.gain;
+        let gain = amp(bus.gain);
+        let recovery = 1. - (-1f32 / (48. * 85.)).exp();
+        let out = ceiling.limit(bus, block);
+        for (i, (input, actual)) in block.into_iter().zip(out).enumerate() {
+            let layout = match bus.mode {
+                OutputMode::Stereo => input,
+                OutputMode::Mono => [mono(input); 2],
+                OutputMode::Swap => [input[1], input[0]],
+            };
+            let frame = layout.map(|x| if x.is_finite() { x } else { 0. });
+            let peak = frame[0].abs().max(frame[1].abs()) * gain;
+            linked = (linked + recovery * (1. - linked)).min(0.988 / peak.max(0.988));
+            let expected = frame.map(|x| (x * (gain * linked)).to_bits());
+            assert_eq!(
+                actual.map(f32::to_bits),
+                expected,
+                "{:?} at {} dB, frame {i}",
+                bus.mode,
+                bus.gain
+            );
+        }
+        assert_eq!(ceiling.gain.to_bits(), linked.to_bits());
+    }
+
+    #[test]
+    fn block_limiter_matches_scalar_bits_at_the_ceiling() {
+        for mode in [OutputMode::Stereo, OutputMode::Mono, OutputMode::Swap] {
+            for gain in [-6., 0., 6.] {
+                let bus = Bus {
+                    gain,
+                    mode,
+                    ..Default::default()
+                };
+                let threshold = 0.988 / amp(gain);
+                for level in [threshold.next_down(), threshold, threshold.next_up()] {
+                    let mut block = [[0.125, -0.0625]; N];
+                    block[0] = [-0.; 2];
+                    block[1] = [0., -0.];
+                    block[2] = [f32::NAN, -0.25];
+                    block[N - 1] = [-level; 2];
+                    check_limiter_bits(&bus, &mut Ceiling::default(), block);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_limiter_matches_scalar_bits_through_attack_and_recovery() {
+        let quiet = [[0.125, -0.0625]; N];
+        let mut transient = quiet;
+        transient[N / 2] = [0., -4.];
+        for mode in [OutputMode::Stereo, OutputMode::Mono, OutputMode::Swap] {
+            let bus = Bus {
+                mode,
+                ..Default::default()
+            };
+            let mut ceiling = Ceiling::default();
+            check_limiter_bits(&bus, &mut ceiling, transient);
+            let reduced = ceiling.gain;
+            check_limiter_bits(&bus, &mut ceiling, quiet);
+            assert!(reduced < ceiling.gain && ceiling.gain < 1.);
+            ceiling.gain = 1f32.next_down();
+            check_limiter_bits(&bus, &mut ceiling, quiet);
+        }
     }
 
     fn assert_limited(block: &Block) {
