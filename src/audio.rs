@@ -2,6 +2,7 @@ use crate::{
     dsp::*,
     microphone::Feed,
     model::{Bus, Channel, Device, Fx, OutputMode, Session},
+    signal::Analyzer,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -136,6 +137,31 @@ impl Destination {
         }
     }
 }
+
+fn write_output<S>(
+    sink: &mut Slot<S>,
+    device: &Device,
+    master: bool,
+    now: Instant,
+    open: impl FnOnce(&Device) -> Result<S>,
+    render: impl FnOnce() -> Block,
+    write: impl FnOnce(&mut S, &Block) -> Result<()>,
+) -> Result<Option<Block>> {
+    let write_block = |stream: &mut S| {
+        let block = render();
+        write(stream, &block)?;
+        Ok(block)
+    };
+    if master {
+        let stream = sink.stream.as_mut().context("Main output unavailable")?;
+        write_block(stream)
+            .with_context(|| device.name.clone())
+            .map(Some)
+    } else {
+        Ok(sink.use_stream(now, || open(device), write_block))
+    }
+}
+
 // The capture queue can hold more than one mixer block. Frames already
 // buffered when a gate reopens are still valid for raw meters and Compare.
 #[derive(Default)]
@@ -295,13 +321,26 @@ impl Input {
         if self.capture.path != before {
             self.fx.reset_capture(c);
         }
-        self.raw = peak(&self.block);
+        self.raw = capture_peak(&self.block);
         self.block[..blocked].fill([0.; 2]);
         let (processed, audible) =
             process_input(&mut self.fx, c, &mut self.block, reference, solo, pressed)?;
         self.processed = processed;
         Ok(audible)
     }
+}
+
+fn capture_peak(block: &Block) -> f32 {
+    let value = peak(block);
+    if value.is_finite() {
+        return value;
+    }
+    // An infinite peak would never decay. Keep valid samples from either channel.
+    block
+        .iter()
+        .flatten()
+        .filter(|sample| sample.is_finite())
+        .fold(0f32, |peak, sample| peak.max(sample.abs()))
 }
 
 fn observe_capture_gates(inputs: &mut [Input], session: &Session, reference_ready: bool) {
@@ -419,7 +458,15 @@ fn process_input(
 }
 
 fn mono([left, right]: Frame) -> f32 {
-    (left + right) * 0.5
+    // Sum first to retain the original rounding, including subnormal samples.
+    let sum = left + right;
+    if sum.is_finite() {
+        return sum * 0.5;
+    }
+    // A damaged lane counts as silence. Two finite lanes can also overflow
+    // their sum even though the midpoint itself is representable.
+    let [left, right] = [left, right].map(|x| if x.is_finite() { x } else { 0. });
+    left.midpoint(right)
 }
 
 fn add_send(out: &mut Block, block: &Block, scale: f32) {
@@ -490,17 +537,41 @@ impl Ceiling {
         self.limit(bus, out)
     }
     fn limit(&mut self, bus: &Bus, mut out: Block) -> Block {
+        const LIMIT: f32 = 0.988;
         let gain = amp(bus.gain);
+        // The linked limiter must see the final channel layout.
+        match bus.mode {
+            OutputMode::Stereo => {}
+            OutputMode::Mono => {
+                for frame in &mut out {
+                    *frame = [mono(*frame); 2];
+                }
+            }
+            OutputMode::Swap => {
+                for frame in &mut out {
+                    frame.swap(0, 1);
+                }
+            }
+        }
+        // Sends, sums and mono conversion can overflow. Clear only the bad
+        // samples in one vectorizable pass before they affect linked gain.
+        for sample in out.as_flattened_mut() {
+            *sample = if sample.is_finite() { *sample } else { 0. };
+        }
+        // At exact unity there is no recovery to advance. If the loudest
+        // sample fits, every frame needs only the bus gain.
+        if self.gain == 1. && peak(&out) * gain <= LIMIT {
+            if gain != 1. {
+                for sample in out.as_flattened_mut() {
+                    *sample *= gain;
+                }
+            }
+            return out;
+        }
         let recovery = 1. - (-1f32 / (48. * 85.)).exp();
         for frame in &mut out {
-            // The linked limiter must see the final channel layout.
-            match bus.mode {
-                OutputMode::Stereo => {}
-                OutputMode::Mono => *frame = [mono(*frame); 2],
-                OutputMode::Swap => frame.swap(0, 1),
-            }
             let peak = frame[0].abs().max(frame[1].abs()) * gain;
-            self.gain = (self.gain + recovery * (1. - self.gain)).min(0.988 / peak.max(0.988));
+            self.gain = (self.gain + recovery * (1. - self.gain)).min(LIMIT / peak.max(LIMIT));
             for y in frame {
                 *y *= gain * self.gain
             }
@@ -690,6 +761,35 @@ impl Meters {
     fn clear_media(&mut self, j: usize) {
         let count = self.inputs.len();
         self.media[j * count..(j + 1) * count].fill(None);
+    }
+    fn update_output(
+        &mut self,
+        i: usize,
+        block: Option<&Block>,
+        error: Option<&Arc<str>>,
+        ceiling: &mut Ceiling,
+        meter: &mut Analyzer,
+        new_meter: impl FnOnce() -> Result<Analyzer>,
+    ) -> Result<()> {
+        let Some(block) = block else {
+            self.outputs[i] = 0.;
+            self.stereo_outputs[i] = StereoMeter::default();
+            self.loudness[i] = Default::default();
+            self.clear_media(i);
+            self.output_errors[i] = error.cloned();
+            *ceiling = Ceiling::default();
+            return Ok(());
+        };
+        if self.output_errors[i].take().is_some() {
+            *meter = new_meter()?;
+        }
+        self.loudness[i] = meter.push(block, ceiling.gain)?;
+        self.loudness[i].duck_reduction_db = ceiling.ducking.reduction_db();
+        if self.setup.outputs[i].mute {
+            self.stereo_outputs[i] = StereoMeter::default();
+        }
+        self.outputs[i] = self.stereo_outputs[i].update(BlockPeaks::measure(block).stereo);
+        Ok(())
     }
     pub(crate) fn media_peak(&self, i: usize, j: usize) -> Option<MediaPeak> {
         self.media.get(j * self.inputs.len() + i).copied().flatten()
@@ -900,7 +1000,7 @@ fn run(
                             stats.reset_input_levels(i);
                         }
                         for (input, ch) in inputs.iter_mut().zip(&next.inputs) {
-                            input.fx.prepare_speech(ch);
+                            input.fx.configure(ch);
                         }
                         stats.setup = next.clone();
                         s = next;
@@ -921,7 +1021,7 @@ fn run(
                         );
                     }
                     sinks.push(slot);
-                    meters.push(crate::signal::Analyzer::new()?);
+                    meters.push(Analyzer::new()?);
                     ceilings.push(Ceiling::default());
                 }
                 if stats.outputs.len() != sinks.len() {
@@ -1001,45 +1101,32 @@ fn run(
                 }
             }
             for (i, (sink, bus)) in sinks.iter_mut().zip(&s.outputs).enumerate() {
-                let block = ceilings[i].mix_routed(
-                    &s,
+                let block = write_output(
+                    sink,
+                    &bus.device,
+                    i == master,
+                    now,
+                    |device| Destination::new(device, feed.as_ref()),
+                    || {
+                        ceilings[i].mix_routed(
+                            &s,
+                            i,
+                            inputs
+                                .iter()
+                                .map(|input| (&input.block, input.capture.path)),
+                            Some(&mut stats),
+                        )
+                    },
+                    |dest, block| dest.write(block, master_period),
+                )?;
+                stats.update_output(
                     i,
-                    inputs
-                        .iter()
-                        .map(|input| (&input.block, input.capture.path)),
-                    Some(&mut stats),
-                );
-                if i == master {
-                    sink.stream
-                        .as_mut()
-                        .context("Main output unavailable")?
-                        .write(&block, master_period)
-                        .with_context(|| bus.device.name.clone())?;
-                } else if sink
-                    .use_stream(
-                        now,
-                        || Destination::new(&bus.device, feed.as_ref()),
-                        |dest| dest.write(&block, master_period),
-                    )
-                    .is_none()
-                {
-                    stats.outputs[i] = 0.;
-                    stats.stereo_outputs[i] = StereoMeter::default();
-                    stats.loudness[i] = Default::default();
-                    stats.clear_media(i);
-                    stats.output_errors[i] = sink.error.clone();
-                    ceilings[i] = Ceiling::default();
-                    continue;
-                } else if stats.output_errors[i].take().is_some() {
-                    meters[i] = crate::signal::Analyzer::new()?;
-                }
-                stats.loudness[i] = meters[i].push(&block, ceilings[i].gain)?;
-                stats.loudness[i].duck_reduction_db = ceilings[i].ducking.reduction_db();
-                if bus.mute {
-                    stats.stereo_outputs[i] = StereoMeter::default();
-                }
-                stats.outputs[i] =
-                    stats.stereo_outputs[i].update(BlockPeaks::measure(&block).stereo);
+                    block.as_ref(),
+                    sink.error.as_ref(),
+                    &mut ceilings[i],
+                    &mut meters[i],
+                    Analyzer::new,
+                )?;
             }
             stats.frames += N as u64;
             if stats.frames.is_multiple_of(4 * N as u64) {
@@ -1054,6 +1141,220 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn output_retry_counts_renders_alongside_master_and_healthy_peer() -> Result<()> {
+        let start = Instant::now();
+        let devices = ["offline", "main", "phones"].map(|id| Device {
+            id: id.into(),
+            name: id.into(),
+        });
+        let mut sinks = devices.each_ref().map(|_| Slot::idle(start));
+        sinks[1].stream = Some(devices[1].id.clone());
+        let mut opens = [0; 3];
+        let mut renders = [0; 3];
+        let mut writes = [0; 3];
+        for tick in 0..100 {
+            let now = start + Duration::from_millis(10 * tick);
+            for (i, sink) in sinks.iter_mut().enumerate() {
+                let block = write_output(
+                    sink,
+                    &devices[i],
+                    i == 1,
+                    now,
+                    |device| {
+                        opens[i] += 1;
+                        ensure!(device.id != "offline", "disconnected");
+                        Ok(device.id.clone())
+                    },
+                    || {
+                        renders[i] += 1;
+                        [[tick as f32; 2]; N]
+                    },
+                    |id, block| {
+                        assert_eq!(id, &devices[i].id);
+                        assert_eq!(block[0], [tick as f32; 2]);
+                        writes[i] += 1;
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(block.is_some(), i != 0);
+            }
+        }
+        assert_eq!(opens, [1, 0, 1]);
+        assert_eq!(renders, [0, 100, 100]);
+        assert_eq!(writes, [0, 100, 100]);
+        Ok(())
+    }
+
+    #[test]
+    fn output_retry_keeps_master_write_errors_fatal() {
+        let now = Instant::now();
+        let mut sink = Slot::idle(now);
+        sink.stream = Some(());
+        let device = Device {
+            id: "main".into(),
+            name: "Main".into(),
+        };
+        let error = write_output(
+            &mut sink,
+            &device,
+            true,
+            now,
+            |_| unreachable!(),
+            || SILENCE,
+            |_, _| anyhow::bail!("detached"),
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), "Main: detached");
+        assert!(sink.error.is_none());
+    }
+
+    #[test]
+    fn output_retry_clears_failed_mix_and_analyzes_first_recovered_block() -> Result<()> {
+        let mut s = Session::default();
+        s.add_bus(Device {
+            id: "phones".into(),
+            name: "Headphones".into(),
+        });
+        s.add_bus(Device::virtual_mic());
+        s.outputs[0].duck_db = 12.;
+        s.inputs.push(Channel::new(Device::default(), 2));
+        let mut media = Channel::new(Device::default().loopback(), 2);
+        media.sends[0] = true;
+        s.inputs.push(media);
+
+        let mut stats = Meters::for_session(&s);
+        stats.inputs[1].audible = true;
+        stats.outputs[0] = stats.stereo_outputs[0].update([0.8, 0.6]);
+        stats.media[3] = Some(MediaPeak::default());
+        let mut meter = Analyzer::new()?;
+        for _ in 0..4 {
+            stats.loudness[0] = meter.push(&[[0.8; 2]; N], 0.5)?;
+        }
+        assert!(stats.loudness[0].true_peak_dbtp.is_some());
+        stats.loudness[0].momentary_lufs = Some(-12.);
+        stats.loudness[0].short_term_lufs = Some(-18.);
+        stats.loudness[0].duck_reduction_db = 6.;
+
+        let start = Instant::now();
+        let mut sink = Slot::idle(start);
+        let mut ceiling = Ceiling::default();
+        let (mut opens, mut renders, mut writes, mut resets) = (0, 0, 0, 0);
+        let music = [[0.2, -0.1]; N];
+        for tick in 0..104 {
+            let block = write_output(
+                &mut sink,
+                &s.outputs[0].device,
+                false,
+                start + Duration::from_millis(10 * tick),
+                |device| {
+                    opens += 1;
+                    assert_eq!(device.id, "phones");
+                    Ok(device.id.clone())
+                },
+                || {
+                    renders += 1;
+                    let mic = if tick == 0 { &[[1.5; 2]; N] } else { &SILENCE };
+                    ceiling.mix_routed(
+                        &s,
+                        0,
+                        [(mic, Path::Primary), (&music, Path::Primary)].into_iter(),
+                        Some(&mut stats),
+                    )
+                },
+                |id, block| {
+                    writes += 1;
+                    assert_eq!(id, "phones");
+                    ensure!(tick != 0, "detached");
+                    assert_eq!(block, &music);
+                    Ok(())
+                },
+            )?;
+            if tick == 0 {
+                assert!(ceiling.gain < 1. && ceiling.ducking.reduction_db() > 0.);
+                assert!(stats.media_peak(1, 0).is_some());
+            }
+            stats.update_output(
+                0,
+                block.as_ref(),
+                sink.error.as_ref(),
+                &mut ceiling,
+                &mut meter,
+                || {
+                    resets += 1;
+                    Analyzer::new()
+                },
+            )?;
+            assert!(stats.media_peak(1, 1).is_some());
+            if tick < 100 {
+                assert_eq!((opens, renders, writes, resets), (1, 1, 1, 0));
+                assert_eq!(sink.error.as_deref(), Some("detached"));
+                assert_eq!(stats.output_error(0), Some("detached"));
+                assert_eq!(stats.outputs[0], 0.);
+                assert_eq!(stats.stereo_outputs[0].level, [0.; 2]);
+                assert_eq!(stats.stereo_outputs[0].held, [0.; 2]);
+                assert!(stats.loudness[0].momentary_lufs.is_none());
+                assert!(stats.loudness[0].short_term_lufs.is_none());
+                assert!(stats.loudness[0].true_peak_dbtp.is_none());
+                assert_eq!(stats.loudness[0].protection_db, 0.);
+                assert_eq!(stats.loudness[0].duck_reduction_db, 0.);
+                assert!(stats.media_peak(1, 0).is_none());
+                assert_eq!(ceiling.gain, 1.);
+                assert_eq!(ceiling.ducking.attenuation, 0.);
+                assert_eq!(ceiling.ducking.hold_frames, 0);
+            } else {
+                let recovered = tick - 100 + 1;
+                assert_eq!((opens, resets), (2, 1));
+                assert_eq!((renders, writes), (1 + recovered, 1 + recovered));
+                assert!(sink.error.is_none() && stats.output_error(0).is_none());
+                assert_eq!(stats.outputs[0], 0.2);
+                assert_eq!(stats.stereo_outputs[0].level, [0.2, 0.1]);
+                assert_eq!(stats.media_peak(1, 0).unwrap().stereo, 0.2);
+                assert_eq!(stats.loudness[0].protection_db, 0.);
+                // A fresh analyzer reports its first true peak after four blocks.
+                assert_eq!(stats.loudness[0].true_peak_dbtp.is_some(), recovered == 4);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capture_peak_preserves_silence_and_finite_block_edges() {
+        let mut block = SILENCE;
+        assert_eq!(capture_peak(&block), 0.);
+        block[0][0] = -0.75;
+        assert_eq!(capture_peak(&block), 0.75);
+        block[N - 1][1] = 1.25;
+        assert_eq!(capture_peak(&block), 1.25);
+    }
+
+    #[test]
+    fn capture_peak_keeps_the_healthy_stereo_partner() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut block = [[bad; 2]; N];
+            assert_eq!(capture_peak(&block), 0.);
+            block[0] = [bad, -0.75];
+            block[N - 1] = [0.5, bad];
+            assert_eq!(capture_peak(&block), 0.75);
+            block[N - 1][0] = 1.25;
+            assert_eq!(capture_peak(&block), 1.25);
+        }
+    }
+
+    #[test]
+    fn capture_peak_allows_raw_meter_to_decay_on_the_next_block() {
+        let mut block = SILENCE;
+        block[0] = [f32::NAN, -0.5];
+        block[N - 1] = [f32::INFINITY, f32::NEG_INFINITY];
+        let raw = capture_peak(&block);
+        assert_eq!(raw, 0.5);
+        let next = capture_peak(&[[0.125, -0.25]; N]);
+        assert_eq!(next, 0.25);
+        assert_eq!(next.max(raw * 0.94), 0.47);
+    }
+
     #[test]
     fn backup_round_trip_survives_a_dropped_meter_report() {
         let mut m = InputMeter::default();
@@ -1361,6 +1662,282 @@ mod tests {
         assert!((swapped[N - 1][0] - 0.494).abs() < 1e-6);
         assert!((swapped[N - 1][1] - 0.988).abs() < 1e-6);
     }
+
+    fn check_limiter_bits(bus: &Bus, ceiling: &mut Ceiling, block: Block) {
+        // Keep the protected scalar calculation independent of the block shortcut.
+        let mut linked = ceiling.gain;
+        let gain = amp(bus.gain);
+        let recovery = 1. - (-1f32 / (48. * 85.)).exp();
+        let out = ceiling.limit(bus, block);
+        for (i, (input, actual)) in block.into_iter().zip(out).enumerate() {
+            let layout = match bus.mode {
+                OutputMode::Stereo => input,
+                OutputMode::Mono => {
+                    let [l, r] = input.map(|x| if x.is_finite() { f64::from(x) } else { 0. });
+                    [((l + r) * 0.5) as f32; 2]
+                }
+                OutputMode::Swap => [input[1], input[0]],
+            };
+            let frame = layout.map(|x| if x.is_finite() { x } else { 0. });
+            let peak = frame[0].abs().max(frame[1].abs()) * gain;
+            linked = (linked + recovery * (1. - linked)).min(0.988 / peak.max(0.988));
+            let expected = frame.map(|x| (x * (gain * linked)).to_bits());
+            assert_eq!(
+                actual.map(f32::to_bits),
+                expected,
+                "{:?} at {} dB, frame {i}",
+                bus.mode,
+                bus.gain
+            );
+        }
+        assert_eq!(ceiling.gain.to_bits(), linked.to_bits());
+    }
+
+    #[test]
+    fn block_limiter_matches_scalar_bits_at_the_ceiling() {
+        for mode in [OutputMode::Stereo, OutputMode::Mono, OutputMode::Swap] {
+            for gain in [-6., 0., 6.] {
+                let bus = Bus {
+                    gain,
+                    mode,
+                    ..Default::default()
+                };
+                let threshold = 0.988 / amp(gain);
+                for level in [threshold.next_down(), threshold, threshold.next_up()] {
+                    let mut block = [[0.125, -0.0625]; N];
+                    block[0] = [-0.; 2];
+                    block[1] = [0., -0.];
+                    block[2] = [f32::NAN, -0.25];
+                    block[N - 1] = [-level; 2];
+                    check_limiter_bits(&bus, &mut Ceiling::default(), block);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_limiter_matches_scalar_bits_through_attack_and_recovery() {
+        let quiet = [[0.125, -0.0625]; N];
+        let mut transient = quiet;
+        transient[N / 2] = [0., -4.];
+        for mode in [OutputMode::Stereo, OutputMode::Mono, OutputMode::Swap] {
+            let bus = Bus {
+                mode,
+                ..Default::default()
+            };
+            let mut ceiling = Ceiling::default();
+            check_limiter_bits(&bus, &mut ceiling, transient);
+            let reduced = ceiling.gain;
+            check_limiter_bits(&bus, &mut ceiling, quiet);
+            assert!(reduced < ceiling.gain && ceiling.gain < 1.);
+            ceiling.gain = 1f32.next_down();
+            check_limiter_bits(&bus, &mut ceiling, quiet);
+        }
+    }
+
+    fn assert_limited(block: &Block) {
+        for (i, frame) in block.iter().enumerate() {
+            assert!(
+                frame
+                    .iter()
+                    .all(|x| x.is_finite() && x.abs() <= 0.988 + 1e-6),
+                "frame {i}: {frame:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_overflow_preserves_the_quiet_stereo_partner() {
+        let mut block = SILENCE;
+        block[11] = [f32::MAX, -0.025];
+        block[12] = [0.05, f32::MIN];
+        for (mode, right) in [(OutputMode::Stereo, 1), (OutputMode::Swap, 0)] {
+            let bus = Bus {
+                mode,
+                ..Default::default()
+            };
+            let out = Ceiling::default().mix(&bus, [(&block, 12.)].into_iter());
+            assert_limited(&out);
+            assert_eq!(out[11][right], -0.025 * amp(12.));
+            assert_eq!(out[12][1 - right], 0.05 * amp(12.));
+        }
+    }
+
+    #[test]
+    fn output_overflow_from_summed_extremes_and_opposite_infinities() {
+        let bus = Bus::default();
+        let mut clean = [[0., 0.025]; N];
+        clean[0][1] = 2.; // The healthy side drives the limiter into recovery.
+        let a = clean.map(|[_, right]| [f32::MAX, right]);
+        for (left, db) in [(f32::MAX, 0.), (f32::MIN, 12.)] {
+            let b = [[left, 0.]; N];
+            let mut ceiling = Ceiling::default();
+            let out = ceiling.mix(&bus, [(&a, db), (&b, db)].into_iter());
+            assert_limited(&out);
+            let mut control = Ceiling::default();
+            let expected = control.mix(&bus, [(&clean, db)].into_iter());
+            assert_eq!(ceiling.gain.to_bits(), control.gain.to_bits());
+            for (frame, reference) in out.iter().zip(expected) {
+                assert_eq!(frame.map(f32::to_bits), reference.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn mono_send_overflow_preserves_partner_and_recovery() {
+        let bus = Bus {
+            mode: OutputMode::Mono,
+            ..Default::default()
+        };
+        let scale = amp(12.);
+        assert!((f32::MAX * scale).is_infinite());
+        for bad in [
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            for lane in 0..2 {
+                let mut block = [[0.03125; 2]; N];
+                block[0][lane] = bad;
+                block[0][1 - lane] = -0.125;
+                block[2][lane] = bad;
+                block[2][1 - lane] = 1.;
+
+                let mut ceiling = Ceiling::default();
+                let out = ceiling.mix(&bus, [(&block, 12.)].into_iter());
+                assert_limited(&out);
+                assert_eq!(out[0], [-0.125 * scale * 0.5; 2], "lane {lane}, {bad}");
+                assert_eq!(out[1], [0.03125 * scale; 2]);
+                assert!((out[2][0] - 0.988).abs() < 1e-6);
+                assert!(0. < out[3][0] && out[3][0] < out[N - 1][0]);
+                assert_eq!(BlockPeaks::measure(&out).mono, out[2][0]);
+
+                // A missing lane contributes zero, even when its partner trips the limiter.
+                block[0][lane] = 0.;
+                block[2][lane] = 0.;
+                let mut control = Ceiling::default();
+                let expected = control.mix(&bus, [(&block, 12.)].into_iter());
+                assert_eq!(ceiling.gain.to_bits(), control.gain.to_bits());
+                for (frame, reference) in out.iter().zip(expected) {
+                    assert_eq!(frame.map(f32::to_bits), reference.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mono_average_preserves_ordinary_and_subnormal_bits() {
+        let tiny = f32::from_bits(1);
+        let frames = [
+            [-0.; 2],
+            [0., -0.],
+            [tiny; 2],
+            [-tiny, 0.],
+            [tiny, 2. * tiny],
+            [-tiny, -3. * tiny],
+            [f32::MIN_POSITIVE, -tiny],
+            [0.7, -0.2],
+            [f32::MAX, f32::MIN],
+        ];
+        let bus = Bus {
+            mode: OutputMode::Mono,
+            ..Default::default()
+        };
+        let block = std::array::from_fn(|i| frames[i % frames.len()]);
+        let out = Ceiling::default().limit(&bus, block);
+        for ([l, r], frame) in block.into_iter().zip(out) {
+            assert_eq!(frame.map(f32::to_bits), [((l + r) * 0.5).to_bits(); 2]);
+        }
+    }
+
+    #[test]
+    fn output_overflow_during_mono_averaging() {
+        let bus = Bus {
+            mode: OutputMode::Mono,
+            ..Default::default()
+        };
+        let mut block = [[0.5, -0.25]; N];
+        let ordinary = Ceiling::default().mix(&bus, [(&block, 0.)].into_iter());
+        assert_eq!(ordinary, [[0.125; 2]; N]);
+
+        for (pair, average) in [
+            ([f32::MAX; 2], f32::MAX),
+            ([f32::MIN; 2], f32::MIN),
+            ([f32::MAX, f32::MAX * 0.5], f32::MAX * 0.75),
+        ] {
+            block[0] = pair;
+            let mut ceiling = Ceiling::default();
+            let out = ceiling.mix(&bus, [(&block, 0.)].into_iter());
+            assert_limited(&out);
+            assert!((out[0][0] - 0.988f32.copysign(average)).abs() < 1e-6);
+
+            // The finite average must drive the same attack and recovery as one
+            // channel carrying that level through the stereo limiter.
+            let mut single = [[0.125, 0.]; N];
+            single[0][0] = average;
+            let mut control = Ceiling::default();
+            let expected = control.limit(&Bus::default(), single);
+            assert_eq!(ceiling.gain.to_bits(), control.gain.to_bits());
+            assert!(0. < out[1][0] && out[1][0] < out[N - 1][0]);
+            for (frame, reference) in out.iter().zip(expected) {
+                assert_eq!(frame.map(f32::to_bits), [reference[0].to_bits(); 2]);
+            }
+            assert_eq!(BlockPeaks::measure(&block).mono, average.abs());
+        }
+    }
+
+    #[test]
+    fn output_overflow_when_adding_ducked_media() {
+        let mut session = Session::default();
+        session.add_bus(Device::virtual_mic());
+        session.outputs[0].duck_db = 12.;
+        session.inputs.push(Channel::new(Device::default(), 1));
+        let mut media = Channel::new(Device::default().loopback(), 1);
+        media.sends[0] = true;
+        session.inputs.push(media);
+        let mic = [[f32::MAX, 0.]; N];
+        let music = [[f32::MAX, 0.125]; N];
+        let mut ceiling = Ceiling::default();
+        let out = ceiling.mix_routed(
+            &session,
+            0,
+            [(&mic, Path::Primary), (&music, Path::Primary)].into_iter(),
+            None,
+        );
+        assert_limited(&out);
+        assert!(ceiling.ducking.attenuation > 0.);
+        assert_eq!(out[N - 1][1], 0.125 * (1. - ceiling.ducking.attenuation));
+    }
+
+    #[test]
+    fn output_overflow_does_not_poison_loudness() -> Result<()> {
+        let bus = Bus::default();
+        let mut ceiling = Ceiling::default();
+        let mut analyzer = Analyzer::new()?;
+        let mut block = SILENCE;
+        block[11][0] = f32::MAX;
+        let out = ceiling.mix(&bus, [(&block, 12.)].into_iter());
+        let mut reading = analyzer.push(&out, ceiling.gain)?;
+        let tone =
+            std::array::from_fn(|i| [0.05 * (std::f32::consts::TAU * i as f32 / 48.).sin(); 2]);
+        let mut unchanged = true;
+        for _ in 0..399 {
+            let clean = ceiling.mix(&bus, [(&tone, 0.)].into_iter());
+            unchanged &= clean == tone;
+            reading = analyzer.push(&clean, ceiling.gain)?;
+        }
+        let levels = [reading.momentary_lufs, reading.short_term_lufs];
+        assert!(
+            levels.into_iter().all(|l| l.is_some_and(f32::is_finite)),
+            "{levels:?}"
+        );
+        assert!(unchanged);
+        assert_eq!(ceiling.gain, 1.);
+        Ok(())
+    }
+
     #[test]
     fn sends_preserve_stereo_and_accumulation_order() {
         let mut out = [[0.1, -0.2]; N];
