@@ -1,5 +1,6 @@
 """Prepare a single reviewable desktop release from merged pull requests."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -116,12 +117,15 @@ def render(root, previous, version, changes):
 def merged_prs(previous):
     commits = command("git", "rev-list", "--first-parent", f"v{previous}..HEAD").splitlines()
     seen = set()
-    for sha in commits:
-        for pr in api(f"commits/{sha}/pulls"):
-            if (pr["merged_at"] and pr["base"]["ref"] == "main"
-                    and pr["merge_commit_sha"] == sha and pr["number"] not in seen):
-                seen.add(pr["number"])
-                yield pr
+    # Fetch independent lookups together, but keep first-parent order in the notes.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = pool.map(api, (f"commits/{sha}/pulls" for sha in commits))
+        for sha, prs in zip(commits, results):
+            for pr in prs:
+                if (pr["merged_at"] and pr["base"]["ref"] == "main"
+                        and pr["merge_commit_sha"] == sha and pr["number"] not in seen):
+                    seen.add(pr["number"])
+                    yield pr
 
 
 def require_fresh(head, base):
@@ -239,6 +243,8 @@ def verified_merge(repo, sha, prs):
     if not run or run["conclusion"] != "success" or run["head_sha"] != head:
         return False
     jobs = api(f"actions/runs/{run['id']}/jobs")["jobs"]
+    if not any(job["name"] == "Preflight" and job["conclusion"] == "success" for job in jobs):
+        return False
     native = [job for job in jobs if job["name"].startswith(("Package ", "Lint and test "))]
     marker = f"Warm cache for PR {pr['number']} on {base}"
     return len(native) == 7 and all(

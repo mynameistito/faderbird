@@ -50,6 +50,9 @@ jobs:
             python3 -B tools/release.py publish >> "$GITHUB_OUTPUT"
           fi
   preflight:
+    needs: plan
+    # The plan only runs on pushes. PRs and manual builds still check everything.
+    if: ${{ !cancelled() && needs.plan.outputs.reuse != 'true' }}
     name: Preflight
     permissions:
       contents: read
@@ -83,7 +86,6 @@ jobs:
           "$RUNNER_TEMP/actionlint"
   build:
     needs: plan
-    # The push-only plan is skipped on PRs and manual builds.
     if: ${{ !cancelled() && needs.plan.outputs.reuse != 'true' }}
     name: Package ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
