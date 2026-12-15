@@ -295,13 +295,26 @@ impl Input {
         if self.capture.path != before {
             self.fx.reset_capture(c);
         }
-        self.raw = peak(&self.block);
+        self.raw = capture_peak(&self.block);
         self.block[..blocked].fill([0.; 2]);
         let (processed, audible) =
             process_input(&mut self.fx, c, &mut self.block, reference, solo, pressed)?;
         self.processed = processed;
         Ok(audible)
     }
+}
+
+fn capture_peak(block: &Block) -> f32 {
+    let value = peak(block);
+    if value.is_finite() {
+        return value;
+    }
+    // An infinite peak would never decay. Keep valid samples from either channel.
+    block
+        .iter()
+        .flatten()
+        .filter(|sample| sample.is_finite())
+        .fold(0f32, |peak, sample| peak.max(sample.abs()))
 }
 
 fn observe_capture_gates(inputs: &mut [Input], session: &Session, reference_ready: bool) {
@@ -1054,6 +1067,41 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_peak_preserves_silence_and_finite_block_edges() {
+        let mut block = SILENCE;
+        assert_eq!(capture_peak(&block), 0.);
+        block[0][0] = -0.75;
+        assert_eq!(capture_peak(&block), 0.75);
+        block[N - 1][1] = 1.25;
+        assert_eq!(capture_peak(&block), 1.25);
+    }
+
+    #[test]
+    fn capture_peak_keeps_the_healthy_stereo_partner() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut block = [[bad; 2]; N];
+            assert_eq!(capture_peak(&block), 0.);
+            block[0] = [bad, -0.75];
+            block[N - 1] = [0.5, bad];
+            assert_eq!(capture_peak(&block), 0.75);
+            block[N - 1][0] = 1.25;
+            assert_eq!(capture_peak(&block), 1.25);
+        }
+    }
+
+    #[test]
+    fn capture_peak_allows_raw_meter_to_decay_on_the_next_block() {
+        let mut block = SILENCE;
+        block[0] = [f32::NAN, -0.5];
+        block[N - 1] = [f32::INFINITY, f32::NEG_INFINITY];
+        let raw = capture_peak(&block);
+        assert_eq!(raw, 0.5);
+        let next = capture_peak(&[[0.125, -0.25]; N]);
+        assert_eq!(next, 0.25);
+        assert_eq!(next.max(raw * 0.94), 0.47);
+    }
+
     #[test]
     fn backup_round_trip_survives_a_dropped_meter_report() {
         let mut m = InputMeter::default();
