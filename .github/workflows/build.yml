@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15, ubuntu-24.04]
+        os: [windows-2025, macos-26, ubuntu-24.04]
     env: &cargo-env
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
@@ -160,7 +160,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15, ubuntu-24.04]
+        os: [windows-2025, macos-26, ubuntu-24.04]
         backend: [default]
         include:
           - os: windows-2025
