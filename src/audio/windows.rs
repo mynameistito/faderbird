@@ -410,6 +410,52 @@ mod capture_buffer_tests {
     }
 }
 
+fn queue_playback(queue: &mut VecDeque<Frame>, block: &Block) -> WriteStatus {
+    queue.extend(block);
+    if queue.len() > 5 * N {
+        queue.drain(..N);
+        WriteStatus::EvictedOldest
+    } else {
+        WriteStatus::Continuous
+    }
+}
+
+#[test]
+fn playback_queue_reports_a_dropped_block_without_losing_the_new_write() {
+    let mut queue = VecDeque::with_capacity(8 * N);
+    for value in 1..=5 {
+        assert_eq!(
+            queue_playback(&mut queue, &[[value as f32; 2]; N]),
+            WriteStatus::Continuous
+        );
+    }
+    assert_eq!(queue.len(), 5 * N);
+    assert_eq!(queue.front(), Some(&[1.; 2]));
+    assert_eq!(
+        queue_playback(&mut queue, &[[6.; 2]; N]),
+        WriteStatus::EvictedOldest
+    );
+    assert_eq!(queue.len(), 5 * N);
+    assert_eq!(queue.front(), Some(&[2.; 2]));
+    assert_eq!(queue.back(), Some(&[6.; 2]));
+
+    // The render client can consume a partial block between writes.
+    queue.drain(..N - 1);
+    assert_eq!(
+        queue_playback(&mut queue, &[[7.; 2]; N]),
+        WriteStatus::EvictedOldest
+    );
+    assert_eq!(queue.len(), 4 * N + 1);
+    assert_eq!(queue.front(), Some(&[3.; 2]));
+    queue.pop_front();
+    assert_eq!(
+        queue_playback(&mut queue, &[[8.; 2]; N]),
+        WriteStatus::Continuous
+    );
+    assert_eq!(queue.front(), Some(&[4.; 2]));
+    assert_eq!(queue.back(), Some(&[8.; 2]));
+}
+
 pub(super) struct Sink {
     client: AudioClient,
     render: AudioRenderClient,
@@ -432,11 +478,8 @@ impl Sink {
     pub(super) fn period(&self) -> usize {
         N
     }
-    pub(super) fn write(&mut self, b: &Block, _master_period: usize) -> Result<()> {
-        self.queue.extend(b);
-        if self.queue.len() > N * 5 {
-            self.queue.drain(..N);
-        }
+    pub(super) fn write(&mut self, b: &Block, _master_period: usize) -> Result<WriteStatus> {
+        let status = queue_playback(&mut self.queue, b);
         let mut space = self.client.get_available_space_in_frames()? as usize;
         let mut buf = [0u8; N * 8];
         while space > 0 && !self.queue.is_empty() {
@@ -453,8 +496,32 @@ impl Sink {
             self.render.write_to_device(&buf[..count * 8], None)?;
             space -= count;
         }
-        Ok(())
+        Ok(status)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MasterChange {
+    Mute(bool),
+    Level(f32),
+}
+
+fn apply_master_changes<E>(
+    volume: Option<f32>,
+    mute: Option<bool>,
+    mut set: impl FnMut(MasterChange) -> Result<(), E>,
+) -> Result<(), E> {
+    // Mute before changing the level and only unmute once the level write succeeds.
+    if mute == Some(true) {
+        set(MasterChange::Mute(true))?;
+    }
+    if let Some(percent) = volume {
+        set(MasterChange::Level(percent / 100.))?;
+    }
+    if mute == Some(false) {
+        set(MasterChange::Mute(false))?;
+    }
+    Ok(())
 }
 
 fn master(dev: &wasapi::Device, volume: Option<f32>, mute: Option<bool>) -> Result<Volume> {
@@ -464,12 +531,10 @@ fn master(dev: &wasapi::Device, volume: Option<f32>, mute: Option<bool>) -> Resu
     // SAFETY: This worker owns a live COM apartment and device. The optional event context is null.
     unsafe {
         let endpoint: IAudioEndpointVolume = dev.as_immdevice().Activate(CLSCTX_ALL, None)?;
-        if let Some(n) = volume {
-            endpoint.SetMasterVolumeLevelScalar(n / 100., std::ptr::null())?;
-        }
-        if let Some(m) = mute {
-            endpoint.SetMute(m, std::ptr::null())?;
-        }
+        apply_master_changes(volume, mute, |change| match change {
+            MasterChange::Mute(m) => endpoint.SetMute(m, std::ptr::null()),
+            MasterChange::Level(n) => endpoint.SetMasterVolumeLevelScalar(n, std::ptr::null()),
+        })?;
         Ok(Volume {
             percent: (100. * endpoint.GetMasterVolumeLevelScalar()?).round(),
             mute: endpoint.GetMute()?.as_bool(),
@@ -508,6 +573,55 @@ impl Sink {
         Ok(false)
     }
 }
+#[cfg(test)]
+mod windows_controls_order {
+    use super::{MasterChange, MasterChange::*, apply_master_changes};
+
+    fn check(
+        volume: Option<f32>,
+        mute: Option<bool>,
+        expected: &[MasterChange],
+        fail: Option<MasterChange>,
+    ) {
+        let mut calls = Vec::new();
+        let result = apply_master_changes(volume, mute, |change| {
+            calls.push(change);
+            if Some(change) == fail {
+                Err(change)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(calls, expected);
+        assert_eq!(result.err(), fail);
+    }
+
+    #[test]
+    fn mute_before_level_and_unmute_after_level() {
+        check(Some(25.), Some(true), &[Mute(true), Level(0.25)], None);
+        check(Some(25.), Some(false), &[Level(0.25), Mute(false)], None);
+    }
+
+    #[test]
+    fn stop_at_the_first_error_and_propagate_either_failure() {
+        for (mute, first, second) in [
+            (true, Mute(true), Level(0.25)),
+            (false, Level(0.25), Mute(false)),
+        ] {
+            check(Some(25.), Some(mute), &[first], Some(first));
+            check(Some(25.), Some(mute), &[first, second], Some(second));
+        }
+    }
+
+    #[test]
+    fn single_setters_and_read_only() {
+        check(Some(75.), None, &[Level(0.75)], None);
+        check(None, Some(true), &[Mute(true)], None);
+        check(None, Some(false), &[Mute(false)], None);
+        check(None, None, &[], None);
+    }
+}
+
 #[cfg(test)]
 mod hardware_tests {
     use super::*;

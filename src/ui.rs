@@ -19,11 +19,12 @@ mod preset_view;
 mod profiles;
 mod route_status;
 pub(crate) use route_status::MicrophoneStatus;
-use route_status::ViewStatus;
+use route_status::{HeaderAction, ViewStatus};
 mod self_test;
 mod source_edit;
 use crate::{
     dsp::{LEVEL_READOUT_MIN, StageLevel, db},
+    launch::{Startup, StartupFailure},
     model::{Channel, Device, Fx, OutputMode, Param, Stage},
 };
 pub(super) use profiles::Profiles;
@@ -116,10 +117,13 @@ fn button(s: impl Into<String>, active: bool, f: impl Fn(&mut State) + 'static) 
     button_base(s, active).on_press(f)
 }
 fn button_base(s: impl Into<String>, active: bool) -> El {
+    let (button, text) = button_parts(s, active);
+    button.h(32.).child(text)
+}
+fn button_parts(s: impl Into<String>, active: bool) -> (El, El) {
     let name = s.into();
-    bar()
+    let button = bar()
         .px(12.)
-        .h(32.)
         .center()
         .radius(7.)
         .fill(c(if active { WINE } else { RAISED }))
@@ -127,8 +131,9 @@ fn button_base(s: impl Into<String>, active: bool) -> El {
         .hover(c(0x353641))
         .role("button")
         .label(&name)
-        .focusable(true)
-        .child(label(name, 13., 600., if active { RED } else { WHITE }))
+        .focusable(true);
+    let text = label(name, 13., 600., if active { RED } else { WHITE });
+    (button, text)
 }
 fn toggle(name: &str, on: bool, f: impl Fn(&mut State) + 'static) -> El {
     el().role("switch")
@@ -184,60 +189,88 @@ fn selected_stage<'a>(s: &'a mut State, id: &str, kind: Fx) -> Option<&'a mut St
         .iter_mut()
         .find(|stage| stage.kind == kind)
 }
-fn input_gain(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+
+#[derive(Debug, PartialEq, Eq)]
+enum FaderEdit {
+    Rejected,
+    // System volume commands and unchanged mixer values both keep a drag active.
+    Accepted,
+    MixerChanged,
+}
+
+impl FaderEdit {
+    fn finish(self, s: &mut State, key: &str) -> bool {
+        if self == Self::MixerChanged {
+            s.changed();
+        } else if s.number.as_ref().is_some_and(|draft| draft.key == key) {
+            s.number = None;
+        }
+        self != Self::Rejected
+    }
+}
+
+fn set_mixer_value(slot: &mut f32, value: f32) -> FaderEdit {
+    // The session can change between ticks of the same drag.
+    if *slot == value {
+        return FaderEdit::Accepted;
+    }
+    *slot = value;
+    FaderEdit::MixerChanged
+}
+
+fn input_gain(id: String) -> impl Fn(&mut State, f32) -> FaderEdit + Clone {
     move |s, value| {
         if let Some(ch) = s.session.inputs.iter_mut().find(|ch| ch.source.id == id) {
-            ch.gain = value;
-            true
+            set_mixer_value(&mut ch.gain, value)
         } else {
-            false
+            FaderEdit::Rejected
         }
     }
 }
-fn output_gain(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+fn output_gain(id: String) -> impl Fn(&mut State, f32) -> FaderEdit + Clone {
     move |s, value| {
         if let Some(bus) = s.session.outputs.iter_mut().find(|b| b.device.id == id) {
-            bus.gain = value;
-            true
+            set_mixer_value(&mut bus.gain, value)
         } else {
-            false
+            FaderEdit::Rejected
         }
     }
 }
-fn output_ducking(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+fn output_ducking(id: String) -> impl Fn(&mut State, f32) -> FaderEdit + Clone {
     move |s, value| {
         if let Some(j) = s.desk.selected(&s.session)
             && s.session.outputs[j].device.id == id
         {
-            s.session.outputs[j].duck_db = value;
-            true
+            set_mixer_value(&mut s.session.outputs[j].duck_db, value)
         } else {
-            false
+            FaderEdit::Rejected
         }
     }
 }
-fn send_gain(id: String, output: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+fn send_gain(id: String, output: String) -> impl Fn(&mut State, f32) -> FaderEdit + Clone {
     move |s, value| {
         if let Some(j) = output_index(s, &output)
             && let Some(ch) = s.session.inputs.iter_mut().find(|ch| ch.source.id == id)
             && let Some(slot) = ch.send_gain.get_mut(j)
         {
-            *slot = value;
-            true
+            set_mixer_value(slot, value)
         } else {
-            false
+            FaderEdit::Rejected
         }
     }
 }
-fn stage_param(id: String, kind: Fx, param: usize) -> impl Fn(&mut State, f32) -> bool + Clone {
+fn stage_param(
+    id: String,
+    kind: Fx,
+    param: usize,
+) -> impl Fn(&mut State, f32) -> FaderEdit + Clone {
     move |s, value| {
         if let Some(stage) = selected_stage(s, &id, kind)
             && let Some(slot) = stage.values.get_mut(param)
         {
-            *slot = value;
-            true
+            set_mixer_value(slot, value)
         } else {
-            false
+            FaderEdit::Rejected
         }
     }
 }
@@ -245,10 +278,10 @@ fn plugin_control(
     id: String,
     plugin: Option<std::path::PathBuf>,
     control: u32,
-) -> impl Fn(&mut State, f32) -> bool + Clone {
+) -> impl Fn(&mut State, f32) -> FaderEdit + Clone {
     move |s, value| {
         if s.inspector != Inspector::Effect || s.fx != Fx::Plugin {
-            return false;
+            return FaderEdit::Rejected;
         }
         let known = s
             .meters
@@ -256,53 +289,56 @@ fn plugin_control(
             .get(s.selected)
             .is_some_and(|controls| controls.iter().any(|(cid, _, _)| *cid == control));
         if !known {
-            return false;
+            return FaderEdit::Rejected;
         }
         if let Some(ch) = selected_input(s, &id)
             && ch.plugin == plugin
         {
-            ch.controls.insert(control, value / 100.);
-            true
+            let value = value / 100.;
+            if let Some(slot) = ch.controls.get_mut(&control) {
+                return set_mixer_value(slot, value);
+            }
+            // The first explicit setting persists an override even at the plugin default.
+            ch.controls.insert(control, value);
+            FaderEdit::MixerChanged
         } else {
-            false
+            FaderEdit::Rejected
         }
     }
 }
-fn input_pan(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+fn input_pan(id: String) -> impl Fn(&mut State, f32) -> FaderEdit + Clone {
     move |s, value| {
         if s.inspector == Inspector::Input
             && let Some(ch) = selected_input(s, &id)
         {
-            ch.pan = value / 100.;
-            true
+            set_mixer_value(&mut ch.pan, value / 100.)
         } else {
-            false
+            FaderEdit::Rejected
         }
     }
 }
-fn input_delay(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+fn input_delay(id: String) -> impl Fn(&mut State, f32) -> FaderEdit + Clone {
     move |s, value| {
         if s.inspector == Inspector::Input
             && let Some(ch) = selected_input(s, &id)
         {
-            ch.delay = value;
-            true
+            set_mixer_value(&mut ch.delay, value)
         } else {
-            false
+            FaderEdit::Rejected
         }
     }
 }
-fn playback_volume(id: String) -> impl Fn(&mut State, f32) -> bool + Clone {
+fn playback_volume(id: String) -> impl Fn(&mut State, f32) -> FaderEdit + Clone {
     move |s, value| {
         if !s.devices.volumes.contains_key(&id) || !s.devices.outputs.iter().any(|dev| dev.id == id)
         {
-            return false;
+            return FaderEdit::Rejected;
         }
         if let Err(e) = s.set_volume(id.clone(), Some(value), None) {
             s.error = e.to_string();
-            false
+            FaderEdit::Rejected
         } else {
-            true
+            FaderEdit::Accepted
         }
     }
 }
@@ -313,7 +349,7 @@ fn slider(
     p: Param,
     v: f32,
     width: f32,
-    apply: impl Fn(&mut State, f32) -> bool + Clone + 'static,
+    apply: impl Fn(&mut State, f32) -> FaderEdit + Clone + 'static,
 ) -> El {
     fader(s, key, p, v, width, None, apply)
 }
@@ -324,14 +360,15 @@ fn fader(
     v: f32,
     width: f32,
     caption: Option<(El, bool)>,
-    apply: impl Fn(&mut State, f32) -> bool + Clone + 'static,
+    apply: impl Fn(&mut State, f32) -> FaderEdit + Clone + 'static,
 ) -> El {
     let (name, lo, hi, _, unit) = p;
-    let step = if hi - lo >= 30. || unit == "st" {
+    let ticks_per_unit = if hi - lo >= 30. || unit == "st" {
         1.
     } else {
-        0.1
+        10.
     };
+    let step = 1. / ticks_per_unit;
     let x = ((v - lo) / (hi - lo)).clamp(0., 1.) * (width - 12.);
     let formatted = if unit == "%" {
         format!("{}", (v * 10000.).round() / 10000.)
@@ -372,11 +409,7 @@ fn fader(
             if let Ok(n) = draft.field.text.trim().replace('−', "-").parse::<f32>()
                 && (lo..=hi).contains(&n)
             {
-                if apply(s, if n == 0. { 0. } else { n }) {
-                    s.changed()
-                } else {
-                    s.number = None;
-                }
+                apply(s, if n == 0. { 0. } else { n }).finish(s, &draft_key);
             } else {
                 draft.invalid = true;
             }
@@ -441,15 +474,9 @@ fn fader(
             })
     };
     let set = move |s: &mut State, u: f32| {
-        if apply(s, ((u / step).round() * step).clamp(lo, hi)) {
-            s.changed();
-            true
-        } else {
-            if s.number.as_ref().is_some_and(|draft| draft.key == set_key) {
-                s.number = None;
-            }
-            false
-        }
+        // Dividing by 10 rounds tenths like typed decimals, unlike multiplying by 0.1.
+        let value = (u * ticks_per_unit).round() / ticks_per_unit;
+        apply(s, value.clamp(lo, hi)).finish(s, &set_key)
     };
     let step_value = set.clone();
     let set_value = set.clone();
@@ -616,6 +643,46 @@ fn top(s: &State, status: &ViewStatus<'_>) -> El {
         .child(navigation_button(4, "Signal check", s.tab == 4))
         .child(navigation_button(1, "Settings", settings_open(s)));
     let head = status.header();
+    // A redraw while the pointer is down must not transfer the press to a new action.
+    let (key, background, foreground) = match head.action {
+        HeaderAction::Start => ("headerStart", GREEN, 0x101c19),
+        HeaderAction::Stop => ("headerStop", WINE, RED),
+        HeaderAction::OpenRouting => ("headerRouting", GREEN, 0x101c19),
+        HeaderAction::Disabled => ("headerStopping", RAISED, MUTED),
+    };
+    let mut button = bar()
+        .key(key)
+        .px(16.)
+        .h(38.)
+        .radius(9.)
+        .fill(c(background))
+        .label(head.cta_label)
+        .child(label(head.cta, 14., 700., foreground).max_lines(1));
+    if head.action != HeaderAction::Disabled {
+        let hover = if head.action == HeaderAction::Stop {
+            0x562c39
+        } else {
+            0x9afad3
+        };
+        button = button
+            .hover(c(hover))
+            .role("button")
+            .focusable(true)
+            .on_press(move |s: &mut State| {
+                // The mix can also change before the next redraw.
+                if ViewStatus::new(s).header().action != head.action {
+                    return;
+                }
+                match head.action {
+                    HeaderAction::Start | HeaderAction::Stop => s.toggle(),
+                    HeaderAction::OpenRouting => {
+                        s.number = None;
+                        s.set_tab(1);
+                    }
+                    HeaderAction::Disabled => {}
+                }
+            });
+    }
     let header = bar()
         .h(if settings_open(s) { 58. } else { 74. })
         .px(20.)
@@ -623,8 +690,10 @@ fn top(s: &State, status: &ViewStatus<'_>) -> El {
         .child(logo())
         .child(tabs)
         .child(space())
+        // The status must move with the button when its width changes.
         .child(
             bar()
+                .instant_changes()
                 .gap(7.)
                 .child(el().size(7., 7.).radius(4.).fill(c(head.dot)))
                 .child(
@@ -633,37 +702,8 @@ fn top(s: &State, status: &ViewStatus<'_>) -> El {
                         .key("headerStatus"),
                 ),
         )
-        .child(
-            bar()
-                .key("headerAction")
-                .px(16.)
-                .h(38.)
-                .radius(9.)
-                .fill(c(if head.stop_style { WINE } else { GREEN }))
-                .hover(c(if head.stop_style { 0x562c39 } else { 0x9afad3 }))
-                .role("button")
-                .label(head.cta_label)
-                .focusable(true)
-                .on_press(move |s: &mut State| match head.action {
-                    route_status::HeaderAction::OpenRouting => {
-                        s.number = None;
-                        if s.tab != 1 {
-                            s.desk.close_picker();
-                        }
-                        s.set_tab(1);
-                    }
-                    route_status::HeaderAction::ToggleMix => s.toggle(),
-                })
-                .child(
-                    label(
-                        head.cta,
-                        14.,
-                        700.,
-                        if head.stop_style { RED } else { 0x101c19 },
-                    )
-                    .max_lines(1),
-                ),
-        );
+        // Unmount the old label and focus target in the same frame as the new one.
+        .child(bar().key("headerAction").instant_changes().child(button));
     let root = col().key("navigation").child(header.key("primaryNav"));
     if !settings_open(s) {
         return root;
@@ -913,6 +953,19 @@ fn add_input(s: &mut State, d: &Device) {
     s.session.inputs.push(ch);
     s.changed()
 }
+fn add_playback_output(s: &mut State, id: &str) -> bool {
+    if output_index(s, id).is_some() {
+        return false;
+    }
+    let Some(device) = s.devices.playback_outputs().find(|d| d.id == id).cloned() else {
+        s.error = "That output is no longer available. Refresh devices and try again.".into();
+        return false;
+    };
+    s.error.clear();
+    s.session.add_bus(device);
+    s.changed();
+    true
+}
 fn chain(s: &State, ch: &Channel) -> El {
     let source_id = ch.source.id.clone();
     let mut list = scroll(&format!("effects{source_id}")).gap(5.);
@@ -1063,8 +1116,12 @@ fn chain(s: &State, ch: &Channel) -> El {
                 )
                 .child(
                     toggle(kind.name(), fx.on, move |s| {
-                        toggle_focus(s);
-                        s.toggle_stage(&toggle_id, kind)
+                        s.toggle_stage(&toggle_id, kind);
+                        // A successful edit ends the preview. Don't cancel it by
+                        // moving focus when the toggle was rejected.
+                        if s.active_preset_preview().is_none() {
+                            toggle_focus(s);
+                        }
                     })
                     .key(format!("stageToggle{source_id}|{kind:?}")),
                 ),
@@ -1478,14 +1535,13 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
                 move |s| {
                     if s.inspector == Inspector::Effect
                         && s.fx == Fx::Plugin
+                        && s.plugins.contains(&p)
                         && let Some(ch) = selected_input(s, &plugin_source_id)
                     {
-                        ch.plugin = Some(p.clone());
-                        ch.controls.clear();
-                        if let Some(stage) = ch.stages.iter_mut().find(|fx| fx.kind == Fx::Plugin) {
-                            stage.on = false;
+                        match ch.select_plugin(Some(p.clone())) {
+                            Ok(()) => s.changed(),
+                            Err(error) => s.error = error.to_string(),
                         }
-                        s.changed()
                     }
                 },
             ))
@@ -1532,6 +1588,23 @@ fn inspector(s: &State, ch: &Channel, compact: bool) -> El {
         )
         .child(line())
         .child(form)
+}
+fn fallback_devices<'a>(s: &'a State, source_id: &'a str) -> impl Iterator<Item = &'a Device> {
+    s.devices
+        .inputs
+        .iter()
+        .filter(move |d| d.id != source_id && !d.cable())
+}
+fn pick_fallback(source_id: String, fallback: Option<Device>) -> impl Fn(&mut State) {
+    move |s| {
+        if s.inspector == Inspector::Input
+            && fallback
+                .as_ref()
+                .is_none_or(|dev| fallback_devices(s, &source_id).any(|d| d == dev))
+        {
+            s.set_fallback(&source_id, fallback.as_ref());
+        }
+    }
 }
 fn input_editor(s: &State, ch: &Channel) -> El {
     let source_id = ch.source.id.clone();
@@ -1609,33 +1682,17 @@ fn input_editor(s: &State, ch: &Channel) -> El {
         }
         form = form.child(keys).child(line());
     }
-    let none_id = source_id.clone();
-    form = form
-        .child(cap("FALLBACK MIC"))
-        .child(button("None", ch.fallback.is_none(), move |s| {
-            if s.inspector == Inspector::Input
-                && let Some(ch) = selected_input(s, &none_id)
-            {
-                ch.fallback = None;
-                s.changed()
-            }
-        }));
-    for d in s
-        .devices
-        .inputs
-        .iter()
-        .filter(|d| !d.cable() && d.id != ch.source.id)
-    {
-        let dev = d.clone();
-        let fallback_id = source_id.clone();
-        form = form.child(button(&d.name, ch.fallback.as_ref() == Some(d), move |s| {
-            if s.inspector == Inspector::Input
-                && let Some(ch) = selected_input(s, &fallback_id)
-            {
-                ch.fallback = Some(dev.clone());
-                s.changed()
-            }
-        }))
+    form = form.child(cap("FALLBACK MIC")).child(button(
+        "None",
+        ch.fallback.is_none(),
+        pick_fallback(source_id.clone(), None),
+    ));
+    for d in fallback_devices(s, &source_id) {
+        form = form.child(button(
+            &d.name,
+            ch.fallback.as_ref() == Some(d),
+            pick_fallback(source_id.clone(), Some(d.clone())),
+        ))
     }
     form = form.child(line()).child(source_edit::input_removal(s, ch));
     panel()
@@ -1679,7 +1736,7 @@ fn signal_view(s: &State, status: &ViewStatus<'_>) -> El {
     }
     let mut sources = scroll("check-inputs");
     for (i, input) in s.session.inputs.iter().enumerate() {
-        let current = crate::signal::live_input(s, i);
+        let current = status.routes.live_input(i);
         let raw = current.map_or(0., |m| m.raw);
         let active = i == s.selected;
         let id = input.source.id.clone();
@@ -1720,7 +1777,9 @@ fn signal_view(s: &State, status: &ViewStatus<'_>) -> El {
                 ))),
         );
     }
-    let m = crate::signal::live_input(s, s.selected)
+    let m = status
+        .routes
+        .live_input(s.selected)
         .cloned()
         .unwrap_or_default();
     let left = panel()
@@ -1809,7 +1868,7 @@ fn signal_view(s: &State, status: &ViewStatus<'_>) -> El {
         .child(path);
     let mut out = scroll("signal-buses").child(guide::why_silent(s, status));
     let selected_bus = s.guide.selected_signal_output(&s.session);
-    for note in crate::signal::notes(s, s.selected) {
+    for note in crate::signal::route_notes(&status.routes, s.selected) {
         out = out.child(label(note, 13., 500., 0xf0c574).wrap());
     }
     if s.session.outputs.is_empty() {
@@ -1932,6 +1991,23 @@ fn signal_view(s: &State, status: &ViewStatus<'_>) -> El {
             .child(right),
     )
 }
+fn routing_button(marker: &str, name: &str, active: bool, f: impl Fn(&mut State) + 'static) -> El {
+    let label = format!("{marker}{name}");
+    // Keep the marker with the first character, even before a long unbroken name.
+    let leading = 0..label.ceil_char_boundary(marker.len() + 1);
+    let (button, text) = button_parts(label, active);
+    let text = if marker.is_empty() {
+        text
+    } else {
+        text.no_wrap_range(leading)
+    };
+    // If three lines aren't enough, keep both the marker and the paused status.
+    button
+        .min_h(32.)
+        .py(6.)
+        .child(text.shrink().wrap_anywhere().max_lines(3).elide_middle())
+        .on_press(f)
+}
 fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
     let mut sources = scroll("source-picker");
     let loopbacks = s.devices.loopbacks();
@@ -1949,6 +2025,7 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
         ("APP AUDIO", s.devices.apps.as_slice(), paused_apps),
         ("SPEAKER AUDIO", loopbacks.as_slice(), &[][..]),
     ] {
+        let is_playback = group == "SPEAKER AUDIO";
         if group == "APP AUDIO" {
             if !show_apps {
                 continue;
@@ -1974,7 +2051,7 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
                 )
                 .wrap(),
             );
-        } else if group == "SPEAKER AUDIO" {
+        } else if is_playback {
             if items.is_empty() {
                 continue;
             }
@@ -1995,23 +2072,24 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
                 .inputs
                 .iter()
                 .position(|ch| ch.source.id == dev.id);
-            let is_paused = paused.contains(d);
+            let marker = if added.is_some() { "✓  " } else { "+  " };
             let name = d.name.trim_start_matches("Playback · ");
-            let label_text = if is_paused {
-                format!(
-                    "{}  {} · Paused",
-                    if added.is_some() { "✓" } else { "+" },
-                    name
-                )
-            } else {
-                format!("{}  {}", if added.is_some() { "✓" } else { "+" }, name)
-            };
+            let paused_name = paused.contains(d).then(|| format!("{name} · Paused"));
+            let name = paused_name.as_deref().unwrap_or(name);
             sources = sources.child(
-                button(label_text, added.is_some(), move |s| {
+                routing_button(marker, name, added.is_some(), move |s| {
                     if let Some(i) = input_index(s, &dev.id) {
                         s.select(i);
                         s.inspector = Inspector::Effect;
                         s.tab = TUNE
+                    } else if is_playback {
+                        let current = s.devices.loopbacks().into_iter().find(|d| d.id == dev.id);
+                        let Some(device) = current else {
+                            s.error = "That source is no longer available. Refresh devices and try again.".into();
+                            return;
+                        };
+                        s.error.clear();
+                        add_input(s, &device)
                     } else {
                         add_input(s, &dev)
                     }
@@ -2041,6 +2119,15 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
         let bus_id = bus.device.id.clone();
         let mute_id = bus_id.clone();
         let status = view_status.output(i);
+        // Wrap long names within the mix column so the Devices picker stays in view.
+        let mix_name = |name: &str, color| {
+            label(name, 14., 500., color)
+                .grow(1.)
+                .shrink()
+                .wrap_anywhere()
+                .max_lines(3)
+                .elide_middle()
+        };
         let mut card = col()
             .key(format!("busCard{}", bus.device.id))
             .gap(12.)
@@ -2050,7 +2137,7 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
             .child(
                 bar()
                     .child(mono(format!("{:02}", i + 1), RED))
-                    .child(body(&bus.device.name).grow(1.).wrap())
+                    .child(mix_name(&bus.device.name, WHITE))
                     .child(source_edit::output_remove_button(s, bus)),
             );
         if let Some(confirm) = source_edit::output_removal_confirm(s, i, bus) {
@@ -2102,16 +2189,10 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
             card = card
                 .child(
                     bar()
-                        .child(
-                            label(
-                                &ch.source.name,
-                                14.,
-                                500.,
-                                if send.enabled { WHITE } else { MUTED },
-                            )
-                            .grow(1.)
-                            .wrap(),
-                        )
+                        .child(mix_name(
+                            &ch.source.name,
+                            if send.enabled { WHITE } else { MUTED },
+                        ))
                         .child(send_switch(s, j, i).key(format!("routingSend{src}|{dst}"))),
                 )
                 .child(fader(
@@ -2182,15 +2263,17 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
         choices = choices.child(line());
     }
     choices = choices.child(cap("ADD DESTINATION"));
-    for d in &s.devices.outputs {
-        if d.name.contains("16ch") || s.session.outputs.iter().any(|b| b.device.id == d.id) {
+    for d in s.devices.playback_outputs() {
+        if output_index(s, &d.id).is_some() {
             continue;
         }
-        let dev = d.clone();
-        choices = choices.child(button(format!("+   {}", d.name), false, move |s| {
-            s.session.add_bus(dev.clone());
-            s.changed()
-        }))
+        let id = d.id.clone();
+        choices = choices.child(
+            routing_button("+   ", &d.name, false, move |s| {
+                add_playback_output(s, &id);
+            })
+            .key(format!("routingAddOutput{}", d.id)),
+        )
     }
     choices = choices.child(fine("New sources and outputs start with sends off.").wrap());
     if !s.devices.volumes.is_empty() {
@@ -2242,21 +2325,21 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
                 s.session.reference = None;
                 s.changed()
             }));
-        for d in s
-            .devices
-            .outputs
-            .iter()
-            .filter(|d| !d.cable() && !d.name.contains("16ch"))
-        {
-            let dev = d.clone();
-            choices = choices.child(button(
-                &d.name,
-                s.session.reference.as_ref() == Some(d),
-                move |s| {
-                    s.session.reference = Some(dev.clone());
+        for d in s.devices.physical_playback() {
+            let id = d.id.clone();
+            choices = choices.child(
+                routing_button("", &d.name, s.session.reference.as_ref() == Some(d), move |s| {
+                    let current = s.devices.physical_playback().find(|d| d.id == id).cloned();
+                    let Some(device) = current else {
+                        s.error = "That echo reference is no longer available. Refresh devices and try again.".into();
+                        return;
+                    };
+                    s.error.clear();
+                    s.session.reference = Some(device);
                     s.changed()
-                },
-            ))
+                })
+                .key(format!("routingEcho{}", d.id)),
+            )
         }
     }
     row()
@@ -2602,22 +2685,30 @@ fn mcp_settings(s: &State) -> El {
                 .child(info),
         )
 }
+fn loading_mix() -> El {
+    col()
+        .key("loadingMix")
+        .w_full()
+        .h_full()
+        .fill(c(BG))
+        .center()
+        .gap(14.)
+        .child(logo())
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    if s.loading {
-        let status = if s.error.is_empty() {
-            fine("Loading your mix…")
-        } else {
-            label(&s.error, 14., 500., RED)
-        };
-        return col()
-            .key("loadingMix")
-            .w_full()
-            .h_full()
-            .fill(c(BG))
-            .center()
-            .gap(14.)
-            .child(logo())
-            .child(status);
+    match &s.startup {
+        Startup::Ready => {}
+        Startup::Loading => return loading_mix().child(fine("Loading your mix…")),
+        Startup::Failed(failure) => {
+            let message = match failure {
+                StartupFailure::Spawn(e) => format!("Could not start the mixer. {e}"),
+                StartupFailure::Panicked => "Could not load the mixer.".into(),
+            };
+            return loading_mix()
+                .child(label(message, 14., 500., RED).wrap())
+                .child(fine("Close and reopen Faderbird to try again.").key("startupReopen"));
+        }
     }
     let view_status = ViewStatus::new(s);
     let main = match s.tab {
@@ -2673,7 +2764,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if let Some(i) = main {
             let status = view_status.output(i);
             foot = foot
-                .child(body(&s.session.outputs[i].device.name).max_lines(1))
+                .child(body(&s.session.outputs[i].device.name).truncate())
                 .child(meters::output(s, i, status, 155.))
                 .child(status.badge().key("mainOutStatus"));
         } else {
@@ -2776,10 +2867,57 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 #[cfg(test)]
+pub(crate) fn route_cache_state(count: usize) -> State {
+    let mut s = State::test_state();
+    s.desk.test_virtual_mic = Some(route_status::VirtualMicProbe {
+        supported: true,
+        driver_installed: false,
+        connected: false,
+    });
+    s.session.add_bus(Device {
+        id: "phones".into(),
+        name: "Headphones".into(),
+    });
+    s.session.outputs[0].duck_db = 12.;
+    for i in 0..count {
+        let mic = Device {
+            id: format!("mic{i}"),
+            name: format!("Mic {i}"),
+        };
+        s.devices.inputs.push(mic.clone());
+        s.session.inputs.push(Channel::new(mic, 1));
+    }
+    let first = &mut s.session.inputs[0];
+    first.fallback = Some(Device {
+        id: "backup".into(),
+        name: "Headset".into(),
+    });
+    s.capture_revisions.insert(first.source.id.clone(), 7);
+    for stage in &mut first.stages {
+        stage.on = stage.kind == Fx::Compress;
+    }
+    s.meters = crate::audio::Meters::for_session(&s.session);
+    s.meters.frames = 480;
+    s.meters.loudness[0].duck_reduction_db = 6.;
+    s.meters.test_backup(0, true);
+    for meter in &mut s.meters.inputs {
+        meter.audible = true;
+        meter.raw = 0.25;
+        meter.peak = 0.25;
+    }
+    let first = &mut s.meters.inputs[0];
+    first.peak = 0.;
+    first.levels[Fx::Compress as usize].before = first.raw;
+    s
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::audio::Volume;
-    use crate::model::ORDER;
+    use crate::model::{ORDER, Session};
+    use rune::accesskit::{Action as Ak, ActionData::NumericValue};
+    use std::sync::mpsc;
 
     #[test]
     fn blank_fields_keep_an_accessible_caret_after_clearing() {
@@ -2888,6 +3026,166 @@ mod tests {
     }
 
     #[test]
+    fn fallback_picker_publishes_and_saves_only_valid_changes() {
+        run_ui(|| {
+            let mut s = State::test_state();
+            s.tab = TUNE;
+            s.inspector = Inspector::Input;
+            s.session.inputs.push(channel("one"));
+            s.session.add_bus(Device::virtual_mic());
+            s.session.inputs[0].sends[0] = true;
+            let backup = channel("backup").source;
+            s.devices.inputs = vec![
+                s.session.inputs[0].source.clone(),
+                backup.clone(),
+                channel("NVIDIA Broadcast").source,
+            ];
+            s.engine = Some(crate::audio::test_engine_for(&s.session));
+            let (tx, updates) = std::sync::mpsc::channel();
+            s.live_sink = Some(tx);
+            let mut expected = s.session.clone();
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, _| input_editor(s, &s.session.inputs[s.selected]),
+                (400., 1100.),
+                rune::Env::new(true, 1.),
+            );
+            rt.frame(0.);
+            let press = |rt: &mut rune::Runtime<State>, name: &str| {
+                let [x, y, w, h] = rt.find_by_role("button", name).unwrap().rect;
+                rt.pointer_down(x + w / 2., y + h / 2.);
+                rt.pointer_up(x + w / 2., y + h / 2.);
+                rt.frame(0.02);
+            };
+            press(&mut rt, "Mic NVIDIA Broadcast");
+            assert!(rt.state.error.contains("Broadcast"));
+            assert!(rt.state.session == expected && rt.state.save.is_none());
+            assert!(updates.try_recv().is_err());
+            assert_eq!(rt.state.engine.as_ref().unwrap().edit, 0);
+
+            for (name, fallback, edit) in [("Mic backup", Some(backup), 1), ("None", None, 2)] {
+                expected.inputs[0].fallback = fallback;
+                press(&mut rt, name);
+                assert!(rt.state.error.is_empty());
+                assert!(rt.state.session == expected && rt.state.save.is_some());
+                assert!(updates.try_recv().unwrap() == expected && updates.try_recv().is_err());
+                assert_eq!(rt.state.engine.as_ref().unwrap().edit, edit);
+
+                rt.state.save = None;
+                press(&mut rt, name);
+                assert!(rt.state.session == expected && rt.state.save.is_none());
+                assert!(updates.try_recv().is_err());
+                assert_eq!(rt.state.engine.as_ref().unwrap().edit, edit);
+            }
+        });
+    }
+
+    #[test]
+    fn route_cache_signal_check_and_choose_mic() {
+        fn check_view(rt: &rune::Runtime<State>, expected: &str, backup: bool) {
+            let elements = rt.elements();
+            if rt.state.tab == 4 {
+                let signal = crate::signal::report(&rt.state, 0);
+                assert_eq!(signal["why_silent"]["status"], expected);
+                for (key, field) in [
+                    ("whySilentStatus", "status"),
+                    ("whySilentSummary", "summary"),
+                ] {
+                    let element = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap();
+                    assert_eq!(
+                        element.text.as_deref(),
+                        signal["why_silent"][field].as_str()
+                    );
+                }
+                assert_eq!(
+                    elements.iter().any(|e| {
+                        e.text.as_deref() == Some("Headset (backup)  →  Headphones")
+                    }),
+                    backup
+                );
+            } else {
+                assert_eq!(rt.find("guideBackupWarning").is_some(), backup);
+                let badge = if backup { "BACKUP MIC" } else { "SELECTED" };
+                assert!(elements.iter().any(|e| e.text.as_deref() == Some(badge)));
+            }
+        }
+
+        run_ui(|| {
+            for (tab, name) in [(4, "Signal check"), (guide::TAB, "Choose Mic")] {
+                for count in [1, 64] {
+                    let mut s = route_cache_state(count);
+                    if tab == guide::TAB {
+                        guide::open(&mut s);
+                    } else {
+                        s.tab = tab;
+                    }
+                    s.engine = Some(crate::audio::test_engine_for(&s.session));
+                    let (mut rt, checks) = crate::signal::count_topology_checks(|| runtime(s));
+                    println!("{name}, {count} inputs, current: {checks} topology checks");
+                    assert_eq!(checks, 1);
+                    check_view(&rt, "Chain quiet", true);
+
+                    rt.update(|s, _| s.session.inputs[count - 1].source.name.push('!'));
+                    let (_, checks) = crate::signal::count_topology_checks(|| rt.frame(1.));
+                    println!("{name}, {count} inputs, stale: {checks} topology checks");
+                    assert_eq!(checks, 1);
+                    // Let the outgoing guide rows settle after the backup warning disappears.
+                    rt.frame(2.);
+                    check_view(&rt, "Updating meters", false);
+
+                    rt.update(|s, _| s.engine = None);
+                    let (_, checks) = crate::signal::count_topology_checks(|| rt.frame(3.));
+                    println!("{name}, {count} inputs, standby: {checks} topology checks");
+                    assert_eq!(checks, 0);
+                    check_view(&rt, "Standby", false);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn fallback_picker_ignores_stale_or_ineligible_presses() {
+        let mut s = State::test_state();
+        s.session.inputs = vec![channel("one"), channel("two")];
+        for ch in &mut s.session.inputs {
+            ch.fallback = Some(channel("old").source);
+        }
+        s.session.add_bus(Device::virtual_mic());
+        s.engine = Some(crate::audio::test_engine_for(&s.session));
+        let (tx, updates) = std::sync::mpsc::channel();
+        s.live_sink = Some(tx);
+        let before = s.session.clone();
+        let primary = s.session.inputs[0].source.clone();
+        let cable = channel("cable").source;
+        let backup = channel("backup").source;
+        s.devices.inputs = vec![primary.clone(), cable.clone(), backup.clone()];
+        let choose = pick_fallback("one".into(), Some(backup));
+        let clear = pick_fallback("one".into(), None);
+
+        s.inspector = Inspector::Effect;
+        choose(&mut s);
+        clear(&mut s);
+        s.inspector = Inspector::Input;
+        s.select(1);
+        choose(&mut s);
+        clear(&mut s);
+        s.select(0);
+        pick_fallback("one".into(), Some(primary))(&mut s);
+        pick_fallback("one".into(), Some(cable))(&mut s);
+        s.devices.inputs[2].name = "NVIDIA Broadcast".into();
+        choose(&mut s);
+        s.devices.inputs.pop();
+        choose(&mut s);
+
+        assert!(s.session == before && s.save.is_none() && s.error.is_empty());
+        assert!(updates.try_recv().is_err());
+        assert_eq!(s.engine.as_ref().unwrap().edit, 0);
+    }
+
+    #[test]
     fn signal_check_names_unselected_backups_and_waits_for_current_preview_levels() {
         run_ui(|| {
             let mut s = State::test_state();
@@ -2904,7 +3202,7 @@ mod tests {
             s.meters.frames = 480;
             s.meters.inputs[0].raw = 0.5;
             s.meters.inputs[0].processed = 0.5;
-            s.meters.inputs[1].backup = true;
+            s.meters.test_backup(1, true);
             s.meters.inputs[1].raw = 0.25;
             let mut rt = runtime(s);
             let visible = |rt: &rune::Runtime<State>, peak| {
@@ -2927,6 +3225,100 @@ mod tests {
             rt.frame(0.02);
             assert!(visible(&rt, 0.5));
             assert!(rt.find_by_role("button", "Mic two").is_ok());
+        });
+    }
+
+    #[test]
+    fn rejected_plugin_enable_keeps_the_live_preset_preview() {
+        run_ui(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let bundle = dir.path().join("Missing.vst3");
+            let mut s = State::test_state();
+            s.plugins.push(bundle.clone());
+            let mut ch = channel("mic");
+            ch.plugin = Some(bundle.clone());
+            s.session.inputs.push(ch);
+            s.tab = TUNE;
+            s.set_inspector(Inspector::Presets);
+            s.start_preset_preview("Busy room");
+            let preview = s.active_preset_preview().unwrap().clone();
+            let (tx, updates) = mpsc::channel();
+            s.live_sink = Some(tx);
+            let mut rt = runtime(s);
+            let key = "stageTogglemic|Plugin";
+            rt.update(|_, tx| tx.scroll_into_view(key));
+            rt.frame(0.02);
+            rt.click(key);
+            assert!(rt.state.active_preset_preview() == Some(&preview));
+            assert!(rt.state.error.contains("Rescan"));
+            assert!(rt.state.save.is_none() && updates.try_recv().is_err());
+
+            std::fs::create_dir(&bundle).unwrap();
+            rt.click(key);
+            assert!(rt.state.inspector == Inspector::Effect && rt.state.fx == Fx::Plugin);
+            assert!(rt.state.active_preset_preview().is_none());
+            assert!(updates.try_recv().unwrap().inputs[0].active(Fx::Plugin));
+            assert!(updates.try_recv().is_err());
+            std::fs::remove_dir(bundle).unwrap();
+            rt.click("effectEnablemic|Plugin");
+            assert!(!updates.try_recv().unwrap().inputs[0].active(Fx::Plugin));
+        });
+    }
+
+    #[test]
+    fn control_values_path_reselection_bypasses_without_losing_automation() {
+        run_ui(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = State::test_state();
+            s.tab = TUNE;
+            s.fx = Fx::Plugin;
+            s.plugins = vec![
+                dir.path().join("First.vst3"),
+                dir.path().join("Second.vst3"),
+            ];
+            for path in &s.plugins {
+                std::fs::write(path, b"").unwrap();
+            }
+            let mut ch = channel("mic");
+            ch.plugin = Some(s.plugins[0].clone());
+            ch.controls.insert(7, 0.25);
+            s.session.inputs.push(ch);
+            s.toggle_stage("mic", Fx::Plugin);
+            let mut rt = runtime(s);
+            let tap = |rt: &mut rune::Runtime<State>, name: &str| {
+                let [x, y, w, h] = rt
+                    .elements()
+                    .iter()
+                    .find(|e| e.label.as_deref() == Some(name))
+                    .unwrap()
+                    .visible;
+                let (x, y) = (x + w / 2., y + h / 2.);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.02);
+            };
+            assert!(rt.state.session.inputs[0].active(Fx::Plugin));
+            tap(&mut rt, "First");
+            let ch = &rt.state.session.inputs[0];
+            assert_eq!(ch.plugin.as_ref(), Some(&rt.state.plugins[0]));
+            assert_eq!(ch.controls, [(7, 0.25)].into());
+            assert!(!ch.active(Fx::Plugin));
+
+            rt.update(|s, _| s.toggle_stage("mic", Fx::Plugin));
+            rt.frame(0.02);
+            assert!(rt.state.session.inputs[0].active(Fx::Plugin));
+            tap(&mut rt, "Second");
+            let ch = &rt.state.session.inputs[0];
+            assert_eq!(ch.plugin.as_ref(), Some(&rt.state.plugins[1]));
+            assert!(ch.controls.is_empty());
+            assert!(!ch.active(Fx::Plugin));
+
+            // A rescan can finish before the previous buttons leave the screen.
+            let before = rt.state.session.clone();
+            rt.state.plugins.clear();
+            rt.state.save = None;
+            tap(&mut rt, "First");
+            assert!(rt.state.session == before && rt.state.save.is_none());
         });
     }
 
@@ -3404,27 +3796,263 @@ mod tests {
         });
     }
 
+    fn fader_runtime() -> (rune::Runtime<State>, mpsc::Receiver<Session>) {
+        let mut s = State::test_state();
+        s.tab = TUNE;
+        s.inspector = Inspector::Input;
+        s.session.inputs.push(channel("mic"));
+        s.session.inputs[0].gain = -6.;
+        let (tx, rx) = mpsc::channel();
+        s.live_sink = Some(tx);
+        (runtime(s), rx)
+    }
+
+    #[test]
+    fn fader_drag_publishes_once_per_change_against_the_current_gain() {
+        run_ui(|| {
+            let (mut rt, rx) = fader_runtime();
+            let (x, y) = rt.find("inputGainmicTrack").unwrap();
+            // The midpoint is already -6 dB. A no-op must not cancel the drag.
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            assert!(rt.state.save.is_none());
+            assert!(rx.try_recv().is_err());
+
+            rt.pointer_move(x + 11., y);
+            rt.frame(0.02);
+            assert_eq!(rt.state.session.inputs[0].gain, -3.);
+            assert!(rt.state.save.take().is_some());
+            assert!(rx.try_recv().unwrap() == rt.state.session);
+            rt.pointer_move(x + 12., y);
+            rt.frame(0.02);
+            assert!(rt.state.save.is_none());
+            assert!(rx.try_recv().is_err());
+
+            // Another editor changes the gain before the next event on the same tick.
+            rt.update(|s, _| s.session.inputs[0].gain = -17.);
+            rt.pointer_move(x + 10., y);
+            rt.frame(0.02);
+            assert_eq!(rt.state.session.inputs[0].gain, -3.);
+            assert!(rx.try_recv().unwrap() == rt.state.session);
+            rt.pointer_move(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.02);
+            assert_eq!(rt.state.session.inputs[0].gain, -6.);
+            assert!(rx.try_recv().unwrap() == rt.state.session);
+            assert!(rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn fader_drafts_preserve_precision_and_only_close_on_the_matching_no_op() {
+        run_ui(|| {
+            let (mut rt, rx) = fader_runtime();
+            rt.click("inputGainmic");
+            rt.key(rune::Key::Text("25".into()).into());
+            rt.click("applyNumber");
+            assert!(rt.state.number.as_ref().unwrap().invalid);
+            assert!(rt.accessibility_action("panmicTrack", Ak::SetValue, Some(NumericValue(0.2))));
+            rt.frame(0.02);
+            assert!(rt.state.number.as_ref().unwrap().invalid);
+            assert!(rt.accessibility_action(
+                "inputGainmicTrack",
+                Ak::SetValue,
+                Some(NumericValue(-6.1))
+            ));
+            rt.frame(0.02);
+            assert!(rt.state.number.is_none());
+            assert!(rt.state.save.is_none());
+            assert!(rx.try_recv().is_err());
+
+            rt.click("inputGainmic");
+            rt.key(rune::Key::Text("−6.125".into()).into());
+            rt.key(rune::Key::Enter.into());
+            rt.frame(0.02);
+            assert_eq!(rt.state.session.inputs[0].gain, -6.125);
+            assert!(rt.state.number.is_none());
+            assert!(rt.state.save.take().is_some());
+            assert!(rx.try_recv().unwrap() == rt.state.session);
+            rt.click("inputGainmic");
+            rt.click("applyNumber");
+            assert!(rt.state.number.is_none());
+            assert!(rt.state.save.is_none());
+            assert!(rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn fader_accessible_sets_and_steps_publish_only_distinct_pan_values() {
+        run_ui(|| {
+            let (mut rt, rx) = fader_runtime();
+            for value in [37.1, 37.4] {
+                assert!(rt.accessibility_action(
+                    "panmicTrack",
+                    Ak::SetValue,
+                    Some(NumericValue(value))
+                ));
+            }
+            rt.frame(0.02);
+            assert_eq!(rt.state.session.inputs[0].pan, 0.37);
+            for action in [Ak::Increment, Ak::Decrement] {
+                assert!(rt.accessibility_action("panmicTrack", action, None));
+                rt.frame(0.02);
+            }
+            let pans: Vec<_> = rx.try_iter().map(|mix| mix.inputs[0].pan).collect();
+            assert_eq!(pans, [0.37, 0.38, 0.37]);
+        });
+    }
+
+    #[test]
+    fn fader_edits_validate_targets_before_accepting_equal_values() {
+        use FaderEdit::{Accepted, MixerChanged, Rejected};
+
+        let mut s = State::test_state();
+        s.session.inputs.push(channel("mic"));
+        s.session.add_bus(Device::virtual_mic());
+        let id = s.session.outputs[0].device.id.clone();
+        let send = send_gain("mic".into(), id.clone());
+        let master = output_gain(id.clone());
+        let duck = output_ducking(id);
+        assert_eq!(send(&mut s, 0.), Accepted);
+        assert_eq!(master(&mut s, 0.), Accepted);
+        assert_eq!(duck(&mut s, 0.), Accepted);
+        s.session.remove_bus(0);
+        assert_eq!(send(&mut s, 0.), Rejected);
+        assert_eq!(master(&mut s, 0.), Rejected);
+        assert_eq!(duck(&mut s, 0.), Rejected);
+
+        let delay = input_delay("mic".into());
+        let threshold = stage_param("mic".into(), Fx::Gate, 0);
+        s.inspector = Inspector::Input;
+        assert_eq!(delay(&mut s, 0.), Accepted);
+        s.inspector = Inspector::Effect;
+        assert_eq!(delay(&mut s, 0.), Rejected);
+        s.fx = Fx::Gate;
+        let value = Stage::new(Fx::Gate).values[0];
+        assert_eq!(threshold(&mut s, value), Accepted);
+        s.fx = Fx::Plugin;
+        assert_eq!(threshold(&mut s, value), Rejected);
+
+        s.session.inputs[0].plugin = Some("a.vst3".into());
+        s.meters.controls = vec![vec![(7, "Drive".into(), 0.5)].into()];
+        let drive = plugin_control("mic".into(), s.session.inputs[0].plugin.clone(), 7);
+        assert_eq!(drive(&mut s, 50.), MixerChanged);
+        assert_eq!(drive(&mut s, 50.), Accepted);
+        assert_eq!(drive(&mut s, 62.5), MixerChanged);
+        assert_eq!(s.session.inputs[0].controls[&7], 0.625);
+        s.session.inputs[0].plugin = Some("b.vst3".into());
+        assert_eq!(drive(&mut s, 62.5), Rejected);
+        s.session.inputs[0].plugin = Some("a.vst3".into());
+        s.meters.controls.clear();
+        assert_eq!(drive(&mut s, 62.5), Rejected);
+    }
+
+    fn volume_state() -> State {
+        let mut s = State::test_state();
+        s.tab = 1;
+        s.desk.test_virtual_mic = Some(route_status::VirtualMicProbe {
+            supported: true,
+            driver_installed: true,
+            connected: false,
+        });
+        s.devices.outputs.push(Device {
+            id: "speakers".into(),
+            name: "Speakers".into(),
+        });
+        s.devices.volumes.insert(
+            "speakers".into(),
+            Volume {
+                percent: 40.,
+                mute: false,
+            },
+        );
+        s
+    }
+
+    #[test]
+    fn windows_volume_commands_preserve_verification_and_send_review() {
+        run_ui(|| {
+            let mut s = volume_state();
+            s.session.inputs.push(channel("mic"));
+            s.session.add_bus(s.devices.outputs[0].clone());
+            s.session.inputs[0].sends[0] = true;
+            let before = s.session.clone();
+            let (tx, rx) = mpsc::channel();
+            s.live_sink = Some(tx);
+            s.engine = Some(crate::audio::test_engine_for(&s.session));
+            s.meters = crate::audio::Meters::for_session(&s.session);
+            s.meters.frames = 4 * crate::dsp::N as u64;
+            s.meters.inputs[0].audible = true;
+            s.meters.inputs[0].raw = 0.4;
+            s.meters.inputs[0].peak = 0.3;
+            s.meters.inputs[0].window = crate::audio::WindowPeaks {
+                raw: 0.4,
+                stereo: 0.3,
+                mono: 0.3,
+            };
+            guide::open(&mut s);
+            let mut rt = runtime(s);
+            rt.click("guideStep4");
+            rt.update(|s, _| {
+                observe_guide(s);
+                // Silence the meters so only a retained verification can show the banner.
+                s.meters.inputs[0].raw = 0.;
+                s.meters.inputs[0].peak = 0.;
+                s.meters.inputs[0].window = Default::default();
+            });
+            rt.frame(0.02);
+            assert!(rt.find("guideVerifiedBanner").is_some());
+            rt.update(|s, _| s.tab = 0);
+            rt.frame(0.02);
+            rt.click("deskMatrix");
+            rt.click("matrixSendmic|speakers");
+            rt.click("matrixReview");
+            assert!(rt.find("matrixReviewPanel").is_some());
+
+            // Keep the review open while exercising the volume callbacks in Routing.
+            rt.update(|s, _| s.tab = 1);
+            rt.frame(0.02);
+            for value in [40_f32, 73.125] {
+                rt.click("volumespeakers");
+                rt.key(rune::Key::Text(value.to_string()).into());
+                rt.click("applyNumber");
+                assert!(rt.state.number.is_none());
+                let calls = rt.state.volume_calls.as_mut().unwrap();
+                assert_eq!(calls.as_slice(), &[("speakers".into(), Some(value), None)]);
+                calls.clear();
+            }
+            let (x, y) = rt.find("volumespeakersTrack").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            rt.pointer_move(x + 58., y);
+            rt.pointer_up(x + 58., y);
+            rt.frame(0.02);
+            let calls = rt.state.volume_calls.as_ref().unwrap();
+            assert_eq!(calls.first(), Some(&("speakers".into(), Some(50.), None)));
+            assert_eq!(calls.last(), Some(&("speakers".into(), Some(75.), None)));
+            assert_eq!(rt.state.devices.volumes["speakers"].percent, 75.);
+            assert!(rt.state.error.is_empty());
+            assert!(rt.state.session == before);
+            assert!(rt.state.save.is_none());
+            assert!(rx.try_recv().is_err());
+            rt.update(|s, _| s.tab = 0);
+            rt.frame(0.02);
+            assert!(rt.find("matrixReviewPanel").is_some());
+            rt.update(|s, _| s.tab = guide::TAB);
+            rt.frame(0.02);
+            assert!(rt.find("guideVerifiedBanner").is_some());
+        });
+    }
+
     #[test]
     fn windows_volume_drag_and_draft_cancel_on_device_disappearance() {
         run_ui(|| {
-            let speakers = Device {
-                id: "speakers".into(),
-                name: "Speakers".into(),
-            };
-            let headphones = Device {
+            let mut s = volume_state();
+            let speakers = s.devices.outputs[0].clone();
+            s.devices.outputs.push(Device {
                 id: "headphones".into(),
                 name: "Headphones".into(),
-            };
-            let mut s = State::test_state();
-            s.tab = 1;
-            s.devices.outputs = vec![speakers.clone(), headphones.clone()];
-            s.devices.volumes.insert(
-                "speakers".into(),
-                Volume {
-                    percent: 40.,
-                    mute: false,
-                },
-            );
+            });
             s.devices.volumes.insert(
                 "headphones".into(),
                 Volume {
@@ -3443,7 +4071,7 @@ mod tests {
             assert!(!calls.is_empty());
             assert!(calls.iter().all(|(id, _, _)| id == "speakers"));
             rt.state.volume_calls.as_mut().unwrap().clear();
-            rt.state.save = None;
+            assert!(rt.state.save.is_none());
             rt.update(|s, _| {
                 s.devices.outputs.remove(0);
                 s.devices.volumes.remove("speakers");
@@ -3475,7 +4103,7 @@ mod tests {
             rt.frame(0.02);
             assert!(!rt.state.volume_calls.as_ref().unwrap().is_empty());
             rt.state.volume_calls.as_mut().unwrap().clear();
-            rt.state.save = None;
+            assert!(rt.state.save.is_none());
             rt.update(|s, _| {
                 s.devices.outputs.remove(0);
                 s.devices.volumes.remove("speakers");
@@ -3523,7 +4151,7 @@ mod tests {
             rt.frame(0.02);
             assert!(!rt.state.volume_calls.as_ref().unwrap().is_empty());
             rt.state.volume_calls.as_mut().unwrap().clear();
-            rt.state.save = None;
+            assert!(rt.state.save.is_none());
             rt.update(|s, _| {
                 s.devices.outputs.clear();
                 s.devices.volumes.clear();

@@ -1,11 +1,18 @@
 //! Portable voice tuning. Device-dependent effects stay in their original slots.
-use crate::model::{Channel, Fx, ORDER, Session, Stage};
+use crate::{
+    model::{Channel, Fx, ORDER, Session, Stage},
+    storage::{read_optional, write_atomic},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::PathBuf, sync::LazyLock};
+use std::{path::PathBuf, sync::LazyLock};
 
 fn portable(kind: Fx) -> bool {
     !matches!(kind, Fx::Echo | Fx::Plugin)
+}
+
+pub(crate) fn tuning(ch: &Channel) -> impl Iterator<Item = &Stage> {
+    ch.stages.iter().filter(|s| portable(s.kind))
 }
 
 fn write_portable(stages: &mut [Stage], next: &[Stage]) {
@@ -26,6 +33,9 @@ pub struct Preview {
 pub struct Preset {
     pub name: String,
     stages: Vec<Stage>,
+    // Identity of this save within the open library, independent of list order.
+    #[serde(skip)]
+    pub(crate) revision: u64,
     #[serde(skip)]
     pub description: &'static str,
 }
@@ -48,6 +58,7 @@ impl Preset {
         Self {
             name: name.into(),
             stages,
+            revision: 0,
             description,
         }
     }
@@ -58,10 +69,7 @@ impl Preset {
         self.stages.iter().filter(|s| s.on).map(|s| s.kind)
     }
     pub fn matches(&self, ch: &Channel) -> bool {
-        ch.stages
-            .iter()
-            .filter(|s| portable(s.kind))
-            .eq(&self.stages)
+        tuning(ch).eq(&self.stages)
     }
     fn validate(&self) -> Result<()> {
         validate_name(&self.name)?;
@@ -144,6 +152,7 @@ fn validate_name(name: &str) -> Result<()> {
 pub struct Library {
     path: PathBuf,
     saved: Vec<Preset>,
+    last_revision: u64,
     pub problem: Option<String>,
 }
 
@@ -154,10 +163,10 @@ impl Library {
             ..Self::default()
         };
         let load = |lib: &mut Self| -> Result<()> {
-            if !lib.path.try_exists()? {
+            let Some(bytes) = read_optional(&lib.path)? else {
                 return Ok(());
-            }
-            let saved: Vec<Preset> = serde_json::from_slice(&fs::read(&lib.path)?)?;
+            };
+            let saved: Vec<Preset> = serde_json::from_slice(&bytes)?;
             for preset in saved {
                 preset.validate()?;
                 ensure!(lib.find(&preset.name).is_none(), "Duplicate preset name");
@@ -201,14 +210,11 @@ impl Library {
             existing.is_none() || replace,
             "That name is in use. Confirm replacement or choose another name."
         );
+        let revision = self.last_revision.wrapping_add(1);
         let next = Preset {
             name: name.into(),
-            stages: ch
-                .stages
-                .iter()
-                .filter(|s| portable(s.kind))
-                .cloned()
-                .collect(),
+            revision,
+            stages: tuning(ch).cloned().collect(),
             description: "",
         };
         next.validate()?;
@@ -217,7 +223,9 @@ impl Library {
             saved.retain(|p| p.name != old.name);
         }
         saved.insert(0, next);
-        self.commit(saved)
+        self.commit(saved)?;
+        self.last_revision = revision;
+        Ok(())
     }
     pub fn remove(&mut self, name: &str) -> Result<()> {
         let old = self.find(name).context("Unknown preset")?;
@@ -231,32 +239,12 @@ impl Library {
             self.problem.is_none(),
             "Repair presets.json and reopen Faderbird before saving."
         );
-        let tmp = self
-            .path
-            .with_extension(format!("{}.tmp", std::process::id()));
-        fs::create_dir_all(self.path.parent().context("Invalid preset path")?)?;
-        let mut file = fs::File::create_new(&tmp)?;
-        let result = (|| -> Result<()> {
-            file.write_all(&serde_json::to_vec_pretty(&saved)?)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &self.path)?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(tmp);
-            return Err(e);
-        }
+        write_atomic(&self.path, &serde_json::to_vec_pretty(&saved)?)?;
         self.saved = saved;
         Ok(())
     }
     pub fn apply(&self, ch: &mut Channel, name: Option<&str>) -> Result<()> {
-        let before: Vec<_> = ch
-            .stages
-            .iter()
-            .filter(|s| portable(s.kind))
-            .cloned()
-            .collect();
+        let before: Vec<_> = tuning(ch).cloned().collect();
         let next = match name {
             Some(name) => self
                 .find(name)
@@ -324,14 +312,16 @@ impl Library {
 mod tests {
     use super::*;
     use crate::model::Device;
+    use std::fs;
 
     #[test]
     fn presets_roundtrip_and_keep_device_controls_out_of_the_library() -> Result<()> {
-        let path = std::env::temp_dir().join(format!(
-            "faderbird-presets-{:016x}.json",
-            getrandom::u64().unwrap()
-        ));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("presets.json");
         let mut library = Library::open(path.clone());
+        assert!(library.problem.is_none());
+        assert!(library.saved.is_empty());
+        assert!(!path.exists());
         for preset in FACTORY.iter() {
             preset.validate()?;
         }
@@ -346,6 +336,7 @@ mod tests {
         let saved = fs::read_to_string(&path)?;
         assert!(!saved.contains("private-path"));
         let mut library = Library::open(path.clone());
+        assert!(library.problem.is_none());
         let mut headset = Channel::new(Device::default(), 2);
         headset.stages.swap(1, 7);
         headset.stages[7].on = true;
@@ -371,22 +362,94 @@ mod tests {
         assert!(mic.alternate.is_none());
         assert!(!serde_json::to_string(&headset)?.contains("alternate"));
         library.remove("my desk")?;
-        assert!(Library::open(path.clone()).find("My desk").is_none());
+        assert!(Library::open(path).find("My desk").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_or_unreadable_store_blocks_preset_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("presets.json");
+        let mic = Channel::new(Device::default(), 1);
         fs::write(&path, b"broken")?;
         let mut broken = Library::open(path.clone());
-        assert!(broken.problem.is_some() && broken.save(&mic, "Desk", false).is_err());
+        assert!(broken.problem.is_some());
+        assert!(broken.save(&mic, "Desk", false).is_err());
+        assert!(broken.saved.is_empty());
         assert_eq!(fs::read(&path)?, b"broken");
-        fs::remove_file(path)?;
+
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        let mut unreadable = Library::open(path.clone());
+        assert!(unreadable.problem.is_some());
+        assert!(unreadable.save(&mic, "Desk", false).is_err());
+        assert!(unreadable.saved.is_empty());
+        assert!(path.is_dir());
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn dangling_link_blocks_preset_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("presets.json");
+        if !crate::storage::try_dangling_link(&path)? {
+            return Ok(());
+        }
+        let mic = Channel::new(Device::default(), 1);
+        let mut library = Library::open(path.clone());
+        assert!(library.problem.is_some());
+        assert!(library.save(&mic, "Desk", false).is_err());
+        assert!(library.saved.is_empty());
+        assert_eq!(fs::read_link(&path)?, PathBuf::from("missing.json"));
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_pid_file_does_not_block_or_get_removed_by_preset_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("presets.json");
+        let stale = dir
+            .path()
+            .join(format!("presets.{}.tmp", std::process::id()));
+        fs::write(&stale, b"keep me")?;
+        let mic = Channel::new(Device::default(), 1);
+        let mut library = Library::open(path.clone());
+        library.save(&mic, "Desk", false)?;
+        library.save(&mic, "Desk", true)?;
+        assert!(Library::open(path).find("Desk").unwrap().matches(&mic));
+        assert_eq!(fs::read(stale)?, b"keep me");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_rename_preserves_presets_and_cleans_up() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("presets.json");
+        let original = dir.path().join("original.json");
+        let mic = Channel::new(Device::default(), 1);
+        Library::open(path.clone()).save(&mic, "Desk", false)?;
+        let bytes = fs::read(&path)?;
+        let mut library = Library::open(path.clone());
+        assert!(library.problem.is_none());
+        assert_eq!(library.saved.len(), 1);
+
+        fs::rename(&path, &original)?;
+        fs::create_dir(&path)?;
+        assert!(library.save(&mic, "New", false).is_err());
+        assert_eq!(serde_json::to_vec_pretty(&library.saved)?, bytes);
+        assert!(path.is_dir());
+        assert_eq!(fs::read(original)?, bytes);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
         Ok(())
     }
 
     #[test]
     fn preview_overlay_keeps_original_device_state_and_ab_until_commit() -> Result<()> {
-        let path = std::env::temp_dir().join(format!(
-            "faderbird-preview-{:016x}.json",
-            getrandom::u64().unwrap()
-        ));
-        let mut library = Library::open(path.clone());
+        let dir = tempfile::tempdir()?;
+        let mut library = Library::open(dir.path().join("presets.json"));
         let mut custom_source = Channel::new(
             Device {
                 id: "donor".into(),
@@ -516,7 +579,6 @@ mod tests {
                 .matches(&session.inputs[0])
         );
 
-        let _ = fs::remove_file(path);
         Ok(())
     }
 }

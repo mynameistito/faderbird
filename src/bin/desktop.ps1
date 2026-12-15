@@ -1,5 +1,19 @@
 # Local Windows accessibility client. No MCP connection or foreground keystrokes.
+param([switch]$FunctionsOnly)
 $ErrorActionPreference = 'Stop'
+
+function Set-FaderbirdSlider($pattern, [string]$text) {
+    $value = [double]::Parse($text, [Globalization.NumberStyles]::Float,
+        [Globalization.CultureInfo]::InvariantCulture)
+    $range = $pattern.Current
+    if ([double]::IsNaN($value) -or [double]::IsInfinity($value) -or
+        $value -lt $range.Minimum -or $value -gt $range.Maximum) {
+        throw 'Value outside slider range.'
+    }
+    $pattern.SetValue($value)
+}
+
+if ($FunctionsOnly) { return }
 [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 try {
     $request = [Console]::ReadLine() | ConvertFrom-Json
@@ -88,9 +102,7 @@ try {
                 if ($pattern.Current.ToggleState.ToString() -eq 'Indeterminate') { throw 'Indeterminate switch.' }
                 if ($pattern.Current.ToggleState.ToString() -ne $request.value) { $pattern.Toggle() }
             } elseif ($node.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$pattern)) {
-                $value = [double]::Parse($request.value, [Globalization.CultureInfo]::InvariantCulture)
-                if ([double]::IsNaN($value) -or [double]::IsInfinity($value) -or $value -lt $pattern.Current.Minimum -or $value -gt $pattern.Current.Maximum) { throw 'Value outside slider range.' }
-                $pattern.SetValue($value)
+                Set-FaderbirdSlider $pattern $request.value
             } else {
                 $node.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($request.value)
             }

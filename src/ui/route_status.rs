@@ -33,16 +33,16 @@ impl VirtualMicFacts {
 
     fn from_state(s: &State) -> Self {
         let (supported, connected) = Self::availability(s);
-        let installed = || connected || crate::microphone::installed();
+        #[cfg(not(test))]
+        let driver_installed = connected || crate::microphone::installed();
         #[cfg(test)]
-        let installed = || {
-            s.desk
-                .test_virtual_mic
-                .map_or_else(installed, |probe| probe.driver_installed)
-        };
+        let driver_installed = s
+            .desk
+            .test_virtual_mic
+            .map_or(connected, |probe| probe.driver_installed);
         Self {
             supported,
-            driver_installed: installed(),
+            driver_installed,
             connected,
             attaching: s.attaching.is_some(),
             installing: s.installing,
@@ -307,8 +307,10 @@ impl<'a> ViewStatus<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HeaderAction {
-    ToggleMix,
+    Start,
+    Stop,
     OpenRouting,
+    Disabled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,7 +320,6 @@ pub(super) struct HeaderStatus {
     pub status_color: u32,
     pub cta: &'static str,
     pub cta_label: &'static str,
-    pub stop_style: bool,
     pub action: HeaderAction,
 }
 
@@ -355,8 +356,7 @@ fn header_from(
             status_color,
             cta: "Stop mix",
             cta_label: "Stop mix",
-            stop_style: true,
-            action: HeaderAction::ToggleMix,
+            action: HeaderAction::Stop,
         };
     }
     if stopping {
@@ -366,8 +366,7 @@ fn header_from(
             status_color: MUTED,
             cta: "Stopping…",
             cta_label: "Stopping mix",
-            stop_style: false,
-            action: HeaderAction::ToggleMix,
+            action: HeaderAction::Disabled,
         };
     }
     if no_outputs {
@@ -377,7 +376,6 @@ fn header_from(
             status_color: MUTED,
             cta: "Choose output",
             cta_label: "Choose an output in Routing",
-            stop_style: false,
             action: HeaderAction::OpenRouting,
         };
     }
@@ -402,8 +400,7 @@ fn header_from(
                     status_color,
                     cta: "Start mix",
                     cta_label: "Start mix",
-                    stop_style: false,
-                    action: HeaderAction::ToggleMix,
+                    action: HeaderAction::Start,
                 };
             }
         };
@@ -413,7 +410,6 @@ fn header_from(
             status_color: AMBER,
             cta,
             cta_label,
-            stop_style: false,
             action: HeaderAction::OpenRouting,
         };
     }
@@ -427,8 +423,7 @@ fn header_from(
         status_color,
         cta: "Start mix",
         cta_label: "Start mix",
-        stop_style: false,
-        action: HeaderAction::ToggleMix,
+        action: HeaderAction::Start,
     }
 }
 
@@ -546,12 +541,143 @@ mod tests {
     }
 
     fn mock_engine() -> (Engine, mpsc::Receiver<EngineUpdate>) {
-        // An empty session exits the worker immediately before opening any device.
-        let mut engine = crate::audio::start(crate::model::Session::default(), None);
+        let mut engine = crate::audio::test_engine();
         let (update, rx) = mpsc::channel();
         engine.update = update;
-        engine.report = mpsc::channel().1;
         (engine, rx)
+    }
+
+    fn header_runtime(connected: bool) -> rune::Runtime<State> {
+        let mut s = State::test_state();
+        s.session.add_bus(Device::virtual_mic());
+        s.desk.test_virtual_mic = Some(VirtualMicProbe {
+            supported: true,
+            driver_installed: true,
+            connected,
+        });
+        rune::Runtime::new(
+            s,
+            |s, _| top(s, &ViewStatus::new(s)),
+            (1070., 650.),
+            rune::Env::new(true, 1.),
+        )
+    }
+
+    fn assert_header_action(rt: &rune::Runtime<State>, key: &str, text: &str, focusable: bool) {
+        assert_eq!(text_of(rt, "headerAction"), text);
+        let surface = element_by_key(rt, "headerAction");
+        let button = element_by_key(rt, key);
+        let status = element_by_key(rt, "headerStatus").rect;
+        assert!(
+            status[0] + status[2] <= surface.rect[0],
+            "{text}: status {status:?} overlaps action {:?}",
+            surface.rect
+        );
+        assert!(surface.rect[0] + surface.rect[2] <= 1070.);
+        assert_eq!(button.focusable, focusable);
+        assert_eq!(button.role == "button", focusable);
+        assert_eq!(button.rect, surface.rect);
+        assert_eq!(button.rect[3], 38.);
+        assert_eq!(button.opacity, 1.);
+        let prefix = format!("{}/", surface.path);
+        for el in rt
+            .elements()
+            .iter()
+            .filter(|el| el.path.starts_with(&prefix))
+        {
+            assert!(!el.exiting, "old header element still present: {}", el.path);
+            if el.focusable || el.focused {
+                assert!(focusable);
+                assert_eq!(el.key.as_deref(), Some(key));
+            }
+        }
+    }
+
+    #[test]
+    fn mix_header_disables_stopping_then_opens_routing() {
+        let mut rt = header_runtime(false);
+        let (release, wait) = mpsc::channel::<()>();
+        rt.update(|s, _| {
+            s.retiring = Some(thread::spawn(move || {
+                let _ = wait.recv();
+            }));
+            s.error = "Keep this message".into();
+        });
+        rt.frame(0.);
+        assert_header_action(&rt, "headerStopping", "Stopping…", false);
+        tap(&mut rt, "headerAction");
+        assert_eq!(rt.state.tab, 0);
+        assert_eq!(rt.state.error, "Keep this message");
+        assert!(rt.state.engine.is_none());
+        assert!(rt.state.stopping());
+
+        release.send(()).unwrap();
+        rt.update(|s, _| s.retiring.take().unwrap().join().unwrap());
+        rt.frame(0.02);
+        assert_header_action(&rt, "headerRouting", "Connect mic", true);
+        tap(&mut rt, "headerAction");
+        assert_eq!(rt.state.tab, 1);
+        assert!(rt.state.attaching.is_none());
+    }
+
+    #[test]
+    fn mix_header_current_presses_stop_and_validate_start() {
+        let mut rt = header_runtime(true);
+        rt.update(|s, _| s.engine = Some(crate::audio::test_engine_for(&s.session)));
+        rt.frame(0.);
+        rt.click("headerAction");
+        assert!(rt.state.engine.is_none());
+        assert_header_action(&rt, "headerStopping", "Stopping…", false);
+        rt.update(|s, _| s.retiring.take().unwrap().join().unwrap());
+        rt.frame(0.02);
+        assert_header_action(&rt, "headerStart", "Start mix", true);
+
+        // An incomplete session exercises Start without opening a device.
+        rt.click("headerAction");
+        assert!(rt.state.error.contains("input"));
+        assert_eq!(rt.state.tab, 1);
+    }
+
+    #[test]
+    fn mix_header_ignores_stale_start_and_stop_presses() {
+        check_stale_presses(false);
+        check_stale_presses(true);
+    }
+
+    fn check_stale_presses(redraw: bool) {
+        let mut rt = header_runtime(true);
+        rt.frame(0.);
+        assert_header_action(&rt, "headerStart", "Start mix", true);
+        let (x, y) = rt.find("headerAction").unwrap();
+        rt.pointer_down(x, y);
+        rt.update(|s, _| s.engine = Some(crate::audio::test_engine_for(&s.session)));
+        if redraw {
+            rt.frame(0.02);
+            assert_header_action(&rt, "headerStop", "Stop mix", true);
+        }
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+        assert!(rt.state.engine.is_some());
+        assert!(rt.state.retiring.is_none());
+
+        assert_header_action(&rt, "headerStop", "Stop mix", true);
+        let (x, y) = rt.find("headerAction").unwrap();
+        rt.pointer_down(x, y);
+        rt.update(|s, _| {
+            s.engine.take().unwrap().retire().join().unwrap();
+            s.start_when_ready = true;
+        });
+        if redraw {
+            rt.frame(0.02);
+            assert_header_action(&rt, "headerStart", "Start mix", true);
+        }
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+        assert!(rt.state.engine.is_none());
+        assert!(rt.state.start_when_ready);
+        assert!(rt.state.error.is_empty());
+        assert_eq!(rt.state.tab, 0);
+        assert_header_action(&rt, "headerStart", "Start mix", true);
     }
 
     #[test]

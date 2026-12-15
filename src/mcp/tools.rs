@@ -3,6 +3,7 @@ use crate::{
     Action, Channel, Device, Fx, Session,
     dsp::readout_db as db,
     model::{ORDER, OutputMode, SendPatch, Stage},
+    presets::tuning,
 };
 use anyhow::{Context, Result, bail, ensure};
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -123,15 +124,16 @@ tools! {
 
 fn status(s: &State) -> Value {
     let mic = crate::ui::MicrophoneStatus::from_state(s);
+    let routes = crate::signal::Routes::new(s);
     let inputs:Vec<_>=s.session.inputs.iter().enumerate().map(|(i,ch)|{
-        let meter = crate::signal::live_input(s, i);
+        let meter = routes.live_input(i);
         let m = meter.cloned().unwrap_or_default();
         let sends = crate::ui::active_send_ids(&s.session.outputs, ch);
         let gains: BTreeMap<_,_>=s.session.outputs.iter().zip(&ch.send_gain).map(|(o,g)|(&o.device.id,g)).collect();
         json!({"send_gain_db":gains,"id":ch.source.id,"name":ch.source.name,"gain_db":ch.gain,"mute":ch.mute,"solo":ch.solo,
             "active_source":crate::signal::active_source(ch, meter),
-            "capture_review":crate::signal::capture_review(s, i),
-            "why_silent":crate::signal::main_diagnosis(s, i, &mic),"first_quiet_effect":crate::signal::first_quiet_effect(s, i),
+            "capture_review":routes.capture_review(i),
+            "why_silent":routes.main_diagnosis(i, &mic),"first_quiet_effect":routes.first_quiet_effect(i),
             "mono":ch.mono,"pan":ch.pan,"delay_ms":ch.delay,"fallback":ch.fallback,"using_fallback":m.backup,"offline":m.offline,"capture_error":m.capture_error.as_deref(),
             "key":ch.push_key_name().unwrap_or("Invalid"),"hold_to_talk":ch.talk,
             "plugin_meter_dry":m.plugin_meter_dry,
@@ -145,7 +147,7 @@ fn status(s: &State) -> Value {
         .map(|(i, o)| {
             json!({
                 "id":o.device.id,"name":o.device.name,"gain_db":o.gain,"mute":o.mute,"mode":o.mode,
-                "duck_db":o.duck_db,"duck_reduction_db":crate::signal::duck_reduction_db(s,i),
+                "duck_db":o.duck_db,"duck_reduction_db":routes.duck_reduction_db(i),
                 "offline":s.meters.output_error(i).is_some(),"output_error":s.meters.output_error(i),
                 "stereo":crate::signal::stereo(s.meters.stereo_outputs.get(i).copied().unwrap_or_default()),"loudness":s.meters.loudness.get(i),"peak_db":db(s.meters.outputs.get(i).copied().unwrap_or_default())
             })
@@ -191,7 +193,7 @@ fn presets(s: &State, input: Option<&Channel>) -> Value {
 fn chain(s: &State, id: &str) -> Result<Value> {
     let i = input_index(&s.session, id)?;
     let ch = &s.session.inputs[i];
-    let meter = crate::signal::live_input(s, i);
+    let meter = crate::signal::Routes::new(s).live_input(i);
     let stages:Vec<_>=ch.stages.iter().map(|stage|{
         let parameters:Vec<_>=stage.kind.params().iter().zip(&stage.values).map(|(p,value)|
             json!({"name":p.0,"min":p.1,"max":p.2,"default":p.3,"unit":p.4,"value":value})
@@ -232,6 +234,7 @@ enum Outcome {
     Data(Value),
     WaitNv,
     WaitAudio,
+    WaitDevices,
 }
 impl Tool {
     pub(super) fn dispatch(self, s: &mut State, tx: Reply) {
@@ -244,6 +247,11 @@ impl Tool {
             }
             Ok(Outcome::WaitAudio) => {
                 s.mcp.start_reply = Some(tx);
+                return;
+            }
+            Ok(Outcome::WaitDevices) => {
+                s.mcp.next_device_replies.push(tx);
+                start_next_devices(s);
                 return;
             }
             Ok(Outcome::Data(data)) => Ok(data),
@@ -278,7 +286,14 @@ impl Tool {
                     .transpose()?;
                 json!({"profiles":names, "review":review, "error":s.profiles.problem})
             }
-            Self::SaveProfile(a) => json!(s.save_profile(&a.name, a.replace.unwrap_or(false))?),
+            Self::SaveProfile(a) => {
+                let previous = s.profiles.find(&a.name).map(|p| p.name.clone());
+                let summary = s.save_profile(&a.name, a.replace.unwrap_or(false))?;
+                if let Some(name) = previous {
+                    s.profiles_ui.profile_changed(&name, Some(&summary.name));
+                }
+                json!(summary)
+            }
             Self::RecallProfile(a) => {
                 ensure!(a.confirm, "Confirm recall with confirm=true");
                 s.recall_profile(&a.name)?;
@@ -286,8 +301,8 @@ impl Tool {
             }
             Self::DeleteProfile(a) => {
                 ensure!(a.confirm, "Confirm deletion with confirm=true");
-                s.profiles.remove(&a.name)?;
-                s.profiles_ui.reset_after_recall();
+                let removed = s.profiles.remove(&a.name)?;
+                s.profiles_ui.profile_changed(&removed, None);
                 json!({"deleted":a.name})
             }
             Self::ReplaceInput(a) => {
@@ -325,12 +340,7 @@ impl Tool {
                 status(s)
             }
             Self::Signal(a) => crate::signal::report(s, input_index(&s.session, &a.input)?),
-            Self::Devices(_) => {
-                s.refresh();
-                ensure!(s.error.is_empty(), "{}", s.error);
-                json!({"microphones":s.devices.inputs,"applications":s.devices.apps,"paused_applications":s.devices.paused_apps,"playback":s.devices.outputs,
-                    "loopbacks":s.devices.loopbacks(),"volumes":s.devices.volumes,"virtual_microphone":cfg!(windows).then(Device::virtual_mic),"plugins":s.plugins})
-            }
+            Self::Devices(_) => return Ok(WaitDevices),
             Self::Volume(a) => {
                 if let Some(percent) = a.percent {
                     bounded(percent, 0., 100.)?;
@@ -347,7 +357,14 @@ impl Tool {
             }
             Self::SavePreset(a) => {
                 let ch = &s.session.inputs[input_index(&s.session, &a.input)?];
+                let pending_delete = s
+                    .presets
+                    .find(&a.name)
+                    .is_some_and(|p| s.remove_preset.as_ref() == Some(&p.name));
                 s.presets.save(ch, &a.name, a.replace.unwrap_or(false))?;
+                if pending_delete {
+                    s.remove_preset = None;
+                }
                 presets(s, Some(ch))
             }
             Self::DeletePreset(a) => {
@@ -395,6 +412,7 @@ impl Tool {
             }
             _ => {
                 let mut next = s.session.clone();
+                let editing_inputs = matches!(&self, Self::AddInput(_) | Self::RemoveInput(_));
                 let applying_preset = matches!(&self, Self::ApplyPreset(_) | Self::SwapPreset(_));
                 let edited = match &self {
                     Self::ApplyPreset(a) => Some(a.input.clone()),
@@ -407,23 +425,29 @@ impl Tool {
                 self.edit(&mut next, s)?;
                 s.validate_mix_edit(&next, edited.is_some())?;
                 if s.session != next {
-                    let selected = s
-                        .session
-                        .inputs
-                        .get(s.selected)
-                        .and_then(|ch| input_index(&next, &ch.source.id).ok());
-                    s.session = next;
-                    if applying_preset
-                        && let Some(i) = selected
-                        && edited.as_ref() == Some(&s.session.inputs[i].source.id)
+                    let selected = s.selected_in(&next.inputs);
+                    if let Some(i) = selected
+                        && edited.as_ref() == Some(&next.inputs[i].source.id)
                     {
-                        s.history.fill(Default::default());
+                        if !tuning(&s.session.inputs[s.selected]).eq(tuning(&next.inputs[i])) {
+                            s.preset_tuning_revision = s.preset_tuning_revision.wrapping_add(1);
+                        }
+                        if applying_preset {
+                            s.history.fill(Default::default());
+                        }
                     }
-                    if selected != Some(s.selected) {
-                        s.select(selected.unwrap_or(0));
-                        s.inspector = crate::Inspector::Effect;
+                    s.session = next;
+                    if editing_inputs {
+                        s.inputs_changed(selected, 0);
+                    } else {
+                        s.changed();
                     }
-                    s.changed();
+                } else if applying_preset
+                    && s.active_preset_preview()
+                        .is_some_and(|preview| edited.as_ref() == Some(&preview.source_id))
+                {
+                    // Reapplying the committed tuning ends only this input's audition.
+                    s.cancel_preset_preview();
                 }
                 if let Some(id) = edited {
                     chain(s, &id)?
@@ -448,11 +472,10 @@ impl Tool {
         };
         let playback = |id: &str| {
             s.devices
-                .outputs
-                .iter()
-                .find(|d| d.id == id && !d.name.contains("16ch"))
+                .playback_outputs()
+                .find(|d| d.id == id)
                 .cloned()
-                .context("Unknown playback ID. Run list_devices.")
+                .context("Choose an output from list_devices without 16ch in its name.")
         };
         match self {
             Self::AddInput(a) => {
@@ -591,19 +614,13 @@ impl Tool {
                 .presets
                 .apply(&mut session.inputs[input(&a.input)?], None)?,
             Self::Effect(a) => {
-                let ch = &mut session.inputs[input(&a.input)?];
-                if a.effect == Fx::Plugin && a.enabled == Some(true) {
-                    ensure!(
-                        ch.plugin
-                            .as_ref()
-                            .is_some_and(|path| s.plugins.contains(path)),
-                        "Choose a scanned plug-in first"
-                    );
-                }
-                let fx = ch
+                let index = input(&a.input)?;
+                let ch = &mut session.inputs[index];
+                let (stage, fx) = ch
                     .stages
                     .iter_mut()
-                    .find(|f| f.kind == a.effect)
+                    .enumerate()
+                    .find(|(_, f)| f.kind == a.effect)
                     .context("Missing stage")?;
                 if let Some(on) = a.enabled {
                     fx.on = on
@@ -611,6 +628,7 @@ impl Tool {
                 if a.reset == Some(true) {
                     fx.values = Stage::new(a.effect).values
                 }
+                let mut seen = std::collections::HashSet::new();
                 for (key, v) in a.parameters.unwrap_or_default() {
                     let (i, p) = a
                         .effect
@@ -619,7 +637,13 @@ impl Tool {
                         .enumerate()
                         .find(|(_, p)| p.0.eq_ignore_ascii_case(&key))
                         .context("Unknown parameter. Check get_chain.")?;
+                    ensure!(seen.insert(i), "Duplicate parameter: {}", p.0);
                     fx.values[i] = bounded(v, p.1, p.2).with_context(|| key)?;
+                }
+                // Changing an active insert can end an audition and reopen the plug-in.
+                // Compare the final stage so no-op patches and bypass need no file access.
+                if fx.kind == Fx::Plugin && fx.on && *fx != s.session.inputs[index].stages[stage] {
+                    s.check_plugin_enable(ch.plugin.as_deref())?;
                 }
             }
             Self::Move(a) => {
@@ -643,7 +667,7 @@ impl Tool {
                         a.controls.is_none(),
                         "Set controls after enabling the selected plugin"
                     );
-                    ch.plugin = if path == "none" {
+                    let plugin = if path == "none" {
                         None
                     } else {
                         Some(
@@ -654,12 +678,7 @@ impl Tool {
                                 .clone(),
                         )
                     };
-                    ch.controls.clear();
-                    ch.stages
-                        .iter_mut()
-                        .find(|f| f.kind == Fx::Plugin)
-                        .context("Missing insert")?
-                        .on = false;
+                    ch.select_plugin(plugin)?;
                 }
                 for (id, v) in a.controls.unwrap_or_default() {
                     ensure!(
@@ -763,7 +782,52 @@ impl Tool {
     }
 }
 
+fn start_next_devices(s: &mut State) {
+    if s.mcp.device_replies.is_empty()
+        && !s.mcp.next_device_replies.is_empty()
+        && s.discovery.start_refresh()
+    {
+        s.mcp.device_replies = std::mem::take(&mut s.mcp.next_device_replies);
+    }
+}
+
+fn finish_devices(s: &mut State) {
+    s.mcp.device_replies.retain(|tx| !tx.is_closed());
+    s.mcp.next_device_replies.retain(|tx| !tx.is_closed());
+    if s.mcp.device_replies.is_empty() {
+        s.discovery.release_finished();
+    } else if let Some(outcome) = s.discovery.finish_refresh()
+        && let Some(last) = s.mcp.device_replies.pop()
+    {
+        let result = outcome.map(|()| {
+            // Clients resolve volume names from playback. Omitting a 16ch endpoint
+            // can turn an ambiguous name into a match for the wrong device.
+            let playback = s
+                .devices
+                .outputs
+                .iter()
+                .filter(|d| !d.is_mixer() && d.id != "blood:mic");
+            json!({
+                "microphones": s.devices.inputs,
+                "applications": s.devices.apps,
+                "paused_applications": s.devices.paused_apps,
+                "playback": playback.collect::<Vec<_>>(),
+                "loopbacks": s.devices.loopbacks(),
+                "volumes": s.devices.volumes,
+                "virtual_microphone": cfg!(windows).then(Device::virtual_mic),
+                "plugins": s.plugins,
+            })
+        });
+        for tx in s.mcp.device_replies.drain(..) {
+            let _ = tx.send(result.clone().map_err(anyhow::Error::msg));
+        }
+        let _ = last.send(result.map_err(anyhow::Error::msg));
+    }
+    start_next_devices(s);
+}
+
 pub(super) fn finish(s: &mut State) {
+    finish_devices(s);
     if s.waiting.is_none()
         && let Some(tx) = s.mcp.nv_reply.take()
     {

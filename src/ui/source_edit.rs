@@ -69,6 +69,14 @@ pub(crate) fn active_send_ids(outputs: &[Bus], ch: &Channel) -> Vec<String> {
         .collect()
 }
 
+fn input_send_ids(s: &State, id: &str) -> Option<Vec<String>> {
+    let index = input_index(s, id)?;
+    Some(active_send_ids(
+        &s.session.outputs,
+        &s.session.inputs[index],
+    ))
+}
+
 fn is_missing_source(s: &State, ch: &Channel) -> bool {
     let meter = s.meters.inputs.get(s.selected);
     if meter.is_some_and(|m| m.offline || m.backup) {
@@ -93,6 +101,61 @@ pub(super) fn is_standby(s: &State) -> bool {
             .is_none_or(std::thread::JoinHandle::is_finished)
 }
 
+impl State {
+    pub(crate) fn selected_in(&self, inputs: &[Channel]) -> Option<usize> {
+        let id = &self.session.inputs.get(self.selected)?.source.id;
+        inputs.iter().position(|ch| ch.source.id == *id)
+    }
+
+    // `selected` is the surviving source's new position. A fallback at the
+    // very same row still represents a new source and must lose the old edits.
+    pub(crate) fn inputs_changed(&mut self, selected: Option<usize>, fallback: usize) {
+        let exists = |id: &str| self.session.inputs.iter().any(|ch| ch.source.id == id);
+        self.source_edit
+            .remove_input
+            .take_if(|confirm| !exists(&confirm.target_id));
+        self.source_edit
+            .replace
+            .take_if(|draft| !exists(&draft.target_id));
+
+        // Card and routing edits can belong to a different input than the inspector.
+        let number = self.number.take().filter(|draft| {
+            let key = &draft.key;
+            if let Some(id) = key
+                .strip_prefix("inputGain")
+                .or_else(|| key.strip_prefix("deskGain"))
+            {
+                return exists(id);
+            }
+            if let Some(route) = key
+                .strip_prefix("sendGain")
+                .or_else(|| key.strip_prefix("deskLevel"))
+            {
+                return self.session.outputs.iter().any(|bus| {
+                    route
+                        .strip_suffix(&bus.device.id)
+                        .and_then(|s| s.strip_suffix('|'))
+                        .is_some_and(exists)
+                });
+            }
+            selected.is_some()
+                || ["busGain", "deskMaster", "deskDuck", "volume"]
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+        });
+        if let Some(index) = selected {
+            self.selected = index;
+        } else {
+            self.inspector = Inspector::Effect;
+            self.preset_name = rune::TextEdit::new(String::new());
+            self.reset_selection(fallback.min(self.session.inputs.len().saturating_sub(1)));
+        }
+        // changed() revalidates the audition and publishes once, after selection settles.
+        self.changed();
+        self.number = number;
+    }
+}
+
 fn confirm_remove_input(s: &mut State, id: &str) {
     let Some(confirm) = s
         .source_edit
@@ -109,32 +172,15 @@ fn confirm_remove_input(s: &mut State, id: &str) {
         s.error = LIVE_LAST_ERROR.into();
         return;
     }
-    let keep_selected = s.selected != index && s.selected < s.session.inputs.len();
+    let selected_id = s
+        .session
+        .inputs
+        .get(s.selected)
+        .map(|ch| ch.source.id.clone());
     s.session.inputs.remove(index);
-    let replace = s
-        .source_edit
-        .replace
-        .take()
-        .filter(|draft| draft.target_id != id);
-    // Card gain edits follow their own source; Inspector edits follow the selection.
-    let number = s
-        .number
-        .take()
-        .filter(|draft| match draft.key.strip_prefix("inputGain") {
-            Some(source_id) => input_index(s, source_id).is_some(),
-            None => keep_selected,
-        });
-    if keep_selected {
-        s.selected -= usize::from(index < s.selected);
-    } else {
-        s.inspector = Inspector::Effect;
-        s.preset_name = rune::TextEdit::new(String::new());
-        s.select(index.min(s.session.inputs.len().saturating_sub(1)));
-    }
-    s.source_edit.replace = replace;
+    let selected = selected_id.as_deref().and_then(|id| input_index(s, id));
     s.error.clear();
-    s.changed();
-    s.number = number;
+    s.inputs_changed(selected, index);
 }
 
 fn confirm_remove_output(s: &mut State, id: &str) {
@@ -466,7 +512,8 @@ pub(crate) fn replace_input(
             "Restoring sends requires expected_sends. Review this input's sends in get_status first.",
         )?
     } else {
-        Vec::new()
+        // MCP can turn sends off in one request without a prior desktop review.
+        input_send_ids(s, &target_id).context("That input is no longer in the mix.")?
     };
     let candidate = s
         .devices
@@ -483,9 +530,7 @@ pub(crate) fn replace_input(
         restore_sends,
         show_paused: false,
     };
-    validate_and_apply_replace(s, &draft)?;
-    s.source_edit.clear();
-    Ok(())
+    validate_and_apply_replace(s, &draft)
 }
 
 fn validate_and_apply_replace(s: &mut State, draft: &ReplaceDraft) -> Result<()> {
@@ -552,15 +597,15 @@ fn validate_and_apply_replace(s: &mut State, draft: &ReplaceDraft) -> Result<()>
     let validated = s.devices.new_channel(fresh_device, next.outputs.len())?;
 
     let ch = &mut next.inputs[index];
-    if draft.restore_sends {
-        // Output IDs are unique. Require the entire reviewed set in either order.
-        let current = active_send_ids(&next.outputs, ch);
-        ensure!(
-            current.len() == draft.preview_sends.len()
-                && current.iter().all(|id| draft.preview_sends.contains(id)),
-            "Send destinations changed. Review the active sends again before replacing."
-        );
-    } else {
+    // Output IDs are unique. Require the entire reviewed set in either order,
+    // even when confirming that all of those sends should be turned off.
+    let current = active_send_ids(&next.outputs, ch);
+    ensure!(
+        current.len() == draft.preview_sends.len()
+            && current.iter().all(|id| draft.preview_sends.contains(id)),
+        "Send destinations changed. Review the active sends again before replacing."
+    );
+    if !draft.restore_sends {
         ch.sends = validated.sends;
     }
 
@@ -579,42 +624,30 @@ fn validate_and_apply_replace(s: &mut State, draft: &ReplaceDraft) -> Result<()>
         "That replacement would route NVIDIA Broadcast back into itself. Leave sends off or select a physical mic in Broadcast first."
     );
 
+    let selected = s.selected_in(&next.inputs);
     s.session = next;
     s.start_when_ready = false;
-    s.selected = index;
     s.meters = crate::audio::Meters::default();
-    s.history.fill(crate::dsp::StageLevel::default());
     s.error.clear();
-    s.changed();
+    s.inputs_changed(selected, index);
     Ok(())
 }
 
 fn confirm_replace_source(s: &mut State) {
-    let Some(draft) = s.source_edit.replace.clone() else {
+    let Some(mut draft) = s.source_edit.replace.take() else {
         return;
     };
-    match validate_and_apply_replace(s, &draft) {
-        Ok(()) => {
-            s.source_edit.replace = None;
+    let reviewing_input = s.inspector == Inspector::Input;
+    if let Err(error) = validate_and_apply_replace(s, &draft) {
+        s.error = format!("{error:#}");
+        if let Some(preview_sends) = input_send_ids(s, &draft.target_id) {
+            draft.restore_sends = false;
+            draft.preview_sends = preview_sends;
+            s.source_edit.replace = Some(draft);
         }
-        Err(error) => {
-            s.error = format!("{error:#}");
-            let refreshed = s.source_edit.replace.as_ref().and_then(|active| {
-                s.session
-                    .inputs
-                    .iter()
-                    .find(|ch| ch.source.id == active.target_id)
-                    .map(|ch| active_send_ids(&s.session.outputs, ch))
-            });
-            if let Some(preview_sends) = refreshed {
-                if let Some(active) = &mut s.source_edit.replace {
-                    active.restore_sends = false;
-                    active.preview_sends = preview_sends;
-                }
-            } else {
-                s.source_edit.replace = None;
-            }
-        }
+    } else if reviewing_input {
+        // Keep the desktop reviewer's input settings open on the replacement.
+        s.inspector = Inspector::Input;
     }
 }
 
@@ -973,13 +1006,7 @@ pub(super) fn replace_section(s: &State, ch: &Channel) -> Option<El> {
                     let Some(active) = s.source_edit.replace.as_ref() else {
                         return;
                     };
-                    let preview_sends = s
-                        .session
-                        .inputs
-                        .iter()
-                        .find(|c| c.source.id == active.target_id)
-                        .map(|c| active_send_ids(&s.session.outputs, c))
-                        .unwrap_or_default();
+                    let preview_sends = input_send_ids(s, &active.target_id).unwrap_or_default();
                     if let Some(active) = &mut s.source_edit.replace {
                         active.candidate = Some(dev.clone());
                         active.preview_sends = preview_sends;
@@ -1365,6 +1392,135 @@ mod tests {
             tap(&mut rt, "confirmRemoveOutputvoxarc:mic");
             assert!(rt.state.session.outputs.is_empty());
             assert!(!rt.state.session.broadcast_mix);
+        });
+    }
+
+    #[test]
+    fn source_identity_edit_keeps_drafts_only_for_surviving_inputs() {
+        let device = |id: &str| Device {
+            id: id.into(),
+            name: id.into(),
+        };
+        let mut s = State::test_state();
+        s.session.add_bus(device("phones"));
+        for id in ["first", "selected", "last"] {
+            s.session.inputs.push(Channel::new(device(id), 1));
+        }
+        s.devices.inputs = vec![device("new"), device("spare")];
+        s.tab = TUNE;
+        s.selected = 1;
+        s.inspector = Inspector::Input;
+        let review = ReplaceDraft {
+            target_id: "selected".into(),
+            candidate: Some(device("spare")),
+            preview_sends: vec!["phones".into()],
+            restore_sends: true,
+            show_paused: false,
+        };
+        s.source_edit.replace = Some(review.clone());
+        let confirm = |id: &str| RemoveConfirm {
+            target_id: id.into(),
+            target_name: id.into(),
+        };
+        s.source_edit.remove_input = Some(confirm("first"));
+        s.source_edit.remove_output = Some(confirm("phones"));
+        let edit = |key: &str| NumberEdit {
+            key: key.into(),
+            field: rune::TextEdit::new("-3.5"),
+            invalid: false,
+        };
+        s.number = Some(edit("panselected"));
+        replace_input(&mut s, "first".into(), "new", false, None).unwrap();
+        assert_eq!(s.selected, 1);
+        assert!(s.inspector == Inspector::Input);
+        assert_eq!(s.source_edit.replace.as_ref(), Some(&review));
+        assert!(s.source_edit.remove_input.is_none());
+        assert_eq!(s.number.as_ref().unwrap().field.text, "-3.5");
+
+        // A card can be edited independently of the selected input.
+        s.number = Some(edit("inputGainnew"));
+        assert!(request_remove_input(&mut s, "new"));
+        confirm_remove_input(&mut s, "new");
+        assert!(s.number.is_none());
+        assert_eq!(s.selected, 0);
+        assert_eq!(s.source_edit.replace.as_ref(), Some(&review));
+
+        s.number = Some(edit("deskLevellast|phones"));
+        s.source_edit.remove_input = Some(confirm("last"));
+        replace_input(&mut s, "selected".into(), "new", false, None).unwrap();
+        assert!(s.source_edit.replace.is_none());
+        assert_eq!(s.source_edit.remove_input, Some(confirm("last")));
+        assert_eq!(s.source_edit.remove_output, Some(confirm("phones")));
+        assert_eq!(s.number.as_ref().unwrap().key, "deskLevellast|phones");
+        confirm_remove_input(&mut s, "last");
+        assert!(s.number.is_none());
+    }
+
+    #[test]
+    fn source_identity_review_refreshes_changed_sends_before_replacement() {
+        run_ui_test(|| {
+            let mut s = State::test_state();
+            let device = |id: &str| Device {
+                id: id.into(),
+                name: id.into(),
+            };
+            s.session.add_bus(device("phones"));
+            s.session.add_bus(device("monitor"));
+            s.session.inputs.push(Channel::new(device("old"), 2));
+            s.session.inputs[0].sends.fill(false);
+            s.devices.inputs.push(device("new"));
+            s.tab = TUNE;
+            s.inspector = Inspector::Input;
+            let (tx, updates) = std::sync::mpsc::channel();
+            s.live_sink = Some(tx);
+            let mut rt = rune::Runtime::new(
+                s,
+                super::super::view,
+                (1220., 1100.),
+                rune::Env::new(true, 1.),
+            );
+            rt.click("replaceSource");
+            rt.click("replacePick-new");
+
+            // Each change invalidates the preceding review, including an empty set
+            // and a swap that leaves the number of destinations unchanged.
+            for (sends, restore) in [
+                ([true, false], false),
+                ([false, true], false),
+                ([false, false], false),
+                ([true, false], false),
+                ([true, true], true),
+            ] {
+                if restore {
+                    rt.click("replaceRestoreSends");
+                    assert!(rt.state.source_edit.replace.as_ref().unwrap().restore_sends);
+                }
+                rt.update(|s, _| s.session.inputs[0].sends = sends.into());
+                let before = rt.state.session.clone();
+                rt.click("confirmReplaceSource");
+                assert!(rt.state.error.contains("Send destinations changed"));
+                assert!(rt.state.session == before && rt.state.save.is_none());
+                assert!(updates.try_recv().is_err());
+                let draft = rt.state.source_edit.replace.as_ref().unwrap();
+                assert_eq!(draft.candidate.as_ref().unwrap().id, "new");
+                assert!(!draft.restore_sends);
+                assert_eq!(
+                    draft.preview_sends,
+                    active_send_ids(&before.outputs, &before.inputs[0])
+                );
+                assert_eq!(rt.find("replaceDest-phones").is_some(), sends[0]);
+                assert_eq!(rt.find("replaceDest-monitor").is_some(), sends[1]);
+            }
+
+            // Only order changed, so confirming the refreshed review is sufficient.
+            rt.update(|s, _| s.session.outputs.swap(0, 1));
+            rt.click("confirmReplaceSource");
+            assert!(rt.state.source_edit.replace.is_none());
+            assert!(rt.state.error.is_empty() && rt.state.save.is_some());
+            assert_eq!(rt.state.session.inputs[0].source.id, "new");
+            assert_eq!(rt.state.session.inputs[0].sends, [false, false]);
+            assert!(updates.try_recv().unwrap() == rt.state.session);
+            assert!(updates.try_recv().is_err());
         });
     }
 

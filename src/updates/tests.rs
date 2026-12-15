@@ -85,6 +85,104 @@ fn verify_published_installer() -> Result<()> {
     Ok(())
 }
 
+fn fake_updates() -> Updates {
+    Updates {
+        fake_workers: Some(Vec::new()),
+        ..Default::default()
+    }
+}
+
+fn assert_reopens_error(fail: impl FnOnce(mpsc::Sender<Result<Completed>>), expected: &str) {
+    let mut updates = fake_updates();
+    updates.show();
+    assert!(updates.visible && updates.busy());
+    updates.visible = false;
+    fail(updates.fake_workers.as_mut().unwrap().pop().unwrap());
+    assert!(updates.poll(&mut rune::Tx::default(), || panic!("unexpected save")));
+    assert!(!updates.visible && !updates.busy());
+    assert!(matches!(&updates.screen, Screen::Error(message) if message == expected));
+
+    for _ in 0..2 {
+        updates.show();
+        assert!(updates.visible && !updates.busy());
+        assert!(matches!(&updates.screen, Screen::Error(message) if message == expected));
+        assert!(updates.fake_workers.as_ref().unwrap().is_empty());
+        updates.visible = false;
+    }
+}
+
+#[test]
+fn updater_reopen_preserves_hidden_disconnect() {
+    assert_reopens_error(drop, "Update worker stopped. Please try again.");
+}
+
+#[test]
+fn updater_reopen_preserves_hidden_worker_error() {
+    assert_reopens_error(
+        |worker| {
+            let error = anyhow::anyhow!("offline").context("Check failed");
+            worker.send(Err(error)).unwrap();
+        },
+        "Check failed: offline",
+    );
+}
+
+#[test]
+fn updater_credits_reveals_hidden_error_and_retries_only_on_request() {
+    const ERROR: &str = "Offline during update check";
+    let mut state = crate::State::test_state();
+    state.tab = 5;
+    state.updates = fake_updates();
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::ui::view,
+        (1070., 650.),
+        rune::Env::new(true, 1.),
+    );
+    rt.frame(0.);
+    assert!(rt.find_by_role("button", "Check for updates").is_ok());
+    rt.click("checkForUpdates");
+    assert!(rt.find_by_role("button", "View progress").is_ok());
+    rt.click("backToLicenses");
+    assert!(!rt.state.updates.visible && rt.state.updates.busy());
+    rt.update(|s, tx| {
+        let worker = s.updates.fake_workers.as_mut().unwrap().pop().unwrap();
+        worker.send(Err(anyhow::anyhow!(ERROR))).unwrap();
+        assert!(s.updates.poll(tx, || panic!("unexpected save")));
+    });
+    rt.frame(0.02);
+
+    assert!(!rt.state.updates.visible);
+    assert!(rt.find_by_role("button", "View update error").is_ok());
+    rt.click("checkForUpdates");
+    assert!(rt.state.updates.visible && !rt.state.updates.busy());
+    assert!(rt.state.updates.fake_workers.as_ref().unwrap().is_empty());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| { e.text.as_deref() == Some(ERROR) && e.rect == e.visible && !e.text_cut })
+    );
+    assert!(rt.find_by_role("button", "Check again").is_ok());
+
+    rt.click("checkAgain");
+    assert!(rt.state.updates.busy());
+    assert!(rt.find("checkAgain").is_none());
+    assert!(rt.find_by_role("button", "View progress").is_ok());
+    rt.update(|s, tx| {
+        s.updates.check();
+        let workers = s.updates.fake_workers.as_ref().unwrap();
+        assert_eq!(workers.len(), 1);
+        workers[0]
+            .send(Ok(Completed::Show(Screen::Current)))
+            .unwrap();
+        assert!(s.updates.poll(tx, || panic!("unexpected save")));
+    });
+    rt.frame(0.02);
+    assert!(matches!(rt.state.updates.screen, Screen::Current));
+    assert!(!rt.state.updates.busy());
+    assert!(rt.find_by_role("button", "Check for updates").is_ok());
+}
+
 #[test]
 fn failed_autosave_blocks_install_until_a_retry_succeeds() -> Result<()> {
     let mut pending = Some(std::time::Instant::now());

@@ -1,15 +1,12 @@
 //! Persistent session storage, recovery gating, and independent autosave warnings.
-use crate::model::Session;
+use crate::{model::Session, storage::write_atomic};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-
-static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 pub enum LoadOutcome {
     Loaded(Session),
@@ -58,52 +55,6 @@ pub fn save_to(path: &Path, session: &Session) -> Result<()> {
     saved.inputs.retain(|ch| ch.source.app().is_none());
     let bytes = serde_json::to_vec_pretty(&saved)?;
     write_atomic(path, &bytes)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .context("Invalid session path")?;
-    fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("session.json");
-    let mut last_err = None;
-    for _ in 0..8 {
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let nonce = getrandom::u64().unwrap_or(0);
-        let tmp = parent.join(format!(
-            ".{name}.{}.{seq}.{nonce:016x}.tmp",
-            std::process::id()
-        ));
-        match fs::File::create_new(&tmp) {
-            Ok(mut file) => {
-                let write_result = (|| -> Result<()> {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                // Close before rename or cleanup so Windows never rejects the handle.
-                drop(file);
-                let result = write_result.and_then(|()| {
-                    fs::rename(&tmp, path)?;
-                    Ok(())
-                });
-                if let Err(err) = result {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => last_err = Some(err),
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Err(last_err
-        .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("Could not allocate a temporary session file")))
 }
 
 fn write_unique_backup(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
@@ -156,6 +107,7 @@ fn write_unique_backup(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
 pub struct SessionStore {
     path: Option<PathBuf>,
     load_error: Option<String>,
+    deferred_save: bool,
     save_error: Option<String>,
     pub confirm_replace: bool,
 }
@@ -171,6 +123,7 @@ impl SessionStore {
             Self {
                 path: Some(path),
                 load_error,
+                deferred_save: false,
                 save_error: None,
                 confirm_replace: false,
             },
@@ -182,6 +135,7 @@ impl SessionStore {
         Self {
             path: None,
             load_error: None,
+            deferred_save: false,
             save_error: None,
             confirm_replace: false,
         }
@@ -239,8 +193,12 @@ impl SessionStore {
         save_to(path, session)
     }
 
-    pub fn schedule(&self, pending: &mut Option<Instant>) {
-        if !self.is_blocked() {
+    pub fn schedule(&mut self, pending: &mut Option<Instant>) {
+        if self.is_blocked() {
+            // Remember the edit without arming autosave over an unreadable file.
+            self.deferred_save = true;
+            *pending = None;
+        } else {
             *pending = Some(Instant::now() + Duration::from_millis(350));
         }
     }
@@ -304,20 +262,31 @@ impl SessionStore {
         }
     }
 
-    pub fn retry_load(&mut self) -> LoadOutcome {
+    fn clear_recovery(&mut self) {
+        self.load_error = None;
+        self.deferred_save = false;
+        self.save_error = None;
+    }
+
+    pub fn retry_load(&mut self, pending: &mut Option<Instant>) -> LoadOutcome {
         self.confirm_replace = false;
-        let Some(path) = &self.path else {
-            self.load_error = None;
-            return LoadOutcome::Missing;
-        };
-        let outcome = load_from(path);
+        let outcome = self.path.as_deref().map_or(LoadOutcome::Missing, load_from);
         match &outcome {
-            LoadOutcome::Loaded(_) | LoadOutcome::Missing => {
-                self.load_error = None;
-                self.save_error = None;
+            LoadOutcome::Loaded(_) => {
+                self.clear_recovery();
+                *pending = None;
+            }
+            LoadOutcome::Missing => {
+                // The current mix survives, but a startup placeholder isn't an edit.
+                let edited = self.deferred_save;
+                self.clear_recovery();
+                if edited {
+                    self.schedule(pending);
+                }
             }
             LoadOutcome::Failed(err) => {
                 self.load_error = Some(err.clone());
+                self.deferred_save |= pending.take().is_some();
             }
         }
         outcome
@@ -326,8 +295,7 @@ impl SessionStore {
     pub fn backup_and_replace(&mut self, session: &Session) -> Result<Option<PathBuf>> {
         self.confirm_replace = false;
         let Some(path) = self.path.clone() else {
-            self.load_error = None;
-            self.save_error = None;
+            self.clear_recovery();
             return Ok(None);
         };
         let backup = match fs::read(&path) {
@@ -380,8 +348,7 @@ impl SessionStore {
             self.load_error = Some(msg.clone());
             bail!("{msg}");
         }
-        self.load_error = None;
-        self.save_error = None;
+        self.clear_recovery();
         Ok(backup)
     }
 }
@@ -390,7 +357,7 @@ impl SessionStore {
 mod tests {
     use super::*;
     use crate::model::{Channel, Device, Fx, ORDER};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn sample_session() -> Session {
         let mut session = Session::default();
@@ -452,10 +419,51 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn invalid_mixer_settings_block_writes_until_repaired() -> Result<()> {
+    fn assert_blocked_until_repaired(bytes: &[u8], valid: &Value, case: &str) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("session.json");
+        fs::write(&path, bytes)?;
+        let (mut store, outcome) = SessionStore::open(path.clone());
+        assert!(
+            matches!(outcome, LoadOutcome::Failed(_)),
+            "{case}: {outcome:?}"
+        );
+        assert!(store.is_blocked(), "{case}");
+        assert!(store.save(&Session::default()).is_err(), "{case}");
+        assert_eq!(fs::read(&path)?, bytes, "{case}");
+        let mut pending = None;
+        assert!(
+            matches!(store.retry_load(&mut pending), LoadOutcome::Failed(_)),
+            "{case}"
+        );
+        assert!(store.is_blocked(), "{case}");
+        assert_eq!(fs::read(&path)?, bytes, "{case}");
+
+        fs::write(&path, serde_json::to_vec(valid)?)?;
+        let mut repaired = match store.retry_load(&mut pending) {
+            LoadOutcome::Loaded(session) => session,
+            other => panic!("failed to reload after repairing {case}: {other:?}"),
+        };
+        assert!(!store.is_blocked(), "{case}");
+        repaired.validate_snapshot()?;
+        repaired.inputs[0].mute = !repaired.inputs[0].mute;
+        store.save(&repaired)?;
+        assert!(parse_session(&fs::read(&path)?)? == repaired, "{case}");
+        Ok(())
+    }
+
+    fn assert_invalid_setting(valid: &Value, field: &str, invalid: Value) -> Result<()> {
+        let case = format!("{field} = {invalid}");
+        let mut data = valid.clone();
+        *data.pointer_mut(field).unwrap() = invalid;
+        let bytes = serde_json::to_vec(&data)?;
+        let profile: Session = serde_json::from_slice(&bytes)?;
+        assert!(profile.validate_snapshot().is_err(), "{case}");
+        assert_blocked_until_repaired(&bytes, valid, &case)
+    }
+
+    #[test]
+    fn invalid_mixer_settings_block_writes_until_repaired() -> Result<()> {
         for (field, invalid, valid) in [
             ("/inputs/0/gain", -37, -36),
             ("/inputs/0/gain", 25, 24),
@@ -470,29 +478,73 @@ mod tests {
             ("/outputs/1/gain", 13, 12),
         ] {
             let mut data = json!(sample_session());
-            *data.pointer_mut(field).unwrap() = json!(invalid);
-            let bytes = serde_json::to_vec(&data)?;
-            let profile: Session = serde_json::from_slice(&bytes)?;
-            assert!(profile.validate_snapshot().is_err(), "{field} = {invalid}");
-            fs::write(&path, &bytes)?;
-            let (mut store, outcome) = SessionStore::open(path.clone());
-            assert!(
-                matches!(outcome, LoadOutcome::Failed(_)),
-                "{field} = {invalid}"
-            );
-            assert!(store.is_blocked());
-            assert!(store.save(&Session::default()).is_err());
-            assert_eq!(fs::read(&path)?, bytes);
-
             *data.pointer_mut(field).unwrap() = json!(valid);
-            fs::write(&path, serde_json::to_vec(&data)?)?;
-            let LoadOutcome::Loaded(repaired) = store.retry_load() else {
-                panic!("failed to reload {field} = {valid}");
-            };
-            assert!(!store.is_blocked());
-            repaired.validate_snapshot()?;
+            assert_invalid_setting(&data, field, json!(invalid))?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn invalid_endpoints_block_writes_until_repaired() -> Result<()> {
+        let mut valid = json!(sample_session());
+        valid["inputs"][0]["fallback"] = json!({"id": "mic-2", "name": "Backup"});
+        valid["reference"] = json!({"id": "phones", "name": "Headphones"});
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "/inputs/0/source",
+                &[
+                    "pid:42:app",
+                    "voxarc:mic",
+                    "blood:mic",
+                    "loopback:",
+                    "loopback: \t",
+                ],
+            ),
+            ("/outputs/1/device", &["pid:42:app", "loopback:phones"]),
+            (
+                "/inputs/0/fallback",
+                &[
+                    "pid:42:app",
+                    "loopback:phones",
+                    "voxarc:mic",
+                    "blood:mic",
+                    "mic-1",
+                ],
+            ),
+            (
+                "/reference",
+                &["pid:42:app", "loopback:phones", "voxarc:mic", "blood:mic"],
+            ),
+        ];
+        for &(field, invalid_ids) in cases {
+            let mut missing = valid.clone();
+            missing
+                .pointer_mut(field)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("id");
+            let bytes = serde_json::to_vec(&missing)?;
+            assert!(
+                serde_json::from_slice::<Session>(&bytes).is_err(),
+                "{field}"
+            );
+            assert_blocked_until_repaired(&bytes, &valid, &format!("{field} missing ID"))?;
+
+            let id_field = format!("{field}/id");
+            for id in ["", " \t"].iter().chain(invalid_ids) {
+                assert_invalid_setting(&valid, &id_field, json!(id))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_plugin_controls_block_writes_until_repaired() -> Result<()> {
+        let mut valid = json!(sample_session());
+        valid["inputs"][0]["controls"] = json!({"7": 0.0, "8": 1.0});
+        assert_invalid_setting(&valid, "/inputs/0/controls/7", json!(-0.01))?;
+        assert_invalid_setting(&valid, "/inputs/0/controls/8", json!(1.01))
     }
 
     #[test]
@@ -701,13 +753,17 @@ mod tests {
         assert_eq!(fs::read(&path)?, corrupt);
 
         // Retry while still corrupt preserves bytes and stays blocked.
-        assert!(matches!(store.retry_load(), LoadOutcome::Failed(_)));
+        assert!(matches!(
+            store.retry_load(&mut pending),
+            LoadOutcome::Failed(_)
+        ));
+        assert!(pending.is_none());
         assert!(store.is_blocked());
         assert_eq!(fs::read(&path)?, corrupt);
 
         // Repair the file externally and retry load -> succeeds and unblocks.
         save_to(&path, &fallback)?;
-        let reloaded = match store.retry_load() {
+        let reloaded = match store.retry_load(&mut pending) {
             LoadOutcome::Loaded(s) => s,
             other => panic!("expected Loaded on retry, got {other:?}"),
         };
@@ -739,6 +795,34 @@ mod tests {
         assert!(store3.backup_and_replace(&fallback).is_err());
         assert!(store3.is_blocked());
         assert!(dir_path.is_dir());
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_backs_up_the_linked_bytes_beside_the_session_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        if !crate::storage::try_dangling_link(&path)? {
+            return Ok(());
+        }
+        let relative = fs::read_link(&path)?;
+        let target = dir.path().join(&relative);
+        let (mut store, outcome) = SessionStore::open(path.clone());
+        assert!(matches!(outcome, LoadOutcome::Failed(_)));
+        let fallback = sample_session();
+        assert!(store.backup_and_replace(&fallback).is_err());
+        assert!(store.is_blocked() && !target.exists());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+
+        fs::write(&target, b"broken")?;
+        let backup = store.backup_and_replace(&fallback)?.unwrap();
+        assert_eq!(backup, dir.path().join("session.backup-1.json"));
+        assert_eq!(fs::read(backup)?, b"broken");
+        assert_eq!(fs::read_link(&path)?, relative);
+        assert!(!store.is_blocked());
+        assert!(matches!(load_from(&target), LoadOutcome::Loaded(s) if s == fallback));
+        assert!(tmp_files(dir.path()).is_empty());
         Ok(())
     }
 

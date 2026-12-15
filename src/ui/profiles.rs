@@ -6,6 +6,7 @@ use crate::profiles::{self, Profile};
 pub(crate) struct Profiles {
     name: rune::TextEdit,
     selected: Option<String>,
+    review_revision: u64,
     confirm_overwrite: Option<String>,
     confirm_delete: Option<String>,
     notice: String,
@@ -16,6 +17,24 @@ impl Profiles {
         self.confirm_overwrite = None;
         self.confirm_delete = None;
         self.notice.clear();
+    }
+
+    fn review(&mut self, name: Option<String>) {
+        self.selected = name;
+        self.review_revision = self.review_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn profile_changed(&mut self, name: &str, replacement: Option<&str>) {
+        if self.selected.as_deref() == Some(name) {
+            self.review(replacement.map(str::to_owned));
+            self.notice.clear();
+        }
+        if self.confirm_overwrite.as_deref() == Some(name) {
+            self.confirm_overwrite = None;
+        }
+        if self.confirm_delete.as_deref() == Some(name) {
+            self.confirm_delete = None;
+        }
     }
 
     pub(crate) fn reset_after_recall(&mut self) {
@@ -52,7 +71,7 @@ fn commit_save(s: &mut State, name: &str, replace: bool) {
             if summary.bypassed_plugins > 0 {
                 msg.push_str(" VST3 inserts saved bypassed.");
             }
-            s.profiles_ui.selected = Some(summary.name);
+            s.profiles_ui.review(Some(summary.name));
             s.profiles_ui.name = rune::TextEdit::new(String::new());
             s.profiles_ui.confirm_overwrite = None;
             s.profiles_ui.confirm_delete = None;
@@ -167,8 +186,12 @@ fn sidebar(s: &State, selected_name: Option<&str>) -> El {
                                 .key("cancelOverwriteProfile"),
                         )
                         .child(
-                            button("Overwrite", true, move |s| commit_save(s, &target, true))
-                                .key("confirmOverwriteProfile"),
+                            button("Overwrite", true, move |s| {
+                                if s.profiles_ui.confirm_overwrite.as_ref() == Some(&target) {
+                                    commit_save(s, &target, true);
+                                }
+                            })
+                            .key("confirmOverwriteProfile"),
                         ),
                 ),
         );
@@ -218,10 +241,10 @@ fn sidebar(s: &State, selected_name: Option<&str>) -> El {
     } else if s.profiles.is_empty() {
         list = list.child(fine("No saved profiles yet. Name your current mix above.").wrap());
     } else {
+        let matches_now = profiles::matches_session(&s.session);
         for (i, profile) in s.profiles.iter().enumerate() {
             let name = profile.name.clone();
             let selected = selected_name == Some(name.as_str());
-            let matches_now = profile.matches(&s.session);
             let mut card = col()
                 .radius(9.)
                 .padding(12.)
@@ -243,14 +266,13 @@ fn sidebar(s: &State, selected_name: Option<&str>) -> El {
                             )
                             .child(
                                 button("Delete", true, move |s| {
+                                    if s.profiles_ui.confirm_delete.as_ref() != Some(&target) {
+                                        return;
+                                    }
                                     s.profiles_ui.confirm_delete = None;
                                     match s.profiles.remove(&target) {
-                                        Ok(()) => {
-                                            if s.profiles_ui.selected.as_deref()
-                                                == Some(target.as_str())
-                                            {
-                                                s.profiles_ui.selected = None;
-                                            }
+                                        Ok(removed) => {
+                                            s.profiles_ui.profile_changed(&removed, None);
                                             s.profiles_ui.notice = format!("Deleted \"{target}\".");
                                             s.error.clear();
                                         }
@@ -274,13 +296,16 @@ fn sidebar(s: &State, selected_name: Option<&str>) -> El {
                             .label(format!("Review profile {name}"))
                             .key(format!("selectProfile{i}"))
                             .on_press(move |s: &mut State| {
-                                s.profiles_ui.selected = Some(select_name.clone());
+                                let Some(profile) = s.profiles.find(&select_name) else {
+                                    return;
+                                };
+                                s.profiles_ui.review(Some(profile.name.clone()));
                                 s.profiles_ui.confirm_delete = None;
                                 s.profiles_ui.confirm_overwrite = None;
                                 s.error.clear();
                             })
                             .child(label(&name, 14., 650., WHITE).grow(1.).wrap())
-                            .child(if matches_now {
+                            .child(if matches_now(profile) {
                                 mono("CURRENT", GREEN)
                             } else {
                                 mono(if selected { "REVIEWING" } else { "REVIEW" }, MUTED)
@@ -571,7 +596,10 @@ fn review_panel(s: &State, profile: &Profile) -> El {
     }
 
     let target = profile.name.clone();
+    let revision = s.profiles_ui.review_revision;
+    // Present the updated review and its new Recall target in the same frame.
     panel()
+        .instant_changes()
         .grow(1.)
         .child(
             bar()
@@ -592,6 +620,7 @@ fn review_panel(s: &State, profile: &Profile) -> El {
         .child(line())
         .child(
             bar()
+                .key(format!("recallActions{revision}"))
                 .child(
                     fine("Standby only. Audio will not start automatically.")
                         .grow(1.)
@@ -606,6 +635,12 @@ fn review_panel(s: &State, profile: &Profile) -> El {
                 )
                 .child(
                     button("Recall in Standby", can_recall, move |s| {
+                        if s.tab != PROFILES
+                            || s.profiles_ui.review_revision != revision
+                            || s.profiles_ui.selected.as_ref() != Some(&target)
+                        {
+                            return;
+                        }
                         if let Err(e) = s.recall_profile(&target) {
                             s.error = format!("{e:#}");
                         }
@@ -655,6 +690,31 @@ mod tests {
         tap(rt, "profileName");
         rt.key(rune::Key::Text(text.into()).into());
         rt.frame(0.02);
+    }
+
+    fn assert_profile_badge(rt: &rune::Runtime<State>, index: usize, name: &str, badge: &str) {
+        let elements = rt.elements();
+        let key = format!("selectProfile{index}");
+        let selector = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some(key.as_str()))
+            .unwrap_or_else(|| panic!("{key} missing"));
+        let prefix = format!("{}/", selector.path);
+        let labels = elements
+            .iter()
+            .filter(|el| el.path.starts_with(&prefix))
+            .filter_map(|el| el.text.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, [name, badge], "{key}");
+    }
+
+    fn assert_list_message(rt: &rune::Runtime<State>, message: &str) {
+        assert!(rt.find("selectProfile0").is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some(message))
+        );
     }
 
     #[test]
@@ -748,6 +808,7 @@ mod tests {
                 // Accessible Profiles action on Mixer opens dedicated view.
                 tap(&mut rt, "deskProfiles");
                 assert_eq!(rt.state.tab, PROFILES);
+                assert_list_message(&rt, "No saved profiles yet. Name your current mix above.");
 
                 // Empty name produces actionable error without writing disk.
                 tap(&mut rt, "saveProfile");
@@ -762,12 +823,18 @@ mod tests {
                 assert!(rt.state.profiles_ui.notice.contains("Excluded 1"));
                 assert!(rt.state.profiles_ui.notice.contains("VST3"));
                 assert!(rt.find("confirmRecallProfile").is_some());
+                assert_profile_badge(&rt, 0, "Podcast", "CURRENT");
 
                 // Back returns to Mixer cleanly.
                 tap(&mut rt, "profilesBack");
                 assert_eq!(rt.state.tab, 0);
                 tap(&mut rt, "deskProfiles");
                 assert_eq!(rt.state.tab, PROFILES);
+
+                // A session-only edit keeps the saved mix current.
+                rt.update(|s, _| s.session.inputs[1].gain = -6.0);
+                rt.frame(0.02);
+                assert_profile_badge(&rt, 0, "Podcast", "CURRENT");
 
                 // Mutate live state and introduce stale selections/edits.
                 rt.update(|s, _| {
@@ -795,6 +862,7 @@ mod tests {
                     s.start_when_ready = true;
                 });
                 rt.frame(0.02);
+                assert_profile_badge(&rt, 0, "Podcast", "REVIEWING");
 
                 // Overwrite requires explicit confirmation; cancel preserves existing profile.
                 type_profile_name(&mut rt, "podcast");
@@ -817,6 +885,18 @@ mod tests {
                 type_profile_name(&mut rt, "Calls");
                 tap(&mut rt, "saveProfile");
                 assert_eq!(rt.state.profiles.len(), 2);
+                assert_profile_badge(&rt, 0, "Calls", "CURRENT");
+                assert_profile_badge(&rt, 1, "Podcast", "REVIEW");
+
+                // Recompute badges on each edit without changing the selection.
+                rt.update(|s, _| s.session.outputs[1].mode = OutputMode::Mono);
+                rt.frame(0.02);
+                assert_profile_badge(&rt, 0, "Calls", "REVIEWING");
+                assert_profile_badge(&rt, 1, "Podcast", "REVIEW");
+                rt.update(|s, _| s.session.outputs[1].mode = OutputMode::Swap);
+                rt.frame(0.02);
+                assert_profile_badge(&rt, 0, "Calls", "CURRENT");
+                assert_profile_badge(&rt, 1, "Podcast", "REVIEW");
 
                 type_profile_name(&mut rt, "Calls");
                 tap(&mut rt, "saveProfile");
@@ -835,6 +915,7 @@ mod tests {
 
                 // Selecting a profile opens review without recalling immediately; cancel closes review.
                 tap(&mut rt, "selectProfile0");
+                assert_profile_badge(&rt, 0, "Podcast", "REVIEWING");
                 assert_eq!(rt.state.session.inputs[0].gain, -12.0);
                 assert!(rt.elements().iter().any(|el| {
                     el.text
@@ -843,6 +924,7 @@ mod tests {
                 }));
                 assert!(rt.find("confirmRecallProfile").is_some());
                 tap(&mut rt, "cancelRecallProfile");
+                assert_profile_badge(&rt, 0, "Podcast", "REVIEW");
                 assert!(rt.find("confirmRecallProfile").is_none());
                 assert_eq!(rt.state.session.inputs[0].gain, -12.0);
 
@@ -902,6 +984,15 @@ mod tests {
                 assert!(rt.state.remove_preset.is_none());
                 assert!(rt.state.number.is_none());
                 assert_eq!(rt.state.meters.frames, 0);
+
+                tap(&mut rt, "deskProfiles");
+                assert_profile_badge(&rt, 0, "Podcast", "CURRENT");
+
+                let broken_path = dir.path().join("broken-profiles.json");
+                std::fs::write(&broken_path, b"corrupt-data").unwrap();
+                rt.update(|s, _| s.profiles = profiles::Library::open(broken_path));
+                rt.frame(0.02);
+                assert_list_message(&rt, rt.state.profiles.problem.as_deref().unwrap());
             })
             .unwrap()
             .join()

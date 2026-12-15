@@ -293,14 +293,35 @@ fn catalog(credits: &Credits) -> El {
 // Keep the summary short at the minimum window size. The release page
 // includes the full notes, links, platform instructions and limitations.
 fn highlights(notes: &str) -> impl Iterator<Item = String> + '_ {
-    notes
-        .lines()
-        .map(str::trim)
+    fn plain_bullet(line: &str) -> Option<String> {
+        let bullet = line.strip_prefix("- ")?;
+        let mut text = String::with_capacity(bullet.len());
+        let mut chars = bullet.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    // Consume each escape from tools/release.py before interpreting Markdown.
+                    let escaped = chars.next_if(|&next| r"\`*_[]<>".contains(next));
+                    text.push(escaped.unwrap_or(ch));
+                }
+                ']' if chars.peek() == Some(&'(') => return None,
+                '*' if chars.next_if_eq(&'*').is_some() => {}
+                '`' => {}
+                _ => text.push(ch),
+            }
+        }
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    let lines = notes.lines().map(str::trim);
+    let mut changes = lines.clone();
+    if !changes.any(|line| line.starts_with("## What changed since ")) {
+        changes = lines;
+    }
+    changes
         .take_while(|line| !line.starts_with("## "))
-        .filter_map(|line| line.strip_prefix("- "))
-        .filter(|line| !line.is_empty() && !line.contains("]("))
+        .filter_map(plain_bullet)
         .take(4)
-        .map(|line| line.replace("**", "").replace('`', ""))
 }
 
 fn updates(s: &State) -> El {
@@ -472,7 +493,8 @@ fn updates(s: &State) -> El {
 pub(super) fn view(s: &State) -> El {
     use crate::updates::Screen;
     let action = match s.updates.screen {
-        Screen::Idle | Screen::Error(_) | Screen::Current => "Check for updates",
+        Screen::Idle | Screen::Current => "Check for updates",
+        Screen::Error(_) => "View update error",
         Screen::Busy(_) => "View progress",
         _ => "View update",
     };
@@ -511,6 +533,65 @@ fn summary_keeps_only_plain_release_highlights() {
         ["Tune a mic.", "Open Mixer."]
     );
     assert_eq!(highlights(&"- A note\n".repeat(8)).count(), 4);
+
+    let generated = concat!(
+        "# Faderbird 0.7.0\n\n",
+        "## What changed since 0.6.0\n\n",
+        "### New features\n\n",
+        "- **Save** a profile.\n",
+        "- [More](https://example.org/)\n\n",
+        "### Fixes and improvements\n\n",
+        "- \n",
+        "- Restore `Mixer` settings.\n\n",
+        "## Upgrading and recovery\n\n",
+        "- Back up your settings.\n\n",
+        "## Choose a download\n\n",
+        "- **Windows x64** — run the installer.",
+    );
+    assert_eq!(
+        highlights(generated).collect::<Vec<_>>(),
+        ["Save a profile.", "Restore Mixer settings."]
+    );
+
+    let empty = "- Preamble\n## What changed since 0.6.0\n\n## Upgrading and recovery\n- Back up";
+    assert_eq!(highlights(empty).next(), None);
+    let five = "## What changed since 0.6.0\n\n### New features\n\n- A\n- B\n- C\n- D\n- E";
+    assert_eq!(highlights(five).collect::<Vec<_>>(), ["A", "B", "C", "D"]);
+}
+
+#[test]
+fn highlights_preserve_literal_characters_in_generated_titles() {
+    // Titles escaped by tools/release.py.
+    let generated = r"## What changed since 0.6.0
+
+### New features
+
+- feat: route outputs\[0\](left) (#62)
+- feat: show \`mic\_gain\` for \<input\> (#63)
+
+### Fixes and improvements
+
+- fix: match C:\\Mix\\\*\*\\\*.wav (#64)";
+    assert_eq!(
+        highlights(generated).collect::<Vec<_>>(),
+        [
+            "feat: route outputs[0](left) (#62)",
+            "feat: show `mic_gain` for <input> (#63)",
+            r"fix: match C:\Mix\**\*.wav (#64)",
+        ]
+    );
+}
+
+#[test]
+fn highlights_distinguish_escaped_brackets_from_links() {
+    let notes = r"- See [Guide\\](https://example.org/)
+- Keep \[path\\\](left)
+- Read \[0\](left) and [More](https://example.org/)
+- **Open** `C:\Mix\notes`.";
+    assert_eq!(
+        highlights(notes).collect::<Vec<_>>(),
+        [r"Keep [path\](left)", r"Open C:\Mix\notes."]
+    );
 }
 
 #[test]

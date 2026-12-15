@@ -97,52 +97,6 @@ impl Client {
         }
         Ok(r["structuredContent"].take())
     }
-    fn resolve(&mut self, name: &str, args: &mut Value) -> Result<()> {
-        // Mode patches must reach the server with the exact destination ID.
-        if name == "set_output" && args.get("mode").is_some() {
-            return Ok(());
-        }
-        for (field, list) in [("input", "inputs"), ("output", "outputs")] {
-            let Some(query) = args[field].as_str() else {
-                continue;
-            };
-            if query == "none" || query.starts_with('{') || query.contains(':') {
-                continue;
-            }
-            let options = if name == "add_input"
-                || name == "add_output"
-                || name == "set_echo_reference"
-                || name == "set_playback_volume"
-            {
-                let d = self.call("list_devices", json!({}))?;
-                let keys: &[&str] = if field == "input" {
-                    &[
-                        "microphones",
-                        "applications",
-                        "paused_applications",
-                        "loopbacks",
-                    ]
-                } else {
-                    &["playback"]
-                };
-                let mut opts = keys
-                    .iter()
-                    .flat_map(|k| d[*k].as_array().into_iter().flatten().cloned())
-                    .collect::<Vec<_>>();
-                if name == "add_output" && d["virtual_microphone"].is_object() {
-                    opts.push(d["virtual_microphone"].clone())
-                }
-                opts
-            } else {
-                self.call("get_status", json!({}))?[list]
-                    .as_array()
-                    .context("Missing mixer devices")?
-                    .clone()
-            };
-            args[field] = json!(find_device(&options, query)?);
-        }
-        Ok(())
-    }
     fn execute(&mut self, mut words: Vec<String>, interactive: bool) -> Result<()> {
         let json_mode = words.iter().any(|w| w == "--json");
         words.retain(|w| w != "--json");
@@ -218,7 +172,7 @@ impl Client {
             alias(&name).split_whitespace().count()
         };
         let tail = &words[count..];
-        let mut args = if tail.first().is_some_and(|w| w.starts_with('{') || w == "-") {
+        let args = if tail.first().is_some_and(|w| w.starts_with('{') || w == "-") {
             ensure!(tail.len() == 1, "Pass a single JSON object");
             if tail[0] == "-" {
                 ensure!(!interactive, "Use inline JSON in the interactive prompt");
@@ -237,10 +191,8 @@ impl Client {
                 "Update Faderbird before restoring sends. This server cannot check reviewed destinations."
             );
         }
-        if !raw && name != "set_sends" {
-            self.resolve(&name, &mut args)?
-        }
-        let result = self.call(&name, args)?;
+        let result =
+            call_with_resolution(&name, args, raw, |tool, params| self.call(tool, params))?;
         if matches!(
             name.as_str(),
             "get_status"
@@ -618,8 +570,76 @@ fn alias(n: &str) -> &str {
         other => other,
     }
 }
-fn find_device<'a>(devices: &'a [Value], query: &str) -> Result<&'a str> {
-    if let Some(d) = devices.iter().find(|d| d["id"] == query) {
+
+fn call_with_resolution(
+    name: &str,
+    mut args: Value,
+    raw: bool,
+    mut call: impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<Value> {
+    if !raw && name != "set_sends" {
+        resolve(name, &mut args, &mut call)?;
+    }
+    call(name, args)
+}
+
+fn resolve(
+    name: &str,
+    args: &mut Value,
+    mut lookup: impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<()> {
+    // Mode patches must reach the server with the exact destination ID.
+    if name == "set_output" && args.get("mode").is_some() {
+        return Ok(());
+    }
+    let tool = match name {
+        "add_input" | "add_output" | "set_echo_reference" | "set_playback_volume" => "list_devices",
+        _ => "get_status",
+    };
+    let mut response = None;
+    for (field, list) in [("input", "inputs"), ("output", "outputs")] {
+        let Some(query) = args[field].as_str() else {
+            continue;
+        };
+        if query == "none" || query.starts_with('{') || query.contains(':') {
+            continue;
+        }
+        let devices = match &response {
+            Some(devices) => devices,
+            None => response.insert(lookup(tool, json!({}))?),
+        };
+        let id = if tool == "list_devices" {
+            let keys: &[&str] = if field == "input" {
+                &[
+                    "microphones",
+                    "applications",
+                    "paused_applications",
+                    "loopbacks",
+                ]
+            } else {
+                &["playback"]
+            };
+            let options = keys
+                .iter()
+                .flat_map(|key| devices[*key].as_array().into_iter().flatten());
+            let virtual_mic = devices
+                .get("virtual_microphone")
+                .filter(|mic| name == "add_output" && mic.is_object());
+            find_device(options.chain(virtual_mic), query)?
+        } else {
+            let options = devices[list].as_array().context("Missing mixer devices")?;
+            find_device(options.iter(), query)?
+        };
+        args[field] = json!(id);
+    }
+    Ok(())
+}
+
+fn find_device<'a>(
+    devices: impl Iterator<Item = &'a Value> + Clone,
+    query: &str,
+) -> Result<&'a str> {
+    if let Some(d) = devices.clone().find(|d| d["id"] == query) {
         return d["id"].as_str().context("Missing ID");
     }
     let norm = |s: &str| {
@@ -630,9 +650,8 @@ fn find_device<'a>(devices: &'a [Value], query: &str) -> Result<&'a str> {
     };
     let needle = norm(query);
     ensure!(!needle.is_empty(), "Specify a device");
-    let mut hits = devices
-        .iter()
-        .filter(|d| norm(d["name"].as_str().unwrap_or_default()).contains(&needle));
+    let mut hits =
+        devices.filter(|d| norm(d["name"].as_str().unwrap_or_default()).contains(&needle));
     let found = hits
         .next()
         .context("No matching device. Use status --json or devices.")?;
@@ -690,10 +709,14 @@ fn flags(schema: &Value, words: &[String]) -> Result<Value> {
             if args[group].is_null() {
                 args[group] = json!({})
             }
-            ensure!(
-                args[group].is_object() && args[group].get(k).is_none(),
-                "Duplicate or invalid --{key}"
-            );
+            let unique = args[group].as_object().is_some_and(|values| {
+                if key == "param" {
+                    !values.keys().any(|name| name.eq_ignore_ascii_case(k))
+                } else {
+                    !values.contains_key(k)
+                }
+            });
+            ensure!(unique, "Duplicate or invalid --{key}");
             args[group][k] = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
             continue;
         }
@@ -840,7 +863,7 @@ fn open_desktop() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn accessibility_command() -> Result<Command> {
+fn powershell_command(script: &str) -> Result<Command> {
     use std::os::windows::process::CommandExt;
     let shell = PathBuf::from(env::var_os("SystemRoot").context("Missing SystemRoot")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -848,13 +871,13 @@ fn accessibility_command() -> Result<Command> {
     command
         .env_remove("PSModulePath")
         .creation_flags(0x08000000)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            include_str!("desktop.ps1"),
-        ]);
+        .args(["-NoProfile", "-NonInteractive", "-Command", script]);
     Ok(command)
+}
+
+#[cfg(windows)]
+fn accessibility_command() -> Result<Command> {
+    powershell_command(include_str!("desktop.ps1"))
 }
 
 #[cfg(target_os = "linux")]
@@ -1088,6 +1111,27 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_controls_slider() -> Result<()> {
+        // Dot-source just the helper, before stdin, process discovery or UI Automation.
+        let script = concat!(
+            ". {\n",
+            include_str!("desktop.ps1"),
+            "\n} -FunctionsOnly\n",
+            include_str!("desktop.test.ps1")
+        );
+        let output = powershell_command(script)?.output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout)?;
+        assert_eq!(stdout.trim(), "slider fixture passed");
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn atspi_fixture() -> Result<()> {
@@ -1264,6 +1308,23 @@ mod tests {
             flags(&schema, &words)?,
             json!({"input":"C1U","effect":"Expand","parameters":{"Release":137.5,"Threshold":-42},"enabled":true})
         );
+        for args in [
+            "--param release=120 --param Release=130",
+            "--param=Release=120 --param=rElEaSe=130",
+            "--param Release=120 --param Release=130",
+            r#"--parameters '{"Release":120}' --param release=130"#,
+        ] {
+            let error = flags(&schema, &shlex::split(args).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("Duplicate"), "{args}");
+        }
+        let plugin = json!({"properties":{"controls":{}}});
+        let words = shlex::split("--control 7=0.25 --control=42=1").unwrap();
+        assert_eq!(
+            flags(&plugin, &words)?,
+            json!({"controls":{"7":0.25,"42":1}})
+        );
+        let repeated = shlex::split("--control 7=0.25 --control 7=0.75").unwrap();
+        assert!(flags(&plugin, &repeated).is_err());
         assert!(flags(&schema, &["--unknown".into(), "true".into()]).is_err());
         Ok(())
     }
@@ -1273,8 +1334,216 @@ mod tests {
             json!({"id":"1","name":"Microphone (C-1U)"}),
             json!({"id":"2","name":"Microphone (G321)"}),
         ];
-        assert_eq!(find_device(&devices, "c1u").unwrap(), "1");
-        assert!(find_device(&devices, "microphone").is_err());
-        assert!(find_device(&devices, "").is_err());
+        assert_eq!(find_device(devices.iter(), "c1u").unwrap(), "1");
+        assert!(find_device(devices.iter(), "microphone").is_err());
+        assert!(find_device(devices.iter(), "").is_err());
+    }
+
+    fn resolve_once(
+        name: &str,
+        args: &mut Value,
+        expected_tool: &str,
+        mut response: Value,
+    ) -> Result<()> {
+        let mut calls = Vec::new();
+        let result = resolve(name, args, |tool, params| {
+            calls.push((tool.to_owned(), params));
+            Ok(response.take())
+        });
+        assert_eq!(calls, [(expected_tool.to_owned(), json!({}))]);
+        result
+    }
+
+    #[test]
+    fn devices_are_unambiguous_with_an_exact_id() -> Result<()> {
+        let mut args = json!({"input":"desk"});
+        let status = json!({"inputs":[
+            {"id":"other","name":"Desk mic"},
+            {"id":"desk","name":"Microphone (C-1U)"}
+        ]});
+        resolve_once("set_input", &mut args, "get_status", status)?;
+        assert_eq!(args, json!({"input":"desk"}));
+        Ok(())
+    }
+
+    #[test]
+    fn each_send_resolves_both_names_from_one_fresh_status() -> Result<()> {
+        let mut calls = Vec::new();
+        let mut lookup = |tool: &str, params: Value| {
+            calls.push((tool.to_owned(), params));
+            let n = calls.len();
+            Ok(json!({
+                "inputs":[{"id":format!("mic-{n}"),"name":"Microphone (C-1U)"}],
+                "outputs":[{"id":format!("out-{n}"),"name":"Headphones"}]
+            }))
+        };
+        for (input, output, expected_input, expected_output) in [
+            ("c1u", "phones", "mic-1", "out-1"),
+            ("{mic}", "phones", "{mic}", "out-2"),
+            ("c1u", "voxarc:mic", "mic-3", "voxarc:mic"),
+        ] {
+            let mut args = json!({"input":input,"output":output,"enabled":true});
+            resolve("set_send", &mut args, &mut lookup)?;
+            assert_eq!(
+                args,
+                json!({"input":expected_input,"output":expected_output,"enabled":true})
+            );
+        }
+        assert_eq!(calls, vec![("get_status".to_owned(), json!({})); 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn literal_ids_modes_and_sentinels_skip_lookup() -> Result<()> {
+        for (name, original) in [
+            ("set_send", json!({"input":"{mic}","output":"voxarc:mic"})),
+            ("set_output", json!({"output":"Speakers","mode":"mono"})),
+            ("set_echo_reference", json!({"output":"none"})),
+            ("set_send", json!({"input":false,"output":42})),
+            ("get_status", json!({})),
+        ] {
+            let mut args = original.clone();
+            resolve(name, &mut args, |tool, _| panic!("Unexpected {tool}"))?;
+            assert_eq!(args, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn send_reports_matching_errors_from_the_same_status() {
+        for (output, expected) in [
+            ("phones", "Ambiguous device. Specify its full ID."),
+            (
+                "missing",
+                "No matching device. Use status --json or devices.",
+            ),
+            ("---", "Specify a device"),
+            ("speakers", "Missing ID"),
+        ] {
+            let mut args = json!({"input":"c1u","output":output});
+            let status = json!({
+                "inputs":[{"id":"{mic}","name":"Microphone (C-1U)"}],
+                "outputs":[
+                    {"id":"a","name":"Headphones"},
+                    {"id":"b","name":"Earphones"},
+                    {"name":"Speakers"}
+                ]
+            });
+            let error = resolve_once("set_send", &mut args, "get_status", status).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+        let mut args = json!({"output":"Speakers"});
+        let error = resolve_once("set_output", &mut args, "get_status", json!({})).unwrap_err();
+        assert_eq!(error.to_string(), "Missing mixer devices");
+    }
+
+    #[test]
+    fn input_discovery_searches_all_sources() -> Result<()> {
+        for (query, id) in [
+            ("desk", "{mic}"),
+            ("player", "app:1"),
+            ("browser", "app:2"),
+            ("speaker", "loopback:3"),
+        ] {
+            let mut args = json!({"input":query});
+            let devices = json!({
+                "microphones":[{"id":"{mic}","name":"Desk mic"}],
+                "applications":[{"id":"app:1","name":"Music Player"}],
+                "paused_applications":[{"id":"app:2","name":"Browser"}],
+                "loopbacks":[{"id":"loopback:3","name":"Speakers"}],
+                "playback":[{"id":"playback:3","name":"Speakers"}]
+            });
+            resolve_once("add_input", &mut args, "list_devices", devices)?;
+            assert_eq!(args, json!({"input":id}));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn playback_volume_rejects_ambiguous_headphones_before_sending_an_edit() -> Result<()> {
+        let wide = "{0.0.0.00000000}.{12345678-abcd-4321-9876-0123456789ab}";
+        let devices = json!({"playback":[
+            {"id":"usb","name":"Headphones (USB)"},
+            {"id":wide,"name":"Headphones (USB 16CH)"}
+        ]});
+        let volume = "set_playback_volume";
+        assert_eq!(alias(volume), "volume set");
+        let schema = json!({"properties":{"output":{"type":"string"},"percent":{"type":"number"}}});
+        let words = shlex::split("--output Headphones --percent 40").unwrap();
+        // Resolve against all endpoints. The server checks routing eligibility by ID.
+        for name in [volume, "add_output", "set_echo_reference"] {
+            let args = if name == volume {
+                flags(&schema, &words)?
+            } else {
+                json!({"output":"Headphones"})
+            };
+            let mut calls = Vec::new();
+            let result = call_with_resolution(name, args, false, |tool, params| {
+                calls.push((tool.to_owned(), params));
+                Ok(devices.clone())
+            });
+            assert_eq!(calls, [("list_devices".to_owned(), json!({}))]);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Ambiguous device. Specify its full ID."
+            );
+
+            for (query, id) in [
+                ("16CH", wide),
+                ("Headphones (USB 16ch)", wide),
+                ("usb", "usb"),
+            ] {
+                let mut args = json!({"output":query});
+                resolve_once(name, &mut args, "list_devices", devices.clone())?;
+                assert_eq!(args["output"], id);
+            }
+            for id in [wide, "endpoint:usb:16"] {
+                let mut args = json!({"output":id});
+                resolve(name, &mut args, |tool, _| panic!("Unexpected {tool}"))?;
+                assert_eq!(args["output"], id);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_add_output_discovers_the_virtual_microphone() -> Result<()> {
+        let devices = json!({
+            "playback":[{"id":"{out}","name":"Speakers"}],
+            "virtual_microphone":{"id":"voxarc:mic","name":"Faderbird Mic"}
+        });
+        for name in ["add_output", "set_echo_reference", "set_playback_volume"] {
+            let mut args = json!({"output":"speakers"});
+            resolve_once(name, &mut args, "list_devices", devices.clone())?;
+            assert_eq!(args, json!({"output":"{out}"}));
+
+            let mut args = json!({"output":"faderbird"});
+            let result = resolve_once(name, &mut args, "list_devices", devices.clone());
+            if name == "add_output" {
+                result?;
+                assert_eq!(args, json!({"output":"voxarc:mic"}));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "No matching device. Use status --json or devices."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_failures_propagate_without_retry() {
+        for (name, expected_tool) in [("set_send", "get_status"), ("add_input", "list_devices")] {
+            let mut args = json!({"input":"desk","output":"phones"});
+            let mut calls = Vec::new();
+            let error = resolve(name, &mut args, |tool, params| {
+                calls.push((tool.to_owned(), params));
+                bail!("Lookup failed")
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "Lookup failed");
+            assert_eq!(calls, [(expected_tool.to_owned(), json!({}))]);
+        }
     }
 }

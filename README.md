@@ -47,7 +47,9 @@ Faderbird checks for updates only when you ask. Public releases download directl
 2. On Windows, end your call before choosing **Install and restart**. Setup updates the per-user installation, and Faderbird reopens in standby. Existing CLI and stdio sessions can keep using the previous program image. Reopen them to load the new tool catalog. On macOS and Linux, select **Open installer**, close Faderbird and complete the installation with your system package manager. On Linux, if the installer does not open, paste the provided APT command into a terminal before closing Faderbird and run it after closing.
 3. Check your saved microphones, effects and sends before starting the mix again. App channels are session-only. Add them again in **Mixer**. VST3 inserts load bypassed until you enable them.
 
-After handoff, Faderbird keeps the installer for the operating system. Manual checks remove staged installers older than seven days. If a check or verification fails, choose **Check again**. If setup was interrupted, reopen Faderbird from Start or Applications. You can rerun the matching [installer](https://github.com/mynameistito/faderbird/releases/latest) over the existing installation. Quit Faderbird first, including any copy running in the Windows system tray. Your mix and presets live separately from the program files.
+After handoff, Faderbird keeps the installer for the operating system. Manual checks remove staged installers older than seven days. If a check or verification fails while the update panel is hidden, choose **Settings → About → View update error** to read the error without retrying. Choose **Check again** to retry.
+
+If setup was interrupted, reopen Faderbird from Start or Applications. You can rerun the matching [installer](https://github.com/mynameistito/faderbird/releases/latest) over the existing installation. Quit Faderbird first, including any copy running in the Windows system tray. Your mix and presets live separately from the program files.
 
 </details>
 
@@ -78,8 +80,8 @@ On Windows, open **Mixer → First call**. The guide lets you skip steps and kee
 1. **Choose a mic.** Pick the microphone you want to use. If you use NVIDIA Broadcast, choose either the raw mic or its processed feed to avoid doubling your voice.
 2. **Connect the output.** Choose **Faderbird Mic**. If prompted, open **Routing → Install driver and connect** and wait for **Connected**.
 3. **Send your voice.** In Mixer, select **Faderbird Mic** under **Outputs**, unmute the mic and enable **Send to Faderbird Mic**. Leave sends to Faderbird Mic off for the call app and any speaker capture that includes the call.
-4. **Start and verify.** Choose **Start mix** and speak. Check both the mic meter and the destination in **Signal check**.
-5. **Choose the call input.** In your call app, select **Microphone (Faderbird Mic)** and run its microphone test. Keep playback on your headphones and leave Faderbird open.
+4. **Start and verify.** Choose **Start mix**, speak and look for **VERIFIED** in **First call**. The guide needs fresh input from your primary mic and that mic’s own contribution to the selected output, with no gaps in delivery. A loud mix or a backup mic alone won’t count. Speak again after an interruption. Use **Signal check** to trace the route.
+5. **Choose the call input.** In your call app, select **Microphone (Faderbird Mic)** and run its microphone test to confirm the app receives the mix. Keep playback on your headphones and leave Faderbird open.
 
 **Stop mix** keeps the virtual mic connected and silent. Closing Faderbird disconnects it.
 
@@ -304,7 +306,9 @@ Open **Settings → MCP** in Faderbird. The server starts on `http://127.0.0.1:4
 
 Go to **Settings → MCP → Open CLI** for a connected prompt. When MCP is off, **Start server + CLI** enables it and opens the prompt. Run `help` to see command groups or `exit` to leave. On macOS, allow Faderbird to control Terminal when prompted. This prompt understands Faderbird commands only. Omit the leading `faderbird` when using it.
 
-Choose **Install CLI** to add `faderbird.exe` to your Windows account in `%USERPROFILE%\.local\bin`. **Reinstall CLI** updates the copy. The public Windows command requires the standard desktop installation in `%LOCALAPPDATA%\Programs\Faderbird`. For a custom install or a development build, use **Open CLI** to run the bundled command beside that desktop. The desktop app and its server must be running to control live audio. The command uses Faderbird's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
+Choose **Install CLI** to add `faderbird.exe` to your Windows account in `%USERPROFILE%\.local\bin`. When you choose **Launch Faderbird** in the standard Windows installer, the app refreshes an existing CLI only if its hash matches the saved installation receipt. Ordinary launches leave the CLI unchanged. If the refresh fails, choose **Reinstall CLI**.
+
+The public Windows command requires the standard desktop installation in `%LOCALAPPDATA%\Programs\Faderbird`. For a custom install or a development build, use **Open CLI** to run the bundled command beside that desktop. The desktop app and its server must be running to control live audio. The command uses Faderbird's stdio bridge and follows the active MCP port and key. It never needs a key on the command line.
 
 In these PowerShell examples, replace `C1U`, `G321` and `Headphones` with names from `faderbird devices`. Run commands individually. Some examples unmute inputs, start audio or change system volume.
 
@@ -437,7 +441,14 @@ Use Python 3.11 or newer, stable Rust with rustfmt and Clippy, and the native de
 
 - `python tools/preflight.py --quick` runs the checks that require no Rust compilation.
 - `python tools/preflight.py --test` runs Clippy and tests for the current platform.
-- Before tagging, pass `--tag vX.Y.Z` with the intended version. After packaging, pass `--package Windows`, `--package macOS` or `--package Linux` to verify the expected filename and file header in `dist`. Use `--package all` for the combined download.
+- On x64 Windows with MSVC, run `python -B tools/check_vst3.py` after `cargo test --locked`, as **Desktop builds** does. The [VST3 helper](tools/check_vst3.py) builds the locked `vst3` crate’s gain example in a temporary directory. It runs only `dsp::tests::plugin_gain` and `dsp::tests::external_insert` there. Both must pass.
+- Before tagging, pass `--tag vX.Y.Z` with the intended version. After packaging, check the installers in `dist` with the matching option below or `--package all` for the combined download. Each installer must be 1 KiB to 512 MiB inclusive.
+
+| Preflight option | Required filename | Header |
+| --- | --- | --- |
+| `--package Windows` | `Faderbird-X.Y.Z-windows-x64-setup.exe` | PE |
+| `--package macOS` | `Faderbird-X.Y.Z-macos-arm64.pkg` | XAR |
+| `--package Linux` | `Faderbird-X.Y.Z-linux-amd64.deb` | Debian |
 
 ### Find CI results and installers
 
@@ -445,7 +456,7 @@ The [Desktop builds](https://github.com/mynameistito/faderbird/actions/workflows
 
 When a PR from this repository lands on `main` via a merge commit, **Plan push builds** can reuse all eight successful results. The merged files must match the PR, the PR must have tested against the previous tip of `main`, and all seven native jobs must have reported exact Rust cache hits. In that case the skipped jobs on `main` are expected. The PR run holds the test results and installers.
 
-Squash merges, rebase merges, missing checks and cold caches trigger a full rebuild, as do changes to workflows, tooling, packaging or Cargo configuration. To build fresh installers without publishing, choose **Actions → Desktop builds → Run workflow** on `main`. Release builds always run the full checks.
+Squash merges, rebase merges, missing checks, mismatched or duplicate native jobs and cold caches trigger a full rebuild. Changes to workflows, tooling, packaging, Cargo configuration, `build.rs`, `Install.ps1`, `assets/faderbird.rc` or `assets/brand` also trigger a full rebuild. To build fresh installers without publishing, choose **Actions → Desktop builds → Run workflow** on `main`. Release builds always run the full checks.
 
 ### Prepare a desktop release
 
@@ -464,7 +475,16 @@ Use one override label per PR. `skip-changelog` hides the note while retaining t
 
 Review the version and [release notes](RELEASE.md) in the generated PR. Change the source PR titles or labels and regenerate to correct individual entries. Edit the [template](packaging/release-template.md) on main for standing guidance. Avoid committing to the generated branch. The workflow stops if it detects manual edits.
 
-**Merging the generated PR publishes the release.** The [desktop workflow](.github/workflows/build.yml) runs strict linting, tests, the native self-test and packaging on Windows, macOS and Ubuntu. After all three builds pass, it tags the merge commit and publishes the installers, SHA-256 manifest and dependency notices. If main advances before you merge, wait for the PR to refresh. Publication checks its base again and stops on stale notes. Once published, the workflow checks for any PRs merged during packaging. A matching manually pushed version tag still supports recovery. Never move an existing release tag.
+**Merging the generated PR publishes the release.** The [desktop workflow](.github/workflows/build.yml) runs strict linting, tests, the native self-test and packaging on Windows, macOS and Ubuntu. After all three builds pass, it tags the merge commit and publishes the installers, SHA-256 manifest and dependency notices. If main advances before you merge, wait for the PR to refresh. Publication checks its base again and stops on stale notes. Once published, the workflow checks for any PRs merged during packaging.
+
+Automatic runs of **Prepare release** wait for the current version to be fully published. The workflow rejects manual bumps until then.
+
+- **Pending publication.** If the release lookup returns 404 or `published_at` is null or blank, check the `release` job in **Desktop builds**.
+- **Missing tag.** Check **Desktop builds**. Push `vX.Y.Z` at the verified release commit only if the tag is missing from `origin`. Never move an existing tag.
+- **Incomplete uploads.** On the existing release, restore missing or invalid files from the tagged build. Check for `SHA256SUMS`, `THIRD-PARTY-NOTICES.txt` and exactly one installer per platform. Each installer needs a valid asset ID, size and SHA-256 digest.
+- **Draft or prerelease.** Verify the files, then publish the release as stable.
+
+Rerun **Prepare release** once the stable release is complete.
 
 Run `python tools/notices.py` after changing dependencies and review the resulting notices and About inventory. Before public distribution, test on native hardware, arrange signing, review licenses and replace the prototype USB identity. CI does not install drivers.
 
@@ -488,9 +508,26 @@ The separate developer helper `.\Install.ps1` copies the local build and creates
 
 The release installer excludes the USBip driver. Choosing driver setup in Routing downloads the pinned 0.9.8.1 x64 release on demand. The app checks SHA-256 and Authenticode before launching the installer. Only the driver installer requests elevation. To verify without installing, run `cargo test verify_package -- --ignored`. The USB identity uses a prototype product ID for local use. Obtain a dedicated VID/PID and review third-party licensing before distribution.
 
-The ignored integration tests use real hardware. The hardware test opens mics, a muted cable mix and a muted headphone mix. The round-trip test plays a quiet test signal only to the cable. Run those tests outside a call. The plug-in test expects the vst3 0.3.0 example gain DLL copied to `target/plugin-test/gain.vst3`. The Broadcast test only reads state.
+**Never run all ignored tests together.** Run hardware tests outside calls. The hardware test opens mics, a muted cable mix and a muted headphone mix. The round-trip test plays a quiet test signal only to the cable. The NVIDIA Broadcast test only reads local state. `verify_published_installer` downloads and verifies the latest installer from GitHub.
 
 For the Faderbird Mic hardware checks, leave the app open with its mix stopped. Run `cargo test standby_capture -- --ignored` to check for silent frames from the installed device. Run `cargo test windows_tone -- --ignored` outside calls to attach a temporary test microphone, route a quiet tone through the same implementation, and verify the signal via raw WASAPI. Windows can change its default input after attaching a USB device. Check Sound settings after the test. Windows microphone enhancements or call-app suppression may filter sustained tones in normal mode.
+
+**Optional timings.** Use release mode and list the matching tests first.
+
+```powershell
+cargo test --release --locked --bin faderbird benchmark_ -- --ignored --list
+```
+
+Run the next command only if the list contains exactly these four tests.
+
+- `audio::benchmark::benchmark_mixer_pipeline`
+- `audio::tests::benchmark_mixer_sends`
+- `dsp::tests::benchmark_dsp_chain`
+- `signal::tests::benchmark_loudness_windows`
+
+```powershell
+cargo test --release --locked --bin faderbird benchmark_ -- --ignored --nocapture
+```
 
 </details>
 
