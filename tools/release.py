@@ -237,7 +237,8 @@ def verified_merge(repo, sha, prs):
         return False
     # Exercise production packaging and refresh main's dependency caches.
     if command("git", "diff", "--name-only", base, sha, "--", ".github", "packaging",
-               "Cargo.toml", "Cargo.lock", ".cargo", "tools"):
+               "Cargo.toml", "Cargo.lock", ".cargo", "tools", "build.rs", "Install.ps1",
+               "assets/faderbird.rc", "assets/brand"):
         return False
     runs = api(f"actions/workflows/build.yml/runs?event=pull_request&head_sha={head}&per_page=1")
     run = next(iter(runs["workflow_runs"]), None)

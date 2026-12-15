@@ -90,6 +90,34 @@ class DesktopRelease(unittest.TestCase):
                     with patch.dict(marker, name=name):
                         self.assertFalse(reuse())
 
+    @patch.dict("os.environ", BEFORE="base")
+    @patch("release.command")
+    @patch("release.api")
+    def test_packaging_inputs_require_full_builds(self, api, command):
+        item = pr(7, "fix/branding")
+        item.update(merged_at="today", merge_commit_sha="merge", base={"ref": "main"})
+        item["head"].update(sha="head", repo={"full_name": "owner/repo"})
+
+        for pathspec, changed in (
+            (".github", ".github/workflows/build.yml"),
+            ("packaging", "packaging/windows.iss"),
+            ("Cargo.toml", "Cargo.toml"),
+            ("Cargo.lock", "Cargo.lock"),
+            (".cargo", ".cargo/config.toml"),
+            ("tools", "tools/preflight.py"),
+            ("build.rs", "build.rs"),
+            ("Install.ps1", "Install.ps1"),
+            ("assets/faderbird.rc", "assets/faderbird.rc"),
+            ("assets/brand", "assets/brand/faderbird.png"),
+        ):
+            with self.subTest(changed=changed):
+                command.side_effect = ["base head", "", changed]
+                self.assertFalse(verified_merge("owner/repo", "merge", [item]))
+                args = command.call_args.args
+                self.assertEqual(args[:6], ("git", "diff", "--name-only", "base", "merge", "--"))
+                self.assertIn(pathspec, args[6:])
+                api.assert_not_called()
+
     def test_highest_bump_and_hidden_changes(self):
         prs = [pr(1, "docs/install"), pr(2, "fix/mic"), pr(3, "feat/mixer"),
                pr(4, "ci/build"), pr(5, "fix/hidden", "skip-changelog")]
