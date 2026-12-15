@@ -1,5 +1,6 @@
 """Prepare a single reviewable desktop release from merged pull requests."""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -246,8 +247,21 @@ def verified_merge(repo, sha, prs):
     if not any(job["name"] == "Preflight" and job["conclusion"] == "success" for job in jobs):
         return False
     native = [job for job in jobs if job["name"].startswith(("Package ", "Lint and test "))]
+    names = Counter(job["name"] for job in native)
+    expected = Counter()
+    for platform in ("windows", "ubuntu", "macos"):
+        packages = [name for name in names if re.fullmatch(rf"Package {platform}-[\w.-]+", name)]
+        if len(packages) != 1:
+            return False
+        runner = packages[0].removeprefix("Package ")
+        expected[packages[0]] = 1
+        expected[f"Lint and test {runner} (default)"] = 1
+        if platform == "windows":
+            expected[f"Lint and test {runner} (portable)"] = 1
+    if names != expected:
+        return False
     marker = f"Warm cache for PR {pr['number']} on {base}"
-    return len(native) == 7 and all(
+    return all(
         job["conclusion"] == "success" and any(
             step["name"] == marker and step["conclusion"] == "success" for step in job["steps"]
         ) for job in native

@@ -22,19 +22,35 @@ class DesktopRelease(unittest.TestCase):
         item.update(merged_at="today", merge_commit_sha="merge", base={"ref": "main"})
         item["head"].update(sha="head", repo={"full_name": "owner/repo"})
         run = dict(id=9, head_sha="head", conclusion="success")
-        jobs = [dict(name=f"Package {i}", conclusion="success",
-                     steps=[dict(name="Warm cache for PR 7 on base", conclusion="success")])
-                for i in range(7)]
 
-        def reuse(parents="base head", changed="", inputs=""):
+        def native_job(name):
+            return dict(name=name, conclusion="success",
+                        steps=[dict(name="Warm cache for PR 7 on base", conclusion="success")])
+
+        mac_package = native_job("Package macos-15")
+        mac_test = native_job("Lint and test macos-15 (default)")
+        portable = native_job("Lint and test windows-2025 (portable)")
+        native = [
+            native_job("Package windows-2025"),
+            mac_package,
+            native_job("Package ubuntu-24.04"),
+            native_job("Lint and test windows-2025 (default)"),
+            mac_test,
+            native_job("Lint and test ubuntu-24.04 (default)"),
+            portable,
+        ]
+        preflight = dict(name="Preflight", conclusion="success")
+        jobs = [*native, preflight]
+
+        def reuse(checks=None, parents="base head", changed="", inputs=""):
             command.side_effect = [parents, changed, inputs]
-            api.side_effect = [{"workflow_runs": [run]}, {"jobs": jobs}]
+            api.side_effect = [{"workflow_runs": [run]}, {"jobs": jobs if checks is None else checks}]
             return verified_merge("owner/repo", "merge", [item])
 
-        self.assertFalse(reuse())  # Native jobs alone cannot replace preflight.
-        preflight = dict(name="Preflight", conclusion="success")
-        jobs.append(preflight)
         self.assertTrue(reuse())
+        self.assertTrue(reuse(list(reversed(jobs))))
+        self.assertTrue(reuse([*jobs, dict(name="Release", conclusion="skipped")]))
+        self.assertFalse(reuse(native))  # Native jobs alone cannot replace preflight.
         with patch.dict(preflight, conclusion="skipped"):
             self.assertFalse(reuse())
         self.assertFalse(reuse(parents="base"))
@@ -43,14 +59,36 @@ class DesktopRelease(unittest.TestCase):
         self.assertFalse(reuse(inputs="Cargo.lock"))
         with patch.dict(run, conclusion="failure"):
             self.assertFalse(reuse())
-        with patch.dict(jobs[0], conclusion="skipped"):
+
+        with patch.dict(mac_package, name="Package macos-26"):
             self.assertFalse(reuse())
-        with patch.dict(jobs[0]["steps"][0], conclusion="skipped"):
-            self.assertFalse(reuse())
-        with patch.dict(jobs[0]["steps"][0], name="Warm cache for PR 7 on old"):
-            self.assertFalse(reuse())
-        jobs.pop(0)
-        self.assertFalse(reuse())
+            with patch.dict(mac_test, name="Lint and test macos-26 (default)"):
+                self.assertTrue(reuse())
+        with patch.dict(mac_package, name="Package ubuntu-22.04"):
+            with patch.dict(mac_test, name="Lint and test ubuntu-22.04 (default)"):
+                self.assertFalse(reuse())
+        for replacement in ("Package macos-15", "Lint and test windows-2025 (default)",
+                            "Lint and test windows-2022 (portable)", "Lint and test macos-15 (portable)"):
+            with self.subTest(replacement=replacement), patch.dict(portable, name=replacement):
+                self.assertFalse(reuse())
+        for extra in ("Package macos-26", "Lint and test ubuntu-24.04 (portable)"):
+            with self.subTest(extra=extra):
+                self.assertFalse(reuse([*jobs, native_job(extra)]))
+
+        for job in native:
+            with self.subTest(job=job["name"]):
+                self.assertFalse(reuse([other for other in jobs if other is not job]))
+                with patch.dict(job, steps=[]):
+                    self.assertFalse(reuse())
+                marker = job["steps"][0]
+                for conclusion in ("skipped", "failure"):
+                    with patch.dict(job, conclusion=conclusion):
+                        self.assertFalse(reuse())
+                    with patch.dict(marker, conclusion=conclusion):
+                        self.assertFalse(reuse())
+                for name in ("Warm cache for PR 7 on old", "Warm cache for PR 8 on base"):
+                    with patch.dict(marker, name=name):
+                        self.assertFalse(reuse())
 
     def test_highest_bump_and_hidden_changes(self):
         prs = [pr(1, "docs/install"), pr(2, "fix/mic"), pr(3, "feat/mixer"),
