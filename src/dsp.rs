@@ -789,7 +789,8 @@ mod tests {
         chain.tail = 1e-19;
         chain.split = [1e-19, -1e-19];
         chain.hp.z1 = [1e-19, -1e-19];
-        for _ in 0..100 {
+        chain.hp.z2 = [-1e-19, 1e-19];
+        for _ in 0..150 {
             let mut block = SILENCE;
             chain.run(&c, &mut block, &SILENCE)?;
         }
