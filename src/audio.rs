@@ -531,13 +531,26 @@ impl Ceiling {
     fn limit(&mut self, bus: &Bus, mut out: Block) -> Block {
         let gain = amp(bus.gain);
         let recovery = 1. - (-1f32 / (48. * 85.)).exp();
-        for frame in &mut out {
-            // The linked limiter must see the final channel layout.
-            match bus.mode {
-                OutputMode::Stereo => {}
-                OutputMode::Mono => *frame = [mono(*frame); 2],
-                OutputMode::Swap => frame.swap(0, 1),
+        // The linked limiter must see the final channel layout.
+        match bus.mode {
+            OutputMode::Stereo => {}
+            OutputMode::Mono => {
+                for frame in &mut out {
+                    *frame = [mono(*frame); 2];
+                }
             }
+            OutputMode::Swap => {
+                for frame in &mut out {
+                    frame.swap(0, 1);
+                }
+            }
+        }
+        // Sends, sums and mono conversion can overflow. Clear only the bad
+        // samples in one vectorizable pass before they affect linked gain.
+        for sample in out.as_flattened_mut() {
+            *sample = if sample.is_finite() { *sample } else { 0. };
+        }
+        for frame in &mut out {
             let peak = frame[0].abs().max(frame[1].abs()) * gain;
             self.gain = (self.gain + recovery * (1. - self.gain)).min(0.988 / peak.max(0.988));
             for y in frame {
@@ -1630,6 +1643,119 @@ mod tests {
         assert!((swapped[N - 1][0] - 0.494).abs() < 1e-6);
         assert!((swapped[N - 1][1] - 0.988).abs() < 1e-6);
     }
+
+    fn assert_limited(block: &Block) {
+        for (i, frame) in block.iter().enumerate() {
+            assert!(
+                frame
+                    .iter()
+                    .all(|x| x.is_finite() && x.abs() <= 0.988 + 1e-6),
+                "frame {i}: {frame:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_overflow_preserves_the_quiet_stereo_partner() {
+        let mut block = SILENCE;
+        block[11] = [f32::MAX, -0.025];
+        block[12] = [0.05, f32::MIN];
+        for (mode, right) in [(OutputMode::Stereo, 1), (OutputMode::Swap, 0)] {
+            let bus = Bus {
+                mode,
+                ..Default::default()
+            };
+            let out = Ceiling::default().mix(&bus, [(&block, 12.)].into_iter());
+            assert_limited(&out);
+            assert_eq!(out[11][right], -0.025 * amp(12.));
+            assert_eq!(out[12][1 - right], 0.05 * amp(12.));
+        }
+    }
+
+    #[test]
+    fn output_overflow_from_summed_extremes_and_opposite_infinities() {
+        let bus = Bus::default();
+        let mut clean = [[0., 0.025]; N];
+        clean[0][1] = 2.; // The healthy side drives the limiter into recovery.
+        let a = clean.map(|[_, right]| [f32::MAX, right]);
+        for (left, db) in [(f32::MAX, 0.), (f32::MIN, 12.)] {
+            let b = [[left, 0.]; N];
+            let mut ceiling = Ceiling::default();
+            let out = ceiling.mix(&bus, [(&a, db), (&b, db)].into_iter());
+            assert_limited(&out);
+            let mut control = Ceiling::default();
+            let expected = control.mix(&bus, [(&clean, db)].into_iter());
+            assert_eq!(ceiling.gain.to_bits(), control.gain.to_bits());
+            for (frame, reference) in out.iter().zip(expected) {
+                assert_eq!(frame.map(f32::to_bits), reference.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn output_overflow_during_mono_averaging() {
+        let bus = Bus {
+            mode: OutputMode::Mono,
+            ..Default::default()
+        };
+        let mut block = SILENCE;
+        block[0] = [f32::MAX; 2];
+        block[1] = [0.5, -0.25];
+        let out = Ceiling::default().mix(&bus, [(&block, 0.)].into_iter());
+        assert_limited(&out);
+        assert_eq!(out[1], [0.125; 2]);
+    }
+
+    #[test]
+    fn output_overflow_when_adding_ducked_media() {
+        let mut session = Session::default();
+        session.add_bus(Device::virtual_mic());
+        session.outputs[0].duck_db = 12.;
+        session.inputs.push(Channel::new(Device::default(), 1));
+        let mut media = Channel::new(Device::default().loopback(), 1);
+        media.sends[0] = true;
+        session.inputs.push(media);
+        let mic = [[f32::MAX, 0.]; N];
+        let music = [[f32::MAX, 0.125]; N];
+        let mut ceiling = Ceiling::default();
+        let out = ceiling.mix_routed(
+            &session,
+            0,
+            [(&mic, Path::Primary), (&music, Path::Primary)].into_iter(),
+            None,
+        );
+        assert_limited(&out);
+        assert!(ceiling.ducking.attenuation > 0.);
+        assert_eq!(out[N - 1][1], 0.125 * (1. - ceiling.ducking.attenuation));
+    }
+
+    #[test]
+    fn output_overflow_does_not_poison_loudness() -> Result<()> {
+        let bus = Bus::default();
+        let mut ceiling = Ceiling::default();
+        let mut analyzer = Analyzer::new()?;
+        let mut block = SILENCE;
+        block[11][0] = f32::MAX;
+        let out = ceiling.mix(&bus, [(&block, 12.)].into_iter());
+        let mut reading = analyzer.push(&out, ceiling.gain)?;
+        let tone =
+            std::array::from_fn(|i| [0.05 * (std::f32::consts::TAU * i as f32 / 48.).sin(); 2]);
+        let mut unchanged = true;
+        for _ in 0..399 {
+            let clean = ceiling.mix(&bus, [(&tone, 0.)].into_iter());
+            unchanged &= clean == tone;
+            reading = analyzer.push(&clean, ceiling.gain)?;
+        }
+        let levels = [reading.momentary_lufs, reading.short_term_lufs];
+        assert!(
+            levels.into_iter().all(|l| l.is_some_and(f32::is_finite)),
+            "{levels:?}"
+        );
+        assert!(unchanged);
+        assert_eq!(ceiling.gain, 1.);
+        Ok(())
+    }
+
     #[test]
     fn sends_preserve_stereo_and_accumulation_order() {
         let mut out = [[0.1, -0.2]; N];
