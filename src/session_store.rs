@@ -798,6 +798,34 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_backs_up_the_linked_bytes_beside_the_session_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        if !crate::storage::try_dangling_link(&path)? {
+            return Ok(());
+        }
+        let relative = fs::read_link(&path)?;
+        let target = dir.path().join(&relative);
+        let (mut store, outcome) = SessionStore::open(path.clone());
+        assert!(matches!(outcome, LoadOutcome::Failed(_)));
+        let fallback = sample_session();
+        assert!(store.backup_and_replace(&fallback).is_err());
+        assert!(store.is_blocked() && !target.exists());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+
+        fs::write(&target, b"broken")?;
+        let backup = store.backup_and_replace(&fallback)?.unwrap();
+        assert_eq!(backup, dir.path().join("session.backup-1.json"));
+        assert_eq!(fs::read(backup)?, b"broken");
+        assert_eq!(fs::read_link(&path)?, relative);
+        assert!(!store.is_blocked());
+        assert!(matches!(load_from(&target), LoadOutcome::Loaded(s) if s == fallback));
+        assert!(tmp_files(dir.path()).is_empty());
+        Ok(())
+    }
+
     #[test]
     fn autosave_retry_clears_warning_after_transient_write_failure() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -2,8 +2,8 @@
 use anyhow::{Context, Result, bail};
 use std::{
     fs,
-    io::{ErrorKind, Write},
-    path::Path,
+    io::{self, ErrorKind, Write},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -22,13 +22,36 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+// Follow the same link as a read, including relative targets and link chains.
+fn linked_target(path: &Path) -> io::Result<Option<PathBuf>> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => {
+            let target = path.canonicalize()?;
+            if !target.symlink_metadata()?.is_file() {
+                return Err(io::Error::other("Store link must point to a regular file"));
+            }
+            Ok(Some(target))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
+    write_resolved(path, linked_target(path)?.as_deref(), bytes)
+}
+
+fn write_resolved(path: &Path, linked: Option<&Path>, bytes: &[u8]) -> Result<()> {
+    let destination = linked.unwrap_or(path);
+    let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .context("Invalid storage path")?;
-    fs::create_dir_all(parent)?;
-    let name = path
+    if linked.is_none() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = destination
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("store.json");
@@ -45,7 +68,14 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
                 let written = file.write_all(bytes).and_then(|()| file.sync_all());
                 // Close before rename or cleanup so Windows never rejects the handle.
                 drop(file);
-                if let Err(err) = written.and_then(|()| fs::rename(&tmp, path)) {
+                let result = written.and_then(|()| {
+                    // The link may have been removed or redirected during the write.
+                    if linked_target(path)?.as_deref() != linked {
+                        return Err(io::Error::other("Store link changed while saving"));
+                    }
+                    fs::rename(&tmp, destination)
+                });
+                if let Err(err) = result {
                     let _ = fs::remove_file(&tmp);
                     return Err(err.into());
                 }
@@ -62,22 +92,109 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(all(test, any(unix, windows)))]
 pub(crate) fn try_dangling_link(path: &Path) -> Result<bool> {
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
-    #[cfg(windows)]
-    use std::os::windows::fs::symlink_file as symlink;
+    try_link(Path::new("missing.json"), path)
+}
+
+#[cfg(all(test, any(unix, windows)))]
+fn try_link(target: &Path, path: &Path) -> Result<bool> {
     #[cfg(windows)]
     use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
 
-    let Err(err) = symlink("missing.json", path) else {
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(target, path);
+    #[cfg(windows)]
+    let created = if path.parent().unwrap().join(target).is_dir() {
+        std::os::windows::fs::symlink_dir(target, path)
+    } else {
+        std::os::windows::fs::symlink_file(target, path)
+    };
+
+    let Err(err) = created else {
         return Ok(true);
     };
     let unsupported = err.kind() == ErrorKind::Unsupported;
     #[cfg(windows)]
     let unsupported = unsupported || err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32);
     if unsupported {
-        eprintln!("Skipping dangling link check: {err}");
+        eprintln!("Skipping symlink check: {err}");
         return Ok(false);
     }
     Err(err.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_store_creates_parents_and_replaces_the_file_atomically() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path().join("new/store.json");
+        write_atomic(&store, b"first")?;
+        let original = dir.path().join("original");
+        fs::hard_link(&store, &original)?;
+        write_atomic(&store, b"second")?;
+        assert_eq!(fs::read(original)?, b"first");
+        assert_eq!(fs::read(&store)?, b"second");
+        assert_eq!(fs::read_dir(store.parent().unwrap())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn removed_link_cancels_publication_and_cleans_up_the_staged_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store.json");
+        let target = dir.path().join("synced/data.json");
+        write_atomic(&target, b"old")?;
+        // Model a link removed after resolution, without racing a writer thread.
+        let err = write_resolved(&path, Some(&target), b"new").unwrap_err();
+        assert!(err.to_string().contains("link changed"));
+        assert_eq!(fs::read(&target)?, b"old");
+        assert_eq!(fs::read_dir(target.parent().unwrap())?.count(), 1);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn repeated_saves_follow_a_relative_link_into_another_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store.json");
+        let relative = Path::new("synced").join("data.json");
+        let target = dir.path().join(&relative);
+        write_atomic(&target, b"old")?;
+        if !try_link(&relative, &path)? {
+            return Ok(());
+        }
+        assert_eq!(read_optional(&path)?.unwrap(), b"old");
+        for bytes in [b"one", b"two"] {
+            write_atomic(&path, bytes)?;
+            assert_eq!(fs::read_link(&path)?, relative);
+            assert_eq!(read_optional(&path)?.unwrap(), bytes);
+            assert_eq!(fs::read(&target)?, bytes);
+            assert_eq!(fs::read_dir(target.parent().unwrap())?.count(), 1);
+            assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn dangling_cyclic_and_directory_links_are_never_replaced() -> Result<()> {
+        for target in ["missing.json", "store.json", "folder"] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("store.json");
+            let folder = dir.path().join("folder");
+            fs::create_dir(&folder)?;
+            let target = Path::new(target);
+            if !try_link(target, &path)? {
+                return Ok(());
+            }
+            assert!(write_atomic(&path, b"new").is_err());
+            assert_eq!(fs::read_link(&path)?, target);
+            assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+            assert_eq!(fs::read_dir(folder)?.count(), 0);
+        }
+        Ok(())
+    }
 }
