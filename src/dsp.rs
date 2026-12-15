@@ -481,6 +481,15 @@ impl Chain {
                     self.hold = 0;
                     self.gate = 0.;
                 }
+                Compress => self.comp = 1.,
+                Expand => self.exp = 1.,
+                Limit => self.limit = 1.,
+                Agc => self.rms_gain = 1.,
+                Normalize => self.norm = 1.,
+                Dereverb => {
+                    self.early = 0.;
+                    self.tail = 0.;
+                }
                 Pitch => {
                     self.pitch.clear();
                     self.phase = 0.;
@@ -614,6 +623,7 @@ impl Chain {
                     meter.reduction_db = -db(min_gain);
                 }
                 Agc | Normalize => {
+                    const DOWNWARD_RATE: f32 = 0.35;
                     let (meter, env, max) = if fx.kind == Agc {
                         (
                             (b.iter().flatten().map(|x| x * x).sum::<f32>() / (2 * N) as f32)
@@ -626,7 +636,19 @@ impl Chain {
                     };
                     if meter > 0.003 {
                         let target = (amp(p[0]) / meter).min(max);
-                        smooth(env, target, if target < *env { 0.35 } else { 0.012 })
+                        smooth(
+                            env,
+                            target,
+                            if target < *env { DOWNWARD_RATE } else { 0.012 },
+                        )
+                    } else if fx.kind == Agc && *env > max {
+                        // Quiet input holds gain unless the user lowered the ceiling.
+                        let held = *env;
+                        smooth(env, max, DOWNWARD_RATE);
+                        // The last step can round back to the same float.
+                        if *env == held {
+                            *env = max;
+                        }
                     }
                     for x in b.iter_mut().flatten() {
                         *x *= *env
@@ -1112,6 +1134,141 @@ mod tests {
             heard |= peak(&expected) > 0.;
         }
         assert!(heard);
+        Ok(())
+    }
+
+    fn render_constant(chain: &mut Chain, c: &Channel, input: f32) -> Result<Block> {
+        let mut block = [[input; 2]; N];
+        chain.run_for_mix(c, &mut block, &SILENCE, true)?;
+        Ok(block)
+    }
+
+    #[test]
+    fn dynamics_bypass_restores_fresh_output_and_reduction() -> Result<()> {
+        for (kind, warm, probe) in [
+            (Agc, 0.015, 0.001),
+            (Normalize, 0.015, 0.001),
+            (Expand, 0.0001, 0.035),
+            (Compress, 0.9, 0.02),
+            (Limit, 0.9, 0.02),
+            (Dereverb, 0.9, 0.02),
+        ] {
+            let mut active = channel(kind);
+            if kind == Limit {
+                active.stages.iter_mut().find(|s| s.on).unwrap().values[0] = -12.;
+            }
+            let mut off = active.clone();
+            off.stages.iter_mut().find(|s| s.on).unwrap().on = false;
+            let mut reopened = active.clone();
+            if kind == Agc {
+                reopened.stages.iter_mut().find(|s| s.on).unwrap().values[1] = 0.;
+            }
+            for bypass_blocks in [0, 200] {
+                let mut chain = Chain::new(&active)?;
+                for _ in 0..600 {
+                    render_constant(&mut chain, &active, warm)?;
+                }
+                chain.configure(&off);
+                for _ in 0..bypass_blocks {
+                    assert!(render_constant(&mut chain, &off, 0.)? == SILENCE);
+                }
+                chain.configure(&reopened);
+                let mut fresh = Chain::new(&reopened)?;
+                for i in 0..400 {
+                    let block = render_constant(&mut chain, &reopened, probe)?;
+                    let expected = render_constant(&mut fresh, &reopened, probe)?;
+                    assert!(
+                        block == expected,
+                        "{kind:?}, bypassed {bypass_blocks}, block {i}"
+                    );
+                    assert_eq!(
+                        chain.levels[kind as usize].reduction_db,
+                        fresh.levels[kind as usize].reduction_db,
+                        "{kind:?}, bypassed {bypass_blocks}, block {i}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamics_agc_releases_excess_gain_on_quiet_input_and_silence() -> Result<()> {
+        for (quiet, max_db) in [(0.001, 0.), (0., 6.)] {
+            let mut c = channel(Agc);
+            let mut chain = Chain::new(&c)?;
+            for _ in 0..600 {
+                render_constant(&mut chain, &c, 0.015)?;
+            }
+            let initial = chain.rms_gain;
+            assert!(db(initial) > 11.9);
+            c.stages.iter_mut().find(|s| s.on).unwrap().values[1] = max_db;
+            chain.configure(&c);
+            assert_eq!(chain.rms_gain, initial);
+            let max = amp(max_db);
+            for _ in 0..400 {
+                let before = chain.rms_gain;
+                let block = render_constant(&mut chain, &c, quiet)?;
+                let step = before + 0.35 * (max - before);
+                if step < before {
+                    assert_eq!(chain.rms_gain, step);
+                }
+                assert!((max..=before).contains(&chain.rms_gain));
+                assert!(block == [[quiet * chain.rms_gain; 2]; N]);
+            }
+            assert_eq!(chain.rms_gain, max, "after four seconds, quiet={quiet}");
+            assert!(render_constant(&mut chain, &c, 0.001)? == [[0.001 * max; 2]; N]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamics_agc_holds_in_range_and_preserves_attack_and_release() -> Result<()> {
+        let mut c = channel(Agc);
+        let mut chain = Chain::new(&c)?;
+        let mut expected = 1.;
+        // Powers of two give exact RMS levels for the above-threshold blocks.
+        for (input, max_db) in [
+            (0.015625, 12.),
+            (0.001, 6.),
+            (0., 6.),
+            (0.5, 6.),
+            (0., 0.),
+            (0.001, 0.),
+            (0.03125, 12.),
+            (0.5, 12.),
+        ] {
+            c.stages.iter_mut().find(|s| s.on).unwrap().values[1] = max_db;
+            chain.configure(&c);
+            if input > 0.003 {
+                let target = (amp(-20.) / input).min(amp(max_db));
+                let k = if target < expected { 0.35 } else { 0.012 };
+                expected += k * (target - expected);
+            }
+            let block = render_constant(&mut chain, &c, input)?;
+            assert_eq!(chain.rms_gain, expected);
+            assert!(block == [[input * expected; 2]; N]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamics_agc_bypass_preserves_uninterrupted_compression() -> Result<()> {
+        let single = channel(Compress);
+        let mut both = single.clone();
+        both.stages.iter_mut().find(|s| s.kind == Agc).unwrap().on = true;
+        let mut chain = Chain::new(&both)?;
+        let mut control = Chain::new(&single)?;
+        render_constant(&mut chain, &both, 0.9)?;
+        render_constant(&mut control, &single, 0.9)?;
+        assert!(control.comp < 1.);
+        chain.configure(&single);
+        for input in [0.02, 0., 0.001, 0.9] {
+            let block = render_constant(&mut chain, &single, input)?;
+            let expected = render_constant(&mut control, &single, input)?;
+            assert!(block == expected);
+            assert_eq!(chain.comp, control.comp);
+        }
         Ok(())
     }
 
