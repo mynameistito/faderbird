@@ -439,6 +439,14 @@ Use Python 3.11 or newer, stable Rust with rustfmt and Clippy, and the native de
 - `python tools/preflight.py --test` runs Clippy and tests for the current platform.
 - Before tagging, pass `--tag vX.Y.Z` with the intended version. After packaging, pass `--package Windows`, `--package macOS` or `--package Linux` to verify the expected filename and file header in `dist`. Use `--package all` for the combined download.
 
+### Find CI results and installers
+
+The [Desktop builds](https://github.com/mynameistito/faderbird/actions/workflows/build.yml) workflow runs **Preflight**, three native packaging jobs and four lint and test jobs on pull requests. Open the PR run and scroll to **Artifacts** to download test installers. Windows and Linux PR installers use faster compression and can be larger than release downloads.
+
+When a PR from this repository lands on `main` via a merge commit, **Plan push builds** can reuse all eight successful results. The merged files must match the PR, the PR must have tested against the previous tip of `main`, and all seven native jobs must have reported exact Rust cache hits. In that case the skipped jobs on `main` are expected. The PR run holds the test results and installers.
+
+Squash merges, rebase merges, missing checks and cold caches trigger a full rebuild, as do changes to workflows, tooling, packaging or Cargo configuration. To build fresh installers without publishing, choose **Actions → Desktop builds → Run workflow** on `main`. Release builds always run the full checks.
+
 ### Prepare a desktop release
 
 After a PR merges into `main`, **Prepare release** updates one generated PR from all merged PRs since the current version tag. Use a short, user-facing PR title. It becomes a release note. The highest bump wins.
