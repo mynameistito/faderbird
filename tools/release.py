@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 
-from preflight import ROOT, version_info
+from preflight import PACKAGES, ROOT, version_info
 
 BRANCH = "automation/faderbird-release"
 LEVELS = ("none", "patch", "minor", "major")
@@ -136,7 +136,6 @@ def require_fresh(head, base):
 
 def prepare():
     # Recompute against a moving base before touching the generated branch.
-    # The queued push refresh inherits the override even if main moves again.
     for attempt in range(3):
         if prepare_once(attempt == 2):
             return
@@ -148,15 +147,54 @@ def require_open(pr):
                          "before requesting a new bump.")
 
 
+def published(previous):
+    tag = f"v{previous}"
+    local = command("git", "tag", "--list", tag)
+    if not local:
+        return False
+    if local != tag:
+        raise ValueError(f"Expected local tag {tag}, got {local!r}")
+    try:
+        release = api(f"releases/tags/{tag}")
+    except subprocess.CalledProcessError as error:
+        # Only an explicit 404 means the tag may be awaiting publication.
+        try:
+            details = json.loads(error.stdout or "null")
+        except json.JSONDecodeError:
+            details = None
+        if isinstance(details, dict) and details.get("status") in ("404", 404):
+            return False
+        raise
+
+    if not isinstance(release, dict) or release.get("tag_name") != tag:
+        raise ValueError(f"Expected a release for {tag}")
+    if (not isinstance(release.get("draft"), bool) or "published_at" not in release
+            or not isinstance(release["published_at"], str | None)
+            or not isinstance(release.get("assets"), list)):
+        raise ValueError(f"Malformed release for {tag}")
+    required = {f"Faderbird-{previous}-{suffix}" for suffix, _ in PACKAGES.values()}
+    required.update({"SHA256SUMS", "THIRD-PARTY-NOTICES.txt"})
+    for asset in release["assets"]:
+        if not isinstance(asset, dict) or not all(
+            isinstance(asset.get(key), str) and asset[key].strip() for key in ("name", "state")
+        ):
+            raise ValueError(f"Malformed release asset for {tag}")
+        if asset["state"] == "uploaded":
+            required.discard(asset["name"])
+    return not release["draft"] and bool((release["published_at"] or "").strip()) and not required
+
+
 def prepare_once(final_attempt):
     previous = version_info(ROOT)
     manual = os.environ.get("BUMP", "")
     repo = os.environ["GITHUB_REPOSITORY"]
     owner = repo.split("/")[0]
-    if not command("git", "tag", "--list", f"v{previous}"):
+    if not published(previous):
         if manual:
-            raise ValueError(f"Wait for v{previous} to publish before preparing another version")
-        print(f"Waiting for v{previous}")
+            raise ValueError(f"Wait for v{previous} to publish with all release assets. "
+                             "For recovery, rerun the failed Desktop builds job or manually push "
+                             f"v{previous} at the release commit if missing. Never move an existing tag.")
+        print(f"Waiting for v{previous} to publish with all release assets")
         return True
     remote = command("git", "ls-remote", "--heads", "origin", f"refs/heads/{BRANCH}")
     old = remote.split()[0] if remote else ""
@@ -173,7 +211,9 @@ def prepare_once(final_attempt):
         if prs and match[1] == previous and not manual:
             override = match[2]
     result = plan(previous, merged_prs(previous), override)
-    if not final_attempt and api("git/ref/heads/main")["object"]["sha"] != command("git", "rev-parse", "HEAD"):
+    if command("git", "rev-parse", "HEAD") != api("git/ref/heads/main")["object"]["sha"]:
+        if final_attempt:
+            raise ValueError("main moved during all three attempts. Rerun Prepare release.")
         command("git", "fetch", "--tags", "origin", "main")
         command("git", "switch", "--detach", "FETCH_HEAD")
         return False

@@ -1,11 +1,13 @@
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from release import BRANCH, FILES, ROOT, bump, plan, publication_tag, render, verified_merge
+from preflight import PACKAGES
+from release import BRANCH, FILES, ROOT, bump, plan, prepare, publication_tag, render, verified_merge
 
 
 def pr(number, branch, *labels):
@@ -138,6 +140,185 @@ class DesktopRelease(unittest.TestCase):
                 bump("0.3.0", choice)
         with self.assertRaises(ValueError):
             bump("0.3.65535", "patch")
+
+    def published_release(self):
+        names = [f"Faderbird-0.3.0-{suffix}" for suffix, _ in PACKAGES.values()]
+        names.extend(["SHA256SUMS", "THIRD-PARTY-NOTICES.txt"])
+        return dict(tag_name="v0.3.0", draft=False, published_at="2026-12-15T00:00:00Z",
+                    assets=[dict(name=name, state="uploaded") for name in names])
+
+    @patch("release.version_info", return_value="0.3.0")
+    def test_prepare_waits_for_publication_and_explains_manual_recovery(self, version_info):
+        release = self.published_release()
+        tag = release["tag_name"]
+        missing = subprocess.CalledProcessError(1, "gh", output='{"status":"404","message":"Not Found"}')
+        cases = [
+            ("no tag", "", None),
+            ("tag only", tag, missing),
+            ("draft", tag, dict(release, draft=True)),
+            ("unpublished", tag, dict(release, published_at=None)),
+            ("blank timestamp", tag, dict(release, published_at=" ")),
+        ]
+        for i, asset in enumerate(release["assets"]):
+            others = release["assets"][:i] + release["assets"][i + 1:]
+            cases.append((asset["name"], tag, dict(release, assets=others)))
+            pending = dict(asset, state="starter")
+            cases.append((asset["name"] + " pending", tag, dict(release, assets=others + [pending])))
+        for reason, local, response in cases:
+            for bump in ("", "patch"):
+                with (
+                    self.subTest(reason=reason, bump=bump),
+                    patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo", BUMP=bump),
+                    patch("release.command", side_effect=[local]) as command,
+                    patch("release.api", side_effect=[response]) as api,
+                    patch("release.render") as render_files,
+                    patch("builtins.print") as output,
+                ):
+                    if bump:
+                        with self.assertRaisesRegex(ValueError, r"manually push v0\.3\.0.*Never move"):
+                            prepare()
+                    else:
+                        prepare()
+                        output.assert_called_once_with("Waiting for v0.3.0 to publish with all release assets")
+                    command.assert_called_once_with("git", "tag", "--list", tag)
+                    if local:
+                        api.assert_called_once_with(f"releases/tags/{tag}")
+                    else:
+                        api.assert_not_called()
+                    render_files.assert_not_called()
+
+    @patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo")
+    @patch("release.version_info", return_value="0.3.0")
+    def test_prepare_rejects_invalid_releases_and_propagates_errors(self, version_info):
+        release = self.published_release()
+        invalid = [
+            None, [], {}, dict(release, tag_name="v0.3.1"), dict(release, draft=0),
+            dict(release, published_at=True), dict(release, assets={}),
+            dict(release, assets=release["assets"] + [None]),
+            dict(release, assets=release["assets"] + [{"name": "extra"}]),
+        ]
+        invalid.extend({k: v for k, v in release.items() if k != field} for field in release)
+        failures = [subprocess.CalledProcessError(1, "gh", output=output)
+                    for output in ('{"status":"403"}', '{"status":500}', 'error 404', '')]
+        for response in invalid + failures:
+            with (
+                self.subTest(response=response),
+                patch("release.command", side_effect=["v0.3.0"]) as command,
+                patch("release.api", side_effect=[response]) as api,
+                patch("release.render") as render_files,
+            ):
+                with self.assertRaises(type(response) if isinstance(response, Exception) else ValueError):
+                    prepare()
+                command.assert_called_once_with("git", "tag", "--list", "v0.3.0")
+                api.assert_called_once_with("releases/tags/v0.3.0")
+                render_files.assert_not_called()
+
+    @patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo")
+    @patch("release.version_info", return_value="0.3.0")
+    def test_prepare_continues_after_all_assets_are_uploaded(self, version_info):
+        release = self.published_release()
+        release["assets"].append(dict(name="extra", state="uploaded"))
+        with (
+            patch("release.command", side_effect=["v0.3.0", "", "", "base"]),
+            patch("release.api", side_effect=[release, [], {"object": {"sha": "base"}}]),
+            patch("release.render") as render_files,
+            patch("builtins.print") as output,
+        ):
+            prepare()
+            output.assert_called_once_with("No release needed")
+            render_files.assert_not_called()
+
+    def open_release_pr(self):
+        return dict(number=42, user={"login": "github-actions[bot]"}, head={"sha": "old"},
+                    state="open", html_url="https://example.test/pulls/42")
+
+    @patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo")
+    @patch("release.version_info", return_value="0.3.0")
+    def test_prepare_refuses_stale_close_and_update_even_on_last_attempt(self, version_info):
+        checks = [
+            call("git", "tag", "--list", "v0.3.0"),
+            call("git", "ls-remote", "--heads", "origin", f"refs/heads/{BRANCH}"),
+            call("git", "fetch", "origin", BRANCH),
+            call("git", "log", "-1", "--format=%B", "old"),
+            call("git", "rev-list", "--first-parent", "v0.3.0..HEAD"),
+            call("git", "rev-parse", "HEAD"),
+        ]
+        refresh = [call("git", "fetch", "--tags", "origin", "main"),
+                   call("git", "switch", "--detach", "FETCH_HEAD")]
+        for override in ("auto", "minor"):
+            message = f"Prepare Faderbird 0.4.0\n\nBase: 0.3.0\nBump: {override}"
+            commands = []
+            responses = []
+            for head, tip in [("a", "b"), ("b", "c"), ("c", "d")]:
+                commands.extend(["v0.3.0", "old", "", message, "", head])
+                responses.extend([self.published_release(), [self.open_release_pr()], {"object": {"sha": tip}}])
+                if tip != "d":
+                    commands.extend(["", ""])
+            with (
+                self.subTest(override=override),
+                patch("release.command", side_effect=commands) as command,
+                patch("release.api", side_effect=responses) as api,
+                patch("release.render") as render_files,
+            ):
+                with self.assertRaisesRegex(ValueError, "main moved.*three attempts"):
+                    prepare()
+                self.assertEqual(command.call_args_list, (checks + refresh) * 2 + checks)
+                self.assertEqual(api.call_args_list, [
+                    call("releases/tags/v0.3.0"),
+                    call(f"pulls?state=open&base=main&head=owner:{BRANCH}"),
+                    call("git/ref/heads/main"),
+                ] * 3)
+                render_files.assert_not_called()
+
+    @patch.dict("os.environ", clear=True, GITHUB_REPOSITORY="owner/repo")
+    @patch("release.version_info", return_value="0.3.0")
+    def test_prepare_replans_in_first_parent_order_and_keeps_override(self, version_info):
+        bot = self.open_release_pr()
+        message = "Prepare Faderbird 0.4.0\n\nBase: 0.3.0\nBump: minor"
+        heads = iter(["a", "b", "c"])
+        tips = iter(["b", "c", "c"])
+        commits = iter(["a", "b\na", "c\nb\na"])
+
+        def lookup(path, *args):
+            if path == "releases/tags/v0.3.0":
+                return self.published_release()
+            if path == f"pulls?state=open&base=main&head=owner:{BRANCH}":
+                return [bot]
+            if path == "git/ref/heads/main":
+                return {"object": {"sha": next(tips)}}
+            if path == "pulls/42":
+                return bot
+            sha = {"commits/a/pulls": "a", "commits/b/pulls": "b", "commits/c/pulls": "c"}[path]
+            item = pr({"a": 7, "b": 2, "c": 5}[sha], "fix/audio")
+            item.update(merged_at="today", merge_commit_sha=sha, base={"ref": "main"})
+            return [item]
+
+        def run(*args):
+            if args == ("git", "rev-parse", "HEAD"):
+                return next(heads)
+            if args == ("git", "rev-list", "--first-parent", "v0.3.0..HEAD"):
+                return next(commits)
+            return {
+                ("git", "tag", "--list", "v0.3.0"): "v0.3.0",
+                ("git", "ls-remote", "--heads", "origin", f"refs/heads/{BRANCH}"): "old",
+                ("git", "log", "-1", "--format=%B", "old"): message,
+            }.get(args, "")
+
+        with (
+            patch("release.command", side_effect=run) as command,
+            patch("release.api", side_effect=lookup) as api,
+            patch("release.render") as render_files,
+            patch("builtins.print") as output,
+        ):
+            prepare()
+            notes = "### Fixes and improvements\n\n- Change 5 (#5)\n- Change 2 (#2)\n- Change 7 (#7)"
+            render_files.assert_called_once_with(ROOT, "0.3.0", "0.4.0", notes)
+            self.assertEqual(api.call_args_list.count(call("git/ref/heads/main")), 3)
+            self.assertEqual(command.call_args_list.count(call("git", "switch", "--detach", "FETCH_HEAD")), 2)
+            self.assertEqual([c.args[-1] for c in command.call_args_list if "commit" in c.args], [message])
+            self.assertEqual([c.args[:3] for c in api.call_args_list if "-X" in c.args],
+                             [("pulls/42", "-X", "PATCH")])
+            output.assert_called_once_with(bot["html_url"])
 
     def test_render_matches_installers_and_only_bumps_our_package(self):
         with tempfile.TemporaryDirectory() as tmp:
