@@ -17,7 +17,7 @@ permissions:
 # Supersede obsolete PR and generated preview runs. Never cancel publication.
 concurrency:
   group: desktop-${{ inputs.generated_preview && github.ref == 'refs/heads/automation/faderbird-release' && 'preview' || github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (inputs.generated_preview && github.ref == 'refs/heads/automation/faderbird-release') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (inputs.generated_preview == true && github.ref == 'refs/heads/automation/faderbird-release') }}
 
 jobs:
   plan:
