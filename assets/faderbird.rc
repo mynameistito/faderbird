@@ -1,4 +1,4 @@
-1 ICON "assets\\faderbird.ico"
+1 ICON "assets\\brand\\faderbird.ico"
 
 #define STRINGIFY_INNER(x) #x
 #define STRINGIFY(x) STRINGIFY_INNER(x)

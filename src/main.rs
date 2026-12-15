@@ -1198,7 +1198,7 @@ fn main() {
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     #[cfg(not(windows))]
-    let _ = rune::set_app_icon(include_bytes!("../assets/faderbird.png").as_slice());
+    let _ = rune::set_app_icon(include_bytes!("../assets/brand/faderbird.png").as_slice());
     let app = rune::App::new(AppSpec {
         min_size: Some((1070., 650.)),
         poll: Some(State::poll),

@@ -1,4 +1,4 @@
-<img src="assets/faderbird.png" alt="" width="80">
+<img src="assets/brand/faderbird.png" alt="" width="80">
 
 # Faderbird
 

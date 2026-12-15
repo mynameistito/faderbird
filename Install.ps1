@@ -18,10 +18,12 @@ if ($InstallCli) {
 foreach ($doc in 'README.md','LICENSE','THIRD_PARTY.md','THIRD-PARTY-NOTICES.txt') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $doc) -Destination $folder -Force
 }
-$assets = Join-Path $PSScriptRoot 'assets\faderbird.png'
-if (Test-Path -LiteralPath $assets) {
-    $artwork = New-Item -ItemType Directory -Path (Join-Path $folder 'assets') -Force
-    Copy-Item -LiteralPath $assets -Destination $artwork.FullName -Force
+$assets = Join-Path $PSScriptRoot 'assets\brand'
+if (Test-Path -LiteralPath $assets -PathType Container) {
+    $artwork = New-Item -ItemType Directory -Path (Join-Path $folder 'assets\brand') -Force
+    foreach ($mark in 'faderbird.png','faderbird.svg') {
+        Copy-Item -LiteralPath (Join-Path $assets $mark) -Destination $artwork.FullName -Force
+    }
 }
 $settings = Join-Path $env:LOCALAPPDATA 'VoxArc'
 New-Item -ItemType Directory -Path $settings -Force | Out-Null

@@ -1,8 +1,8 @@
 fn main() {
     // The header is 40 logical pixels. Prepare up to 4x at build time so
     // the first view never has to decode and upload the full 512 px PNG.
-    println!("cargo:rerun-if-changed=assets/faderbird.png");
-    let mark = image::open("assets/faderbird.png")
+    println!("cargo:rerun-if-changed=assets/brand/faderbird.png");
+    let mark = image::open("assets/brand/faderbird.png")
         .expect("Faderbird mark")
         .resize_exact(160, 160, image::imageops::FilterType::Lanczos3)
         .into_rgba8();
@@ -11,7 +11,7 @@ fn main() {
         .expect("write Faderbird mark");
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-        println!("cargo:rerun-if-changed=assets/faderbird.ico");
+        println!("cargo:rerun-if-changed=assets/brand/faderbird.ico");
         println!("cargo:rerun-if-changed=assets/faderbird.rc");
         let version = [
             concat!("FADERBIRD_MAJOR=", env!("CARGO_PKG_VERSION_MAJOR")),

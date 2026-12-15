@@ -20,7 +20,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
-SetupIconFile=..\assets\faderbird.ico
+SetupIconFile=..\assets\brand\faderbird.ico
 UninstallDisplayIcon={app}\Faderbird.exe
 OutputDir=..\dist
 OutputBaseFilename=Faderbird-{#Version}-windows-x64-setup
@@ -43,7 +43,8 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\faderbird.png"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "..\assets\brand\faderbird.png"; DestDir: "{app}\assets\brand"; Flags: ignoreversion
+Source: "..\assets\brand\faderbird.svg"; DestDir: "{app}\assets\brand"; Flags: ignoreversion
 [Icons]
 Name: "{userprograms}\Faderbird"; Filename: "{app}\Faderbird.exe"; WorkingDir: "{app}"
 [Run]

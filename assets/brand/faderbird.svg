@@ -1,6 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="9 10 113 113" width="512" height="512">
   <title>Faderbird</title>
-  <rect width="128" height="128" rx="30" fill="#151920"/>
   <path fill="#70f5c0" d="M13 49l44 10 9-22a21 21 0 0 1 40 8l12 6-15 5-8 22c-8 21-33 30-53 19L22 106l10-20-19-37Z"/>
   <circle cx="90" cy="42" r="4.5" fill="#151920"/>
   <g stroke="#151920" stroke-width="4" stroke-linecap="round">
