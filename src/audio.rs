@@ -423,7 +423,8 @@ fn mono([left, right]: Frame) -> f32 {
 }
 
 fn add_send(out: &mut Block, block: &Block, scale: f32) {
-    for (y, x) in out.iter_mut().flatten().zip(block.iter().flatten()) {
+    // Contiguous slices let the compiler vectorize across stereo frames.
+    for (y, x) in out.as_flattened_mut().iter_mut().zip(block.as_flattened()) {
         *y += x * scale
     }
 }
