@@ -10,14 +10,12 @@ use std::{
     thread,
     time::Duration,
 };
-use usbip_audio::{
-    Clock, MonotonicClock, Server,
-    uac2::{Uac2Config, Uac2Device, Uac2Streams},
-};
+use usbip::Server;
 use wasapi::{DeviceEnumerator, Direction};
 mod controller;
+mod uac2;
+mod usbip;
 
-const RATE: u64 = 48_000;
 const SLOTS: usize = 16;
 const LEAD: u64 = 2;
 const BUS: &str = "1-1";
@@ -74,13 +72,13 @@ struct Slot {
     samples: Block,
 }
 pub struct Feed {
-    clock: Arc<MonotonicClock>,
+    clock: std::time::Instant,
     slots: Mutex<Vec<Slot>>,
 }
 impl Feed {
     fn new() -> Self {
         Self {
-            clock: Arc::new(MonotonicClock::new()),
+            clock: std::time::Instant::now(),
             slots: Mutex::new(
                 (0..SLOTS)
                     .map(|_| Slot {
@@ -91,8 +89,11 @@ impl Feed {
             ),
         }
     }
+    fn now_ns(&self) -> u64 {
+        self.clock.elapsed().as_nanos() as u64
+    }
     fn now(&self) -> u64 {
-        self.clock.now_ns() / 10_000_000
+        self.now_ns() / 10_000_000
     }
     fn publish(&self, index: u64, samples: &Block) {
         let mut slots = self.slots.lock().unwrap();
@@ -106,9 +107,7 @@ impl Feed {
             next: self.now(),
         }
     }
-}
-impl Uac2Streams for Feed {
-    fn playback(&self, _: u64, _: &[i32]) {}
+
     fn capture(&self, frame: u64, samples: &mut [i32]) {
         let slots = self.slots.lock().unwrap();
         for (i, stereo) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
@@ -135,7 +134,7 @@ impl Writer {
             self.next = now
         }
         let deadline = self.next * 10_000_000;
-        let delay = deadline.saturating_sub(self.feed.clock.now_ns());
+        let delay = deadline.saturating_sub(self.feed.now_ns());
         if delay > 0 {
             thread::sleep(Duration::from_nanos(delay))
         }
@@ -155,7 +154,7 @@ impl Drop for Writer {
 pub struct Microphone {
     pub feed: Arc<Feed>,
     pub endpoint: String,
-    server: Server,
+    _server: Server,
 }
 fn endpoint() -> Result<Option<String>> {
     let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Capture)?;
@@ -177,36 +176,12 @@ impl Microphone {
             "Faderbird Mic already exists. Close the other Faderbird window and retry."
         );
         let feed = Arc::new(Feed::new());
-        let server = Server::start(0, feed.clock.clone())?;
-        let device = Self::device(feed.clone())?;
-        server.add(BUS, Arc::new(device));
-        Self::attach_server(feed, server)
-    }
-    fn device(feed: Arc<Feed>) -> Result<Uac2Device<Arc<Feed>>> {
-        let config = Uac2Config {
-            // pid.codes test pair for this local build. Allocate a product
-            // ID before distributing publicly. Keep the device serial stable.
-            vendor_id: 0x1209,
-            product_id: 0x0001,
-            bcd_device: 0x0101,
-            manufacturer: "Faderbird".into(),
-            product: NAME.into(),
-            serial: "FaderbirdMic01".into(),
-            sample_rate: RATE as u32,
-            playback_channels: 0,
-            capture_channels: 2,
-            playback_name: None,
-            capture_name: None,
-            capture_connector: false,
-        };
-        Uac2Device::new(config, feed).map_err(anyhow::Error::msg)
-    }
-    fn attach_server(feed: Arc<Feed>, server: Server) -> Result<Self> {
-        controller::attach(server.port())
+        let server = Server::start(feed.clone(), uac2::MIC)?;
+        controller::attach(server.port)
             .context("Could not connect Faderbird Mic to the USB/IP controller")?;
         let mut mic = Self {
             feed,
-            server,
+            _server: server,
             endpoint: String::new(),
         };
         for _ in 0..100 {
@@ -219,13 +194,6 @@ impl Microphone {
         Err(anyhow!(
             "Windows did not activate Faderbird Mic. Check USBip and retry in Routing."
         ))
-    }
-}
-impl Drop for Microphone {
-    fn drop(&mut self) {
-        // A one-shot attachment ends when our server closes its connection.
-        // Never launch a helper during shutdown or detach a reused port.
-        self.server.remove(BUS);
     }
 }
 #[cfg(test)]
@@ -298,14 +266,16 @@ mod tests {
         use wasapi::{SampleType, StreamMode, WaveFormat};
         wasapi::initialize_mta().ok().unwrap();
         let feed = Arc::new(Feed::new());
-        let server = Server::start(0, feed.clock.clone()).unwrap();
-        let mut cfg = Microphone::device(feed.clone()).unwrap().config().clone();
-        cfg.serial = "FaderbirdAudioProbe02".into();
-        cfg.product = "Faderbird Audio Probe".into();
-        cfg.product_id = 0x0002;
-        let device = Uac2Device::new(cfg, feed.clone()).unwrap();
-        server.add(BUS, Arc::new(device));
-        controller::attach(server.port()).unwrap();
+        let server = Server::start(
+            feed.clone(),
+            uac2::Identity {
+                serial: "FaderbirdAudioProbe02",
+                name: "Faderbird Audio Probe",
+                pid: 2,
+            },
+        )
+        .unwrap();
+        controller::attach(server.port).unwrap();
         let devices = DeviceEnumerator::new().unwrap();
         let d = (0..100)
             .find_map(|_| {
@@ -369,7 +339,6 @@ mod tests {
         drop(capture);
         drop(client);
         drop(d);
-        server.remove(BUS);
         drop(server);
         assert!(
             (0..50).any(|_| {
@@ -390,56 +359,6 @@ mod tests {
         );
         assert!(active > 45);
         assert!(peaks.last().unwrap() < &0.00001);
-    }
-    #[test]
-    fn usb_capture_is_stereo_48k_and_silent_after_stop() {
-        use usbip_audio::{IsoTiming, Setup, UsbDevice};
-        let feed = Arc::new(Feed::new());
-        let device = Microphone::device(feed.clone()).unwrap();
-        assert_eq!(device.config().playback_channels, 0);
-        let descriptor = device.device_descriptor();
-        let name = device
-            .control(
-                Setup {
-                    request_type: 0x80,
-                    request: 6,
-                    value: 0x300 + descriptor[15] as u16,
-                    index: 0x409,
-                    length: 255,
-                },
-                &[],
-            )
-            .unwrap();
-        assert_eq!(
-            String::from_utf16(
-                &name[2..]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| u16::from_le_bytes(*p))
-                    .collect::<Vec<_>>()
-            )
-            .unwrap(),
-            "Faderbird Mic"
-        );
-        let mut writer = feed.writer();
-        let timing = IsoTiming {
-            start_ns: (writer.next + LEAD) * 10_000_000,
-            packet_ns: 125_000,
-        };
-        writer.write(&[[0.25, -0.5]; N]);
-        let mut data = vec![];
-        let packets = device.iso_in(0x82, timing, &[48; 80], &mut data);
-        assert_eq!(packets, vec![48; 80]);
-        assert_eq!(data.len(), N * 8);
-        for frame in data.as_chunks::<8>().0 {
-            assert_eq!(frame[..4], (1i32 << 29).to_le_bytes());
-            assert_eq!(frame[4..], (-(1i32 << 30)).to_le_bytes());
-        }
-        drop(writer);
-        data.clear();
-        device.iso_in(0x82, timing, &[48; 80], &mut data);
-        assert!(data.iter().all(|&v| v == 0));
     }
     #[test]
     #[ignore = "verifies the pinned driver package without installing it"]

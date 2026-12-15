@@ -12,7 +12,7 @@ Faderbird's original code is released under the [MIT license](LICENSE). Third-pa
 | [Sonora](https://github.com/dignifiedquire/sonora) | WebRTC-derived noise suppression and echo cancellation | [DSP](src/dsp.rs) |
 | [VST3 host](https://github.com/HelgeSverre/rust-vst3-host) and [vst3-rs](https://github.com/coupler-rs/vst3-rs) | Third-party effect inserts | [DSP](src/dsp.rs) |
 | [ebur128](https://github.com/sdroege/ebur128) | Loudness and true peak | [Signal analysis](src/signal.rs) |
-| [usbip-audio](https://github.com/network-audio/usbip-audio/tree/58032ab0664ffec1d0c178f40a3a69359c21f597) | Capture-only virtual USB audio device | [Virtual microphone](src/microphone.rs) |
+| [usbip-audio](https://github.com/network-audio/usbip-audio/tree/58032ab0664ffec1d0c178f40a3a69359c21f597) | Source for adapted USB audio descriptors and controls (maintained in-tree) | [Device profile](src/microphone/uac2.rs) |
 | [Axum](https://github.com/tokio-rs/axum), [Tokio](https://github.com/tokio-rs/tokio), [ureq](https://github.com/algesten/ureq) | Local HTTP, MCP and Broadcast control | [Protocol](src/mcp/protocol.rs), [Broadcast](src/broadcast.rs) |
 
 The Linux build includes unmodified **Spellbook 0.4.2**, distributed under MPL-2.0. The [complete corresponding source archive](https://crates.io/api/v1/crates/spellbook/0.4.2/download) is available free of charge. The MPL text is included in the notices.
