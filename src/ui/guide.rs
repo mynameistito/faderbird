@@ -317,7 +317,7 @@ pub(crate) fn why_silent_summary(
     mic: &MicrophoneStatus<'_>,
 ) -> Value {
     let diagnosis = match target {
-        Some((j, route)) => diagnose_route(s, i, j, route, mic),
+        Some((j, route)) => diagnose_route(s, i, j, route, Some(mic)),
         None => no_output(),
     };
     json!({
@@ -335,7 +335,7 @@ fn diagnose(s: &State, i: usize, j: usize) -> Diagnosis {
         i,
         j,
         crate::signal::route(s, i, j),
-        &MicrophoneStatus::from_state(s),
+        ViewStatus::new(s).configured_microphone(),
     )
 }
 
@@ -344,7 +344,7 @@ fn diagnose_route(
     i: usize,
     j: usize,
     route: Route,
-    mic: &MicrophoneStatus<'_>,
+    mic: Option<&MicrophoneStatus<'_>>,
 ) -> Diagnosis {
     let ch = &s.session.inputs[i];
     let bus = &s.session.outputs[j];
@@ -401,7 +401,7 @@ fn diagnose_route(
             };
         }
         "Standby" => {
-            if let Some((status, summary)) = mic.standby_issue() {
+            if let Some((status, summary)) = mic.and_then(MicrophoneStatus::standby_issue) {
                 return Diagnosis {
                     kind: DiagnosisKind::StandbySetup,
                     status,
@@ -840,7 +840,7 @@ pub(super) fn why_silent(s: &State, status: &ViewStatus<'_>) -> El {
             s.selected,
             j,
             status.routes.route(s.selected, j),
-            status.microphone(),
+            status.configured_microphone(),
         ),
         None => no_output(),
     };
@@ -1609,7 +1609,7 @@ fn step_verify_signal(
     let route = status.routes.route(i, j);
     let contribution = if fresh { route.contribution } else { 0. };
     let (raw_present, route_present, verified) = signal_verified(s, i, j);
-    let diagnosis = diagnose_route(s, i, j, route, status.microphone());
+    let diagnosis = diagnose_route(s, i, j, route, status.configured_microphone());
 
     let (input_badge, input_color) = if !fresh {
         ("WAITING", MUTED)

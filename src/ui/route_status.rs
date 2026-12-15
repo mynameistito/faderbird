@@ -272,9 +272,18 @@ impl<'a> ViewStatus<'a> {
         }
     }
 
-    pub(super) fn microphone(&self) -> &MicrophoneStatus<'a> {
+    fn microphone(&self) -> &MicrophoneStatus<'a> {
         self.mic
             .get_or_init(|| MicrophoneStatus::from_state(self.state))
+    }
+
+    pub(super) fn configured_microphone(&self) -> Option<&MicrophoneStatus<'a>> {
+        self.state
+            .session
+            .outputs
+            .iter()
+            .any(|bus| bus.device.is_mixer())
+            .then(|| self.microphone())
     }
 
     pub(super) fn driver_installed(&self) -> bool {
@@ -321,11 +330,7 @@ impl ViewStatus<'_> {
             s.engine.is_some(),
             s.retiring.is_some(),
             s.session.outputs.is_empty(),
-            s.session
-                .outputs
-                .iter()
-                .any(|b| b.device.is_mixer())
-                .then(|| self.microphone().state),
+            self.configured_microphone().map(|mic| mic.state),
             main_status,
         )
     }
@@ -790,9 +795,14 @@ mod tests {
             id: "speaker".into(),
             name: "Speakers".into(),
         });
+        let mut input = Channel::new(Device::default(), 1);
+        input.sends[0] = true;
+        s.session.inputs.push(input);
+        s.selected = 0;
         let view = ViewStatus::new(&s);
         assert_eq!(view.header().status, "Standby");
         assert_eq!(view.output(0), OutputStatus::Standby);
+        let _ = guide::why_silent(&s, &view);
         assert!(view.mic.get().is_none());
     }
 
