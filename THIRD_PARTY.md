@@ -26,7 +26,7 @@ On macOS, the Objective-C bindings include both [objc2 0.5.2](https://github.com
 - [TDR Nova](https://www.tokyodawn.net/tdr-nova/) is an optional VST3 tested locally. [Tokyo Dawn’s installation guide](https://docs.tokyodawn.net/installing-and-registering-your-tdr-plugins/) explains when TDR Collector displays the freeware license. It is not part of Faderbird. VST is a trademark of Steinberg Media Technologies GmbH.
 - [GitHub CLI](https://cli.github.com/) ([MIT license](https://github.com/cli/cli/blob/trunk/LICENSE)) provides optional access to private release assets using your existing login. It is installed separately. See the [update client](src/updates/github.rs).
 - [Inno Setup](https://jrsoftware.org/isinfo.php) creates the Windows installer. Copyright © Jordan Russell. Portions copyright © Martijn Laan. [Inno Setup license](https://jrsoftware.org/files/is/license.txt) and [Faderbird installer source](packaging/windows.iss).
-- [resvg-js](https://github.com/thx/resvg-js) was used to rasterize the original [Faderbird mark](assets/faderbird.svg). The release uses the generated PNG and ICO.
+- [resvg-js](https://github.com/thx/resvg-js) was used to rasterize the original [Faderbird mark](assets/brand/faderbird.svg). The release uses the generated PNG and ICO.
 
 ## Updating the inventory
 

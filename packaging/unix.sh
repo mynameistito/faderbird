@@ -20,8 +20,8 @@ case "$(uname -s)" in
         icons="$work/Faderbird.iconset"
         mkdir "$icons"
         for size in 16 32 128 256 512; do
-            sips -z "$size" "$size" assets/faderbird.png --out "$icons/icon_$size""x$size.png" >/dev/null
-            sips -z "$((2*size))" "$((2*size))" assets/faderbird.png --out "$icons/icon_$size""x$size@2x.png" >/dev/null
+            sips -z "$size" "$size" assets/brand/faderbird-1024.png --out "$icons/icon_$size""x$size.png" >/dev/null
+            sips -z "$((2*size))" "$((2*size))" assets/brand/faderbird-1024.png --out "$icons/icon_$size""x$size@2x.png" >/dev/null
         done
         iconutil --convert icns "$icons" -o "$docs/Faderbird.icns"
         ;;
@@ -30,15 +30,15 @@ case "$(uname -s)" in
         bin="$stage/usr/bin"
         docs="$stage/usr/share/doc/faderbird"
         mkdir -p "$bin" "$docs" "$stage/DEBIAN"
-        install -Dm644 assets/faderbird.png "$stage/usr/share/icons/hicolor/512x512/apps/faderbird.png"
+        install -Dm644 assets/brand/faderbird.png "$stage/usr/share/icons/hicolor/512x512/apps/faderbird.png"
         install -Dm644 packaging/faderbird.desktop "$stage/usr/share/applications/faderbird.desktop"
         ;;
     *) echo "Unsupported build system" >&2; exit 1 ;;
 esac
 install -m755 target/release/faderbird target/release/faderbird-cli "$bin/"
-mkdir -p "$docs/assets"
+mkdir -p "$docs/assets/brand"
 cp README.md LICENSE THIRD_PARTY.md THIRD-PARTY-NOTICES.txt "$docs/"
-cp assets/faderbird.png "$docs/assets/"
+cp assets/brand/faderbird.{png,svg} "$docs/assets/brand/"
 # Exercise the public entry point and its bundled helper in isolation. Never
 # ask CI for access to an actual desktop or an Automation permission prompt.
 smoke_cli() (
