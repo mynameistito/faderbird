@@ -5,23 +5,55 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      generated_preview:
+        description: Allow a newer generated release preview to cancel this run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# Supersede only older checks of the same PR. Pushes may be publishing a release.
+# Supersede obsolete PR and generated preview runs. Never cancel publication.
 concurrency:
-  group: desktop-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: desktop-${{ inputs.generated_preview && github.ref == 'refs/heads/automation/faderbird-release' && 'preview' || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (inputs.generated_preview && github.ref == 'refs/heads/automation/faderbird-release') }}
 
 jobs:
+  plan:
+    name: Plan push builds
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      reuse: ${{ steps.publish.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Identify releases and already verified merges
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            python3 -B tools/release.py publish >> "$GITHUB_OUTPUT"
+          fi
   preflight:
     name: Preflight
     permissions:
       contents: read
       pull-requests: read
-    outputs:
-      tag: ${{ steps.publish.outputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -42,18 +74,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python3 -B tools/release.py fresh
-      - name: Identify a release tag or a merged release PR
-        id: publish
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-          else
-            python3 -B tools/release.py publish >> "$GITHUB_OUTPUT"
-          fi
       - name: Lint workflows
         run: |
           archive="$RUNNER_TEMP/actionlint.tar.gz"
@@ -62,6 +82,9 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint"
   build:
+    needs: plan
+    # The push-only plan is skipped on PRs and manual builds.
+    if: ${{ !cancelled() && needs.plan.outputs.reuse != 'true' }}
     name: Package ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
@@ -91,9 +114,14 @@ jobs:
         name: Install the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
         with:
           shared-key: package
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - &warm-cache
+        name: Warm cache for PR ${{ github.event.number }} on ${{ github.event.pull_request.base.sha }}
+        if: github.event_name == 'pull_request' && github.base_ref == 'main' && steps.rust-cache.outputs.cache-hit == 'true'
+        run: echo "No cache refresh needed on merge"
       - run: cargo +stable build --release --locked
       - name: Run release self-test
         run: python -c "import pathlib, subprocess, sys; subprocess.run([pathlib.Path('target', 'release', 'faderbird' + ('.exe' if sys.platform == 'win32' else '')).resolve(strict=True), '--self-test'], check=True, timeout=30)"
@@ -122,6 +150,8 @@ jobs:
           if-no-files-found: error
           compression-level: 0
   test:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.reuse != 'true' }}
     name: Lint and test ${{ matrix.os }} (${{ matrix.backend }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
@@ -140,18 +170,20 @@ jobs:
       - *linux-deps
       - *rust
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
         with:
           shared-key: test-${{ matrix.backend }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *warm-cache
       - name: Lint and test audio backend
         env:
           RUSTUP_TOOLCHAIN: stable
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: python tools/preflight.py --test "${{ matrix.backend }}"
   release:
-    needs: [preflight, build, test]
-    if: needs.preflight.outputs.tag != ''
-    concurrency: publish-${{ needs.preflight.outputs.tag }}
+    needs: [plan, preflight, build, test]
+    if: needs.plan.outputs.tag != ''
+    concurrency: publish-${{ needs.plan.outputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -166,7 +198,7 @@ jobs:
           merge-multiple: true
       - name: Verify files and publish
         env:
-          TAG: ${{ needs.preflight.outputs.tag }}
+          TAG: ${{ needs.plan.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail

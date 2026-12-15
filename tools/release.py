@@ -203,7 +203,7 @@ def prepare_once(final_attempt):
         pr = api("pulls", "-f", f"head={BRANCH}", "-f", "base=main", *fields)
     require_open(pr)
     print(pr["html_url"])
-    command("gh", "workflow", "run", "build.yml", "--ref", BRANCH)
+    command("gh", "workflow", "run", "build.yml", "--ref", BRANCH, "-f", "generated_preview=true")
     return True
 
 
@@ -219,6 +219,35 @@ def publication_tag(repo, sha, prs, version):
     return None
 
 
+def verified_merge(repo, sha, prs):
+    """Reuse only the green PR run for this exact head and main parent."""
+    parents = command("git", "show", "-s", "--format=%P", sha).split()
+    if len(parents) != 2 or parents[0] != os.environ["BEFORE"]:
+        return False
+    base, head = parents
+    pr = next((p for p in prs if p["merged_at"] and p["merge_commit_sha"] == sha
+               and p["base"]["ref"] == "main" and p["head"]["sha"] == head
+               and p["head"]["repo"] and p["head"]["repo"]["full_name"] == repo), None)
+    if not pr or command("git", "diff", "--name-only", head, sha):
+        return False
+    # Exercise production packaging and refresh main's dependency caches.
+    if command("git", "diff", "--name-only", base, sha, "--", ".github", "packaging",
+               "Cargo.toml", "Cargo.lock", ".cargo", "tools"):
+        return False
+    runs = api(f"actions/workflows/build.yml/runs?event=pull_request&head_sha={head}&per_page=1")
+    run = next(iter(runs["workflow_runs"]), None)
+    if not run or run["conclusion"] != "success" or run["head_sha"] != head:
+        return False
+    jobs = api(f"actions/runs/{run['id']}/jobs")["jobs"]
+    native = [job for job in jobs if job["name"].startswith(("Package ", "Lint and test "))]
+    marker = f"Warm cache for PR {pr['number']} on {base}"
+    return len(native) == 7 and all(
+        job["conclusion"] == "success" and any(
+            step["name"] == marker and step["conclusion"] == "success" for step in job["steps"]
+        ) for job in native
+    )
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["fresh"]:
         require_fresh(os.environ["RELEASE_HEAD"], api("git/ref/heads/main")["object"]["sha"])
@@ -227,9 +256,16 @@ if __name__ == "__main__":
         sys.exit("Run Prepare release on main")
     if sys.argv[1:] == ["publish"]:
         sha = os.environ["GITHUB_SHA"]
-        tag = publication_tag(os.environ["GITHUB_REPOSITORY"], sha,
-                              api(f"commits/{sha}/pulls"), version_info(ROOT))
+        repo = os.environ["GITHUB_REPOSITORY"]
+        prs = api(f"commits/{sha}/pulls")
+        tag = publication_tag(repo, sha, prs, version_info(ROOT))
         if tag:
             print(f"tag={tag}")
+        else:
+            try:
+                if verified_merge(repo, sha, prs):
+                    print("reuse=true")
+            except (subprocess.CalledProcessError, KeyError, ValueError, TypeError):
+                print("Could not verify PR checks. Running full builds.", file=sys.stderr)
     else:
         prepare()
