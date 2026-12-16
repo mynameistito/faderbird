@@ -95,7 +95,7 @@ The DEB includes `faderbird-pipewire`. On Ubuntu with PipeWire and its PulseAudi
 4. In **Routing**, add **Faderbird Apps** and/or your physical mic as inputs and **Faderbird Mix** as the output. Enable the desired sends in **Mixer** and choose **Start mix**. Add a separate headphone send to hear the apps locally.
 5. Select **Faderbird_Mic** in your call app and test it. Keep the terminal open. Quitting Faderbird removes the temporary devices and attempts to return each still-routed stream to its previous output. **Stop mix** alone leaves the devices connected.
 
-The launcher uses a temporary ALSA configuration for Faderbird only. Launch normally to use the existing ALSA setup. If the launcher is forcibly killed and devices remain, log out and back in to reset the session.
+The launcher adds temporary devices to Faderbird’s ALSA configuration. Keep your headphones or speakers connected. If PipeWire switches the default output to a bridge device, the launcher closes Faderbird to limit unintended sharing. Audio can pass through during the switch. If the launcher is forcibly killed and devices remain, log out and back in to reset the session.
 
 **On macOS or Linux with an existing virtual device**
 

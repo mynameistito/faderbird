@@ -2,7 +2,7 @@ import importlib.util
 from pathlib import Path
 import subprocess
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 
 spec = importlib.util.spec_from_file_location(
@@ -13,6 +13,15 @@ spec.loader.exec_module(bridge)
 
 
 class PipeWireTests(unittest.TestCase):
+    @patch.object(bridge.select, "select", return_value=([], [], []))
+    @patch.object(bridge, "pactl", side_effect=["desktop", "faderbird_mix"])
+    def test_disconnect_missed_by_subscription(self, pactl, _select):
+        app = Mock()
+        app.poll.return_value = None
+        with self.assertRaisesRegex(ValueError, "default output"):
+            bridge.guard_output(None, app)
+        self.assertEqual(pactl.call_count, 2)
+
     @patch.object(bridge, "pactl")
     def test_restore_respects_manual_moves_and_replaced_streams(self, pactl):
         original = {"client": 5, "sink": 2}

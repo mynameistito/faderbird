@@ -6,14 +6,16 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
 # ALSA hint IOIDs keep the two one-way PCMs in the right CPAL pickers.
-CONFIG = """</usr/share/alsa/alsa.conf>
+CONFIG = """
 pcm.faderbird_apps {
     type asym
     capture.pcm { type pulse device "faderbird_apps.monitor" }
@@ -63,6 +65,21 @@ def restore(index, original, apps):
         pactl("move-sink-input", str(index), str(original["sink"]))
 
 
+def guard_output(events, app):
+    # Subscription startup can miss a headset disconnect. Recheck even in silence.
+    while app.poll() is None:
+        if pactl("get-default-sink") in {"faderbird_apps", "faderbird_mix"}:
+            raise ValueError("Bridge became the default output. Closing Faderbird.")
+        deadline = time.monotonic() + 1
+        while (remaining := deadline - time.monotonic()) > 0 and select.select([events], [], [], remaining)[0]:
+            batch = events.read1(65536)
+            if not batch:
+                raise ValueError("Lost the PipeWire subscription. Closing Faderbird.")
+            if b" on server " in batch:
+                break
+    return app.returncode
+
+
 def launch(selected):
     if "PipeWire" not in pactl("info"):
         raise ValueError("Start pipewire-pulse in your desktop session first.")
@@ -70,6 +87,7 @@ def launch(selected):
     if names & {"faderbird_apps", "faderbird_mix", "faderbird_mic"}:
         raise ValueError("Faderbird PipeWire devices already exist. Close the previous session.")
     default = pactl("get-default-sink")
+    # Without another sink, PipeWire can route all desktop audio into the bridge.
     if not default or default == "auto_null":
         raise ValueError("Connect a playback device before starting Faderbird.")
     active = streams()
@@ -104,12 +122,16 @@ def launch(selected):
         config = Path(folder) / "alsa.conf"
         config.write_text(CONFIG, encoding="utf8")
         binary = Path(__file__).resolve().with_name("faderbird")
-        with subprocess.Popen([binary], env=dict(os.environ, ALSA_CONFIG_PATH=str(config))) as app:
-            try:
-                return app.wait()
-            finally:
-                if app.poll() is None:
-                    app.terminate()
+        base = os.environ.get("ALSA_CONFIG_PATH") or "/usr/share/alsa/alsa.conf"
+        env = dict(os.environ, ALSA_CONFIG_PATH=f"{base}:{config}")
+        monitor = stack.enter_context(subprocess.Popen(
+            ["pactl", "subscribe"], stdout=subprocess.PIPE,
+            env=dict(os.environ, LC_ALL="C.UTF-8"),
+        ))
+        stack.callback(monitor.terminate)
+        app = stack.enter_context(subprocess.Popen([binary], env=env))
+        stack.callback(app.terminate)
+        return guard_output(monitor.stdout, app)
 
 
 def main():
