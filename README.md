@@ -63,7 +63,7 @@ If setup was interrupted, reopen Faderbird from Start or Applications. You can r
 | Rune desktop, per-input effects, monitoring, output buses and send levels | WASAPI | Experimental CPAL backend |
 | MCP over local HTTP and CLI | Yes | Experimental |
 | App capture, speaker loopback, master device volume, echo reference, global push keys | Yes | Use system tools |
-| Faderbird Mic | USBip and USB Audio Class 2 | Route to an installed virtual playback device |
+| Faderbird Mic | USBip and USB Audio Class 2 | Optional PipeWire launcher on Linux, external virtual device on macOS |
 | NVIDIA Broadcast | Optional local HTTP gateway | Unavailable |
 
 The portable backend targets Core Audio and ALSA devices supporting 48 kHz float or 16-bit audio. Choose a microphone and a playback destination in **Routing**, then enable a send. On macOS, allow microphone access for the host launching Faderbird. Only Windows has received local hardware testing.
@@ -85,7 +85,19 @@ On Windows, open **Mixer → First call**. The guide lets you skip steps and kee
 
 **Stop mix** keeps the virtual mic connected and silent. Closing Faderbird disconnects it.
 
-**On macOS or Linux**
+**On Linux with PipeWire (experimental)**
+
+The DEB includes `faderbird-pipewire`. On Ubuntu with PipeWire and its PulseAudio service running, install the client tools with `sudo apt install python3 pulseaudio-utils libasound2-plugins`. Close Faderbird first and keep your usual headphones or speakers selected as the system output.
+
+1. Start playback in the apps you want to mix. Run `faderbird-pipewire list` to see playback stream IDs, channel volumes and names. IDs can change when playback restarts.
+2. Optionally run `faderbird-pipewire volume 56 65` to set stream 56 to 65%. This changes system stream volume and stays in effect after exit.
+3. Run `faderbird-pipewire run 56 61` with your own IDs, or omit the IDs for a mic-only session. Selected streams leave their usual outputs and share one **Faderbird Apps** input. Leave call playback out to avoid echo.
+4. In **Routing**, add **Faderbird Apps** and/or your physical mic as inputs and **Faderbird Mix** as the output. Enable the desired sends in **Mixer** and choose **Start mix**. Add a separate headphone send to hear the apps locally.
+5. Select **Faderbird_Mic** in your call app and test it. Keep the terminal open. Quitting Faderbird removes the temporary devices and attempts to return each still-routed stream to its previous output. **Stop mix** alone leaves the devices connected.
+
+The launcher adds temporary devices to Faderbird’s ALSA configuration. Keep your headphones or speakers connected. If PipeWire switches the default output to a bridge device, the launcher closes Faderbird to limit unintended sharing. Audio can pass through during the switch. If the launcher is forcibly killed and devices remain, log out and back in to reset the session.
+
+**On macOS or Linux with an existing virtual device**
 
 1. In **Routing**, choose a 48 kHz microphone and add the playback side of a virtual audio device as your output. Headphones and speakers only provide local monitoring.
 2. Select that output in **Mixer**, unmute the mic, enable its send to the output and choose **Start mix**.

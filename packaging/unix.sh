@@ -38,6 +38,7 @@ case "$(uname -s)" in
         bin="$stage/usr/bin"
         docs="$stage/usr/share/doc/faderbird"
         mkdir -p "$bin" "$docs" "$stage/DEBIAN"
+        install -m755 src/bin/pipewire.py "$bin/faderbird-pipewire"
         install -Dm644 assets/brand/faderbird.png "$stage/usr/share/icons/hicolor/512x512/apps/faderbird.png"
         install -Dm644 packaging/faderbird.desktop "$stage/usr/share/applications/faderbird.desktop"
         ;;
@@ -89,7 +90,7 @@ Maintainer: Faderbird contributors <mynameistito@users.noreply.github.com>
 Conflicts: voxarc
 Replaces: voxarc
 Depends: $deps
-Suggests: python3-gi, gir1.2-atspi-2.0, at-spi2-core
+Suggests: python3-gi, gir1.2-atspi-2.0, at-spi2-core, python3, pipewire-pulse, pulseaudio-utils, libasound2-plugins
 Description: Native desktop mixer with per-source processing and local automation
 EOF
     cat LICENSE THIRD-PARTY-NOTICES.txt > "$docs/copyright"
@@ -104,6 +105,7 @@ EOF
     dpkg-deb --extract "$output" "$work/check"
     test -x "$work/check/usr/bin/faderbird"
     test -x "$work/check/usr/bin/faderbird-cli"
+    "$work/check/usr/bin/faderbird-pipewire" --help
     cmp THIRD-PARTY-NOTICES.txt "$work/check/usr/share/doc/faderbird/THIRD-PARTY-NOTICES.txt"
     smoke_cli "$work/check/usr/bin"
 fi
