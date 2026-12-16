@@ -85,6 +85,8 @@ On Windows, open **Mixer → First call**. The guide lets you skip steps and kee
 
 **Stop mix** keeps the virtual mic connected and silent. Closing Faderbird disconnects it.
 
+If Windows still lists Faderbird Mic after the USBip connection ends, choose **Settings → Routing → Connect Faderbird Mic**. When Faderbird confirms the virtual controller is idle, stop the mix and choose **Restart USBip and connect**. Keep USBip sessions closed until Windows finishes the restart. Approve the Windows prompt to restart only the virtual controller. If another instance is using the mic, close that instance first.
+
 **On Linux with PipeWire (experimental)**
 
 The DEB includes `faderbird-pipewire`. On Ubuntu with PipeWire and its PulseAudio service running, install the client tools with `sudo apt install python3 pulseaudio-utils libasound2-plugins`. Close Faderbird first and keep your usual headphones or speakers selected as the system output.

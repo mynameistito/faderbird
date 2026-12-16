@@ -47,6 +47,15 @@ enum Inspector {
     Presets,
 }
 
+const STALE_MIC: &str = "Windows still lists Faderbird Mic, but USBip has no active devices. In Routing, restart the virtual controller. Windows will ask for approval.";
+
+#[derive(Clone, Copy, PartialEq)]
+enum MicAction {
+    Connect,
+    Install,
+    Repair,
+}
+
 #[derive(Default, Clone, Copy)]
 struct StartupFlags {
     migrate_mic: bool,
@@ -293,7 +302,7 @@ impl State {
         }
     }
     fn attach(&mut self) {
-        self.connect(false)
+        self.connect(MicAction::Connect)
     }
     fn install_driver(&mut self) {
         if self.engine.is_some() {
@@ -306,13 +315,24 @@ impl State {
                     .into();
             return;
         }
-        self.connect(true)
+        self.connect(MicAction::Install)
     }
-    fn connect(&mut self, install: bool) {
+    fn repair_mic(&mut self) {
+        if self.mic_error != STALE_MIC {
+            return;
+        }
+        if self.engine.is_some() || self.stopping() {
+            self.error =
+                "Stop the mix and wait for audio devices to close before restarting USBip.".into();
+            return;
+        }
+        self.connect(MicAction::Repair)
+    }
+    fn connect(&mut self, action: MicAction) {
         if self.attaching.is_some() || self.mic.is_some() {
             return;
         }
-        self.installing = install;
+        self.installing = action != MicAction::Connect;
         self.mic_error.clear();
         let (tx, rx) = mpsc::channel();
         self.attaching = Some(rx);
@@ -323,10 +343,10 @@ impl State {
         }
         thread::spawn(move || {
             let result = (|| {
-                if install && !microphone::installed() {
+                if action == MicAction::Install && !microphone::installed() {
                     microphone::setup(false)?
                 }
-                Microphone::attach()
+                Microphone::attach(action == MicAction::Repair)
             })();
             let _ = tx.send(result);
         });
@@ -1941,6 +1961,21 @@ mod tests {
         s.retiring.take().unwrap().join().unwrap();
         s.toggle();
         assert!(s.engine.is_some() && s.attaching.is_some());
+    }
+
+    #[test]
+    fn mic_repair_requires_a_stale_endpoint_and_idle_mixer() {
+        let mut s = physical_mix();
+        s.repair_mic();
+        assert!(s.attaching.is_none());
+        s.mic_error = STALE_MIC.into();
+        s.engine = Some(audio::test_engine_for(&s.session));
+        s.repair_mic();
+        assert!(s.attaching.is_none() && s.error.contains("Stop the mix"));
+        s.toggle();
+        s.retiring.take().unwrap().join().unwrap();
+        s.repair_mic();
+        assert!(s.installing && s.attaching.is_some() && s.mic_error.is_empty());
     }
 
     #[test]

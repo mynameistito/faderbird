@@ -2248,6 +2248,11 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
                 false,
                 State::attach,
             ));
+            if s.mic_error == crate::STALE_MIC {
+                choices = choices.child(
+                    button("Restart USBip and connect", true, State::repair_mic).key("repairMic"),
+                );
+            }
         }
         if !s.session.outputs.iter().any(|b| b.device.is_mixer()) {
             choices = choices.child(button("+   Faderbird Mic", false, |s| {
@@ -3945,6 +3950,17 @@ mod tests {
         s.session.inputs[0].plugin = Some("a.vst3".into());
         s.meters.controls.clear();
         assert_eq!(drive(&mut s, 62.5), Rejected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn routing_offers_explicit_repair_for_a_stranded_mic() {
+        let mut s = volume_state();
+        s.mic_error = crate::STALE_MIC.into();
+        let mut rt = rune::Runtime::new(s, view, (1220., 810.), rune::Env::new(true, 1.));
+        assert!(rt.state.attaching.is_none());
+        rt.click("repairMic");
+        assert!(rt.state.installing && rt.state.attaching.is_some());
     }
 
     fn volume_state() -> State {

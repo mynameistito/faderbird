@@ -156,6 +156,23 @@ pub struct Microphone {
     pub endpoint: String,
     _server: Server,
 }
+fn check_controller(repair: bool) -> Result<()> {
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").context("Missing SystemRoot")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = format!("$Repair = ${repair}\n{}", include_str!("repair-mic.ps1"));
+    let out = Command::new(powershell)
+        .env_remove("PSModulePath")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
 fn endpoint() -> Result<Option<String>> {
     let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Capture)?;
     for d in (&devices).into_iter().flatten() {
@@ -169,12 +186,22 @@ fn endpoint() -> Result<Option<String>> {
 impl Microphone {
     // Called on a dedicated COM worker. The server stays alive across mix
     // restarts and routing changes, including Stop mix and Start mix.
-    pub fn attach() -> Result<Self> {
+    pub fn attach(repair: bool) -> Result<Self> {
         wasapi::initialize_mta().ok()?;
-        ensure!(
-            endpoint()?.is_none(),
-            "Faderbird Mic already exists. Close the other Faderbird window and retry."
-        );
+        if endpoint()?.is_some() {
+            check_controller(repair).context("Windows already lists Faderbird Mic")?;
+            ensure!(repair, "{}", crate::STALE_MIC);
+            for _ in 0..50 {
+                if endpoint()?.is_none() && installed() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            ensure!(
+                endpoint()?.is_none() && installed(),
+                "USBip is still restarting. Retry Connect in Routing."
+            );
+        }
         let feed = Arc::new(Feed::new());
         let server = Server::start(feed.clone(), uac2::MIC)?;
         controller::attach(server.port)
