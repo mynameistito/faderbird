@@ -1,18 +1,18 @@
-# Faderbird 0.7.1
+# Faderbird 0.8.0
 
 > [!IMPORTANT]
-> These installers have no publisher certificate. The Mac app is ad hoc signed and the PKG is unnotarized. SmartScreen or Gatekeeper may block installation. The Windows virtual microphone still uses a prototype USB identity. This release has automated audio and packaging tests, but live hardware and call apps have not been verified for 0.7.1. A full distribution license review is still pending.
+> These installers have no publisher certificate. The Mac app is ad hoc signed and the PKG is unnotarized. SmartScreen or Gatekeeper may block installation. The Windows virtual microphone still uses a prototype USB identity. This release has automated audio and packaging tests, but live hardware and call apps have not been verified for 0.8.0. A full distribution license review is still pending.
 
-## What changed since 0.7.0
+## What changed since 0.7.1
+
+### New features
+
+- Add an opt-in PipeWire virtual mic and app routing on Linux (#90)
 
 ### Fixes and improvements
 
-- fix: keep audio routes, session recovery and desktop controls in sync (#88)
-- audio: reduce mixer and meter costs and recover cleanly from bad samples (#87)
-- fix: show the Faderbird logo without the dark tile (#82)
-- Vectorize stereo send accumulation using contiguous slices (#69)
-- Reuse microphone and meter checks within each routing view (#67)
-- Clear inaudible recursive DSP state as effects decay (#68)
+- Recover a stranded Faderbird Mic from Windows Routing settings (#92)
+- mic: manage the USB/IP microphone server inside Faderbird (#81)
 
 ## Upgrading and recovery
 
@@ -30,10 +30,10 @@ If a saved session is unreadable or contains duplicate device IDs, Faderbird pau
 
 Compare the installer’s SHA-256 hash with the matching entry in `SHA256SUMS`.
 
-- **Windows x64** — run `Faderbird-0.7.1-windows-x64-setup.exe`. The optional USBip driver installs separately in Routing. Finish calls and USB transfers first. Windows may change its default microphone.
-- **macOS on Apple silicon** — open `Faderbird-0.7.1-macos-arm64.pkg` and allow microphone access.
-- **Ubuntu 24.04 amd64** — run `sudo apt install ./Faderbird-0.7.1-linux-amd64.deb`.
+- **Windows x64** — run `Faderbird-0.8.0-windows-x64-setup.exe`. The optional USBip driver installs separately in Routing. Finish calls and USB transfers first. Windows may change its default microphone.
+- **macOS on Apple silicon** — open `Faderbird-0.8.0-macos-arm64.pkg` and allow microphone access.
+- **Ubuntu 24.04 amd64** — run `sudo apt install ./Faderbird-0.8.0-linux-amd64.deb`.
 
 Audio on macOS and Linux is experimental. Choose a 48 kHz device and a playback destination. Faderbird Mic, app and speaker capture, global push keys, system volume and NVIDIA Broadcast integration require Windows.
 
-[Setup guide](https://github.com/mynameistito/faderbird#readme) · [Changes since 0.7.0](https://github.com/mynameistito/faderbird/compare/v0.7.0...v0.7.1) · [Third-party credits](https://github.com/mynameistito/faderbird/blob/v0.7.1/THIRD_PARTY.md)
+[Setup guide](https://github.com/mynameistito/faderbird#readme) · [Changes since 0.7.1](https://github.com/mynameistito/faderbird/compare/v0.7.1...v0.8.0) · [Third-party credits](https://github.com/mynameistito/faderbird/blob/v0.8.0/THIRD_PARTY.md)
