@@ -43,6 +43,11 @@ for p in sorted(packages, key=lambda p: (p["name"], p["version"])):
         text = f.read_text(encoding="utf-8-sig").strip()
         notices.setdefault(text, []).append(name + " " + version)
 
+# The in-tree microphone profile adapts usbip-audio descriptors and controls.
+index.append("usbip-audio\t0.1.0\tMIT\thttps://github.com/network-audio/usbip-audio/tree/58032ab0664ffec1d0c178f40a3a69359c21f597")
+index.sort(key=lambda row: row.split("\t")[:2])
+notices[Path("licenses/usbip-audio.txt").read_text(encoding="utf-8").strip()] = ["usbip-audio 0.1.0"]
+
 rows = "\n".join(index) + "\n"
 header = (
     "Faderbird dependency inventory, including build and platform-specific crates\n"

@@ -21,7 +21,7 @@ anyhow = "1"
 vst3-host = { version = "0.12.0", default-features = false }
 arboard = { version = "3.7", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros", "io-util"] }
 getrandom = "0.4"
 subtle = "2"
 schemars = "1"
@@ -45,6 +45,7 @@ embed-resource = "3"
 cpal = {version="0.17.3",optional=true}
 windows = { version = "0.62", features = ["Win32_Media_Audio_Endpoints", "Win32_System_Com"] }
 windows-sys = { version = "0.61", features = [
+    "Win32_Media",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
@@ -60,7 +61,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 wasapi = "0.28.0"
-usbip-audio = { git = "https://github.com/network-audio/usbip-audio", rev = "58032ab0664ffec1d0c178f40a3a69359c21f597", version = "0.1.0" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "531f0acc7e701e1e73e1bb6ef69c98769a2bada2" }
