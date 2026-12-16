@@ -111,7 +111,7 @@ struct State {
     mic: Option<Microphone>,
     attaching: Option<Receiver<anyhow::Result<Microphone>>>,
     mic_error: String,
-    installing: bool,
+    mic_action: MicAction,
     start_when_ready: bool,
     meters: Meters,
     // A mic keeps its revision if rows move or it is removed and re-added.
@@ -254,7 +254,7 @@ impl State {
             mic: None,
             attaching: None,
             mic_error: String::new(),
-            installing: false,
+            mic_action: MicAction::Connect,
             start_when_ready: false,
             meters: Meters::default(),
             capture_revisions: HashMap::new(),
@@ -301,6 +301,18 @@ impl State {
             volume_calls: None,
         }
     }
+    fn configuring_mic(&self) -> bool {
+        self.mic_action != MicAction::Connect
+    }
+    fn mic_progress(&self) -> &'static str {
+        match self.mic_action {
+            MicAction::Connect => "Connecting Faderbird Mic…",
+            MicAction::Install => "Setting up Faderbird Mic… Approve Windows setup when prompted.",
+            MicAction::Repair => {
+                "Restarting USBip… Approve the Windows prompt to reconnect Faderbird Mic."
+            }
+        }
+    }
     fn attach(&mut self) {
         self.connect(MicAction::Connect)
     }
@@ -332,7 +344,7 @@ impl State {
         if self.attaching.is_some() || self.mic.is_some() {
             return;
         }
-        self.installing = action != MicAction::Connect;
+        self.mic_action = action;
         self.mic_error.clear();
         let (tx, rx) = mpsc::channel();
         self.attaching = Some(rx);
@@ -1083,9 +1095,13 @@ impl State {
             self.retire_engine();
             return;
         }
-        if self.installing {
-            self.error =
-                "Wait for the USB driver installation to finish before starting the mix.".into();
+        if self.configuring_mic() {
+            self.error = if self.mic_action == MicAction::Repair {
+                "Wait for USBip to restart before starting the mix."
+            } else {
+                "Wait for the USB driver installation to finish before starting the mix."
+            }
+            .into();
             return;
         }
         if self.stopping() {
@@ -1334,7 +1350,7 @@ impl State {
             match rx.try_recv() {
                 Ok(result) => {
                     self.attaching = None;
-                    self.installing = false;
+                    self.mic_action = crate::MicAction::Connect;
                     match result {
                         Ok(mic) => {
                             self.mic = Some(mic);
@@ -1346,7 +1362,7 @@ impl State {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.attaching = None;
-                    self.installing = false;
+                    self.mic_action = crate::MicAction::Connect;
                     self.mic_error = "USB worker stopped".into();
                     draw = true;
                 }
@@ -1909,7 +1925,7 @@ mod tests {
 
         rt.click("headerAction");
         assert!(rt.state.error.contains("driver installation"));
-        assert!(rt.state.installing && rt.state.attaching.is_some());
+        assert!(rt.state.configuring_mic() && rt.state.attaching.is_some());
         assert!(rt.state.engine.is_none());
         assert!(!rt.state.start_when_ready);
         assert_eq!(rt.state.tab, 0);
@@ -1920,7 +1936,7 @@ mod tests {
             worker.send(Err(anyhow::anyhow!("No mic"))).unwrap();
             s.poll(0., tx);
         });
-        assert!(!rt.state.installing);
+        assert!(!rt.state.configuring_mic());
         assert!(rt.state.engine.is_none());
         rt.click("headerAction");
         assert!(rt.state.engine.is_some());
@@ -1931,7 +1947,7 @@ mod tests {
     fn mix_install_automatic_start_obeys_the_installation_flag() {
         let mut s = physical_mix();
         // Exercise the automatic start path independently of the attachment wait.
-        s.installing = true;
+        s.mic_action = crate::MicAction::Install;
         s.start_when_ready = true;
         let mut rt = rune::Runtime::new(s, ui::view, (1070., 650.), rune::Env::new(true, 1.));
         rt.update(|s, tx| {
@@ -1949,13 +1965,13 @@ mod tests {
         s.install_driver();
         assert!(s.error.contains("Stop the mix"));
         assert!(s.engine.is_some());
-        assert!(!s.installing && s.attaching.is_none());
+        assert!(!s.configuring_mic() && s.attaching.is_none());
 
         s.error.clear();
         s.attach();
         assert!(s.error.is_empty());
         assert!(s.engine.is_some());
-        assert!(!s.installing && s.attaching.is_some());
+        assert!(!s.configuring_mic() && s.attaching.is_some());
 
         s.toggle();
         s.retiring.take().unwrap().join().unwrap();
@@ -1975,7 +1991,10 @@ mod tests {
         s.toggle();
         s.retiring.take().unwrap().join().unwrap();
         s.repair_mic();
-        assert!(s.installing && s.attaching.is_some() && s.mic_error.is_empty());
+        assert!(s.configuring_mic() && s.attaching.is_some() && s.mic_error.is_empty());
+        assert!(s.mic_progress().contains("Restarting USBip"));
+        s.toggle();
+        assert!(s.engine.is_none() && s.error.contains("USBip to restart"));
     }
 
     #[test]
@@ -1987,13 +2006,13 @@ mod tests {
         }));
         s.install_driver();
         assert!(s.error.contains("still closing"));
-        assert!(!s.installing && s.attaching.is_none());
+        assert!(!s.configuring_mic() && s.attaching.is_none());
         assert!(s.stopping());
 
         release.send(()).unwrap();
         s.retiring.take().unwrap().join().unwrap();
         s.install_driver();
-        assert!(s.installing && s.attaching.is_some());
+        assert!(s.configuring_mic() && s.attaching.is_some());
     }
 
     fn finish_without_dispatch(s: &mut State) -> bool {

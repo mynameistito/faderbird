@@ -45,7 +45,7 @@ impl VirtualMicFacts {
             driver_installed,
             connected,
             attaching: s.attaching.is_some(),
-            installing: s.installing,
+            installing: s.configuring_mic(),
         }
     }
 }
@@ -952,7 +952,7 @@ mod tests {
             assert_eq!(mic["configured"], true);
             assert_eq!(mic["state"], expected);
             assert_eq!(mic["connecting"], s.attaching.is_some());
-            assert_eq!(mic["installing"], s.installing);
+            assert_eq!(mic["installing"], s.configuring_mic());
             assert_eq!(mic["connected"], expected == "connected");
             let status = if expected == "connected" {
                 "Standby"
@@ -967,9 +967,9 @@ mod tests {
         check(&s, "setup_needed");
         let (_tx, rx) = mpsc::channel();
         s.attaching = Some(rx);
-        s.installing = true;
+        s.mic_action = crate::MicAction::Install;
         check(&s, "installing");
-        s.installing = false;
+        s.mic_action = crate::MicAction::Connect;
         check(&s, "connecting");
         s.attaching = None;
         s.desk.test_virtual_mic = probe(true, true, false);
@@ -1033,7 +1033,7 @@ mod tests {
                 rt.update(|s, _| {
                     s.tab = 0;
                     s.attaching = Some(rx1);
-                    s.installing = true;
+                    s.mic_action = crate::MicAction::Install;
                 });
                 rt.frame(0.02);
                 assert_eq!(text_of(&rt, "headerStatus"), "Setting up…");
@@ -1043,7 +1043,7 @@ mod tests {
                 assert_eq!(text_of(&rt, "mainOutStatus"), "Setting up…");
 
                 // 4. Connecting virtual mic.
-                rt.update(|s, _| s.installing = false);
+                rt.update(|s, _| s.mic_action = crate::MicAction::Connect);
                 rt.frame(0.02);
                 assert_eq!(text_of(&rt, "headerStatus"), "Connecting…");
                 assert_eq!(text_of(&rt, "headerAction"), "Connecting…");

@@ -1172,14 +1172,7 @@ fn step_connect_output(s: &State, status: &ViewStatus<'_>, selected_output: Opti
                     .child(fine("Faderbird Mic is ready for your call app.").wrap()),
             );
         } else if s.attaching.is_some() {
-            content = content.child(
-                fine(if s.installing {
-                    "Setting up Faderbird Mic… Approve Windows setup when prompted."
-                } else {
-                    "Connecting Faderbird Mic…"
-                })
-                .wrap(),
-            );
+            content = content.child(fine(s.mic_progress()).wrap());
         } else if !status.driver_installed() {
             content = content
                 .child(
