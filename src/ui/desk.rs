@@ -1571,7 +1571,7 @@ mod tests {
         assert!(rt.state.error.contains("before adding it to a live mix"));
         assert!(rt.find("deskMicSetup").is_some());
         assert!(rt.state.attaching.is_none());
-        assert!(!rt.state.installing);
+        assert!(!rt.state.configuring_mic());
 
         rt.update(|s, _| s.engine = None);
         rt.click("deskPickOutputvoxarc:mic");
@@ -1579,7 +1579,7 @@ mod tests {
         assert!(rt.state.session.outputs[0].device.is_mixer());
         assert!(rt.find("deskMasterMutevoxarc:mic").is_some());
         assert!(rt.state.attaching.is_none());
-        assert!(!rt.state.installing);
+        assert!(!rt.state.configuring_mic());
         assert_eq!(rt.state.tab, 0);
 
         rt.click("deskAddOutput");

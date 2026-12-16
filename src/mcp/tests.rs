@@ -91,7 +91,7 @@ fn mix_install_set_mix_rejects_start_but_allows_stop() -> Result<()> {
     assert_eq!(error.to_string(), s.error);
     assert!(s.engine.is_none());
     assert!(!s.start_when_ready);
-    assert!(s.installing && s.attaching.is_some());
+    assert!(s.configuring_mic() && s.attaching.is_some());
 
     let _reports = live_reports(&mut s);
     let stopped = call_tool(&mut s, "set_mix", json!({"running": false}))?;

@@ -2225,14 +2225,7 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
             choices=choices.child(mono("CONNECTED",GREEN)).child(body(&mic.endpoint).wrap())
             .child(fine("Choose this mic in your call or recording app. Keep Faderbird open to stay connected.").wrap());
         } else if s.attaching.is_some() {
-            choices = choices.child(
-                fine(if s.installing {
-                    "Setting up Faderbird Mic… Approve Windows setup when prompted."
-                } else {
-                    "Connecting Faderbird Mic…"
-                })
-                .wrap(),
-            );
+            choices = choices.child(fine(s.mic_progress()).wrap());
         } else if !view_status.driver_installed() {
             choices=choices.child(title("Faderbird Mic"))
             .child(fine("Install the signed USBip driver once to use Faderbird Mic as a Windows microphone. Windows will ask for administrator approval.").wrap())
@@ -2248,6 +2241,11 @@ fn routing(s: &State, view_status: &ViewStatus<'_>) -> El {
                 false,
                 State::attach,
             ));
+            if s.mic_error == crate::STALE_MIC && s.engine.is_none() && s.retiring.is_none() {
+                choices = choices.child(
+                    button("Restart USBip and connect", true, State::repair_mic).key("repairMic"),
+                );
+            }
         }
         if !s.session.outputs.iter().any(|b| b.device.is_mixer()) {
             choices = choices.child(button("+   Faderbird Mic", false, |s| {
@@ -3945,6 +3943,20 @@ mod tests {
         s.session.inputs[0].plugin = Some("a.vst3".into());
         s.meters.controls.clear();
         assert_eq!(drive(&mut s, 62.5), Rejected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn routing_offers_explicit_repair_for_a_stranded_mic() {
+        let mut s = volume_state();
+        s.mic_error = crate::STALE_MIC.into();
+        let mut rt = rune::Runtime::new(s, view, (1220., 810.), rune::Env::new(true, 1.));
+        assert!(rt.state.attaching.is_none());
+        rt.update(|s, _| s.engine = Some(crate::audio::test_engine_for(&s.session)));
+        assert!(rt.find("repairMic").is_none());
+        rt.update(|s, _| s.engine = None);
+        rt.click("repairMic");
+        assert!(rt.state.configuring_mic() && rt.state.attaching.is_some());
     }
 
     fn volume_state() -> State {
