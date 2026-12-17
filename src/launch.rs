@@ -123,7 +123,10 @@ impl Launch {
         }
         Self {
             scan,
-            start_mix: flags.start_mix && scan_ok && !store.is_blocked() && error.is_empty(),
+            start_mix: (flags.start_mix || (!missing && !flags.setup && store.resume_mix()))
+                && scan_ok
+                && !store.is_blocked()
+                && error.is_empty(),
             store,
             session,
             presets,
@@ -191,6 +194,10 @@ impl State {
         let (launch, handle) = match result {
             Ok(ready) => ready,
             Err(failure) => {
+                #[cfg(windows)]
+                if let Some(tray) = &self.desktop.tray {
+                    tray.restore_if_hidden();
+                }
                 self.startup = Startup::Failed(failure);
                 self.start_when_ready = false;
                 return;
@@ -398,6 +405,31 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn restart_requires_a_saved_running_mix_and_successful_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let load = |args: Vec<&str>, devices| {
+            Launch::load(
+                path.clone(),
+                devices,
+                false,
+                StartupFlags::parse(args),
+                String::new(),
+            )
+        };
+        let store = SessionStore::open(path.clone()).0;
+        store.remember_mix(true).unwrap();
+        assert!(!load(vec![], Ok(Devices::default())).start_mix);
+        session_store::save_to(&path, &Session::default()).unwrap();
+        assert!(load(vec![], Ok(Devices::default())).start_mix);
+        assert!(load(vec!["--login"], Ok(Devices::default())).start_mix);
+        assert!(!load(vec!["--setup"], Ok(Devices::default())).start_mix);
+        assert!(!load(vec![], Err(anyhow::anyhow!("offline"))).start_mix);
+        store.remember_mix(false).unwrap();
+        assert!(!load(vec!["--login"], Ok(Devices::default())).start_mix);
     }
 
     #[test]

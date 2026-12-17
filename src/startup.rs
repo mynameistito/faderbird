@@ -16,6 +16,7 @@ const RUN_KEY: *const u16 = w!(r"Software\Microsoft\Windows\CurrentVersion\Run")
 const RUN_VALUE: *const u16 = w!("Faderbird");
 const SETTINGS_KEY: *const u16 = w!(r"Software\VoxArc");
 const CLOSE_TO_TRAY: *const u16 = w!("CloseToTray");
+const MINIMIZED: *const u16 = w!("StartMinimized");
 const MAX_RUN_COMMAND: usize = 260;
 
 pub fn enabled() -> Result<bool> {
@@ -68,6 +69,18 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
 }
 
 pub fn close_to_tray() -> Result<bool> {
+    read_setting(CLOSE_TO_TRAY, true)
+}
+
+pub fn minimized() -> Result<bool> {
+    read_setting(MINIMIZED, false)
+}
+
+pub fn set_minimized(enabled: bool) -> Result<()> {
+    write_setting(MINIMIZED, enabled)
+}
+
+fn read_setting(name: *const u16, default: bool) -> Result<bool> {
     let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;
     // SAFETY: The strings are nul-terminated and the output buffer holds `size` bytes.
@@ -75,27 +88,31 @@ pub fn close_to_tray() -> Result<bool> {
         RegGetValueW(
             HKEY_CURRENT_USER,
             SETTINGS_KEY,
-            CLOSE_TO_TRAY,
+            name,
             RRF_RT_REG_DWORD,
             ptr::null_mut(),
             (&raw mut value).cast(),
             &mut size,
         )
     };
-    close_to_tray_value(status, value).context("Read the Faderbird close-to-tray preference")
+    setting_value(status, value, default).context("Read the Faderbird preference")
 }
 
 pub fn set_close_to_tray(enabled: bool) -> Result<()> {
+    write_setting(CLOSE_TO_TRAY, enabled)
+}
+
+fn write_setting(name: *const u16, enabled: bool) -> Result<()> {
     let value = u32::from(enabled).to_le_bytes();
     Key::create(SETTINGS_KEY, KEY_SET_VALUE)
         .context("Open or create the Faderbird preferences key")?
-        .write(CLOSE_TO_TRAY, REG_DWORD, &value)
-        .context("Write the Faderbird close-to-tray preference")
+        .write(name, REG_DWORD, &value)
+        .context("Write the Faderbird preference")
 }
 
-fn close_to_tray_value(status: WIN32_ERROR, value: u32) -> io::Result<bool> {
+fn setting_value(status: WIN32_ERROR, value: u32, default: bool) -> io::Result<bool> {
     match status {
-        ERROR_FILE_NOT_FOUND => Ok(true),
+        ERROR_FILE_NOT_FOUND => Ok(default),
         status => registry_result(status).map(|()| value != 0),
     }
 }
@@ -354,9 +371,10 @@ mod tests {
 
     #[test]
     fn close_to_tray_defaults_to_true_and_respects_an_explicit_false() {
-        assert!(close_to_tray_value(ERROR_FILE_NOT_FOUND, 0).unwrap());
-        assert!(close_to_tray_value(ERROR_SUCCESS, 1).unwrap());
-        assert!(!close_to_tray_value(ERROR_SUCCESS, 0).unwrap());
-        assert!(close_to_tray_value(ERROR_ACCESS_DENIED, 0).is_err());
+        assert!(setting_value(ERROR_FILE_NOT_FOUND, 0, true).unwrap());
+        assert!(!setting_value(ERROR_FILE_NOT_FOUND, 0, false).unwrap());
+        assert!(setting_value(ERROR_SUCCESS, 1, false).unwrap());
+        assert!(!setting_value(ERROR_SUCCESS, 0, true).unwrap());
+        assert!(setting_value(ERROR_ACCESS_DENIED, 0, false).is_err());
     }
 }

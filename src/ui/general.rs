@@ -30,8 +30,12 @@ pub(super) fn view(s: &State) -> El {
         .child(title("Startup and background"))
         .child(line())
         .child(preference("Start Faderbird when I sign in",
-            "Open in standby after you sign in to Windows. Audio starts only when you choose Start mix.",
+            "Reopen Faderbird at Windows sign-in. An active mix resumes on launch. Choose Stop mix before quitting to stay in standby.",
             &desktop.login, "startAtLogin", |s| s.desktop.toggle_login()))
+        .child(line())
+        .child(preference("Start minimized at sign-in",
+            "When Windows starts Faderbird, keep it in the system tray. Open it from the icon near the clock.",
+            &desktop.minimized, "startMinimized", |s| s.desktop.minimized.toggle()))
         .child(line())
         .child(preference("Close to system tray",
             "Keep the mix running when you close the window. Select the Faderbird icon near the clock to reopen it.",
@@ -73,11 +77,14 @@ mod tests {
         assert!(rt.find("quitDesktop").is_some());
         assert!(!rt.state.desktop.login.enabled);
         assert!(rt.state.desktop.close_to_tray.enabled);
+        assert!(!rt.state.desktop.minimized.enabled);
+        rt.click("startMinimized");
         rt.click("startAtLogin");
         rt.click("closeToTray");
         rt.click("nav0");
         rt.click("nav1");
         rt.click("nav10");
+        assert!(rt.state.desktop.minimized.enabled);
         assert!(rt.state.desktop.login.enabled);
         assert!(!rt.state.desktop.close_to_tray.enabled);
         assert!(!rt.state.start_when_ready);

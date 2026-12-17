@@ -141,6 +141,27 @@ impl SessionStore {
         }
     }
 
+    // Keep restart intent local, outside exported mixes and profiles.
+    pub fn resume_mix(&self) -> bool {
+        self.path.as_ref().is_some_and(|path| {
+            fs::read(path.with_extension("running")).is_ok_and(|data| data == b"1")
+        })
+    }
+
+    pub fn remember_mix(&self, running: bool) -> Result<()> {
+        if let Some(path) = &self.path {
+            let marker = path.with_extension("running");
+            if running {
+                write_atomic(&marker, b"1")?;
+            } else if let Err(error) = fs::remove_file(marker)
+                && error.kind() != ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_blocked(&self) -> bool {
         self.load_error.is_some()
     }

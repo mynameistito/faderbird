@@ -170,7 +170,15 @@ impl Tray {
 
     /// Queue a Rune hide only while the notification icon is available.
     pub(crate) fn hide_on_close(&self) -> bool {
-        if !self.0.close_to_tray.get() || rune::quitting() || !self.0.confirm_icon() {
+        self.0.close_to_tray.get() && self.hide_to_tray()
+    }
+
+    pub(crate) fn restore_if_hidden(&self) {
+        self.0.show_if_hidden();
+    }
+
+    pub(crate) fn hide_to_tray(&self) -> bool {
+        if rune::quitting() || !self.0.confirm_icon() {
             return false;
         }
         self.0.hidden_by_tray.set(true);

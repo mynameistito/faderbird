@@ -10,7 +10,7 @@ Mix your microphone, music and desktop audio for calls or streams. Send a differ
 
 [Download Faderbird](https://github.com/mynameistito/faderbird/releases/latest) · [Release notes](https://github.com/mynameistito/faderbird/releases) · [First call](#first-call) · [Troubleshooting](#find-a-silent-or-distorted-signal) · [Developer guide](#development-and-delivery)
 
-Faderbird starts in standby and does not record audio to disk. The native desktop app uses Rust and [Rune](https://github.com/anomalyco/rune). It processes 48 kHz stereo audio in 10 ms blocks.
+Faderbird starts in standby on first launch. Later launches resume a previously running mix. Faderbird does not record audio to disk. The native desktop app uses Rust and [Rune](https://github.com/anomalyco/rune). It processes 48 kHz stereo audio in 10 ms blocks.
 
 ## Install
 
@@ -26,6 +26,8 @@ Get the installer for your system and `SHA256SUMS` from the [latest release](htt
 
 **Already installed?** End your call before upgrading.
 
+**Restarting Faderbird** — Once audio is running, Faderbird remembers to resume the saved mix on launch. Choose **Stop mix** before quitting to stay in standby. On Windows, select the tray icon near the clock to reopen a hidden window.
+
 **Moving from VoxArc** — Download the Faderbird installer manually. VoxArc’s updater looks for the old filenames. Disable launch at sign-in, quit VoxArc and its CLI bridges, then uninstall the old app before installing Faderbird. Keep your settings folder. Faderbird reads the same sessions, profiles and MCP settings. Install the new `faderbird` command in Settings, update scripts and MCP launch paths, and select **Faderbird Mic** again in your call app. The routing ID remains `voxarc:mic`.
 
 **Already using Faderbird** — Open **Settings → About → Check for updates** or quit the app and run the latest installer.
@@ -34,7 +36,7 @@ Get the installer for your system and `SHA256SUMS` from the [latest release](htt
 
 By default, closing the window keeps your mix running in the system tray. If Faderbird can’t register a tray icon, closing the window quits Faderbird and stops the mix. Click the Faderbird icon near the clock to reopen it. If the icon is hidden, check the overflow menu. To stop audio and exit completely, right-click the icon and choose **Quit** or use **Settings → General → Quit Faderbird**. Quit before running a manual installer.
 
-In **Settings → General**, turn off **Close to system tray** if you prefer the window’s close button to quit. **Start Faderbird when I sign in** is optional and off by default. It opens the app in standby for your Windows account. You still choose when to start the mix.
+In **Settings → General**, turn off **Close to system tray** if you prefer the window’s close button to quit. **Start Faderbird when I sign in** is optional and off by default. Signing in resumes a running mix just like opening the app manually. Choose **Start minimized at sign-in** to open in the tray.
 
 <details>
 <summary>Upgrade, verification and recovery</summary>
@@ -44,7 +46,7 @@ In **Settings → General**, turn off **Close to system tray** if you prefer the
 Faderbird checks for updates only when you ask. Public releases download directly over HTTPS. You can also open **Releases on GitHub** to download an installer manually.
 
 1. Select **Download and verify**. You can keep mixing during the download. Faderbird checks the exact package name, size, format and GitHub SHA-256, then checks the staged file again before opening it. This verifies the download against the release. It does not provide a publisher signature.
-2. On Windows, end your call before choosing **Install and restart**. Setup updates the per-user installation, and Faderbird reopens in standby. Existing CLI and stdio sessions can keep using the previous program image. Reopen them to load the new tool catalog. On macOS and Linux, select **Open installer**, close Faderbird and complete the installation with your system package manager. On Linux, if the installer does not open, paste the provided APT command into a terminal before closing Faderbird and run it after closing.
+2. On Windows, end your call and choose **Stop mix** before choosing **Install and restart**. Setup updates the per-user installation, and Faderbird reopens in standby if you stopped the mix. Existing CLI and stdio sessions can keep using the previous program image. Reopen them to load the new tool catalog. On macOS and Linux, select **Open installer**, close Faderbird and complete the installation with your system package manager. On Linux, if the installer does not open, paste the provided APT command into a terminal before closing Faderbird and run it after closing.
 3. Check your saved microphones, effects and sends before starting the mix again. App channels are session-only. Add them again in **Mixer**. VST3 inserts load bypassed until you enable them.
 
 After handoff, Faderbird keeps the installer for the operating system. Manual checks remove staged installers older than seven days. If a check or verification fails while the update panel is hidden, choose **Settings → About → View update error** to read the error without retrying. Choose **Check again** to retry.
