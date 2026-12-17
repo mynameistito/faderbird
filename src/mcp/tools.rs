@@ -381,6 +381,9 @@ impl Tool {
             }
             Self::Mix(args) => {
                 s.start_when_ready = false;
+                if !args.running && s.engine.is_none() {
+                    s.session_store.remember_mix(false)?;
+                }
                 if args.running != s.engine.is_some() {
                     if args.running {
                         ensure!(

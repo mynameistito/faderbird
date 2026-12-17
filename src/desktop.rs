@@ -21,7 +21,7 @@ impl Preference {
         }
     }
 
-    fn toggle(&mut self) {
+    pub fn toggle(&mut self) {
         let value = !self.enabled;
         match (self.write)(value) {
             Ok(()) => {
@@ -34,6 +34,7 @@ impl Preference {
 }
 
 pub(crate) struct Desktop {
+    pub minimized: Preference,
     pub login: Preference,
     pub close_to_tray: Preference,
     pub tray_error: String,
@@ -44,6 +45,7 @@ impl Default for Desktop {
     fn default() -> Self {
         // A state without an attached desktop (including UI fixtures) never writes to Windows.
         Self {
+            minimized: Preference::new(Ok(false), false, |_| Ok(())),
             login: Preference::new(Ok(false), false, |_| Ok(())),
             close_to_tray: Preference::new(Ok(true), true, |_| Ok(())),
             tray_error: String::new(),
@@ -54,12 +56,16 @@ impl Default for Desktop {
 
 impl Desktop {
     pub fn init(&mut self, window: &rune::WindowHandle, app: &rune::AppHandle<crate::State>) {
+        self.minimized = Preference::new(startup::minimized(), false, startup::set_minimized);
         self.login = Preference::new(startup::enabled(), false, startup::set_enabled);
         self.close_to_tray =
             Preference::new(startup::close_to_tray(), true, startup::set_close_to_tray);
         match crate::tray::install(window, app) {
             Ok(tray) => {
                 tray.set_close_to_tray(self.close_to_tray.enabled);
+                if self.minimized.enabled && std::env::args_os().any(|arg| arg == "--login") {
+                    tray.hide_to_tray();
+                }
                 self.tray = Some(tray);
             }
             Err(e) => {

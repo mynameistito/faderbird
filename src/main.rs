@@ -113,6 +113,7 @@ struct State {
     mic_error: String,
     mic_action: MicAction,
     start_when_ready: bool,
+    mix_confirmed: bool,
     meters: Meters,
     // A mic keeps its revision if rows move or it is removed and re-added.
     capture_revisions: HashMap<String, u64>,
@@ -256,6 +257,7 @@ impl State {
             mic_error: String::new(),
             mic_action: MicAction::Connect,
             start_when_ready: false,
+            mix_confirmed: false,
             meters: Meters::default(),
             capture_revisions: HashMap::new(),
             tab: 0,
@@ -1043,7 +1045,13 @@ impl State {
             engine.publish(next, self.mic.as_ref().map(|m| m.feed.clone()));
         }
     }
+    fn remember_mix(&mut self, running: bool) {
+        if let Err(err) = self.session_store.remember_mix(running) {
+            self.error = format!("Could not save mixer restart preference. {err:#}");
+        }
+    }
     fn retire_engine(&mut self) {
+        self.mix_confirmed = false;
         if let Some(engine) = self.engine.take() {
             self.desk.discard_pending_sends();
             self.retiring = Some(engine.retire());
@@ -1093,6 +1101,7 @@ impl State {
         self.history.fill(dsp::StageLevel::default());
         if self.engine.is_some() {
             self.retire_engine();
+            self.remember_mix(false);
             return;
         }
         if self.configuring_mic() {
@@ -1224,6 +1233,10 @@ impl State {
             self.guide.clear_verified();
             draw = true
         } else if draw {
+            if !self.mix_confirmed {
+                self.mix_confirmed = true;
+                self.remember_mix(true);
+            }
             self.observe_send_review();
         }
         draw
@@ -1522,7 +1535,7 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn sign_in_never_starts_transmitting() {
+    fn sign_in_ignores_explicit_start_flag() {
         assert!(!StartupFlags::parse(["--login"]).start_mix);
         assert!(!StartupFlags::parse(["--login", "--start-mix"]).start_mix);
         assert!(!StartupFlags::parse(["--start-mix", "--login"]).start_mix);
@@ -1909,6 +1922,27 @@ mod tests {
         });
         s.session.inputs.push(Channel::new(Device::default(), 1));
         s
+    }
+
+    #[test]
+    fn remember_only_confirmed_audio_until_explicit_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = physical_mix();
+        s.session_store = session_store::SessionStore::open(dir.path().join("session.json")).0;
+        s.toggle();
+        assert!(!s.session_store.resume_mix());
+        s.test_workers
+            .as_ref()
+            .unwrap()
+            .reports
+            .as_ref()
+            .unwrap()
+            .send(Ok(Meters::for_session(&s.session)))
+            .unwrap();
+        assert!(s.drain_reports());
+        assert!(s.session_store.resume_mix());
+        s.toggle();
+        assert!(!s.session_store.resume_mix());
     }
 
     #[test]

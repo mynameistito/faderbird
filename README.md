@@ -26,6 +26,8 @@ Get the installer for your system and `SHA256SUMS` from the [latest release](htt
 
 **Already installed?** End your call before upgrading.
 
+**Restarting Faderbird** — Once audio is running, Faderbird remembers to resume the saved mix on launch. Choose **Stop mix** before quitting to stay in standby. On Windows, enable **Start Faderbird when I sign in** in General and optionally **Start minimized at sign-in**. Select the tray icon near the clock to reopen the window.
+
 **Moving from VoxArc** — Download the Faderbird installer manually. VoxArc’s updater looks for the old filenames. Disable launch at sign-in, quit VoxArc and its CLI bridges, then uninstall the old app before installing Faderbird. Keep your settings folder. Faderbird reads the same sessions, profiles and MCP settings. Install the new `faderbird` command in Settings, update scripts and MCP launch paths, and select **Faderbird Mic** again in your call app. The routing ID remains `voxarc:mic`.
 
 **Already using Faderbird** — Open **Settings → About → Check for updates** or quit the app and run the latest installer.
