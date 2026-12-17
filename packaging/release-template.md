@@ -15,7 +15,7 @@ End your call before upgrading.
 
 **Already using Faderbird** — Open **Settings → About → Check for updates** or quit the app and run the latest installer.
 
-The app opens in standby. Check your routes, add app audio again and enable any VST3 inserts you want to use. Profiles exclude app channels, A/B comparisons and NVIDIA Broadcast settings.
+First launch starts in standby. A previously running mix can resume automatically. Choose **Stop mix** before quitting to stay in standby. Check your routes, add app audio again and enable any VST3 inserts you want to use. Profiles exclude app channels, A/B comparisons and NVIDIA Broadcast settings.
 
 If a saved session is unreadable or contains duplicate device IDs, Faderbird pauses autosave. Stop the mix and wait for standby. Repair the file and choose **Retry load**, or use **Back up & replace** to preserve the original before saving the current mix.
 

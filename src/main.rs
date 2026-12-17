@@ -113,7 +113,7 @@ struct State {
     mic_error: String,
     mic_action: MicAction,
     start_when_ready: bool,
-    mix_confirmed: bool,
+    resume_write_due: Option<Instant>,
     meters: Meters,
     // A mic keeps its revision if rows move or it is removed and re-added.
     capture_revisions: HashMap<String, u64>,
@@ -257,7 +257,7 @@ impl State {
             mic_error: String::new(),
             mic_action: MicAction::Connect,
             start_when_ready: false,
-            mix_confirmed: false,
+            resume_write_due: None,
             meters: Meters::default(),
             capture_revisions: HashMap::new(),
             tab: 0,
@@ -1045,13 +1045,24 @@ impl State {
             engine.publish(next, self.mic.as_ref().map(|m| m.feed.clone()));
         }
     }
-    fn remember_mix(&mut self, running: bool) {
-        if let Err(err) = self.session_store.remember_mix(running) {
-            self.error = format!("Could not save mixer restart preference. {err:#}");
+    fn persist_running_mix(&mut self, now: Instant) {
+        const WARNING: &str = "Could not save mixer restart preference. Retrying automatically.";
+        if self.resume_write_due.is_some_and(|due| now >= due) {
+            if self.session_store.remember_mix(true).is_ok() {
+                self.resume_write_due = None;
+                if self.error == WARNING {
+                    self.error.clear();
+                }
+            } else {
+                self.resume_write_due = Some(now + Duration::from_secs(5));
+                if self.error.is_empty() {
+                    self.error = WARNING.into();
+                }
+            }
         }
     }
     fn retire_engine(&mut self) {
-        self.mix_confirmed = false;
+        self.resume_write_due = None;
         if let Some(engine) = self.engine.take() {
             self.desk.discard_pending_sends();
             self.retiring = Some(engine.retire());
@@ -1101,7 +1112,9 @@ impl State {
         self.history.fill(dsp::StageLevel::default());
         if self.engine.is_some() {
             self.retire_engine();
-            self.remember_mix(false);
+            if let Err(err) = self.session_store.remember_mix(false) {
+                self.error = format!("Could not save mixer restart preference. {err:#}");
+            }
             return;
         }
         if self.configuring_mic() {
@@ -1133,6 +1146,7 @@ impl State {
                 .into();
                 return;
             }
+            self.resume_write_due = Some(Instant::now());
             let initial = self.start_session();
             self.desk.discard_pending_sends();
             #[cfg(test)]
@@ -1233,10 +1247,7 @@ impl State {
             self.guide.clear_verified();
             draw = true
         } else if draw {
-            if !self.mix_confirmed {
-                self.mix_confirmed = true;
-                self.remember_mix(true);
-            }
+            self.persist_running_mix(Instant::now());
             self.observe_send_review();
         }
         draw
@@ -1922,6 +1933,26 @@ mod tests {
         });
         s.session.inputs.push(Channel::new(Device::default(), 1));
         s
+    }
+
+    #[test]
+    fn restart_marker_retries_after_backoff_and_stops_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("session.running");
+        std::fs::create_dir(&marker).unwrap();
+        let mut s = physical_mix();
+        s.session_store = session_store::SessionStore::open(dir.path().join("session.json")).0;
+        s.toggle();
+        let now = Instant::now();
+        s.persist_running_mix(now);
+        assert!(s.error.contains("Retrying"));
+        std::fs::remove_dir(&marker).unwrap();
+        s.persist_running_mix(now + Duration::from_secs(1));
+        assert!(!marker.exists());
+        s.persist_running_mix(now + Duration::from_secs(5));
+        assert!(s.session_store.resume_mix());
+        assert!(s.error.is_empty());
+        assert!(s.resume_write_due.is_none());
     }
 
     #[test]
