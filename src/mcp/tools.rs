@@ -382,7 +382,7 @@ impl Tool {
             Self::Mix(args) => {
                 s.start_when_ready = false;
                 if !args.running && s.engine.is_none() {
-                    s.session_store.remember_mix(false)?;
+                    s.persist_mix_intent(false, std::time::Instant::now())?;
                 }
                 if args.running != s.engine.is_some() {
                     if args.running {

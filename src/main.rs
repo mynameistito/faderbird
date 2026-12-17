@@ -114,6 +114,7 @@ struct State {
     mic_action: MicAction,
     start_when_ready: bool,
     resume_write_due: Option<Instant>,
+    stop_retry_due: Option<Instant>,
     meters: Meters,
     // A mic keeps its revision if rows move or it is removed and re-added.
     capture_revisions: HashMap<String, u64>,
@@ -258,6 +259,7 @@ impl State {
             mic_action: MicAction::Connect,
             start_when_ready: false,
             resume_write_due: None,
+            stop_retry_due: None,
             meters: Meters::default(),
             capture_revisions: HashMap::new(),
             tab: 0,
@@ -1045,21 +1047,41 @@ impl State {
             engine.publish(next, self.mic.as_ref().map(|m| m.feed.clone()));
         }
     }
-    fn persist_running_mix(&mut self, now: Instant) {
+    fn persist_mix_intent(&mut self, running: bool, now: Instant) -> anyhow::Result<()> {
         const WARNING: &str = "Could not save mixer restart preference. Retrying automatically.";
-        if self.resume_write_due.is_some_and(|due| now >= due) {
-            if self.session_store.remember_mix(true).is_ok() {
-                self.resume_write_due = None;
-                if self.error == WARNING {
-                    self.error.clear();
-                }
-            } else {
-                self.resume_write_due = Some(now + Duration::from_secs(5));
-                if self.error.is_empty() {
-                    self.error = WARNING.into();
-                }
-            }
+        // Only confirmed audio supersedes a pending Stop. A failed start must
+        // still leave the next launch in standby.
+        self.stop_retry_due = None;
+        if running {
+            self.resume_write_due = None;
         }
+        let result = self.session_store.remember_mix(running);
+        if result.is_err() {
+            let retry = Some(now + Duration::from_secs(5));
+            if running {
+                self.resume_write_due = retry;
+            } else {
+                self.stop_retry_due = retry;
+            }
+            if self.error.is_empty() {
+                self.error = WARNING.into();
+            }
+        } else if self.error == WARNING {
+            self.error.clear();
+        }
+        result
+    }
+    fn persist_running_mix(&mut self, now: Instant) {
+        if self.resume_write_due.is_some_and(|due| now >= due) {
+            let _ = self.persist_mix_intent(true, now);
+        }
+    }
+    fn retry_stop(&mut self, now: Instant) -> bool {
+        if self.stop_retry_due.is_some_and(|due| now >= due) {
+            let _ = self.persist_mix_intent(false, now);
+            return true;
+        }
+        false
     }
     fn retire_engine(&mut self) {
         self.resume_write_due = None;
@@ -1112,9 +1134,7 @@ impl State {
         self.history.fill(dsp::StageLevel::default());
         if self.engine.is_some() {
             self.retire_engine();
-            if let Err(err) = self.session_store.remember_mix(false) {
-                self.error = format!("Could not save mixer restart preference. {err:#}");
-            }
+            let _ = self.persist_mix_intent(false, Instant::now());
             return;
         }
         if self.configuring_mic() {
@@ -1400,6 +1420,7 @@ impl State {
         }
         draw |= ui::poll_comparison(self);
         draw |= self.sync_preset_preview();
+        draw |= self.retry_stop(Instant::now());
         draw |= self.session_store.flush_due(&mut self.save, &self.session);
         // Broadcast and MCP callbacks above can still edit this session.
         // Flush the final state before handing off to Windows setup.
@@ -1419,12 +1440,17 @@ impl State {
             || self.discovery.active()
         {
             tx.wake_after(Duration::from_millis(35))
+        } else if let Some(due) = self.stop_retry_due {
+            tx.wake_after(due.saturating_duration_since(Instant::now()))
         }
         draw
     }
 }
 impl Drop for State {
     fn drop(&mut self) {
+        if self.stop_retry_due.is_some() {
+            let _ = self.session_store.remember_mix(false);
+        }
         self.session_store
             .flush_on_exit(&mut self.save, &self.session);
     }
@@ -1953,6 +1979,33 @@ mod tests {
         assert!(s.session_store.resume_mix());
         assert!(s.error.is_empty());
         assert!(s.resume_write_due.is_none());
+    }
+
+    #[test]
+    fn stop_retries_without_audio_and_flushes_on_exit() {
+        for exit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("session.running");
+            std::fs::create_dir(&marker).unwrap();
+            let mut s = physical_mix();
+            s.session_store = session_store::SessionStore::open(dir.path().join("session.json")).0;
+            s.toggle();
+            s.toggle();
+            assert!(s.engine.is_none());
+            let due = s.stop_retry_due.unwrap();
+            std::fs::remove_dir(&marker).unwrap();
+            std::fs::write(&marker, b"1").unwrap();
+            assert!(!s.retry_stop(due - Duration::from_secs(1)));
+            assert!(s.session_store.resume_mix());
+            if !exit {
+                assert!(s.retry_stop(due));
+                assert!(s.stop_retry_due.is_none());
+                assert!(s.error.is_empty());
+                assert!(!marker.exists());
+            }
+            drop(s);
+            assert!(!marker.exists());
+        }
     }
 
     #[test]
