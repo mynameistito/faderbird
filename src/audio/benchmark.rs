@@ -148,6 +148,15 @@ impl Pipeline {
 
 #[test]
 fn mixer_pipeline_fixture() -> Result<()> {
+    // Construct the DSP chains with the same stack budget as the live mixer.
+    thread::Builder::new()
+        .stack_size(MIXER_STACK_BYTES)
+        .spawn(check_mixer_pipeline)?
+        .join()
+        .unwrap()
+}
+
+fn check_mixer_pipeline() -> Result<()> {
     for (inputs, outputs) in CASES {
         let mut pipeline = Pipeline::new(inputs, outputs)?;
         for tick in 1..=8 {
