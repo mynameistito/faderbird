@@ -225,7 +225,7 @@ impl Package {
             }
             sha.update(&buffer[..n]);
         }
-        let digest = format!("{:x}", sha.finalize());
+        let digest = hex::encode(sha.finalize());
         ensure!(
             digest == self.offer.hash,
             "Installer SHA-256 mismatch. Discarded the download."

@@ -14,7 +14,7 @@ fn fixture() -> serde_json::Value {
         "assets":[{
             "name":format!("Faderbird-0.10.0-{}", platform().unwrap().0),
             "id":17, "state":"uploaded","size":data().len(),
-            "digest":format!("sha256:{:x}",Sha256::digest(data()))
+            "digest":format!("sha256:{}",hex::encode(Sha256::digest(data())))
         }]
     })
 }

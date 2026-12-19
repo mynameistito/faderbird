@@ -2914,7 +2914,7 @@ mod tests {
     use super::*;
     use crate::audio::Volume;
     use crate::model::{ORDER, Session};
-    use rune::accesskit::{Action as Ak, ActionData::NumericValue};
+    use rune::rune_a11y::{Action as Ak, ActionData::NumericValue};
     use std::sync::mpsc;
 
     #[test]
