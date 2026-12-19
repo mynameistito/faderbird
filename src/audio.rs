@@ -959,6 +959,8 @@ impl Engine {
         self.worker
     }
 }
+const MIXER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
     let (taps, requests) = mpsc::channel();
     let (update, rx) = mpsc::channel();
@@ -969,7 +971,7 @@ pub fn start(session: Session, feed: Option<Arc<Feed>>) -> Engine {
     let generation = capture_generation.clone();
     let worker = thread::Builder::new()
         .name("Faderbird mixer".into())
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(MIXER_STACK_BYTES)
         .spawn(move || {
             if let Err(e) = run(initial, rx, &tx, feed, requests, &generation) {
                 generation.fetch_add(1, Ordering::Release);

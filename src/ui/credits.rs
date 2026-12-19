@@ -610,7 +610,7 @@ fn inventory_resolves_exact_versions_and_all_notices() {
             .all(|v| !v.is_empty() && v.iter().all(|s| !s.is_empty()))
     );
     assert!(
-        matches("naga MIT")
+        matches("hex MIT")
             .iter()
             .any(|p| matches!(&p.terms,Terms::Local(v) if v.len()>1))
     );

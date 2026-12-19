@@ -249,7 +249,7 @@ fn retire_command(
         dest.display()
     );
     let backup = stage_command(dest, &old)?;
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the exclusive file handle and the disposition structure both
     // remain live for this synchronous call. Only this handle is marked.
     let ok = unsafe {

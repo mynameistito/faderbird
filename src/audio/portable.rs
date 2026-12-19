@@ -366,7 +366,7 @@ struct Port {
     _stream: Option<Stream>,
     frames: Queue,
     period: Arc<AtomicUsize>,
-    errors: Receiver<cpal::StreamError>,
+    errors: Receiver<cpal::Error>,
 }
 impl Port {
     fn start(d: &Device, input: bool) -> Result<Self> {
@@ -397,14 +397,14 @@ impl Port {
         };
         let stream = if input {
             ep.build_input_stream(
-                &cfg.config(),
+                cfg.config(),
                 move |data: &[T], _| input_callback(&q, channels, data),
                 err,
                 None,
             )?
         } else {
             ep.build_output_stream(
-                &cfg.config(),
+                cfg.config(),
                 move |data: &mut [T], _| output_callback(&q, &observed, channels, data),
                 err,
                 None,

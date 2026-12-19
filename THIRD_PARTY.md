@@ -6,7 +6,7 @@ Faderbird's original code is released under the [MIT license](LICENSE). Third-pa
 
 | Project | Role | Source in Faderbird |
 | --- | --- | --- |
-| [Rune and pinned forks](https://github.com/anomalyco/rune/tree/531f0acc7e701e1e73e1bb6ef69c98769a2bada2) | Native application, UI, rendering and text | [Main](src/main.rs), [UI](src/ui.rs), [Cargo patches](Cargo.toml) |
+| [Rune](https://github.com/anomalyco/rune/tree/17be09df2af486676d14bf7e121fe639dd05652b) | Native application, UI, rendering and text | [Main](src/main.rs), [UI](src/ui.rs), [Cargo manifest](Cargo.toml) |
 | [WASAPI](https://github.com/HEnquist/wasapi-rs) and [windows-rs](https://github.com/microsoft/windows-rs) | Windows device capture, loopback, playback, master volume and DPAPI | [Windows audio](src/audio/windows.rs), [MCP](src/mcp/mod.rs) |
 | [CPAL](https://github.com/RustAudio/cpal) | Core Audio and ALSA | [Portable audio](src/audio/portable.rs) |
 | [Sonora](https://github.com/dignifiedquire/sonora) | WebRTC-derived noise suppression and echo cancellation | [DSP](src/dsp.rs) |

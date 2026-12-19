@@ -453,9 +453,12 @@ pub(crate) fn claim_desktop() -> Result<Option<OwnedHandle>> {
     for unit in &identity.image {
         hash.update(unit.to_le_bytes());
     }
-    let name: Vec<u16> = format!("Local\\Faderbird.Desktop.{:x}\0", hash.finalize())
-        .encode_utf16()
-        .collect();
+    let name: Vec<u16> = format!(
+        "Local\\Faderbird.Desktop.{}\0",
+        hex::encode(hash.finalize())
+    )
+    .encode_utf16()
+    .collect();
     for _ in 0..50 {
         if let Some(owner) = claim_name(&name)? {
             return Ok(Some(owner));

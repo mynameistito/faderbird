@@ -984,8 +984,8 @@ mod tests {
         assert!(rt.state.save.take().is_some());
         assert!(rt.accessibility_action(
             "deskDuckphonesTrack",
-            rune::accesskit::Action::SetValue,
-            Some(rune::accesskit::ActionData::NumericValue(12.4))
+            rune::rune_a11y::Action::SetValue,
+            Some(rune::rune_a11y::ActionData::NumericValue(12.4))
         ));
         rt.frame(0.02);
         assert!(rt.state.session == expected);
