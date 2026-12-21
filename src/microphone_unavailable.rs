@@ -12,7 +12,7 @@ pub fn setup(_: bool) -> anyhow::Result<()> {
     anyhow::bail!("USB driver setup is only available on Windows")
 }
 impl Microphone {
-    pub fn attach(_: bool) -> anyhow::Result<Self> {
+    pub fn attach(_: bool, _: Option<std::sync::Arc<Feed>>) -> anyhow::Result<Self> {
         anyhow::bail!("Select a playback device in Routing on this platform")
     }
 }

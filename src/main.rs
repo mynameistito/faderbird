@@ -47,7 +47,9 @@ enum Inspector {
     Presets,
 }
 
-const STALE_MIC: &str = "Windows still lists Faderbird Mic, but USBip has no active devices. In Routing, restart the virtual controller. Windows will ask for approval.";
+const STALE_MIC: &str = "Windows still lists Faderbird Mic, but USBip has no active devices. In Settings → Routing, choose Restart USBip and connect. Windows will ask for approval.";
+const MIC_OFFLINE: &str = "Faderbird Mic is offline. Open Settings → Routing to reconnect.";
+const MIC_CONNECTING: &str = "Faderbird Mic is connecting. Try again in a moment.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum MicAction {
@@ -109,6 +111,7 @@ struct State {
     engine: Option<Engine>,
     retiring: Option<thread::JoinHandle<()>>,
     mic: Option<Microphone>,
+    resuming_feed: Option<std::sync::Arc<microphone::Feed>>,
     attaching: Option<Receiver<anyhow::Result<Microphone>>>,
     mic_error: String,
     mic_action: MicAction,
@@ -254,6 +257,7 @@ impl State {
             engine: None,
             retiring: None,
             mic: None,
+            resuming_feed: None,
             attaching: None,
             mic_error: String::new(),
             mic_action: MicAction::Connect,
@@ -344,11 +348,21 @@ impl State {
         }
         self.connect(MicAction::Repair)
     }
+    #[cfg(windows)]
+    fn resume_mic(&mut self) {
+        if self.mic.as_ref().is_some_and(Microphone::suspended) {
+            self.resuming_feed = self.mic.take().map(|mic| mic.feed);
+            self.attach();
+        }
+    }
     fn connect(&mut self, action: MicAction) {
         if self.attaching.is_some() || self.mic.is_some() {
             return;
         }
         self.mic_action = action;
+        if matches!(self.error.as_str(), MIC_OFFLINE | STALE_MIC) {
+            self.error.clear();
+        }
         self.mic_error.clear();
         let (tx, rx) = mpsc::channel();
         self.attaching = Some(rx);
@@ -357,12 +371,13 @@ impl State {
             workers.attach = Some(tx);
             return;
         }
+        let resume = self.resuming_feed.clone();
         thread::spawn(move || {
             let result = (|| {
                 if action == MicAction::Install && !microphone::installed() {
                     microphone::setup(false)?
                 }
-                Microphone::attach(action == MicAction::Repair)
+                Microphone::attach(action == MicAction::Repair, resume)
             })();
             let _ = tx.send(result);
         });
@@ -1044,7 +1059,12 @@ impl State {
             let _ = sink.send(next.clone());
         }
         if let Some(engine) = &mut self.engine {
-            engine.publish(next, self.mic.as_ref().map(|m| m.feed.clone()));
+            let feed = self
+                .mic
+                .as_ref()
+                .map(|m| &m.feed)
+                .or(self.resuming_feed.as_ref());
+            engine.publish(next, feed.cloned());
         }
     }
     fn persist_mix_intent(&mut self, running: bool, now: Instant) -> anyhow::Result<()> {
@@ -1159,9 +1179,11 @@ impl State {
             if self.session.outputs.iter().any(|b| b.device.is_mixer()) && self.mic.is_none() {
                 self.set_tab(1);
                 self.error = if self.attaching.is_some() {
-                    "Faderbird Mic is connecting. Try again in a moment."
+                    MIC_CONNECTING
+                } else if self.mic_error == STALE_MIC {
+                    STALE_MIC
                 } else {
-                    "Faderbird Mic is offline. Open Routing to reconnect."
+                    MIC_OFFLINE
                 }
                 .into();
                 return;
@@ -1397,6 +1419,10 @@ impl State {
                     self.mic_action = crate::MicAction::Connect;
                     match result {
                         Ok(mic) => {
+                            #[cfg(windows)]
+                            if let Some(tray) = &self.desktop.tray {
+                                tray.track_mic(&mic);
+                            }
                             self.mic = Some(mic);
                             self.queue_broadcast_refresh();
                         }
@@ -1411,6 +1437,23 @@ impl State {
                     draw = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if self.attaching.is_none() && self.error == MIC_CONNECTING {
+                self.error.clear();
+            }
+            if self.attaching.is_none()
+                && self.resuming_feed.take().is_some()
+                && self.mic.is_none()
+                && self.has_mix_output()
+                && self.engine.is_some()
+            {
+                self.retire_engine();
+                self.error = if self.mic_error == STALE_MIC {
+                    STALE_MIC
+                } else {
+                    MIC_OFFLINE
+                }
+                .into();
             }
         }
         draw |= self.finish_requests(broadcast::detected, self.mic.is_some(), Self::nvidia);
@@ -2095,6 +2138,22 @@ mod tests {
         s.retiring.take().unwrap().join().unwrap();
         s.toggle();
         assert!(s.engine.is_some() && s.attaching.is_some());
+    }
+
+    #[test]
+    fn stranded_mic_explains_repair_and_clears_only_mic_errors() {
+        let mut s = physical_mix();
+        s.session.add_bus(Device::virtual_mic());
+        s.mic_error = STALE_MIC.into();
+        s.toggle();
+        assert_eq!(s.error, STALE_MIC);
+        s.repair_mic();
+        assert!(s.error.is_empty() && s.configuring_mic());
+
+        let mut s = physical_mix();
+        s.error = "Unrelated error".into();
+        s.attach();
+        assert_eq!(s.error, "Unrelated error");
     }
 
     #[test]

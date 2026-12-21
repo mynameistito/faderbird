@@ -331,7 +331,7 @@ impl ViewStatus<'_> {
             s.engine.is_some(),
             s.retiring.is_some(),
             s.session.outputs.is_empty(),
-            self.configured_microphone().map(|mic| mic.state),
+            self.configured_microphone(),
             main_status,
         )
     }
@@ -341,7 +341,7 @@ fn header_from(
     live: bool,
     stopping: bool,
     no_outputs: bool,
-    vmic: Option<VirtualMicState>,
+    vmic: Option<&MicrophoneStatus<'_>>,
     main_status: Option<OutputStatus>,
 ) -> HeaderStatus {
     if live {
@@ -379,11 +379,15 @@ fn header_from(
             action: HeaderAction::OpenRouting,
         };
     }
-    if let Some(vmic) = vmic {
+    if let Some(mic) = vmic {
+        let vmic = mic.state;
         let (cta, cta_label) = match vmic {
             VirtualMicState::SetupNeeded => ("Set up mic", "Set up Faderbird Mic"),
             VirtualMicState::Installing => (vmic.label(), "Setting up Faderbird Mic"),
             VirtualMicState::Connecting => (vmic.label(), "Connecting Faderbird Mic"),
+            VirtualMicState::Offline if mic.error == crate::STALE_MIC => {
+                ("Repair mic", "Open Routing to repair Faderbird Mic")
+            }
             VirtualMicState::Offline => ("Connect mic", "Connect Faderbird Mic"),
             VirtualMicState::Unsupported => ("Choose output", "Choose an output in Routing"),
             VirtualMicState::Connected => {
@@ -615,6 +619,17 @@ mod tests {
         rt.update(|s, _| s.retiring.take().unwrap().join().unwrap());
         rt.frame(0.02);
         assert_header_action(&rt, "headerRouting", "Connect mic", true);
+        tap(&mut rt, "headerAction");
+        assert_eq!(rt.state.tab, 1);
+        assert!(rt.state.attaching.is_none());
+    }
+
+    #[test]
+    fn stranded_mic_opens_repair_without_restarting_usbip() {
+        let mut rt = header_runtime(false);
+        rt.update(|s, _| s.mic_error = crate::STALE_MIC.into());
+        rt.frame(0.);
+        assert_header_action(&rt, "headerRouting", "Repair mic", true);
         tap(&mut rt, "headerAction");
         assert_eq!(rt.state.tab, 1);
         assert!(rt.state.attaching.is_none());

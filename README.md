@@ -87,6 +87,8 @@ On Windows, open **Mixer → First call**. The guide lets you skip steps and kee
 
 **Stop mix** keeps the virtual mic connected and silent. Closing Faderbird disconnects it.
 
+When Windows signals sleep, Faderbird releases its virtual mic and tries to reconnect it on wake. If reconnection fails, a mix using that mic stops. Playback-only mixes keep running. If Windows still lists a disconnected mic, choose **Repair mic → Restart USBip and connect** and approve the Windows prompt. Faderbird never restarts the shared controller automatically.
+
 If Windows still lists Faderbird Mic after the USBip connection ends, choose **Settings → Routing → Connect Faderbird Mic**. When Faderbird confirms the virtual controller is idle, stop the mix and choose **Restart USBip and connect**. Keep USBip sessions closed until Windows finishes the restart. Approve the Windows prompt to restart only the virtual controller. If another instance is using the mic, close that instance first.
 
 **On Linux with PipeWire (experimental)**

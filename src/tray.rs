@@ -40,10 +40,12 @@ use windows_sys::{
                 AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx,
                 CreatePopupMenu, DestroyIcon, DestroyMenu, EndMenu, EnumWindows, GetCursorPos,
                 GetPropW, GetSystemMetrics, GetWindowThreadProcessId, IMAGE_ICON, LoadImageW,
-                MB_ICONERROR, MF_STRING, MSGFLT_ALLOW, MSGFLT_RESET, MessageBoxW, PostMessageW,
-                RegisterWindowMessageW, RemovePropW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
-                SetMenuDefaultItem, SetPropW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
+                MB_ICONERROR, MF_STRING, MSGFLT_ALLOW, MSGFLT_RESET, MessageBoxW,
+                PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, RegisterWindowMessageW,
+                RemovePropW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem,
+                SetPropW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
+                WM_CONTEXTMENU, WM_ENDSESSION, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
+                WM_POWERBROADCAST,
             },
         },
     },
@@ -70,6 +72,8 @@ struct Inner {
     hwnd: Cell<HWND>,
     window: WindowHandle,
     quit: Box<dyn Fn()>,
+    mic: RefCell<crate::microphone::SuspendHandle>,
+    resume: Box<dyn Fn()>,
     taskbar_message: u32,
     restore_message: u32,
     registered: Cell<bool>,
@@ -80,8 +84,9 @@ struct Inner {
 }
 
 /// Attach on Rune's UI thread once the primary native window exists.
-pub(crate) fn install<S: 'static>(window: &WindowHandle, app: &AppHandle<S>) -> Result<Tray> {
+pub(crate) fn install(window: &WindowHandle, app: &AppHandle<crate::State>) -> Result<Tray> {
     let app = app.clone();
+    let wake = app.clone();
     window
         .with_raw_handle(|raw| {
             let RawWindowHandle::Win32(raw) = raw.as_raw() else {
@@ -113,6 +118,10 @@ pub(crate) fn install<S: 'static>(window: &WindowHandle, app: &AppHandle<S>) -> 
                 hwnd: Cell::new(hwnd),
                 window: window.clone(),
                 quit: Box::new(move || app.quit()),
+                mic: RefCell::default(),
+                resume: Box::new(move || {
+                    wake.update(|s, _| s.resume_mic());
+                }),
                 taskbar_message,
                 restore_message,
                 registered: Cell::new(false),
@@ -151,6 +160,10 @@ pub(crate) fn install<S: 'static>(window: &WindowHandle, app: &AppHandle<S>) -> 
 }
 
 impl Tray {
+    pub(crate) fn track_mic(&self, mic: &crate::microphone::Microphone) {
+        self.0.mic.replace(mic.suspend_handle());
+    }
+
     pub(crate) fn available(&self) -> bool {
         self.0.registered.get()
     }
@@ -327,6 +340,15 @@ unsafe extern "system" fn window_proc(
     let owner = ACTIVE.with(|active| active.borrow().upgrade());
     if let Some(inner) = owner.filter(|inner| inner.hwnd.get() == hwnd) {
         match message {
+            WM_POWERBROADCAST if wparam == PBT_APMSUSPEND as usize => {
+                inner.mic.borrow().suspend();
+                return 1;
+            }
+            WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC as usize => {
+                (inner.resume)();
+                return 1;
+            }
+            WM_ENDSESSION if wparam != 0 => inner.mic.borrow().suspend(),
             WM_NCDESTROY => inner.detach(),
             ICON_MESSAGE => {
                 if inner.registered.get() && !rune::quitting() {

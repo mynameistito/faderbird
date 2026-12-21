@@ -154,7 +154,21 @@ impl Drop for Writer {
 pub struct Microphone {
     pub feed: Arc<Feed>,
     pub endpoint: String,
-    _server: Server,
+    server: Arc<Mutex<Option<Server>>>,
+}
+
+// The window can release the loopback socket synchronously during suspend,
+// without borrowing Rune's state or keeping a retired attachment alive.
+#[derive(Default)]
+pub(crate) struct SuspendHandle(std::sync::Weak<Mutex<Option<Server>>>);
+
+impl SuspendHandle {
+    pub(crate) fn suspend(&self) {
+        if let Some(slot) = self.0.upgrade() {
+            let server = slot.lock().unwrap().take();
+            drop(server);
+        }
+    }
 }
 fn check_controller(repair: bool) -> Result<()> {
     let powershell = PathBuf::from(std::env::var_os("SystemRoot").context("Missing SystemRoot")?)
@@ -184,10 +198,27 @@ fn endpoint() -> Result<Option<String>> {
     Ok(None)
 }
 impl Microphone {
+    pub(crate) fn suspend_handle(&self) -> SuspendHandle {
+        SuspendHandle(Arc::downgrade(&self.server))
+    }
+
+    pub(crate) fn suspended(&self) -> bool {
+        self.server.lock().unwrap().is_none()
+    }
+
     // Called on a dedicated COM worker. The server stays alive across mix
     // restarts and routing changes, including Stop mix and Start mix.
-    pub fn attach(repair: bool) -> Result<Self> {
+    pub fn attach(repair: bool, resume: Option<Arc<Feed>>) -> Result<Self> {
         wasapi::initialize_mta().ok()?;
+        // Windows can still be removing the old endpoint on wake or a quick relaunch.
+        if !repair {
+            for _ in 0..20 {
+                if endpoint()?.is_none() && (resume.is_none() || installed()) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
         if endpoint()?.is_some() {
             check_controller(repair).context("Windows already lists Faderbird Mic")?;
             ensure!(repair, "{}", crate::STALE_MIC);
@@ -202,13 +233,13 @@ impl Microphone {
                 "USBip is still restarting. Retry Connect in Routing."
             );
         }
-        let feed = Arc::new(Feed::new());
+        let feed = resume.unwrap_or_else(|| Arc::new(Feed::new()));
         let server = Server::start(feed.clone(), uac2::MIC)?;
         controller::attach(server.port)
             .context("Could not connect Faderbird Mic to the USB/IP controller")?;
         let mut mic = Self {
             feed,
-            _server: server,
+            server: Arc::new(Mutex::new(Some(server))),
             endpoint: String::new(),
         };
         for _ in 0..100 {
@@ -226,6 +257,85 @@ impl Microphone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_mic(feed: Arc<Feed>) -> Microphone {
+        let server = Server::start(feed.clone(), uac2::MIC).unwrap();
+        Microphone {
+            feed,
+            endpoint: NAME.into(),
+            server: Arc::new(Mutex::new(Some(server))),
+        }
+    }
+
+    #[test]
+    fn failed_wake_stops_only_a_mix_using_the_missing_mic() {
+        for uses_mic in [true, false] {
+            let mut s = crate::State::test_state();
+            s.session.add_bus(if uses_mic {
+                crate::model::Device::virtual_mic()
+            } else {
+                crate::model::Device::default()
+            });
+            let mut engine = crate::audio::test_engine_for(&s.session);
+            let (_reports, receiver) = std::sync::mpsc::channel();
+            engine.report = receiver;
+            s.engine = Some(engine);
+            let mic = local_mic(Arc::new(Feed::new()));
+            mic.suspend_handle().suspend();
+            s.mic = Some(mic);
+            s.resume_mic();
+            let worker = s.test_workers.as_mut().unwrap().attach.take().unwrap();
+            worker.send(Err(anyhow!(crate::STALE_MIC))).unwrap();
+            let mut rt =
+                rune::Runtime::new(s, crate::ui::view, (1070., 650.), rune::Env::new(true, 1.));
+            rt.update(|s, tx| {
+                s.poll(0., tx);
+            });
+            assert_eq!(rt.state.engine.is_none(), uses_mic);
+            assert!(rt.state.resuming_feed.is_none());
+            assert_eq!(rt.state.mic_error, crate::STALE_MIC);
+        }
+    }
+
+    #[test]
+    fn sleep_releases_only_our_socket_and_wake_reuses_the_feed_once() {
+        use std::net::{Ipv4Addr, TcpStream};
+        let feed = Arc::new(Feed::new());
+        let mic = local_mic(feed.clone());
+        let port = mic.server.lock().unwrap().as_ref().unwrap().port;
+        let handle = mic.suspend_handle();
+        let mut state = crate::State::test_state();
+        state.mic = Some(mic);
+        state.resume_mic();
+        assert!(state.attaching.is_none());
+        handle.suspend();
+        handle.suspend();
+        assert!(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+        state.resume_mic();
+        assert!(state.mic.is_none() && state.attaching.is_some());
+        assert!(Arc::ptr_eq(state.resuming_feed.as_ref().unwrap(), &feed));
+        let worker = state.test_workers.as_mut().unwrap().attach.take().unwrap();
+        state.resume_mic();
+        assert!(state.test_workers.as_ref().unwrap().attach.is_none());
+        let restored = local_mic(feed.clone());
+        let new_port = restored.server.lock().unwrap().as_ref().unwrap().port;
+        worker.send(Ok(restored)).unwrap();
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::view,
+            (1070., 650.),
+            rune::Env::new(true, 1.),
+        );
+        rt.update(|s, tx| {
+            s.poll(0., tx);
+        });
+        handle.suspend();
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, new_port)).is_ok());
+        assert!(rt.state.resuming_feed.is_none());
+        assert!(Arc::ptr_eq(&rt.state.mic.as_ref().unwrap().feed, &feed));
+        assert!(rt.state.engine.is_none());
+    }
+
     #[cfg(not(feature = "portable"))]
     #[test]
     fn missing_headset_keeps_the_in_memory_virtual_output_running() {
