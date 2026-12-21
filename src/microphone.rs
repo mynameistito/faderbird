@@ -1,7 +1,7 @@
 //! A capture-only USB Audio Class 2 device. Windows sees a microphone, with no
 //! corresponding playback endpoint for desktop sound to leak into the mix.
 use crate::dsp::{Block, N, SILENCE};
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
@@ -197,6 +197,22 @@ fn endpoint() -> Result<Option<String>> {
     }
     Ok(None)
 }
+// WASAPI enumeration can fail while Windows rebuilds the device list on wake.
+// Keep the last error if the device list never becomes readable.
+fn wait_for_device<T>(
+    retries: usize,
+    interval: Duration,
+    mut probe: impl FnMut() -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    for _ in 0..retries {
+        if let Ok(Some(value)) = probe() {
+            return Ok(Some(value));
+        }
+        thread::sleep(interval);
+    }
+    probe()
+}
+
 impl Microphone {
     pub(crate) fn suspend_handle(&self) -> SuspendHandle {
         SuspendHandle(Arc::downgrade(&self.server))
@@ -211,25 +227,18 @@ impl Microphone {
     pub fn attach(repair: bool, resume: Option<Arc<Feed>>) -> Result<Self> {
         wasapi::initialize_mta().ok()?;
         // Windows can still be removing the old endpoint on wake or a quick relaunch.
-        if !repair {
-            for _ in 0..20 {
-                if endpoint()?.is_none() && (resume.is_none() || installed()) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-        if endpoint()?.is_some() {
+        let ready =
+            || Ok((endpoint()?.is_none() && (resume.is_none() || installed())).then_some(()));
+        if (repair || wait_for_device(20, Duration::from_millis(100), ready)?.is_none())
+            && endpoint()?.is_some()
+        {
             check_controller(repair).context("Windows already lists Faderbird Mic")?;
             ensure!(repair, "{}", crate::STALE_MIC);
-            for _ in 0..50 {
-                if endpoint()?.is_none() && installed() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
             ensure!(
-                endpoint()?.is_none() && installed(),
+                wait_for_device(50, Duration::from_millis(100), || {
+                    Ok((endpoint()?.is_none() && installed()).then_some(()))
+                })?
+                .is_some(),
                 "USBip is still restarting. Retry Connect in Routing."
             );
         }
@@ -237,26 +246,34 @@ impl Microphone {
         let server = Server::start(feed.clone(), uac2::MIC)?;
         controller::attach(server.port)
             .context("Could not connect Faderbird Mic to the USB/IP controller")?;
-        let mut mic = Self {
+        let endpoint = wait_for_device(99, Duration::from_millis(150), endpoint)?
+            .context("Windows did not activate Faderbird Mic. Check USBip and retry in Routing.")?;
+        Ok(Self {
             feed,
             server: Arc::new(Mutex::new(Some(server))),
-            endpoint: String::new(),
-        };
-        for _ in 0..100 {
-            if let Some(name) = endpoint()? {
-                mic.endpoint = name;
-                return Ok(mic);
-            }
-            thread::sleep(Duration::from_millis(150))
-        }
-        Err(anyhow!(
-            "Windows did not activate Faderbird Mic. Check USBip and retry in Routing."
-        ))
+            endpoint,
+        })
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::anyhow;
+
+    #[test]
+    fn wake_retries_transient_audio_errors_but_preserves_a_persistent_failure() {
+        let mut probes = [Err(anyhow!("not ready")), Ok(None), Ok(Some(NAME))].into_iter();
+        let result = wait_for_device(3, Duration::ZERO, || probes.next().unwrap()).unwrap();
+        assert_eq!(result, Some(NAME));
+
+        let mut calls = 0;
+        let error = wait_for_device::<()>(2, Duration::ZERO, || {
+            calls += 1;
+            Err(anyhow!("audio error {calls}"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "audio error 3");
+    }
 
     fn local_mic(feed: Arc<Feed>) -> Microphone {
         let server = Server::start(feed.clone(), uac2::MIC).unwrap();
