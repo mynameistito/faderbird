@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import call, patch
 
 from preflight import PACKAGES
-from release import BRANCH, FILES, ROOT, bump, plan, prepare, publication_tag, render, verified_merge
+from release import BRANCH, FILES, ROOT, bump, plan, prepare, publication_tag, render, verified_merge, version_only_preview
 
 
 def pr(number, branch, *labels):
@@ -30,16 +30,15 @@ class DesktopRelease(unittest.TestCase):
                         steps=[dict(name="Warm cache for PR 7 on base", conclusion="success")])
 
         mac_package = native_job("Package macos-15")
-        mac_test = native_job("Lint and test macos-15 (default)")
-        portable = native_job("Lint and test windows-2025 (portable)")
+        mac_test = native_job("Lint and test macos-15 (all)")
+        windows = native_job("Lint and test windows-2025 (all)")
         native = [
             native_job("Package windows-2025"),
             mac_package,
             native_job("Package ubuntu-24.04"),
-            native_job("Lint and test windows-2025 (default)"),
+            windows,
             mac_test,
-            native_job("Lint and test ubuntu-24.04 (default)"),
-            portable,
+            native_job("Lint and test ubuntu-24.04 (all)"),
         ]
         preflight = dict(name="Preflight", conclusion="success")
         jobs = [*native, preflight]
@@ -64,14 +63,14 @@ class DesktopRelease(unittest.TestCase):
 
         with patch.dict(mac_package, name="Package macos-26"):
             self.assertFalse(reuse())
-            with patch.dict(mac_test, name="Lint and test macos-26 (default)"):
+            with patch.dict(mac_test, name="Lint and test macos-26 (all)"):
                 self.assertTrue(reuse())
         with patch.dict(mac_package, name="Package ubuntu-22.04"):
-            with patch.dict(mac_test, name="Lint and test ubuntu-22.04 (default)"):
+            with patch.dict(mac_test, name="Lint and test ubuntu-22.04 (all)"):
                 self.assertFalse(reuse())
         for replacement in ("Package macos-15", "Lint and test windows-2025 (default)",
                             "Lint and test windows-2022 (portable)", "Lint and test macos-15 (portable)"):
-            with self.subTest(replacement=replacement), patch.dict(portable, name=replacement):
+            with self.subTest(replacement=replacement), patch.dict(windows, name=replacement):
                 self.assertFalse(reuse())
         for extra in ("Package macos-26", "Lint and test ubuntu-24.04 (portable)"):
             with self.subTest(extra=extra):
@@ -430,6 +429,30 @@ class DesktopRelease(unittest.TestCase):
             self.assertEqual([c.args[:3] for c in api.call_args_list if "-X" in c.args],
                              [("pulls/42", "-X", "PATCH")])
             output.assert_called_once_with(bot["html_url"])
+
+    def test_preview_requires_only_generated_version_edits(self):
+        def show(args, cwd):
+            return (ROOT / args[-1].removeprefix("HEAD^1:")).read_bytes()
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("release.ROOT", Path(tmp)),
+            patch("release.command", return_value="\n".join(FILES)) as diff,
+            patch("release.subprocess.check_output", side_effect=show),
+        ):
+            root = Path(tmp)
+            (root / "packaging").mkdir()
+            for name in FILES + ["packaging/release-template.md"]:
+                shutil.copy(ROOT / name, root / name)
+            old = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
+            render(root, old, bump(old, "minor"), "Change (#1)")
+            self.assertTrue(version_only_preview())
+            diff.return_value += "\nsrc/main.rs"
+            self.assertFalse(version_only_preview())
+            diff.return_value = "\n".join(FILES)
+            with (root / "Cargo.toml").open("a", encoding="utf8") as stream:
+                stream.write('\n[dependencies.example]\nversion = "1"\n')
+            self.assertFalse(version_only_preview())
 
     def test_render_matches_installers_and_only_bumps_our_package(self):
         with tempfile.TemporaryDirectory() as tmp:

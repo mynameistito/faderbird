@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       generated_preview:
-        description: Allow a newer generated release preview to cancel this run
+        description: Check generated release metadata only on the release branch
         type: boolean
         default: false
 
@@ -51,9 +51,11 @@ jobs:
           fi
   preflight:
     needs: plan
-    # The plan only runs on pushes. PRs and manual builds still check everything.
-    if: ${{ !cancelled() && needs.plan.outputs.reuse != 'true' }}
+    # PRs and dispatches skip the push planner. A failed plan must stop the build.
+    if: ${{ !cancelled() && needs.plan.result != 'failure' && needs.plan.outputs.reuse != 'true' }}
     name: Preflight
+    outputs:
+      metadata_only: ${{ steps.preview.outputs.metadata_only }}
     permissions:
       contents: read
       pull-requests: read
@@ -63,6 +65,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -77,6 +80,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python3 -B tools/release.py fresh
+      - name: Detect a version-only bot preview
+        id: preview
+        if: >-
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           github.event.pull_request.user.login == 'github-actions[bot]' &&
+           github.head_ref == 'automation/faderbird-release') ||
+          (inputs.generated_preview && github.ref == 'refs/heads/automation/faderbird-release')
+        run: python3 -B tools/release.py preview >> "$GITHUB_OUTPUT"
       - name: Lint workflows
         run: |
           archive="$RUNNER_TEMP/actionlint.tar.gz"
@@ -85,8 +97,8 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint"
   build:
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.reuse != 'true' }}
+    needs: preflight
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.metadata_only != 'true' }}
     name: Package ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
@@ -151,20 +163,17 @@ jobs:
           path: dist/Faderbird-*
           if-no-files-found: error
           compression-level: 0
+          retention-days: 7
   test:
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.reuse != 'true' }}
-    name: Lint and test ${{ matrix.os }} (${{ matrix.backend }})
+    needs: preflight
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.metadata_only != 'true' }}
+    name: Lint and test ${{ matrix.os }} (all)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, macos-26, ubuntu-24.04]
-        backend: [default]
-        include:
-          - os: windows-2025
-            backend: portable
     env: *cargo-env
     steps:
       - *checkout
@@ -174,20 +183,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: rust-cache
         with:
-          shared-key: test-${{ matrix.backend }}
+          shared-key: test-default
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - *warm-cache
-      - name: Lint and test audio backend
-        env:
+      - name: Lint and test the default audio backend
+        id: default_backend
+        env: &test-env
           RUSTUP_TOOLCHAIN: stable
           CARGO_PROFILE_TEST_DEBUG: "0"
-        run: python tools/preflight.py --test "${{ matrix.backend }}"
+        run: python tools/preflight.py --test default
       - name: Test VST3 inserts with the gain example
-        if: runner.os == 'Windows' && matrix.backend == 'default'
-        env:
-          RUSTUP_TOOLCHAIN: stable
-          CARGO_PROFILE_TEST_DEBUG: "0"
+        if: runner.os == 'Windows'
+        env: *test-env
         run: python -B tools/check_vst3.py
+      - name: Lint and test the portable audio backend
+        # Keep both backends independent while sharing the Windows build directory.
+        if: ${{ !cancelled() && runner.os == 'Windows' && (steps.default_backend.outcome == 'success' || steps.default_backend.outcome == 'failure') }}
+        env: *test-env
+        run: python tools/preflight.py --test portable
   release:
     needs: [plan, preflight, build, test]
     if: needs.plan.outputs.tag != ''

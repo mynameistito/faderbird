@@ -470,9 +470,9 @@ Use Python 3.11 or newer, stable Rust with rustfmt and Clippy, and the native de
 
 ### Find CI results and installers
 
-The [Desktop builds](https://github.com/mynameistito/faderbird/actions/workflows/build.yml) workflow runs **Preflight**, three native packaging jobs and four lint and test jobs on pull requests. Open the PR run and scroll to **Artifacts** to download test installers. Windows and Linux PR installers use faster compression and can be larger than release downloads.
+The [Desktop builds](https://github.com/mynameistito/faderbird/actions/workflows/build.yml) workflow runs **Preflight** first. On ordinary pull requests, a successful preflight starts three packaging jobs and three lint and test jobs. Windows tests both audio backends in one job and runs the VST3 gain check. Open the PR run and scroll to **Artifacts** to download test installers for seven days. Windows and Linux PR installers use faster compression and can be larger than release downloads.
 
-When a PR from this repository lands on `main` via a merge commit, **Plan push builds** can reuse all eight successful results. The merged files must match the PR, the PR must have tested against the previous tip of `main`, and all seven native jobs must have reported exact Rust cache hits. In that case the skipped jobs on `main` are expected. The PR run holds the test results and installers.
+When a PR from this repository lands on `main` via a merge commit, **Plan push builds** can reuse all seven successful results. The merged files must match the PR, the PR must have tested against the previous tip of `main`, and all six native jobs must have reported exact Rust cache hits. In that case the skipped jobs on `main` are expected. The PR run holds the test results and installers.
 
 Squash merges, rebase merges, missing checks, mismatched or duplicate native jobs and cold caches trigger a full rebuild. Changes to workflows, tooling, packaging, Cargo configuration, `build.rs`, `Install.ps1`, `assets/faderbird.rc` or `assets/brand` also trigger a full rebuild. To build fresh installers without publishing, choose **Actions → Desktop builds → Run workflow** on `main`. Release builds always run the full checks.
 
@@ -490,6 +490,8 @@ After a PR merges into `main`, **Prepare release** updates one generated PR from
 Use one override label per PR. `skip-changelog` hides the note while retaining the bump. Direct pushes do not contribute PR notes. If you change labels after merging, run **Prepare release** again.
 
 **Manual bump** — Open **Actions → Prepare release → Run workflow**, select `main`, then choose `patch`, `minor` or `major`. An exact version such as `0.4.2` takes priority. The override persists across merges for this release. Choose `keep` to refresh without changing the override. Choose `auto` with the version field empty to recalculate from PRs. If none qualify, the workflow closes its generated PR and clears the override. You can also use `gh workflow run prepare-release.yml --ref main -f bump=patch`.
+
+Automatic release previews run preflight and check that the notes are current. They skip native jobs when the diff contains only release notes and the exact generated version edits in the manifest, lockfile and macOS plist. To test installers before merging, run **Desktop builds** on `automation/faderbird-release` with the metadata-only option unchecked.
 
 Review the version and [release notes](RELEASE.md) in the generated PR. Change the source PR titles or labels and regenerate to correct individual entries. Edit the [template](packaging/release-template.md) on main for standing guidance. Avoid committing to the generated branch. The workflow stops if it detects manual edits.
 

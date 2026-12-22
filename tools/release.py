@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 from preflight import PACKAGES, ROOT, version_info
 
@@ -89,7 +90,7 @@ def plan(previous, prs, override="auto"):
     return version, "\n\n".join(sections) or "Maintenance release."
 
 
-def render(root, previous, version, changes):
+def update_versions(root, previous, version):
     manifest = root / "Cargo.toml"
     text = manifest.read_text(encoding="utf8")
     before, header, rest = text.partition("[package]")
@@ -109,10 +110,30 @@ def render(root, previous, version, changes):
         if text.count(needle) != count:
             raise ValueError(f"Unexpected version fields in {name}")
         path.write_text(text.replace(needle, prefix + version + suffix), encoding="utf8", newline="\n")
+
+
+def render(root, previous, version, changes):
+    update_versions(root, previous, version)
     template = (root / "packaging/release-template.md").read_text(encoding="utf8")
     notes = template.format(previous=previous, version=version, changes=changes)
     (root / "RELEASE.md").write_text(notes, encoding="utf8", newline="\n")
     version_info(root, "v" + version)
+
+
+def version_only_preview():
+    # HEAD^1 is main for both the PR merge ref and the generated commit.
+    changed = command("git", "diff", "--no-renames", "--name-only", "HEAD^1", "HEAD")
+    if set(changed.splitlines()) != set(FILES):
+        return False
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        for name in FILES:
+            path = base / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(subprocess.check_output(["git", "show", f"HEAD^1:{name}"], cwd=ROOT))
+        update_versions(base, version_info(base), version_info(ROOT))
+        return all((base / name).read_bytes() == (ROOT / name).read_bytes()
+                   for name in FILES if name != "RELEASE.md")
 
 
 def merged_prs(previous):
@@ -355,9 +376,7 @@ def verified_merge(repo, sha, prs):
             return False
         runner = packages[0].removeprefix("Package ")
         expected[packages[0]] = 1
-        expected[f"Lint and test {runner} (default)"] = 1
-        if platform == "windows":
-            expected[f"Lint and test {runner} (portable)"] = 1
+        expected[f"Lint and test {runner} (all)"] = 1
     if names != expected:
         return False
     marker = f"Warm cache for PR {pr['number']} on {base}"
@@ -369,6 +388,10 @@ def verified_merge(repo, sha, prs):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["preview"]:
+        if version_only_preview():
+            print("metadata_only=true")
+        sys.exit(0)
     if sys.argv[1:] == ["fresh"]:
         require_fresh(os.environ["RELEASE_HEAD"], api("git/ref/heads/main")["object"]["sha"])
         sys.exit(0)
