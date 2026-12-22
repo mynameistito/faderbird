@@ -186,17 +186,21 @@ jobs:
           shared-key: test-default
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - *warm-cache
-      - name: Lint and test all supported audio backends
-        env:
+      - name: Lint and test the default audio backend
+        id: default_backend
+        env: &test-env
           RUSTUP_TOOLCHAIN: stable
           CARGO_PROFILE_TEST_DEBUG: "0"
-        run: python tools/preflight.py --test all
+        run: python tools/preflight.py --test default
       - name: Test VST3 inserts with the gain example
         if: runner.os == 'Windows'
-        env:
-          RUSTUP_TOOLCHAIN: stable
-          CARGO_PROFILE_TEST_DEBUG: "0"
+        env: *test-env
         run: python -B tools/check_vst3.py
+      - name: Lint and test the portable audio backend
+        # Keep both backends independent while sharing the Windows build directory.
+        if: ${{ !cancelled() && runner.os == 'Windows' && (steps.default_backend.outcome == 'success' || steps.default_backend.outcome == 'failure') }}
+        env: *test-env
+        run: python tools/preflight.py --test portable
   release:
     needs: [plan, preflight, build, test]
     if: needs.plan.outputs.tag != ''
