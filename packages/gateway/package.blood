@@ -1,0 +1,7 @@
+Package {
+    name: "gateway"
+    ffi: Ffi {
+        symbols: ["CreateFileW", "CloseHandle", "CreateMutexW"]
+        windows: Link { libs: ["kernel32"] }
+    }
+}

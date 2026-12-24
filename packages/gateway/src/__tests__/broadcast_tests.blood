@@ -1,0 +1,81 @@
+namespace gateway
+
+test "finds the actual Faderbird mic without selecting its system default alias" {
+    let devices = std.json.Value.parse(r#"{"microphones":[{"id":"default","name":"System Default < Microphone (Faderbird Mic) >","active":true},{"id":"mix","name":"Microphone (Faderbird Mic)","active":false}]}"#)?
+    let data = Broadcast { devices }
+    let mic = data.mix_device() ?? .Null
+    assert json_string(mic, "id") == "mix"
+    assert !data.through_mix()
+    assert is_broadcast_endpoint("Microphone (NVIDIA Broadcast)")
+}
+
+test "changed system-default microphone name blocks switching" {
+    let cached = std.json.Value.parse(r#"{"microphones":[{"id":"default","name":"System Default < C-1U >"}]}"#)?
+    let changed = std.json.Value.parse(r#"{"microphones":[{"id":"default","name":"System Default < Faderbird Mic >"}]}"#)?
+    let data = Broadcast { devices: cached.clone() }
+    assert (try validate_target(data, changed, .Microphone, "default")).is_err()
+    validate_target(data, cached, .Microphone, "default")?
+}
+
+test "effect changes disable conflicting studio voice and require a confirmed response" {
+    let state = std.json.Value.parse(r#"{"microphone":{"studio_voice":{"enabled":true},"noise_removal":{"enabled":false,"strength":0.5}}}"#)?
+    let param = std.json.Value.parse(r#"{"strength":0.6}"#)?
+    validate_broadcast_effect(state, "noise_removal", true, param)?
+    let changes = effect_changes(state, "noise_removal", true, param)
+    let effects = field(changes, "effects")
+    assert json_string(item(effects, 0), "effectId") == "studio_voice"
+    assert field(item(effects, 0), "enabled").as_bool() == .Some(false)
+    assert json_string(item(effects, 1), "effectId") == "noise_removal"
+    let data = Broadcast { state }
+    let skipped = std.json.Value.parse(r#"{"skippedEffects":["noise_removal"]}"#)?
+    assert (try merge_effect_result(mut data, "noise_removal", true, skipped)).is_err()
+    let declined = std.json.Value.parse(r#"{"microphone":{"noise_removal":{"enabled":false}}}"#)?
+    assert (try merge_effect_result(mut data, "noise_removal", true, declined)).is_err()
+    let confirmed = std.json.Value.parse(r#"{"state":{"microphone":{"noise_removal":{"enabled":true}}}}"#)?
+    merge_effect_result(mut data, "noise_removal", true, confirmed)?
+    assert json_bool(field(field(data.state, "microphone"), "noise_removal"), "enabled")
+    assert json_bool(field(field(data.state, "microphone"), "studio_voice"), "enabled")
+}
+
+test "MCP effect parameters reject paths, unknown keys and out of range values" {
+    let state = std.json.Value.parse(r#"{"camera":{"background_replace":{"enabled":false,"imagePath":""}},"microphone":{"noise_removal":{"enabled":false,"strength":0.5}}}"#)?
+    let path = std.json.Value.parse(r#"{"imagePath":"local.png"}"#)?
+    let over = std.json.Value.parse(r#"{"strength":1.4}"#)?
+    let valid = std.json.Value.parse(r#"{"strength":0.4}"#)?
+    assert (try validate_broadcast_effect(state, "background_replace", true, path)).is_err()
+    assert (try validate_broadcast_effect(state, "noise_removal", true, over)).is_err()
+    assert (try validate_broadcast_effect(state, "noise_removal", false, valid)).is_err()
+}
+
+test "camera resolution accepts only an active camera mode advertised by Broadcast" {
+    let devices = std.json.Value.parse(r#"{"cameras":[{"id":"one","active":true,"availableResolutions":[{"width":1920,"height":1080,"frameRate":30}]},{"id":"two","active":false,"availableResolutions":[{"width":1920,"height":1080,"frameRate":30}]}]}"#)?
+    let mode = std.json.Value.parse(r#"{"width":1920,"height":1080,"frameRate":30.0}"#)?
+    let unavailable = std.json.Value.parse(r#"{"width":1920,"height":1080,"frameRate":60}"#)?
+    let request = resolution_request(devices, "one", mode)?
+    assert json_string(request, "deviceId") == "one"
+    assert (try resolution_request(devices, "one", unavailable)).is_err()
+    assert (try resolution_request(devices, "two", mode)).is_err()
+}
+
+test "RPC handles JSON and multi-line SSE for the matching request" {
+    let body = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"devices":[]}}}"#)
+    let message = rpc_message(body.view_of(), 2)?
+    assert field(tool_content(field(message, "result"))?, "devices").is_array()
+    assert (try rpc_message(body.view_of(), 1)).is_err()
+    let events = std.bytes.of_str("event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\n\r\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":2,\"result\":{}}\r\n\r\n")
+    assert field(rpc_message(events.view_of(), 2)?, "result").is_object()
+}
+
+test "gateway framing rejects redirects as success and ambiguous length" {
+    let redirect = std.bytes.of_str("HTTP/1.1 302 Found\r\nlocation: https://example.com\r\ncontent-length: 0\r\n\r\n")
+    let reply = http_headers(redirect.view_of())?
+    assert reply.is_some()
+    if reply is .Some(head) { assert head.status == 302 }
+    let conflict = std.bytes.of_str("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-length: 10\r\n\r\n")
+    assert (try http_headers(conflict.view_of())).is_err()
+    let chunked = std.bytes.of_str("3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
+    let chunks = GatewayChunks { data: std.bytes.Bytes.new() }
+    assert !decode_chunks(mut chunks, chunked.view_of()[0..8])?
+    assert decode_chunks(mut chunks, chunked.view_of())?
+    assert chunks.data.to_str()? == "abcde"
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "library"
+    deps: [Dep { name: "mixmodel", source: .Path { path: "../mixmodel" } }]
+}

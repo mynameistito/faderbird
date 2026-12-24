@@ -1,0 +1,297 @@
+namespace library
+
+priv fn device(id: str) -> mixmodel.Device {
+    mixmodel.Device { id: id.clone(), name: id.clone() }
+}
+
+priv fn session_fixture() -> mixmodel.Session {
+    let ch = mixmodel.channel(device("mic"), 1)
+    ch.plugin = .Some("local.vst3")
+    ch.controls.insert("7", 0.72)
+    for stage in mut ch.stages {
+        if stage.kind is .Plugin { stage.on = true }
+    }
+    mixmodel.Session {
+        inputs: [ch],
+        outputs: [mixmodel.Bus { device: device("blood:mic"), duck_db: 10.0, mode: .Mono }],
+        broadcast_mix: true,
+    }
+}
+
+test "old session JSON retains routing, defaults added fields, and bypasses the plugin" {
+    let legacy = mixmodel.encode(session_fixture())
+    assert legacy.contains(r#""mode":"mono""#)
+    let loaded = parse_session(legacy)?
+    assert loaded.outputs[0].device == mixmodel.virtual_mic()
+    assert loaded.outputs[0].duck_db == 10.0
+    assert loaded.outputs[0].mode is .Mono
+    assert loaded.inputs[0].sends[0]
+    assert loaded.inputs[0].controls.get("7")? == 0.72
+    assert loaded.inputs[0].plugin == .Some("local.vst3")
+    assert !mixmodel.active(loaded.inputs[0], .Plugin)
+    let missing_fields = r#"{"inputs":[],"outputs":[{"device":{"id":"voxarc:mic","name":"VoxArc Mic"},"gain":0,"mute":false}],"reference":null}"#
+    let upgraded = parse_session(missing_fields)?
+    assert upgraded.outputs[0].duck_db == 0.0
+    assert upgraded.outputs[0].mode is .Stereo
+    assert !upgraded.broadcast_mix
+}
+
+test "corrupt session blocks autosave and confirmed recovery preserves exact original bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-library")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = SettingsPaths.in_dir(temp.path())
+        let taken = temp.join("session.backup-1.json")?
+        std.sys.Fs.write_atomic(taken, "preexisting")?
+        let invalid: Vec<u8> = [0, 255, 10, 17]
+        std.sys.Fs.write_atomic(paths.session, invalid)?
+        let (store, outcome) = SessionStore.open(paths.session)
+        assert outcome is .Failed(_)
+        assert store.autosave_status().state == "paused"
+        let mix = session_fixture()
+        store.schedule(0)
+        assert store.pending_at().is_none()
+        assert !store.flush_due(1000, mix)
+        assert (try store.save(mix)).is_err()
+        assert (try store.flush_for_update(1000, mix)).is_err()
+        assert std.sys.Fs.read(paths.session)? == invalid
+        let backup = store.backup_and_replace(mix)?
+        assert backup == .Some(temp.join("session.backup-2.json")?)
+        assert std.sys.Fs.read(backup.unwrap_or(""))? == invalid
+        assert std.sys.Fs.read_text(taken)? == "preexisting"
+        assert !store.is_blocked()
+        assert load_from(paths.session) is .Loaded(_)
+        assert std.sys.Fs.list(temp.path())?.len() == 3
+    }
+}
+
+test "retry after a deleted damaged file saves deferred edits and backs off after write failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-library")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = SettingsPaths.in_dir(temp.path())
+        std.sys.Fs.write_atomic(paths.session, "{damaged")?
+        let (store, _) = SessionStore.open(paths.session)
+        store.schedule(0)
+        std.sys.Fs.remove(paths.session)?
+        assert store.retry_load(1000) is .Missing
+        assert store.pending_at() == .Some(1350)
+        let mix = session_fixture()
+        assert !store.flush_due(1349, mix)
+        std.sys.Fs.make_dir_all(paths.session)?
+        assert store.flush_due(1350, mix)
+        assert store.pending_at() == .Some(6350)
+        assert store.autosave_status().state == "retrying"
+        assert std.sys.Fs.stat(paths.session)?.kind is .Dir
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+        std.sys.Fs.remove(paths.session)?
+        assert store.flush_due(6350, mix)
+        assert store.autosave_status().state == "idle"
+        assert store.save_error().is_none()
+        assert load_from(paths.session) is .Loaded(_)
+    }
+}
+
+test "session saves replace the file atomically, exclude app sources and persist restart intent separately" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-library")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("alternate/settings")?
+        let paths = SettingsPaths.in_dir(dir)
+        let (store, outcome) = SessionStore.open(paths.session)
+        assert outcome is .Missing
+        let mix = session_fixture()
+        mix.inputs.push(mixmodel.channel(device("pid:42:123"), 1))
+        store.save(mix)?
+        let first = std.sys.Fs.read(paths.session)?
+        let original = temp.join("original-session.json")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(paths.session), std.path.OsPath.from_str(original))?
+        mix.inputs[0].gain = -3.0
+        store.save(mix)?
+        assert std.sys.Fs.read(original)? == first
+        let .Loaded(restored) = load_from(paths.session) else { assert false; return }
+        assert restored.inputs.len() == 1
+        assert restored.inputs[0].gain == -3.0
+        assert !store.resume_mix()
+        store.remember_mix(true)?
+        let (reopened, _) = SessionStore.open(paths.session)
+        assert reopened.resume_mix()
+        assert std.sys.Fs.read_text(join_path(dir, "session.running"))? == "1"
+        reopened.remember_mix(false)?
+        reopened.remember_mix(false)?
+        assert !store.resume_mix()
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "profile retains the v1 wire format and recalls an isolated persistent mix" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-library")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = SettingsPaths.in_dir(temp.path())
+        let profiles = Profiles.open(paths.profiles)
+        let mix = session_fixture()
+        mix.inputs[0].fallback = .Some(device("pid:44"))
+        mix.inputs[0].key = 118
+        mix.inputs[0].talk = false
+        mix.inputs.push(mixmodel.channel(device("pid:42:123"), 1))
+        let summary = profiles.save(mix, "\u{2002}Studio ", false)?
+        assert summary.name == "Studio"
+        assert !summary.replaced
+        assert summary.excluded_apps == 1
+        assert summary.bypassed_plugins == 1
+        let wire = std.sys.Fs.read_text(paths.profiles)?
+        assert std.json.Cursor.new(wire).field("version")?.as_u64()? == 1
+        let reopened = Profiles.open(paths.profiles)
+        assert reopened.problem().is_none()
+        assert reopened.len() == 1
+        let .Some(profile) = reopened.find("studio") else { assert false; return }
+        assert profile.matches_session(mix)
+        let recalled = reopened.prepare_recall("STUDIO")?
+        assert recalled.inputs.len() == 1
+        assert recalled.inputs[0].fallback.is_none()
+        assert !recalled.broadcast_mix
+        assert !mixmodel.active(recalled.inputs[0], .Plugin)
+        assert recalled.outputs[0].device == mixmodel.virtual_mic()
+        let review = profile.review(mixmodel.Devices { inputs: [device("mic")] }, ProfileReviewOptions {})
+        assert review.sources[0].available
+        assert review.sources[0].hotkey == .Some("Hold F7 to mute")
+        assert review.bypassed_plugins == 1
+        assert review.missing_count() == 1
+        assert (try reopened.save(mix, "studio", false)).is_err()
+        assert reopened.save(mix, "studio", true)?.replaced
+        assert reopened.remove("STUDIO")? == "studio"
+        assert Profiles.open(paths.profiles).is_empty()
+    }
+}
+
+test "unsupported and invalid profile documents keep the old file intact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-library")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = SettingsPaths.in_dir(temp.path()).profiles
+        let good = mixmodel.encode(session_fixture())
+        let bad = r#"{"inputs":[],"outputs":[{"device":{"id":"remote","name":"Remote"},"gain":200,"mute":false}],"reference":null}"#
+        let cases = [
+            r#"{"version":2,"profiles":[]}"#,
+            "{\"version\":1,\"profiles\":[{\"name\":\"Room\",\"session\":$good},{\"name\":\"ROOM\",\"session\":$good}]}",
+            "{\"version\":1,\"profiles\":[{\"name\":\"Room\",\"session\":$bad}]}",
+        ]
+        for source in cases {
+            std.sys.Fs.write_atomic(path, source)?
+            let profiles = Profiles.open(path)
+            assert profiles.problem().is_some()
+            assert profiles.is_empty()
+            assert (try profiles.save(session_fixture(), "Room", false)).is_err()
+            assert std.sys.Fs.read_text(path)? == source
+        }
+    }
+}
+
+test "preset reload keeps portable order and leaves plugin, echo and routing intact when applied" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-library")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = SettingsPaths.in_dir(temp.path())
+        let presets = Presets.open(paths.presets)
+        assert presets.items().len() == 3
+        let donor = mixmodel.channel(device("donor"), 0)
+        let original = donor.stages[0].clone()
+        donor.stages[0] = donor.stages[2].clone()
+        donor.stages[2] = original
+        donor.stages[2].values[0] = 130.0
+        presets.save(donor, "Studio", false)?
+        let wire = std.sys.Fs.read_text(paths.presets)?
+        assert wire.contains(r#""HighPass""#)
+        assert !wire.contains("revision") && !wire.contains("description")
+        assert !wire.contains(r#""Echo""#) && !wire.contains(r#""Plugin""#)
+        let loaded = Presets.open(paths.presets)
+        assert loaded.problem().is_none()
+        assert loaded.items().len() == 4
+        let mix = session_fixture()
+        mix.inputs[0].stages[1].on = true
+        let original_mix = mix.clone()
+        let .Some(preview) = loaded.preview(mix.inputs[0], " studio ")? else { assert false; return }
+        let live = mix.clone()
+        assert loaded.overlay_preview(mut live, 0, preview)
+        assert live.inputs[0].stages[1].kind is .Echo
+        assert mixmodel.active(live.inputs[0], .Echo)
+        assert mixmodel.active(live.inputs[0], .Plugin)
+        assert live.inputs[0].sends == mix.inputs[0].sends
+        assert loaded.current(live.inputs[0]) == .Some("Studio")
+        assert same_stages(mix.inputs[0].stages, original_mix.inputs[0].stages)
+        let .Some(previous) = loaded.commit_preview(mut mix.inputs[0], preview) else { assert false; return }
+        assert loaded.current(mix.inputs[0]) == .Some("Studio")
+        assert !loaded.preview_valid(mix.inputs[0], preview)
+        assert swap_tuning(mut mix.inputs[0], previous)?.is_some()
+        assert same_stages(mix.inputs[0].stages, original_mix.inputs[0].stages)
+        assert (try loaded.save(donor, "Clear speech", true)).is_err()
+        loaded.remove("STUDIO")?
+        assert !loaded.preview_valid(mix.inputs[0], preview)
+        assert Presets.open(paths.presets).items().len() == 3
+    }
+}
+
+test "malformed preset store exposes built-ins and refuses to overwrite the damaged file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-library")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = SettingsPaths.in_dir(temp.path())
+        let corrupt = r#"[{"name":"Studio","stages":[{"kind":"Eq","on":true,"values":[1]}]}]"#
+        std.sys.Fs.write_atomic(paths.presets, corrupt)?
+        let presets = Presets.open(paths.presets)
+        assert presets.problem().is_some()
+        assert presets.items().len() == 3
+        assert (try presets.save(session_fixture().inputs[0], "Studio", false)).is_err()
+        assert std.sys.Fs.read_text(paths.presets)? == corrupt
+    }
+}
+
+test "legacy Unicode names retain distinct lowercase keys after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-library")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = SettingsPaths.in_dir(temp.path())
+        let presets = Presets.open(paths.presets)
+        let ch = session_fixture().inputs[0].clone()
+        presets.save(ch, "ΟΣ\u{301}", false)?
+        presets.save(ch, "οσ\u{301}", false)?
+        let reopened = Presets.open(paths.presets)
+        assert reopened.problem().is_none()
+        assert reopened.find("ος\u{301}").unwrap_or(Preset { name: "", stages: [] }).name == "ΟΣ\u{301}"
+        assert reopened.find("οσ\u{301}").unwrap_or(Preset { name: "", stages: [] }).name == "οσ\u{301}"
+        assert (try reopened.save(ch, "Ο'Σ'Α", false)).is_ok()
+        assert (try reopened.save(ch, "ο'σ'α", false)).is_err()
+        let profiles = Profiles.open(paths.profiles)
+        let _ = profiles.save(session_fixture(), "İ", false)?
+        let _ = profiles.save(session_fixture(), "i", false)?
+        assert (try profiles.save(session_fixture(), "i\u{307}", false)).is_err()
+        assert Profiles.open(paths.profiles).len() == 2
+    }
+}
+
+test "store writes preserve symlink chains and refuse to replace dangling links" {
+    provide { std.sys.MemFs } {
+        let linked = "/session.json"
+        let dangling = "/presets.json"
+        let target = "/target.json"
+        write_atomic(target, "first")?
+        std.sys.Fs.symlink("target.json", "/second-link")?
+        std.sys.Fs.symlink("second-link", linked)?
+        write_atomic(linked, "second")?
+        assert std.sys.Fs.read_text(target)? == "second"
+        assert std.sys.Fs.stat(linked)?.kind is .Symlink
+        assert std.sys.Fs.read_link(linked)? == "second-link"
+        std.sys.Fs.symlink("absent.json", dangling)?
+        assert (try read_optional(dangling)).is_err()
+        assert (try write_atomic(dangling, "must not replace")).is_err()
+        assert std.sys.Fs.read_link(dangling)? == "absent.json"
+        std.sys.Fs.symlink("cycle", "/cycle")?
+        assert (try write_atomic("/cycle", "must not replace")).is_err()
+        assert std.sys.Fs.read_link("/cycle")? == "cycle"
+        std.sys.Fs.make_dir_all("/directory")?
+        std.sys.Fs.symlink("directory", "/directory-link")?
+        assert (try write_atomic("/directory-link", "must not replace")).is_err()
+        assert std.sys.Fs.read_link("/directory-link")? == "directory"
+    }
+}

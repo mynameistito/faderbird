@@ -1,0 +1,329 @@
+namespace gateway
+
+pub const BROADCAST_URL: str = "http://127.0.0.1:18100/gateway"
+pub const MIX_MIC_NAME: str = "Faderbird Mic"
+priv const MCP_PROTOCOL: str = "2025-06-18"
+
+pub struct BroadcastError { message: str }
+
+pub struct Broadcast {
+    devices: std.json.Value = .Null,
+    state: std.json.Value = .Null,
+    transport: str = "",
+}
+
+pub fn Broadcast.empty() -> Broadcast { Broadcast {} }
+
+@derive(Copy, std.Eq)
+pub enum BroadcastKind { Camera, Microphone, Speaker }
+
+pub fn BroadcastKind.name(kind: BroadcastKind) -> str {
+    match kind { .Camera => "camera", .Microphone => "microphone", .Speaker => "speaker" }
+}
+
+pub enum BroadcastAction {
+    Refresh,
+    Effect { id: str, enabled: bool, params: std.json.Value = .Null },
+    Device { kind: BroadcastKind, id: str },
+    Resolution { id: str, size: std.json.Value },
+}
+
+priv fn broadcast_address() -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 18100 }
+}
+
+/// Drives optional UI discovery without starting NVIDIA Broadcast.
+pub fn broadcast_detected() -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Env } {
+    if !(std.os.target() is .Windows) { return false }
+    let programs = std.sys.Env.var_non_empty("ProgramFiles") ?? r"C:\Program Files"
+    let exe = join_host(programs, "NVIDIA Corporation/NVIDIA Broadcast/NvBroadcastMCP.exe")
+    let regular_file = try { std.sys.Fs.stat(exe)?.kind == .File } catch { std.sys.IoError { .. } => false }
+    if regular_file { return true }
+    let probe = try std.sys.Net.connect(broadcast_address(), .Some(std.os.Timespec { sec: 0, nsec: 100_000_000 }))
+    match move probe {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Audio endpoint discovery can recognize the virtual return when the gateway is disabled.
+pub fn is_broadcast_endpoint(name: str) -> bool {
+    std.text.ascii_lower_str(name).contains("nvidia broadcast")
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? .Null }
+priv fn item(value: std.json.Value, i: u64) -> std.json.Value { value.at(i) ?? .Null }
+priv fn json_string(value: std.json.Value, key: str) -> str { field(value, key).as_str() ?? "" }
+priv fn json_bool(value: std.json.Value, key: str) -> bool { field(value, key).as_bool() ?? false }
+priv fn json_text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn json_object() -> std.json.Value { .Object { keys: std.buf.new(), values: std.buf.new() } }
+
+priv fn put_field(mut value: std.json.Value, key: str, move data: std.json.Value) {
+    if value is .Object { keys: old_keys, values: old_values } {
+        let keys = old_keys.clone()
+        let values = old_values.clone()
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                values.set(i, move data)
+                value = .Object { keys: move keys, values: move values }
+                return
+            }
+        }
+        keys.push(key.clone())
+        values.push(move data)
+        value = .Object { keys: move keys, values: move values }
+    }
+}
+
+priv fn device_group(devices: std.json.Value, kind: BroadcastKind) -> std.json.Value {
+    field(devices, "${kind.name()}s")
+}
+
+priv fn find_device(devices: std.json.Value, kind: BroadcastKind, id: str) -> Option<std.json.Value> {
+    let group = device_group(devices, kind)
+    if group.is_array() {
+        for i in 0..group.len() {
+            let device = item(group, i)
+            if json_string(device, "id") == id { return .Some(device.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Broadcast.mix_device(data: Broadcast) -> Option<std.json.Value> {
+    let microphones = device_group(data.devices, .Microphone)
+    if microphones.is_array() {
+        for i in 0..microphones.len() {
+            let mic = item(microphones, i)
+            let name = json_string(mic, "name")
+            if name.contains(MIX_MIC_NAME) && !name.contains("System Default") { return .Some(mic.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Broadcast.through_mix(data: Broadcast) -> bool {
+    if data.mix_device() is .Some(mic) { return json_bool(mic, "active") }
+    false
+}
+
+pub fn broadcast_conflicts(id: str) -> Vec<str> {
+    match id {
+        "studio_voice" => ["noise_removal", "room_echo_removal"],
+        "noise_removal" => ["studio_voice"],
+        "room_echo_removal" => ["studio_voice"],
+        "background_blur" => ["background_replace", "background_remove"],
+        "background_replace" => ["background_blur", "background_remove"],
+        "background_remove" => ["background_blur", "background_replace"],
+        _ => [],
+    }
+}
+
+priv fn effect_change(id: str, enabled: bool, params: std.json.Value) -> std.json.Value {
+    let change = std.json.object()
+    change.push("effectId", json_text(id))
+    change.push("enabled", .Bool { value: enabled })
+    if enabled && !params.is_null() { change.push("params", params) }
+    std.json.ObjectBuilder.finish(move change)
+}
+
+priv fn effect_changes(state: std.json.Value, id: str, enabled: bool, params: std.json.Value) -> std.json.Value {
+    let changes: buf<std.json.Value> = std.buf.new()
+    if enabled {
+        for other in broadcast_conflicts(id) {
+            if json_bool(field(field(state, "microphone"), other), "enabled") || json_bool(field(field(state, "camera"), other), "enabled") {
+                changes.push(effect_change(other, false, .Null))
+            }
+        }
+    }
+    changes.push(effect_change(id, enabled, params))
+    let request = std.json.object()
+    request.push("effects", .List { items: move changes })
+    std.json.ObjectBuilder.finish(move request)
+}
+
+priv fn effect_parameter_supported(key: str, value: std.json.Value) -> bool {
+    match key {
+        "strength" | "warmth" | "zoom" => {
+            let amount = value.as_f64() ?? -1.0
+            amount >= 0.0 && amount <= 1.0
+        },
+        "micProfile" => {
+            let option = value.as_str() ?? ""
+            option == "default" || option == "bright" || option == "full" || option == "warm"
+        },
+        "mode" => {
+            let option = value.as_str() ?? ""
+            option == "performance" || option == "quality"
+        },
+        "model" => {
+            let option = value.as_str() ?? ""
+            option == "performance" || option == "balanced" || option == "quality"
+        },
+        "faceTracking" => value.is_bool(),
+        "multiplier" => {
+            let multiplier = value.as_u64() ?? 0
+            multiplier == 2 || multiplier == 4
+        },
+        "outputHeight" => {
+            let height = value.as_u64() ?? 0
+            height == 720 || height == 1080 || height == 1440 || height == 2160
+        },
+        _ => false,
+    }
+}
+
+/// Keeps the desktop and MCP callers on the same parameter contract. No file paths are accepted.
+pub fn validate_broadcast_effect(state: std.json.Value, id: str, enabled: bool, params: std.json.Value) fails { BroadcastError } {
+    let effect = json_object()
+    for kind in ["microphone", "camera", "speaker"] {
+        let candidate = field(field(state, kind), id)
+        if field(candidate, "enabled").is_bool() {
+            effect = candidate.clone()
+            break
+        }
+    }
+    if effect.len() == 0 { fail BroadcastError { message: "Unknown effect. Refresh Broadcast." } }
+    if params.is_null() { return }
+    let .Object { keys, values } = params else { fail BroadcastError { message: "Expected Broadcast effect parameters as an object." } }
+    if !enabled && keys.len() > 0 { fail BroadcastError { message: "Set parameters while enabling the effect." } }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !seen.insert(key.clone()) || effect.get_view(key).is_none() || !effect_parameter_supported(key, values[i]) {
+            fail BroadcastError { message: "Unsupported NVIDIA parameter or value for $key." }
+        }
+    }
+}
+
+priv fn validate_target(cached: Broadcast, fresh: std.json.Value, kind: BroadcastKind, id: str) fails { BroadcastError } {
+    let .Some(found) = find_device(fresh, kind, id) else { fail BroadcastError { message: "Device disconnected." } }
+    if kind != .Microphone { return }
+    let .Some(name) = field(found, "name").as_str() else { fail BroadcastError { message: "Unknown microphone." } }
+    let .Some(cached_device) = find_device(cached.devices, kind, id) else {
+        fail BroadcastError { message: "Microphone changed. Refresh Broadcast before switching." }
+    }
+    if field(cached_device, "name").as_str() != .Some(name.clone()) {
+        fail BroadcastError { message: "Microphone changed. Refresh Broadcast before switching." }
+    }
+}
+
+priv fn merge_effect_result(mut data: Broadcast, id: str, enabled: bool, result: std.json.Value) fails { BroadcastError } {
+    let skipped = field(result, "skippedEffects")
+    if skipped.is_array() && skipped.len() != 0 {
+        fail BroadcastError { message: "Broadcast skipped an effect. Refresh to check compatibility." }
+    }
+    let merged = data.state.clone()
+    let confirmed = false
+    for kind in ["camera", "microphone", "speaker"] {
+        let nested = field(field(result, "state"), kind)
+        let updates = if nested.is_object() { nested.clone() } else { field(result, kind) }
+        if updates is .Object { keys, values } {
+            let old = field(merged, kind)
+            let group = if old.is_object() { old.clone() } else { json_object() }
+            for i in 0..keys.len() {
+                if keys[i] == id {
+                    if field(values[i], "enabled").as_bool() != .Some(enabled) {
+                        fail BroadcastError { message: "Broadcast declined this change. Refresh for current settings." }
+                    }
+                    confirmed = true
+                }
+                put_field(mut group, keys[i], values[i].clone())
+            }
+            put_field(mut merged, kind, move group)
+        }
+    }
+    if !confirmed { fail BroadcastError { message: "Change sent. Refresh for current settings." } }
+    data.state = move merged
+}
+
+priv fn same_resolution(a: std.json.Value, b: std.json.Value) -> bool {
+    let width = field(a, "width").as_u64()
+    let height = field(a, "height").as_u64()
+    let fps = field(a, "frameRate").as_f64()
+    width.is_some() && width == field(b, "width").as_u64() &&
+        height.is_some() && height == field(b, "height").as_u64() &&
+        fps.is_some() && fps == field(b, "frameRate").as_f64()
+}
+
+priv fn resolution_request(devices: std.json.Value, id: str, size: std.json.Value) -> std.json.Value fails { BroadcastError } {
+    let camera = find_device(devices, .Camera, id) ?? .Null
+    let available = field(camera, "availableResolutions")
+    if json_bool(camera, "active") && available.is_array() {
+        for i in 0..available.len() {
+            if same_resolution(item(available, i), size) {
+                let args = std.json.object()
+                args.push("deviceId", json_text(id))
+                for key in ["width", "height", "frameRate"] { args.push(key, field(size, key)) }
+                return std.json.ObjectBuilder.finish(move args)
+            }
+        }
+    }
+    fail BroadcastError { message: "Choose an available resolution on the active camera." }
+}
+
+priv fn with_resolution(devices: std.json.Value, id: str, size: std.json.Value) -> std.json.Value {
+    let result = devices.clone()
+    let cameras = device_group(devices, .Camera)
+    if cameras is .List { items: old_items } {
+        let items = old_items.clone()
+        for i in 0..items.len() {
+            let camera = items[i].clone()
+            if json_string(camera, "id") == id {
+                put_field(mut camera, "currentResolution", size.clone())
+                items.set(i, move camera)
+                break
+            }
+        }
+        put_field(mut result, "cameras", .List { items: move items })
+    }
+    result
+}
+
+/// Execute on a caller-owned worker. Only Refresh reads state without changing devices or effects.
+pub fn request_broadcast(cached: Broadcast, action: BroadcastAction, version: str) -> Broadcast needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BroadcastError } {
+    let session = open_broadcast(version)?
+    let data = cached.clone()
+    data.transport = "HTTP"
+    match action {
+        .Refresh => {
+            data.devices = broadcast_call(session, "list_devices", json_object())?
+            data.state = broadcast_call(session, "get_broadcast_state", json_object())?
+            if !data.devices.is_object() || !data.state.is_object() {
+                fail BroadcastError { message: "Invalid Broadcast state response." }
+            }
+        },
+        .Effect { id, enabled, params } => {
+            validate_broadcast_effect(data.state, id, enabled, params)?
+            let changes = effect_changes(data.state, id, enabled, params)
+            let result = broadcast_call(session, "set_effects", changes)?
+            merge_effect_result(mut data, id, enabled, result)?
+        },
+        .Device { kind, id } => {
+            if id.is_empty() { fail BroadcastError { message: "Unknown Broadcast device." } }
+            let fresh = broadcast_call(session, "list_devices", json_object())?
+            validate_target(data, fresh, kind, id)?
+            let args = std.json.object()
+            args.push("kind", json_text(kind.name()))
+            args.push("deviceId", json_text(id))
+            let result = broadcast_call(session, "set_active_device", std.json.ObjectBuilder.finish(move args))?
+            if field(result, "frameRateOptions").is_array() { fail BroadcastError { message: "Choose a frame rate in Broadcast." } }
+            data.devices = broadcast_call(session, "list_devices", json_object())?
+            let selected = find_device(data.devices, kind, id) ?? .Null
+            if !json_bool(selected, "active") {
+                fail BroadcastError { message: "Broadcast did not confirm this device. Refresh to check." }
+            }
+            data.state = broadcast_call(session, "get_broadcast_state", json_object())?
+            if !data.state.is_object() { fail BroadcastError { message: "Invalid Broadcast state response." } }
+        },
+        .Resolution { id, size } => {
+            let args = resolution_request(data.devices, id, size)?
+            let _ = broadcast_call(session, "set_camera_resolution", args)?
+            data.devices = with_resolution(data.devices, id, size)
+        },
+    }
+    data
+}

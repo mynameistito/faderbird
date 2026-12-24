@@ -1,0 +1,315 @@
+namespace gateway
+
+priv const STAGING_PREFIX: str = "faderbird-update-"
+priv const LEGACY_PREFIX: str = "voxarc-update-"
+priv const RETAIN_NS: i64 = 604_800_000_000_000
+
+pub linear struct StagedInstaller {
+    priv offer: UpdateOffer,
+    priv folder: str,
+    priv folder_info: std.sys.Stat,
+}
+
+pub fn StagedInstaller.filename(package: StagedInstaller) -> str { package.offer.filename() }
+pub fn StagedInstaller.version(package: StagedInstaller) -> str { package.offer.version() }
+
+pub struct InstallerHandoff {
+    path: str,
+    launched: bool,
+    quit_desktop: bool,
+    apt_command: Option<str>,
+}
+
+/// Windows setup uses this mutex while Faderbird's desktop is alive.
+pub linear struct DesktopUpdateLock { priv handle: u64 }
+
+pub shareable extern service InstallerWindows {
+    fn open(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn mutex(security: u64, initial: i32, @ptr name: [u16]) -> u64 = "CreateMutexW";
+}
+
+pub fn DesktopUpdateLock.acquire() -> DesktopUpdateLock needs { InstallerWindows } fails { UpdateError } {
+    if !(std.os.target() is .Windows) { return DesktopUpdateLock { handle: 0 } }
+    let name = std.utf16.utf8_to_utf16("VoxArcDesktop-21C53983-176E-47E0-BCF7-AD463E2CC011")
+    name.push(0)
+    let handle = InstallerWindows.mutex(0, 0, name.view_of())
+    if handle == 0 { fail UpdateError.LaunchFailed { message: "Could not create the desktop update lock." } }
+    DesktopUpdateLock { handle }
+}
+
+pub fn DesktopUpdateLock.release(move lock: DesktopUpdateLock) needs { InstallerWindows } {
+    let DesktopUpdateLock { handle } = move lock
+    close_windows(handle)
+}
+
+priv fn close_windows(handle: u64) needs { InstallerWindows } {
+    if std.os.target() is .Windows && handle != 0 {
+        let _ = InstallerWindows.close(handle)
+    }
+}
+
+priv fn protect_windows(path: str, directory: bool) -> u64 needs { InstallerWindows } fails { UpdateError } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let wide = try { std.path.OsPath.from_str(path).to_win32_wide()? } catch {
+        std.Malformed { .. } => fail UpdateError.Replaced,
+    }
+    // OPEN_EXISTING, OPEN_REPARSE_POINT. Directory handles also require BACKUP_SEMANTICS.
+    let access: u32 = if directory { 0x80 } else { 0x80000000 }
+    let share: u32 = if directory { 3 } else { 1 }
+    let flags: u32 = if directory { 0x02200000 } else { 0x00200000 }
+    let handle = InstallerWindows.open(wide.view_of(), access, share, 0, 3, flags, 0)
+    if handle == std.u64.MAX { fail UpdateError.Replaced }
+    handle
+}
+
+priv fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close(move fd) ?? ()
+}
+
+priv fn staging_error() -> UpdateError {
+    .StagingFailed { message: "Could not create or read Faderbird's update staging files." }
+}
+
+/// The caller may instead pass its own absolute, app-owned update cache directory.
+pub fn update_cache_dir() -> str needs { std.sys.Env } fails { UpdateError } {
+    let windows = std.os.target() is .Windows
+    let variable = if windows { "LOCALAPPDATA" } else { "HOME" }
+    let .Some(base) = std.sys.Env.var_non_empty(variable) else { fail staging_error() }
+    if !std.path.OsPath.from_str(base).is_absolute() { fail staging_error() }
+    join_host(base, if windows { "VoxArc/updates" } else { ".config/voxarc/updates" })
+}
+
+priv fn new_staging(root: str) -> (str, std.sys.Stat) needs { std.sys.Fs, std.sys.Random } fails { UpdateError, std.sys.IoError } {
+    if !std.path.OsPath.from_str(root).is_absolute() { fail staging_error() }
+    std.sys.Fs.make_dir_all(root)?
+    if std.sys.Fs.stat(root)?.kind != .Dir { fail staging_error() }
+    let real_root = std.sys.Fs.resolve(root)?
+    for _ in 0..8 {
+        let entropy = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => fail staging_error() }
+        let folder = join_host(real_root, "$STAGING_PREFIX${std.enc.hex_str(entropy.view_of())}")
+        try {
+            std.sys.Fs.create_dir_mode(folder, 0o700)?
+            return (folder.clone(), std.sys.Fs.stat(folder)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .Exists { fail staging_error() }
+            },
+        }
+    }
+    fail staging_error()
+}
+
+priv fn matching_file(path: str, expected: std.sys.Stat, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let metadata = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    let id = expected.file_id()
+    metadata.kind == kind && id.is_some() && metadata.file_id() == id
+}
+
+priv fn clean_staging(folder: str, folder_info: std.sys.Stat, leaf: str) needs { std.sys.Fs } {
+    if !matching_file(folder, folder_info, .Dir) { return }
+    std.sys.Fs.remove(join_host(folder, leaf)) ?? ()
+    std.sys.Fs.remove(folder) ?? ()
+}
+
+/// Deletes only recognized week-old installers in this application's update cache.
+pub fn expire_installers(root: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !std.path.OsPath.from_str(root).is_absolute() { return }
+    let platform_result = try update_platform()
+    let .Ok(platform) = platform_result else { return }
+    let root_info = try { std.sys.Fs.stat(root)? } catch { std.sys.IoError { .. } => return }
+    if root_info.kind != .Dir { return }
+    let folders = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return }
+    let now = std.sys.Clock.wall().ns
+    if now < RETAIN_NS { return }
+    let cutoff = now - RETAIN_NS
+    for entry in folders {
+        if entry.kind != .Dir { continue }
+        let prefix = if entry.name.starts_with(STAGING_PREFIX) { "Faderbird-" } else if entry.name.starts_with(LEGACY_PREFIX) { "VoxArc-" } else { continue }
+        let folder = join_host(root, entry.name)
+        let info = try { std.sys.Fs.stat(folder)? } catch { std.sys.IoError { .. } => continue }
+        if info.kind != .Dir { continue }
+        let files = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => continue }
+        let removed = false
+        for file in files {
+            if file.kind != .File || !expire_name(file.name, prefix, platform) || !matching_file(folder, info, .Dir) { continue }
+            let path = join_host(folder, file.name)
+            let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+            if stat.kind == .File && stat.modified.ns <= cutoff {
+                if (try std.sys.Fs.remove(path)).is_ok() { removed = true }
+            }
+        }
+        if removed && matching_file(folder, info, .Dir) { std.sys.Fs.remove(folder) ?? () }
+    }
+}
+
+priv fn expire_name(name: str, prefix: str, platform: UpdatePlatform) -> bool {
+    let suffix = "-${platform.suffix()}"
+    if name.len() <= prefix.len() + suffix.len() || !name.starts_with(prefix) || !name.ends_with(suffix) { return false }
+    (try parse_version(name[prefix.len()..name.len() - suffix.len()])).is_ok()
+}
+
+priv fn hash_verified(path: str, offer: UpdateOffer) -> std.sys.Stat needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path)?
+    if stat.kind != .File || stat.nlink != 1 { fail UpdateError.Replaced }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer close_file(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if opened != stat || opened.file_id().is_none() { fail UpdateError.Replaced }
+    if opened.len != offer.size { fail UpdateError.IncorrectSize }
+
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let magic = std.bytes.of_str(installer_magic(offer.target))
+    let n = std.sys.Fs.read_at(fd, 0, magic.len(), mut chunk)?
+    if n != magic.len() || chunk.view_of() != magic.view_of() { fail UpdateError.IncorrectFormat }
+    let sha = std.crypto.Sha256.new()
+    sha.update(chunk.view_of())
+    let offset = n
+    while offset < offer.size {
+        chunk.clear()
+        let count = std.sys.Fs.read_at(fd, offset, std.num.min(offer.size - offset, 65536), mut chunk)?
+        if count == 0 { fail UpdateError.IncorrectSize }
+        sha.update(chunk.view_of())
+        offset += count
+    }
+    if std.sys.Fs.stat_fd(fd)? != opened || std.sys.Fs.stat(path)? != opened { fail UpdateError.Replaced }
+    if std.enc.hex_32(sha.finish()) != offer.sha256 { fail UpdateError.IncorrectDigest }
+    opened
+}
+
+/// Download into a new private staging directory and verify length, format and SHA-256.
+pub fn stage_update(offer: UpdateOffer, cache: str) -> StagedInstaller needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError } {
+    try { download_installer(offer, cache)? } catch { std.sys.IoError { .. } => fail staging_error(), _ => ? }
+}
+
+priv fn download_installer(offer: UpdateOffer, cache: str) -> StagedInstaller needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
+    if offer.target != update_platform()? { fail UpdateError.UnsupportedPlatform }
+    let (folder, folder_info) = new_staging(cache)?
+    errdefer clean_staging(folder, folder_info, offer.name)
+    let path = join_host(folder, offer.name)
+    write_installer(offer, path)?
+    let _ = hash_verified(path, offer)?
+    StagedInstaller { offer: offer.clone(), folder: folder.clone(), folder_info }
+}
+
+priv fn write_installer(offer: UpdateOffer, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer close_file(move fd)
+    github_asset(offer, fd)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Release a download the user declined or that was verified for diagnostics only.
+pub fn discard_installer(move package: StagedInstaller) needs { std.sys.Fs } {
+    let StagedInstaller { offer, folder, folder_info } = move package
+    clean_staging(folder, folder_info, offer.name)
+}
+
+pub linear struct PreparedInstaller {
+    priv staged: StagedInstaller,
+    priv folder_handle: u64,
+    priv installer_handle: u64,
+    priv verified: std.sys.Stat,
+}
+
+/// Reopen and verify on a worker after the user requests installation. Windows denies writes
+/// and deletion until handoff or cancellation. Save the desktop session after this succeeds.
+pub fn prepare_installer(move package: StagedInstaller) -> PreparedInstaller needs { std.sys.Fs, InstallerWindows } fails { UpdateError } {
+    let result = try verify_for_launch(package)
+    match move result {
+        .Ok((folder_handle, installer_handle, verified)) => PreparedInstaller { staged: move package, folder_handle, installer_handle, verified },
+        .Err(error) => {
+            discard_installer(move package)
+            fail error
+        },
+    }
+}
+
+priv fn verify_for_launch(package: StagedInstaller) -> (u64, u64, std.sys.Stat) needs { std.sys.Fs, InstallerWindows } fails { UpdateError } {
+    let folder_handle = protect_windows(package.folder, true)?
+    errdefer close_windows(folder_handle)
+    if !matching_file(package.folder, package.folder_info, .Dir) { fail UpdateError.Replaced }
+    let path = join_host(package.folder, package.offer.name)
+    let installer_handle = protect_windows(path, false)?
+    errdefer close_windows(installer_handle)
+    let verified = try { hash_verified(path, package.offer)? } catch { std.sys.IoError { .. } => fail UpdateError.Replaced, _ => ? }
+    (folder_handle, installer_handle, verified)
+}
+
+pub fn cancel_installer(move ready: PreparedInstaller) needs { std.sys.Fs, InstallerWindows } {
+    let PreparedInstaller { staged, folder_handle, installer_handle, verified: _ } = move ready
+    close_windows(installer_handle)
+    close_windows(folder_handle)
+    discard_installer(move staged)
+}
+
+/// Call only for a confirmed user action, once the latest desktop session is saved.
+pub fn handoff_installer(move ready: PreparedInstaller, saved: bool) -> InstallerHandoff needs { std.sys.Fs, std.sys.Process, InstallerWindows } fails { UpdateError } {
+    let PreparedInstaller { staged, folder_handle, installer_handle, verified } = move ready
+    let StagedInstaller { offer, folder, folder_info } = move staged
+    errdefer clean_staging(folder, folder_info, offer.name)
+    defer close_windows(folder_handle)
+    defer close_windows(installer_handle)
+    if !saved { fail UpdateError.SaveFailed }
+    if !matching_file(folder, folder_info, .Dir) { fail UpdateError.Replaced }
+    let path = join_host(folder, offer.name)
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => fail UpdateError.Replaced }
+    if verified != stat { fail UpdateError.Replaced }
+    if offer.target != .WindowsX64 {
+        let _ = try { hash_verified(path, offer)? } catch { std.sys.IoError { .. } => fail UpdateError.Replaced, _ => ? }
+    }
+    launch_installer(path, offer.target)?
+}
+
+priv fn start_detached(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let started = try std.sys.spawn_io(cmd, opts)
+    match move started {
+        .Ok(child) => match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(std.sys.IoDetachError { child: returned, error: _ }) => {
+                std.sys.IoChild.abort(move returned)
+                false
+            },
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn launch_installer(path: str, target: UpdatePlatform) -> InstallerHandoff needs { std.sys.Process } fails { UpdateError } {
+    match target {
+        .WindowsX64 => {
+            if !start_detached(path, ["/NORESTART"]) {
+                fail UpdateError.LaunchFailed { message: "Could not start Windows setup." }
+            }
+            InstallerHandoff { path: path.clone(), launched: true, quit_desktop: true, apt_command: .None }
+        },
+        .MacArm64 => {
+            let cmd = std.sys.command("/usr/bin/open")
+            cmd.args = [path.clone()]
+            cmd.timeout_ns = 10_000_000_000
+            let result = try { std.sys.Process.run_status(cmd)? } catch {
+                std.sys.IoError { .. } => fail UpdateError.LaunchFailed { message: "Could not open the system installer. See Releases on GitHub." },
+            }
+            if !exit_success(result.status) {
+                fail UpdateError.LaunchFailed { message: "Your desktop could not open the package. See Releases on GitHub." }
+            }
+            InstallerHandoff { path: path.clone(), launched: true, quit_desktop: false, apt_command: .None }
+        },
+        .LinuxAmd64 => {
+            let launched = start_detached("/usr/bin/gnome-software", ["--local-filename=$path"]) || start_detached("/usr/bin/gdebi-gtk", [path.clone()])
+            InstallerHandoff { path: path.clone(), launched, quit_desktop: false, apt_command: apt_install_command(path) }
+        },
+    }
+}
+
+/// A display/copy fallback. The gateway never runs apt or sudo.
+pub fn apt_install_command(path: str) -> Option<str> {
+    if !path.starts_with("/") { return .None }
+    for scalar in path.chars() {
+        if scalar < 32 || (scalar >= 127 && scalar <= 159) { return .None }
+    }
+    .Some("sudo apt install '${path.replace("'", "'\\''")}'")
+}

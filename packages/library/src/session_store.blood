@@ -1,0 +1,247 @@
+namespace library
+
+pub enum LoadOutcome {
+    Loaded(mixmodel.Session)
+    Missing
+    Failed(str)
+}
+
+pub fn parse_session(json: str) -> mixmodel.Session fails { Error } {
+    try { mixmodel.decode(json)? } catch {
+        mixmodel.Error { message } => fail Error { message },
+    }
+}
+
+pub fn load_from(path: str) -> LoadOutcome needs { std.sys.Fs } {
+    try {
+        let .Some(json) = read_optional_text(path)? else { return .Missing }
+        .Loaded(parse_session(json)?)
+    } catch {
+        Error { message } => .Failed(move message),
+    }
+}
+
+pub fn save_to(path: str, session: mixmodel.Session) needs { std.sys.Fs } fails { Error } {
+    let saved = session.clone()
+    saved.inputs = session.inputs.filter { ch => !app_source(ch.source) }
+    write_json(path, mixmodel.encode(saved))?
+}
+
+@derive(std.Json)
+pub struct AutosaveStatus {
+    state: str
+    pending: bool
+    message: Option<str>
+}
+
+pub struct SessionStore {
+    priv path: Option<str> = .None
+    priv blocked: Option<str> = .None
+    priv deferred_save: bool = false
+    priv warning: Option<str> = .None
+    priv deadline: Option<u64> = .None
+    confirm_replace: bool = false
+}
+
+pub fn SessionStore.open(path: str) -> (SessionStore, LoadOutcome) needs { std.sys.Fs } {
+    let outcome = load_from(path)
+    let store = SessionStore { path: .Some(path.clone()) }
+    if outcome is .Failed(msg) { store.blocked = .Some(msg.clone()) }
+    (store, outcome)
+}
+
+pub fn SessionStore.ephemeral() -> SessionStore {
+    SessionStore {}
+}
+
+priv fn running_marker(path: str) -> str {
+    let (stem, _) = name_parts(path)
+    join_path(parent_path(path), "$stem.running")
+}
+
+pub fn SessionStore.resume_mix(store: SessionStore) -> bool needs { std.sys.Fs } {
+    let .Some(path) = store.path else { return false }
+    let marker = try { read_optional_text(running_marker(path))? } catch { Error { .. } => .None }
+    if marker is .Some(text) { return text == "1" }
+    false
+}
+
+pub fn SessionStore.remember_mix(store: SessionStore, running: bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(path) = store.path else { return }
+    let marker = running_marker(path)
+    if running {
+        write_atomic(marker, "1")?
+        return
+    }
+    try {
+        if std.sys.Fs.stat(marker)?.kind is .Dir {
+            fail Error { message: "$marker is a directory." }
+        }
+        std.sys.Fs.remove(marker)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { kind, .. } => fail io_error(marker, kind),
+        _ => ?,
+    }
+}
+
+pub fn SessionStore.file_name(store: SessionStore) -> str {
+    if store.path is .Some(path) { return leaf_name(path) }
+    "session.json"
+}
+
+pub fn SessionStore.is_blocked(store: SessionStore) -> bool { store.blocked.is_some() }
+pub fn SessionStore.load_error(store: SessionStore) -> Option<str> { store.blocked.clone() }
+pub fn SessionStore.save_error(store: SessionStore) -> Option<str> { store.warning.clone() }
+pub fn SessionStore.pending_at(store: SessionStore) -> Option<u64> { store.deadline }
+
+pub fn SessionStore.autosave_status(store: SessionStore) -> AutosaveStatus {
+    let pending = store.deadline.is_some()
+    if store.is_blocked() {
+        return AutosaveStatus {
+            state: "paused", pending,
+            message: .Some("Session load failed. Review recovery options in Faderbird."),
+        }
+    }
+    if pending && store.warning.is_some() {
+        return AutosaveStatus {
+            state: "retrying", pending,
+            message: .Some("Changes are unsaved. Faderbird will retry automatically."),
+        }
+    }
+    AutosaveStatus { state: if pending { "pending" } else { "idle" }, pending, message: .None }
+}
+
+priv fn autosave_paused(store: SessionStore) -> Error {
+    Error { message: "Session autosave is paused because ${store.file_name()} could not be loaded." }
+}
+
+pub fn SessionStore.save(store: SessionStore, session: mixmodel.Session) needs { std.sys.Fs } fails { Error } {
+    if store.is_blocked() { fail autosave_paused(store) }
+    if store.path is .Some(path) { save_to(path, session)? }
+}
+
+priv fn deadline_after(now_ms: u64, delay: u64) -> u64 {
+    std.num.min(now_ms, std.u64.MAX - delay) + delay
+}
+
+/// All timestamps supplied by the caller are monotonic milliseconds.
+pub fn SessionStore.schedule(mut store: SessionStore, now_ms: u64) {
+    if store.is_blocked() {
+        store.deferred_save = true
+        store.deadline = .None
+    } else {
+        store.deadline = .Some(deadline_after(now_ms, 350))
+    }
+}
+
+pub fn SessionStore.flush_due(mut store: SessionStore, now_ms: u64, session: mixmodel.Session) -> bool needs { std.sys.Fs } {
+    if store.is_blocked() || store.deadline.is_none() {
+        let had_warning = store.warning.is_some()
+        store.deadline = .None
+        store.warning = .None
+        return had_warning
+    }
+    let due = store.deadline ?? std.u64.MAX
+    if now_ms < due { return false }
+    try { store.flush_now(now_ms, session)? } catch { Error { .. } => true }
+}
+
+pub fn SessionStore.flush_now(mut store: SessionStore, now_ms: u64, session: mixmodel.Session) -> bool
+    needs { std.sys.Fs } fails { Error }
+{
+    if store.is_blocked() {
+        store.deadline = .None
+        store.warning = .None
+        fail autosave_paused(store)
+    }
+    let had_warning = store.warning.is_some()
+    if store.deadline.is_some() {
+        try { store.save(session)? } catch {
+            Error { message } => {
+                store.deadline = .Some(deadline_after(now_ms, 5000))
+                store.warning = .Some("Changes not saved. Retrying in 5 seconds. $message")
+                fail Error { message }
+            },
+        }
+        store.deadline = .None
+    }
+    store.warning = .None
+    had_warning
+}
+
+pub fn SessionStore.flush_for_update(mut store: SessionStore, now_ms: u64, session: mixmodel.Session)
+    needs { std.sys.Fs } fails { Error }
+{
+    if store.is_blocked() {
+        fail Error { message: "Repair or replace ${store.file_name()} before installing an update." }
+    }
+    let _ = store.flush_now(now_ms, session)?
+}
+
+pub fn SessionStore.flush_on_exit(mut store: SessionStore, now_ms: u64, session: mixmodel.Session) needs { std.sys.Fs } {
+    if !store.is_blocked() && store.deadline.is_some() {
+        let _ = try { store.flush_now(now_ms, session)? } catch { Error { .. } => false }
+    }
+}
+
+priv fn clear_recovery(mut store: SessionStore) {
+    store.blocked = .None
+    store.deferred_save = false
+    store.warning = .None
+}
+
+pub fn SessionStore.retry_load(mut store: SessionStore, now_ms: u64) -> LoadOutcome needs { std.sys.Fs } {
+    store.confirm_replace = false
+    let outcome: LoadOutcome = if store.path is .Some(path) { load_from(path) } else { .Missing }
+    match outcome {
+        .Loaded(_) => {
+            clear_recovery(mut store)
+            store.deadline = .None
+        },
+        .Missing => {
+            let edited = store.deferred_save
+            clear_recovery(mut store)
+            if edited { store.schedule(now_ms) }
+        },
+        .Failed(message) => {
+            store.blocked = .Some(message.clone())
+            store.deferred_save = store.deferred_save || store.deadline.is_some()
+            store.deadline = .None
+        },
+    }
+    outcome
+}
+
+pub fn SessionStore.backup_and_replace(mut store: SessionStore, session: mixmodel.Session) -> Option<str>
+    needs { std.sys.Fs } fails { Error }
+{
+    store.confirm_replace = false
+    let .Some(path) = store.path.clone() else {
+        clear_recovery(mut store)
+        return .None
+    }
+    let backup: Option<str> = try {
+        if read_optional(path)? is .Some(bytes) { .Some(write_unique_backup(path, bytes)?) } else { .None }
+    } catch {
+        Error { message } => {
+            let failure = "Could not back up $path before replacing it: $message"
+            store.blocked = .Some(failure.clone())
+            fail Error { message: failure }
+        },
+    }
+    try { save_to(path, session)? } catch {
+        Error { message } => {
+            let failure = if backup is .Some(at) {
+                "Saved backup to $at, but could not write $path: $message"
+            } else {
+                "Could not write $path: $message"
+            }
+            store.blocked = .Some(failure.clone())
+            fail Error { message: failure }
+        },
+    }
+    clear_recovery(mut store)
+    store.deadline = .None
+    backup
+}

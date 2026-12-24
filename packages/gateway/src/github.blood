@@ -1,0 +1,158 @@
+namespace gateway
+
+priv const GITHUB_RELEASES: str = "repos/mynameistito/faderbird/releases"
+priv const GITHUB_LOGIN: str = "For private releases, sign in to GitHub CLI with access to Faderbird and try again."
+priv const RELEASE_LIMIT: u64 = 2 * 1024 * 1024
+
+priv fn curl_request(route: str, accept: str, limit: u64, seconds: u64, version: str) -> std.sys.Command needs { std.sys.Env } {
+    let program = if std.os.target() is .Windows {
+        let windows = std.sys.Env.var("SystemRoot") ?? r"C:\Windows"
+        join_host(windows, "System32/curl.exe")
+    } else {
+        "/usr/bin/curl"
+    }
+    let command = std.sys.command(program)
+    command.args = [
+        "--disable", "--silent", "--fail", "--location", "--max-redirs", "5",
+        "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+        "--connect-timeout", "8", "--max-time", "$seconds", "--max-filesize", "$limit",
+        "--header", "Accept: $accept", "--header", "X-GitHub-Api-Version: 2022-11-28",
+        "--user-agent", "Faderbird/$version", "--write-out", "%{stderr}%{http_code}",
+        "--url", "https://api.github.com/$route",
+    ]
+    command.timeout_ns = (seconds + 1) * 1_000_000_000
+    command
+}
+
+priv fn join_host(parent: str, leaf: str) -> str {
+    std.path.join_in(std.path.host_flavor(), parent, leaf)
+}
+
+priv fn gh_executable() -> str needs { std.sys.Env, std.sys.Fs } fails { UpdateError } {
+    let windows = std.os.target() is .Windows
+    let separator = if windows { ";" } else { ":" }
+    let name = if windows { "gh.exe" } else { "gh" }
+    let dirs = (std.sys.Env.var("PATH") ?? "").split(separator)
+    if windows {
+        if std.sys.Env.var("ProgramFiles") is .Some(programs) {
+            dirs.push(join_host(programs, "GitHub CLI"))
+        }
+    } else {
+        dirs.push("/opt/homebrew/bin")
+        dirs.push("/usr/local/bin")
+        dirs.push("/usr/bin")
+    }
+    for dir in dirs {
+        if !std.path.OsPath.from_str(dir).is_absolute() { continue }
+        let path = join_host(dir, name)
+        if std.sys.Fs.exists(path) ?? false { return path }
+    }
+    fail UpdateError.FetchFailed { message: "Private releases require GitHub CLI. Install it and run gh auth login, or open Releases on GitHub." }
+}
+
+priv fn gh_request(route: str, accept: str, seconds: u64) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { UpdateError } {
+    let command = std.sys.command(gh_executable()?)
+    command.args = ["api", "--hostname", "github.com", "--method", "GET", "-H", "Accept: $accept", route.clone()]
+    command.stderr = .Null
+    command.timeout_ns = seconds * 1_000_000_000
+    command
+}
+
+priv fn exit_success(status: std.sys.Exit) -> bool {
+    status == .Code { code: 0 }
+}
+
+priv fn may_authenticate(status: str) -> bool {
+    status == "401" || status == "403" || status == "404" || status == "429"
+}
+
+priv fn github_latest(version: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let route = "$GITHUB_RELEASES/latest"
+    let accept = "application/vnd.github+json"
+    let command = curl_request(route, accept, RELEASE_LIMIT, 20, version)
+    let output = try { std.sys.run_bytes(command, RELEASE_LIMIT)? } catch {
+        std.sys.IoError { .. } => fail UpdateError.FetchFailed { message: "Could not reach GitHub with system curl." },
+    }
+    let status = std.text.from_utf8_slice(output.stderr.view_of()) ?? ""
+    if output.truncated { fail UpdateError.FetchFailed { message: "GitHub response exceeded the download limit." } }
+    if exit_success(output.status) && status == "200" {
+        return github_text(output.stdout)?
+    }
+    if !may_authenticate(status) { fail UpdateError.FetchFailed { message: "Could not reach GitHub. Check your connection and try again." } }
+    let authenticated = gh_request(route, accept, 20)?
+    let result = try { std.sys.run_bytes(authenticated, RELEASE_LIMIT)? } catch {
+        std.sys.IoError { .. } => fail UpdateError.FetchFailed { message: "Could not read release details through GitHub CLI." },
+    }
+    if result.truncated || result.timed_out {
+        fail UpdateError.FetchFailed { message: "GitHub CLI exceeded the time or size limit." }
+    }
+    if !exit_success(result.status) { fail UpdateError.FetchFailed { message: GITHUB_LOGIN } }
+    github_text(result.stdout)?
+}
+
+priv fn github_text(bytes: Vec<u8>) -> str fails { UpdateError } {
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+        std.Malformed { .. } => fail UpdateError.InvalidRelease { message: "Invalid GitHub release details." },
+    }
+}
+
+priv fn download_stream(command: std.sys.Command, file: std.os.Fd, limit: u64, capture_status: bool) -> (std.sys.Exit, str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: if capture_status { .Capture } else { .Null },
+        own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, opts)?
+    let result = try read_download(mut child, command.timeout_ns, file, limit, capture_status)
+    match move result {
+        .Ok(status) => (std.sys.IoChild.close_exit(move child)?, move status),
+        .Err(error) => {
+            std.sys.IoChild.abort(move child)
+            fail error
+        },
+    }
+}
+
+priv fn read_download(mut child: std.sys.IoChild, timeout_ns: u64, file: std.os.Fd, limit: u64, capture_status: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { UpdateError } {
+    try { read_installer_stream(mut child, timeout_ns, file, limit, capture_status)? } catch {
+        std.sys.IoError { .. } => fail UpdateError.FetchFailed { message: "GitHub download interrupted." },
+        _ => ?,
+    }
+}
+
+priv fn read_installer_stream(mut child: std.sys.IoChild, timeout_ns: u64, file: std.os.Fd, limit: u64, capture_status: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
+    let began = std.sys.Clock.now()
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    let written: u64 = 0
+    while true {
+        let elapsed = std.sys.Clock.now() - began
+        if elapsed >= timeout_ns { fail UpdateError.FetchFailed { message: "GitHub download timed out." } }
+        buffer.clear()
+        let count = child.read_stdout_within(mut buffer, timeout_ns - elapsed)?
+        if count == 0 { break }
+        if count > limit - written { fail UpdateError.FetchFailed { message: "GitHub response exceeded the download limit." } }
+        std.sys.Fs.write_all(file, buffer.view_of())?
+        written += count
+    }
+    buffer.clear()
+    if capture_status {
+        while child.read_stderr_within(mut buffer, 1_000_000_000)? > 0 {
+            if buffer.len() > 3 { fail UpdateError.FetchFailed { message: "GitHub returned an invalid download status." } }
+        }
+    }
+    buffer.to_str() ?? ""
+}
+
+priv fn github_asset(offer: UpdateOffer, file: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
+    let route = "$GITHUB_RELEASES/assets/${offer.asset_id}"
+    let accept = "application/octet-stream"
+    let command = curl_request(route, accept, offer.size, 180, offer.version_text)
+    let (exit, status) = download_stream(command, file, offer.size, true)?
+    if exit_success(exit) && status == "200" { return }
+    if !may_authenticate(status) { fail UpdateError.FetchFailed { message: "Could not download the installer from GitHub." } }
+
+    // curl --fail suppresses HTTP error bodies. Never append authenticated data to a partial reply.
+    if std.sys.Fs.size(file)? != 0 { fail UpdateError.FetchFailed { message: "GitHub returned an incomplete installer." } }
+    let cli = gh_request(route, accept, 180)?
+    let (authenticated, _) = download_stream(cli, file, offer.size, false)?
+    if !exit_success(authenticated) { fail UpdateError.FetchFailed { message: GITHUB_LOGIN } }
+}

@@ -1,0 +1,224 @@
+namespace gateway
+
+pub const RELEASES: str = "https://github.com/mynameistito/faderbird/releases/latest"
+
+pub enum UpdateError {
+    UnsupportedPlatform,
+    InvalidRelease { message: str },
+    FetchFailed { message: str },
+    StagingFailed { message: str },
+    Replaced,
+    IncorrectSize,
+    IncorrectFormat,
+    IncorrectDigest,
+    SaveFailed,
+    LaunchFailed { message: str },
+}
+
+pub fn UpdateError.message(error: UpdateError) -> str {
+    match error {
+        .UnsupportedPlatform => "No automatic installer for this platform. See Releases on GitHub.",
+        .InvalidRelease { message } => message.clone(),
+        .FetchFailed { message } => message.clone(),
+        .StagingFailed { message } => message.clone(),
+        .Replaced => "Installer was replaced.",
+        .IncorrectSize => "Installer size mismatch.",
+        .IncorrectFormat => "Incorrect installer format.",
+        .IncorrectDigest => "Installer SHA-256 mismatch. Discarded the download.",
+        .SaveFailed => "Could not save the mix. Update canceled.",
+        .LaunchFailed { message } => message.clone(),
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum UpdatePlatform {
+    WindowsX64, MacArm64, LinuxAmd64,
+}
+
+pub fn update_platform() -> UpdatePlatform fails { UpdateError } {
+    let arch = std.os.host_arch_raw()
+    match std.os.target() {
+        .Linux if arch == .Some(std.os.CpuArch.X86_64) => .LinuxAmd64,
+        .MacOs if arch == .Some(std.os.CpuArch.Aarch64) => .MacArm64,
+        .Windows if arch == .Some(std.os.CpuArch.X86_64) => .WindowsX64,
+        _ => fail UpdateError.UnsupportedPlatform,
+    }
+}
+
+pub fn UpdatePlatform.suffix(platform: UpdatePlatform) -> str {
+    match platform {
+        .WindowsX64 => "windows-x64-setup.exe",
+        .MacArm64 => "macos-arm64.pkg",
+        .LinuxAmd64 => "linux-amd64.deb",
+    }
+}
+
+priv fn installer_magic(platform: UpdatePlatform) -> str {
+    match platform {
+        .WindowsX64 => "MZ",
+        .MacArm64 => "xar!",
+        .LinuxAmd64 => "!<arch>\n",
+    }
+}
+
+@derive(Copy)
+priv struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: bool,
+    decorated: bool,
+}
+
+priv fn version_number(part: str) -> u64 fails { UpdateError } {
+    if !numeric_identifier(part) || (part.len() > 1 && part.starts_with("0")) {
+        fail UpdateError.InvalidRelease { message: "Invalid release version." }
+    }
+    try { std.num.parse_u64(part)? } catch {
+        std.Malformed { .. } => fail UpdateError.InvalidRelease { message: "Invalid release version." },
+        std.Overflow { .. } => fail UpdateError.InvalidRelease { message: "Invalid release version." },
+    }
+}
+
+priv fn numeric_identifier(part: str) -> bool {
+    if part.is_empty() { return false }
+    for i in 0..part.len() {
+        let byte = part.byte(i)
+        if byte < 48 || byte > 57 { return false }
+    }
+    true
+}
+
+priv fn valid_version_identifiers(text: str, prerelease: bool) -> bool {
+    for part in text.split(".") {
+        if part.is_empty() || (prerelease && part.len() > 1 && part.starts_with("0") && numeric_identifier(part)) {
+            return false
+        }
+        for i in 0..part.len() {
+            let byte = part.byte(i)
+            if byte != 45 && !(byte >= 48 && byte <= 57) && !(byte >= 65 && byte <= 90) && !(byte >= 97 && byte <= 122) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn parse_version(text: str) -> Version fails { UpdateError } {
+    let build_at = text.find("+") ?? text.len()
+    let base = text[0..build_at]
+    let pre_at = base.find("-") ?? base.len()
+    let core = base[0..pre_at].clone()
+    let prerelease = pre_at < base.len()
+    let has_build = build_at < text.len()
+    if (prerelease && !valid_version_identifiers(base[pre_at + 1..base.len()], true)) ||
+       (has_build && !valid_version_identifiers(text[build_at + 1..text.len()], false)) {
+        fail UpdateError.InvalidRelease { message: "Invalid release version." }
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 { fail UpdateError.InvalidRelease { message: "Invalid release version." } }
+    Version {
+        major: version_number(parts[0])?, minor: version_number(parts[1])?, patch: version_number(parts[2])?,
+        prerelease, decorated: prerelease || has_build,
+    }
+}
+
+priv fn newer_release(latest: Version, current: Version) -> bool {
+    if latest.major != current.major { return latest.major > current.major }
+    if latest.minor != current.minor { return latest.minor > current.minor }
+    if latest.patch != current.patch { return latest.patch > current.patch }
+    current.prerelease
+}
+
+@derive(std.Json)
+priv struct ReleaseAsset {
+    id: u64,
+    name: str,
+    size: u64,
+    state: str,
+    digest: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Release {
+    tag_name: str,
+    draft: bool,
+    prerelease: bool,
+    body: Option<str> = .None,
+    assets: Vec<ReleaseAsset>,
+}
+
+pub struct UpdateOffer {
+    priv version_text: str,
+    priv release_notes: str,
+    priv target: UpdatePlatform,
+    priv asset_id: u64,
+    priv name: str,
+    priv size: u64,
+    priv sha256: str,
+}
+
+pub fn UpdateOffer.version(offer: UpdateOffer) -> str { offer.version_text.clone() }
+pub fn UpdateOffer.notes(offer: UpdateOffer) -> str { offer.release_notes.clone() }
+pub fn UpdateOffer.filename(offer: UpdateOffer) -> str { offer.name.clone() }
+pub fn UpdateOffer.bytes(offer: UpdateOffer) -> u64 { offer.size }
+pub fn UpdateOffer.megabytes(offer: UpdateOffer) -> f64 { offer.size.to_f64() / 1_000_000.0 }
+
+priv fn truncate_notes(notes: str) -> str {
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < notes.len() && count < 4000 {
+        end += std.text.decode_char(notes, end).len
+        count += 1
+    }
+    notes[0..end].clone()
+}
+
+/// Validates GitHub release metadata for display. Downloads only accept offers fetched by check_update.
+priv fn select_offer(release_json: str, current: str, platform: UpdatePlatform) -> Option<UpdateOffer> fails { UpdateError } {
+    let release: Release = try { std.json.decode<Release>(release_json)? } catch {
+        std.json.Bad { .. } => fail UpdateError.InvalidRelease { message: "Invalid GitHub release details." },
+    }
+    if !release.tag_name.starts_with("v") { fail UpdateError.InvalidRelease { message: "Unexpected release tag." } }
+    let version = release.tag_name[1..release.tag_name.len()]
+    let latest = parse_version(version)?
+    if release.draft || release.prerelease || latest.decorated {
+        fail UpdateError.InvalidRelease { message: "Expected a stable release." }
+    }
+    if !newer_release(latest, parse_version(current)?) { return .None }
+
+    let name = "Faderbird-$version-${platform.suffix()}"
+    let candidate: Option<ReleaseAsset> = .None
+    for asset in release.assets {
+        if asset.name != name { continue }
+        if candidate.is_some() || asset.id == 0 || asset.state != "uploaded" || asset.size < 1024 || asset.size > 512 * 1024 * 1024 {
+            fail UpdateError.InvalidRelease { message: "Unexpected release asset." }
+        }
+        candidate = .Some(asset.clone())
+    }
+    let .Some(asset) = candidate else {
+        fail UpdateError.InvalidRelease { message: "No installer for this platform in the latest release." }
+    }
+    let digest = asset.digest ?? ""
+    if digest.len() != 71 || !digest.starts_with("sha256:") {
+        fail UpdateError.InvalidRelease { message: "GitHub has no valid SHA-256 for this installer." }
+    }
+    for i in 7..71 {
+        if std.enc.hex_nibble(digest.byte(i)).is_none() {
+            fail UpdateError.InvalidRelease { message: "GitHub has no valid SHA-256 for this installer." }
+        }
+    }
+    .Some(UpdateOffer {
+        version_text: version.clone(), release_notes: truncate_notes(release.body ?? ""),
+        target: platform, asset_id: asset.id, name, size: asset.size,
+        sha256: std.text.ascii_lower_str(digest[7..71].clone()),
+    })
+}
+
+/// Read-only release check. Invoke only after the desktop user opens the update flow.
+pub fn check_update(current: str) -> Option<UpdateOffer> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { UpdateError } {
+    let platform = update_platform()?
+    let _ = parse_version(current)?
+    let response = github_latest(current)?
+    select_offer(response, current, platform)?
+}
