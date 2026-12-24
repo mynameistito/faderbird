@@ -1,0 +1,271 @@
+namespace reports
+
+// Level indicator shared by the route diagnostics and editor.
+pub const FLOOR: f32 = 0.0001
+pub const MONO_QUIET: str = "Mono quiet"
+pub const DUCK_QUIET: str = "Media ducked"
+pub const DRY_PLUGIN_NOTE: str = "VST3 receives silence. The insert and downstream meters use the dry signal."
+
+pub struct Route {
+    label: str
+    passing: bool = false
+    signal_present: bool = false
+    contribution: f32 = 0.0
+    duck_reduction_db: f32 = 0.0
+}
+
+pub fn any_solo(s: mixmodel.Session) -> bool {
+    for ch in s.inputs { if ch.solo { return true } }
+    false
+}
+
+priv fn frames(meters: Option<dsp.Meters>) -> u64 {
+    if meters is .Some(m) { m.frames } else { 0 }
+}
+
+priv fn raw_input(meters: Option<dsp.Meters>, i: u64) -> Option<dsp.InputMeter> {
+    if meters is .Some(m) { m.inputs.get_cloned(i) } else { .None }
+}
+
+pub fn meters_current(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata) -> bool {
+    if !meta.context.running || !meta.topology_current { return false }
+    let .Some(m) = meters else { return false }
+    m.frames > 0 && m.inputs.len() == s.inputs.len() && m.outputs.len() == s.outputs.len()
+}
+
+priv fn auditioning(meta: Metadata, id: str) -> bool {
+    if meta.meter_preview_input is .Some(input) { input == id } else { false }
+}
+
+pub fn live_input(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64) -> Option<dsp.InputMeter> {
+    if i >= s.inputs.len() || !meters_current(s, meters, meta) { return .None }
+    let id = s.inputs[i].source.id
+    let previewing = if meta.preview is .Some(preview) { preview.input == id } else { false }
+    if auditioning(meta, id) != previewing { return .None }
+    let .Some(m) = raw_input(meters, i) else { return .None }
+    if meta.capture_changes.lookup(id) is .Some(latest) {
+        if m.capture_changes != latest { return .None }
+    }
+    .Some(m)
+}
+
+pub fn meters_fresh(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, j: u64) -> bool {
+    j < s.outputs.len() && live_input(s, meters, meta, i).is_some()
+}
+
+priv fn meter_capture(m: dsp.InputMeter) -> mixmodel.CaptureState {
+    if m.offline { .Offline } else if m.backup { .Backup } else { .Primary }
+}
+
+pub fn live_capture(meters: Option<dsp.Meters>, i: u64) -> mixmodel.CaptureState {
+    if frames(meters) > 0 {
+        if raw_input(meters, i) is .Some(m) { return meter_capture(m) }
+    }
+    .Starting
+}
+
+pub fn capture_review(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64) -> Option<mixmodel.CaptureReview> {
+    if i >= s.inputs.len() { return .None }
+    let ch = s.inputs[i]
+    let .Some(fallback) = ch.fallback else { return .None }
+    let state: mixmodel.CaptureState = if !meta.context.running { .Standby }
+        else if live_input(s, meters, meta, i) is .Some(m) { meter_capture(m) }
+        else { .Starting }
+    let revision = if meta.capture_revisions.lookup(ch.source.id) is .Some(revision) { revision }
+        else if meta.context.reviews.get_view(ch.source.id) is .Some(previous) { previous.revision }
+        else { 0 }
+    .Some(mixmodel.CaptureReview { fallback_id: fallback.id.clone(), state, revision })
+}
+
+pub fn capture_reviews(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata) -> Map<str, mixmodel.CaptureReview> {
+    let reviews: Map<str, mixmodel.CaptureReview> = Map.new()
+    for i in 0..s.inputs.len() {
+        if capture_review(s, meters, meta, i) is .Some(review) {
+            reviews.insert(s.inputs[i].source.id.clone(), review)
+        }
+    }
+    reviews
+}
+
+pub fn validate_live_sends(s: mixmodel.Session, next: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata) fails { mixmodel.Error } {
+    if !meta.context.running { return }
+    for i in 0..std.num.min(s.inputs.len(), next.inputs.len()) {
+        let old = s.inputs[i]
+        if old.fallback.is_none() { continue }
+        let new = next.inputs[i]
+        for j in 0..std.num.min(old.sends.len(), new.sends.len()) {
+            mixmodel.fail_if(!old.sends[j] && new.sends[j] && live_input(s, meters, meta, i).is_none(),
+                "Wait for current microphone capture and review the primary and backup again.")?
+        }
+    }
+}
+
+pub fn active_source(ch: mixmodel.Channel, meter: Option<dsp.InputMeter>) -> Option<mixmodel.Device> {
+    let .Some(m) = meter else { return .None }
+    if m.offline { return .None }
+    if m.backup { ch.fallback.clone() } else { .Some(ch.source.clone()) }
+}
+
+priv fn app(d: mixmodel.Device) -> bool {
+    if !d.id.starts_with("pid:") { return false }
+    let parts = d.id.split(":")
+    if parts.len() < 2 { return false }
+    let value = std.num.parse_u64(parts[1]) ?? (std.u32.MAX.to_u64() + 1)
+    value <= std.u32.MAX.to_u64()
+}
+
+pub fn offline_app_solo(s: mixmodel.Session, meters: Option<dsp.Meters>) -> Option<u64> {
+    for i in 0..s.inputs.len() {
+        let ch = s.inputs[i]
+        if ch.solo && app(ch.source) {
+            if raw_input(meters, i) is .Some(m) {
+                if m.offline { return .Some(i) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn reduction(m: dsp.InputMeter, kind: mixmodel.Fx) -> f32 {
+    m.levels[dsp.stage_index(kind)].reduction_db
+}
+
+pub fn first_quiet_effect(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64) -> Option<mixmodel.Fx> {
+    let .Some(m) = live_input(s, meters, meta, i) else { return .None }
+    let ch = s.inputs[i]
+    if auditioning(meta, ch.source.id) || m.offline || !m.audible || m.raw < FLOOR || m.peak >= FLOOR {
+        return .None
+    }
+    for stage in ch.stages {
+        let level = m.levels[dsp.stage_index(stage.kind)]
+        if stage.on && level.before >= FLOOR && level.after < FLOOR { return .Some(stage.kind) }
+    }
+    .None
+}
+
+priv fn gate_blocked(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, m: dsp.InputMeter) -> bool {
+    if m.gate_open || !mixmodel.active(s.inputs[i], .Gate) { return false }
+    if first_quiet_effect(s, meters, meta, i) is .Some(fx) { fx == .Gate } else { true }
+}
+
+pub fn enabled(s: mixmodel.Session, i: u64, j: u64) -> bool {
+    i < s.inputs.len() && j < s.inputs[i].sends.len() && s.inputs[i].sends[j]
+}
+
+priv fn send_gain(s: mixmodel.Session, i: u64, j: u64) -> f64 {
+    s.inputs[i].send_gain.get_cloned(j) ?? 0.0
+}
+
+priv fn echo_blocked(ch: mixmodel.Channel, s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata) -> bool {
+    if !mixmodel.active(ch, .Echo) { return false }
+    if meta.reference_error.is_some() { return true }
+    if meters is .Some(m) { return s.reference.is_some() && !m.reference_ready }
+    false
+}
+
+priv fn ducking_current(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, j: u64) -> bool {
+    if j >= s.outputs.len() || !meters_current(s, meters, meta) { return false }
+    let bus = s.outputs[j]
+    if bus.duck_db <= 0.0 || bus.mute || meta.output_errors.contains(bus.device.id) { return false }
+    let .Some(m) = meters else { return false }
+    m.edit >= (meta.media_edits.lookup(bus.device.id) ?? 0)
+}
+
+pub fn duck_reduction_db(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, j: u64) -> f32 {
+    if ducking_current(s, meters, meta, j) {
+        if meters is .Some(m) {
+            if m.loudness.get_cloned(j) is .Some(loudness) { return loudness.duck_reduction_db }
+        }
+    }
+    0.0
+}
+
+pub fn route(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, j: u64) -> Route {
+    route_with_meter(s, meters, meta, i, j, raw_input(meters, i) ?? dsp.InputMeter {})
+}
+
+pub fn delivered_since(s: mixmodel.Session, meta: Metadata, j: u64, frame: u64) -> bool {
+    if j >= s.outputs.len() { return false }
+    if meta.last_missed_frames.lookup(s.outputs[j].device.id) is .Some(missed) { missed <= frame } else { false }
+}
+
+// The caller binds the reviewed input and output IDs to these indices.
+pub fn first_call_current(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, j: u64) -> bool {
+    if meta.meter_preview_input.is_some() || !meters_fresh(s, meters, meta, i, j) { return false }
+    let .Some(m) = meters else { return false }
+    if meta.current_edit is .Some(edit) { m.edit == edit } else { false }
+}
+
+pub fn first_call_route(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, j: u64) -> Route {
+    let m = raw_input(meters, i) ?? dsp.InputMeter {}
+    if i < s.inputs.len() && !m.backup && !mixmodel.media(s.inputs[i].source) {
+        m.raw = m.window.raw
+        m.peak = m.window.stereo
+        m.mono_peak = m.window.mono
+    }
+    let path = route_with_meter(s, meters, meta, i, j, m)
+    if path.passing {
+        let .Some(report) = meters else { return Route { label: "Updating meters" } }
+        if !delivered_since(s, meta, j, report.window_start) { return Route { label: "Updating meters" } }
+    }
+    path
+}
+
+priv fn route_blocker(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, j: u64, m: dsp.InputMeter) -> Option<str> {
+    let ch = s.inputs[i]
+    let bus = s.outputs[j]
+    if !enabled(s, i, j) { return .Some("Send off") }
+    if bus.mute { return .Some("Output muted") }
+    if meta.context.stopping { return .Some("Stopping") }
+    if !meta.context.running { return .Some("Standby") }
+    if meta.refreshing && mixmodel.broadcast_input(ch) {
+        let returns = mixmodel.routes_to(s, { d => mixmodel.is_mixer(d) || mixmodel.cable(d) })
+        if returns[j] { return .Some("Refreshing") }
+    }
+    if ch.mute { return .Some("Input muted") }
+    if !ch.solo && any_solo(s) { return .Some("Solo blocked") }
+    if frames(meters) == 0 || raw_input(meters, i).is_none() { return .Some("Starting") }
+    if !meters_fresh(s, meters, meta, i, j) { return .Some("Updating meters") }
+    if meta.output_errors.contains(bus.device.id) { return .Some("Output offline") }
+    if m.offline {
+        if app(ch.source) { return .Some("Offline") }
+        if meta.replacements.contains(ch.source.id) { return .Some("Check mic ID") }
+        return .Some("Reconnecting")
+    }
+    if echo_blocked(ch, s, meters, meta) { return .Some("Echo offline") }
+    if !m.audible {
+        return .Some(if ch.key != 0 { "Push key" } else { "Blocked" })
+    }
+    .None
+}
+
+priv fn route_with_meter(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, j: u64, m: dsp.InputMeter) -> Route {
+    if i >= s.inputs.len() || j >= s.outputs.len() { return Route { label: "No output" } }
+    if route_blocker(s, meters, meta, i, j, m) is .Some(label) { return Route { label } }
+    let ch = s.inputs[i]
+    let bus = s.outputs[j]
+    let media = bus.duck_db > 0.0 && mixmodel.media(ch.source) && !m.backup
+    let peaks = dsp.MediaPeak { stereo: m.peak, mono: m.mono_peak }
+    let duck: f32 = 0.0
+    if media {
+        // The un-ducked input cannot substitute for a new measurement.
+        if !ducking_current(s, meters, meta, j) { return Route { label: "Updating meters" } }
+        let .Some(report) = meters else { return Route { label: "Updating meters" } }
+        let .Some(measured) = report.media_peak(i, j) else { return Route { label: "Updating meters" } }
+        peaks = measured
+        duck = duck_reduction_db(s, meters, meta, j)
+    }
+    let gain = dsp.amp((send_gain(s, i, j) + bus.gain).to_f32())
+    let contribution = (if bus.mode == .Mono { peaks.mono } else { peaks.stereo }) * gain
+    let original_peak = if bus.mode == .Mono { m.mono_peak } else { m.peak }
+    let signal_present = contribution >= FLOOR
+    let label = if signal_present { "Signal" }
+        else if bus.mode == .Mono && peaks.stereo * gain >= FLOOR { MONO_QUIET.clone() }
+        else if duck > 0.0 && original_peak * gain >= FLOOR { DUCK_QUIET.clone() }
+        else if m.raw < FLOOR { "Input quiet" }
+        else if m.peak >= FLOOR { "Low send" }
+        else if auditioning(meta, ch.source.id) { "Preview quiet" }
+        else if gate_blocked(s, meters, meta, i, m) { "Gate closed" }
+        else { "Chain quiet" }
+    Route { label, passing: true, signal_present, contribution, duck_reduction_db: duck }
+}

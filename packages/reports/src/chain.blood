@@ -1,0 +1,115 @@
+namespace reports
+
+@derive(std.Json)
+priv struct Parameter {
+    name: str
+    min: f64
+    max: f64
+    default: f64
+    unit: str
+    value: f64
+}
+
+@derive(std.Json)
+priv struct StageReport {
+    effect: mixmodel.Fx
+    name: str
+    enabled: bool
+    parameters: Vec<Parameter>
+    gain_reduction_db: f32
+    input_peak_db: Option<f32>
+    output_peak_db: Option<f32>
+    @std.Json(omit_empty)
+    response_preview: Option<Vec<ResponsePoint>>
+}
+
+@derive(Copy, std.Json)
+pub struct ResponsePoint {
+    hz: f64
+    gain_db: f64
+}
+
+pub fn eq_response_preview(values: Vec<f64>) -> Vec<ResponsePoint> {
+    let hz: Vec<f64> = [63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+    let i: u64 = 0
+    while i < values.len() {
+        if values[i].is_finite() { hz.push(values[i]) }
+        i += 3
+    }
+    hz.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let points: Vec<ResponsePoint> = []
+    let last: Option<f64> = .None
+    for frequency in hz {
+        if last is .Some(previous) {
+            if frequency == previous { continue }
+        }
+        points.push(ResponsePoint { hz: frequency, gain_db: dsp.eq_response(values, frequency) })
+        last = .Some(frequency)
+    }
+    points
+}
+
+priv fn stage_report(stage: mixmodel.Stage, m: dsp.InputMeter) -> StageReport {
+    let spec = mixmodel.params(stage.kind)
+    let parameters: Vec<Parameter> = []
+    for i in 0..std.num.min(spec.len(), stage.values.len()) {
+        let p = spec[i]
+        parameters.push(Parameter {
+            name: p.name.clone(), min: p.min, max: p.max, default: p.initial, unit: p.unit.clone(), value: stage.values[i]
+        })
+    }
+    let level = m.levels[dsp.stage_index(stage.kind)]
+    StageReport {
+        effect: stage.kind, name: mixmodel.label(stage.kind), enabled: stage.on, parameters: move parameters,
+        gain_reduction_db: level.reduction_db, input_peak_db: dsp.readout_db(level.before), output_peak_db: dsp.readout_db(level.after),
+        response_preview: if stage.kind == .Eq { .Some(eq_response_preview(stage.values)) } else { .None }
+    }
+}
+
+@derive(std.Json)
+priv struct ControlValue {
+    id: u32
+    name: str
+    value: f64
+}
+
+priv fn controls(ch: mixmodel.Channel, meta: Metadata) -> Vec<ControlValue> {
+    let result: Vec<ControlValue> = []
+    if meta.plugin_controls.get_view(ch.source.id) is .Some(available) {
+        for control in available.view_of() {
+            let id = try { std.num.parse_u64(control.id)? } catch {
+                std.Malformed { .. } => continue,
+                std.Overflow { .. } => continue,
+            }
+            if id > std.u32.MAX.to_u64() { continue }
+            result.push(ControlValue {
+                id: id.to_u32(), name: control.name.clone(), value: ch.controls.lookup(control.id) ?? control.initial
+            })
+        }
+    }
+    result
+}
+
+@derive(std.Json)
+priv struct ChainReport {
+    input: str
+    stages: Vec<StageReport>
+    plugin: Option<str>
+    controls: Vec<ControlValue>
+    plugin_meter_dry: bool
+    preset: Option<str>
+    alternate: Option<str>
+}
+
+pub fn get_chain(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, id: str) -> str fails { mixmodel.Error } {
+    let i = mixmodel.input_index(s, id)?
+    let ch = s.inputs[i]
+    let m = live_input(s, meters, meta, i) ?? dsp.InputMeter {}
+    let stages: Vec<StageReport> = []
+    for stage in ch.stages { stages.push(stage_report(stage, m)) }
+    let preset = meta.presets.lookup(id) ?? PresetMatch {}
+    std.json.encode(ChainReport {
+        input: id.clone(), stages: move stages, plugin: ch.plugin.clone(), controls: controls(ch, meta), plugin_meter_dry: m.plugin_meter_dry,
+        preset: move preset.current, alternate: move preset.alternate
+    })
+}

@@ -1,0 +1,474 @@
+namespace dsp;
+
+@derive(Copy, Eq)
+pub enum CapturePath { Primary, Backup, Offline }
+
+@derive(Copy)
+pub struct StereoMeter {
+    pub level: [f32; 2] = [0.0; 2]
+    pub held: [f32; 2] = [0.0; 2]
+    priv hold_frames: [u64; 2] = [0; 2]
+}
+
+priv fn StereoMeter.update(mut s: StereoMeter, peaks: [f32; 2]) -> f32 {
+    for ch in 0..2 {
+        let value = peaks[ch]
+        s.level[ch] = value.max(s.level[ch] * 0.94)
+        if value >= s.held[ch] {
+            s.held[ch] = value
+            s.hold_frames[ch] = SAMPLE_RATE
+        } else if s.hold_frames[ch] > 0 {
+            s.hold_frames[ch] -= std.num.min(BLOCK_FRAMES, s.hold_frames[ch])
+        } else {
+            s.held[ch] = s.level[ch].max(s.held[ch] * 0.97)
+        }
+    }
+    s.level[0].max(s.level[1])
+}
+
+@derive(Copy)
+pub struct WindowPeaks {
+    pub raw: f32 = 0.0
+    pub stereo: f32 = 0.0
+    pub mono: f32 = 0.0
+}
+
+pub struct InputMeter {
+    pub raw: f32 = 0.0
+    pub processed: f32 = 0.0
+    pub stereo: StereoMeter = StereoMeter {}
+    pub peak: f32 = 0.0
+    pub mono_peak: f32 = 0.0
+    pub window: WindowPeaks = WindowPeaks {}
+    pub gate_open: bool = false
+    pub backup: bool = false
+    pub offline: bool = false
+    pub capture_changes: u64 = 0
+    pub audible: bool = false
+    pub plugin_meter_dry: bool = false
+    pub levels: [StageLevel; 17] = [StageLevel {}; 17]
+}
+
+priv fn InputMeter.update(mut m: InputMeter, raw: f32, peaks: BlockPeaks, audible: bool, chain: Chain) {
+    m.raw = raw.max(m.raw * 0.94)
+    m.processed = m.stereo.update(peaks.stereo)
+    m.audible = audible
+    m.gate_open = chain.open
+    m.plugin_meter_dry = chain.plugin_meter_dry
+    m.peak = if audible { peaks.stereo[0].max(peaks.stereo[1]).max(m.peak * 0.94) } else { 0.0 }
+    m.mono_peak = if audible { peaks.mono.max(m.mono_peak * 0.94) } else { 0.0 }
+    if !m.backup {
+        m.window.raw = m.window.raw.max(raw)
+        if audible {
+            m.window.stereo = m.window.stereo.max(peaks.stereo[0]).max(peaks.stereo[1])
+            m.window.mono = m.window.mono.max(peaks.mono)
+        }
+    }
+    for i in 0..17 {
+        let v = chain.levels[i]
+        m.levels[i].before = m.levels[i].before.max(v.before)
+        m.levels[i].after = m.levels[i].after.max(v.after)
+        m.levels[i].reduction_db = m.levels[i].reduction_db.max(v.reduction_db)
+    }
+}
+
+@derive(Copy)
+pub struct MediaPeak {
+    pub stereo: f32 = 0.0
+    pub mono: f32 = 0.0
+}
+
+pub struct Meters {
+    pub inputs: Vec<InputMeter>
+    pub outputs: Vec<f32>
+    pub stereo_outputs: Vec<StereoMeter>
+    pub loudness: Vec<Loudness>
+    pub frames: u64 = 0
+    pub window_start: u64 = 0
+    pub edit: u64 = 0
+    pub reference_ready: bool = false
+    priv media: Vec<Option<MediaPeak>>
+}
+
+pub fn Meters.media_peak(m: Meters, input: u64, bus: u64) -> Option<MediaPeak> {
+    if input >= m.inputs.len() || bus >= m.outputs.len() { return .None }
+    m.media[bus * m.inputs.len() + input]
+}
+
+pub fn Meters.send_peak(m: Meters, session: mixmodel.Session, input: u64, bus: u64) -> f32 {
+    if input >= m.inputs.len() || input >= session.inputs.len() || bus >= session.outputs.len() { return 0.0 }
+    let channel = session.inputs[input]
+    let output = session.outputs[bus]
+    let meter = m.inputs[input]
+    if output.mute || !sent(channel, bus) || !meter.audible { return 0.0 }
+    let ducked = m.media_peak(input, bus)
+    let level = if ducked is .Some(p) {
+        if output.mode == .Mono { p.mono } else { p.stereo }
+    } else if output.mode == .Mono { meter.mono_peak } else { meter.peak }
+    level * amp(send_db(channel, bus))
+}
+
+@derive(Copy)
+priv struct Ducking {
+    attenuation: f32 = 0.0
+    hold_frames: u64 = 0
+}
+
+@derive(Copy)
+priv struct Ceiling {
+    gain: f32 = 1.0
+    ducking: Ducking = Ducking {}
+}
+
+pub struct Engine {
+    pub meters: Meters
+    priv chains: Vec<Chain>
+    priv ceilings: Vec<Ceiling>
+    priv analyzers: Vec<Analyzer>
+    priv paths: Vec<CapturePath>
+    priv media_mix: Vec<f32>
+    priv triggers: [bool; 480] = [false; 480]
+    priv duck_gains: [f32; 480] = [1.0; 480]
+}
+
+pub fn new_engine(s: mixmodel.Session) -> Engine {
+    let chains: Vec<Chain> = Vec.with_capacity(s.inputs.len())
+    for c in s.inputs { chains.push(new_chain(c)) }
+    let input_meters: Vec<InputMeter> = Vec.with_capacity(s.inputs.len())
+    for _ in s.inputs { input_meters.push(InputMeter { offline: true }) }
+    let analyzers: Vec<Analyzer> = Vec.with_capacity(s.outputs.len())
+    for _ in s.outputs { analyzers.push(new_analyzer()) }
+    let inputs = chains.len()
+    let outputs = analyzers.len()
+    Engine {
+        chains, analyzers, media_mix: silence(), paths: Vec.filled(inputs, .Offline),
+        ceilings: Vec.filled(outputs, Ceiling {}),
+        meters: Meters {
+            inputs: move input_meters,
+            outputs: Vec.filled(outputs, 0.0f32),
+            stereo_outputs: Vec.filled(outputs, StereoMeter {}),
+            loudness: Vec.filled(outputs, Loudness {}),
+            media: Vec.filled(outputs * inputs, .None)
+        }
+    }
+}
+
+priv fn sent(c: mixmodel.Channel, bus: u64) -> bool {
+    bus < c.sends.len() && c.sends[bus]
+}
+
+priv fn send_db(c: mixmodel.Channel, bus: u64) -> f32 {
+    if bus < c.send_gain.len() { c.send_gain[bus].to_f32() } else { 0.0 }
+}
+
+priv fn any_solo(s: mixmodel.Session) -> bool {
+    for c in s.inputs { if c.solo { return true } }
+    false
+}
+
+priv fn Meters.reset_window(mut m: Meters) {
+    m.window_start = m.frames
+    for input in mut m.inputs {
+        input.window = WindowPeaks {}
+        input.levels = [StageLevel {}; 17]
+    }
+}
+
+priv fn Engine.clear_input_media(mut e: Engine, i: u64) {
+    for bus in 0..e.ceilings.len() { e.meters.media[bus * e.chains.len() + i] = .None }
+}
+
+priv fn Engine.clear_bus_media(mut e: Engine, bus: u64) {
+    let n = e.chains.len()
+    for i in 0..n { e.meters.media[bus * n + i] = .None }
+}
+
+pub fn Engine.reset_output(mut e: Engine, index: u64) {
+    if index >= e.ceilings.len() { return }
+    e.clear_bus_media(index)
+    e.ceilings[index] = Ceiling {}
+    e.analyzers[index] = new_analyzer()
+    e.meters.outputs[index] = 0.0
+    e.meters.stereo_outputs[index] = StereoMeter {}
+    e.meters.loudness[index] = Loudness {}
+}
+
+priv fn stage_changed(a: [mixmodel.Stage], b: [mixmodel.Stage]) -> bool {
+    if a.len() != b.len() { return true }
+    for i in 0..a.len() {
+        if a[i].kind != b[i].kind || a[i].on != b[i].on || a[i].values.len() != b[i].values.len() { return true }
+        for j in 0..a[i].values.len() {
+            if a[i].values[j] != b[i].values[j] { return true }
+        }
+    }
+    false
+}
+
+priv fn send_changed(a: mixmodel.Channel, b: mixmodel.Channel, bus: u64) -> bool {
+    if !sent(a, bus) || !sent(b, bus) { return sent(a, bus) != sent(b, bus) }
+    if send_db(a, bus) != send_db(b, bus) || a.mute != b.mute || a.solo != b.solo || a.gain != b.gain
+        || a.pan != b.pan || a.mono != b.mono || a.delay != b.delay || a.key != b.key || a.talk != b.talk
+        || a.source != b.source || a.fallback != b.fallback || a.plugin != b.plugin || a.controls.len() != b.controls.len()
+        || stage_changed(a.stages, b.stages) { return true }
+    for key in a.controls.keys_view() {
+        if a.controls.lookup(key) != b.controls.lookup(key) { return true }
+    }
+    false
+}
+
+/// Apply every accepted edit, including edits superseded before the next audio block.
+/// The caller recreates the engine when input or output topology changes.
+pub fn configure_engine(mut e: Engine, previous: mixmodel.Session, next: mixmodel.Session) {
+    if previous.inputs.len() != e.chains.len() || next.inputs.len() != e.chains.len()
+        || previous.outputs.len() != e.ceilings.len() || next.outputs.len() != e.ceilings.len() { return }
+    e.meters.edit += 1
+    e.meters.reset_window()
+    for i in 0..e.chains.len() { e.chains[i].configure(next.inputs[i]) }
+    let solo_changed = any_solo(previous) != any_solo(next)
+    for j in 0..e.ceilings.len() {
+        let old = previous.outputs[j]
+        let output = next.outputs[j]
+        if output.mute || output.duck_db <= 0.0 {
+            e.ceilings[j].ducking = Ducking {}
+            e.clear_bus_media(j)
+            continue
+        }
+        let changed = solo_changed || old.gain != output.gain || old.mute != output.mute
+            || old.mode != output.mode || old.duck_db != output.duck_db || old.device != output.device
+        if !changed {
+            for i in 0..e.chains.len() {
+                if send_changed(previous.inputs[i], next.inputs[i], j) {
+                    changed = true
+                    break
+                }
+            }
+        }
+        if changed { e.clear_bus_media(j) }
+    }
+}
+
+priv fn add_send(mut out: [f32], b: [f32], gain: f32) {
+    for i in 0..BLOCK_SAMPLES { out[i] += b[i] * gain }
+}
+
+priv fn Engine.mix_ducked(mut e: Engine, session: mixmodel.Session, bus: u64, inputs: Vec<Vec<f32>>, mut out: [f32]) {
+    let output = session.outputs[bus]
+    clear_block(mut e.media_mix)
+    e.triggers = [false; 480]
+    e.duck_gains = [1.0; 480]
+    let has_media = false
+    let threshold = amp(-36.0)
+    for i in 0..session.inputs.len() {
+        let c = session.inputs[i]
+        if !sent(c, bus) || e.paths[i] == .Offline { continue }
+        let scale = amp(send_db(c, bus))
+        if e.paths[i] == .Primary && mixmodel.media(c.source) {
+            has_media = true
+            add_send(mut e.media_mix, inputs[i], scale)
+        } else {
+            for frame in 0..BLOCK_FRAMES {
+                let j = frame * 2
+                let l = inputs[i][j] * scale
+                let r = inputs[i][j + 1] * scale
+                let value = if output.mode == .Mono { mono(l, r).abs() } else { frame_level(l, r) }
+                e.triggers[frame] = e.triggers[frame] || value > threshold
+                out[j] += l
+                out[j + 1] += r
+            }
+        }
+    }
+    if !has_media {
+        e.ceilings[bus].ducking = Ducking {}
+        e.clear_bus_media(bus)
+        return
+    }
+    let d = e.ceilings[bus].ducking
+    let target = 1.0 - amp(-output.duck_db.to_f32())
+    let attack = coeff(8.0)
+    let release_exp: f32 = -1.0 / (48.0 * 120.0)
+    let release = release_exp.exp()
+    for frame in 0..BLOCK_FRAMES {
+        if e.triggers[frame] { d.hold_frames = 48 * 180 }
+        if d.hold_frames > 0 {
+            d.hold_frames -= 1
+            d.attenuation = smooth(d.attenuation, target, attack)
+        } else {
+            d.attenuation *= release
+            if d.attenuation < 1e-6 { d.attenuation = 0.0 }
+        }
+        let gain = 1.0 - d.attenuation
+        e.duck_gains[frame] = gain
+        out[frame * 2] += e.media_mix[frame * 2] * gain
+        out[frame * 2 + 1] += e.media_mix[frame * 2 + 1] * gain
+    }
+    e.ceilings[bus].ducking = d
+    e.measure_media(session, bus, inputs)
+}
+
+priv fn Engine.measure_media(mut e: Engine, s: mixmodel.Session, bus: u64, inputs: Vec<Vec<f32>>) {
+    let offset = bus * s.inputs.len()
+    for i in 0..s.inputs.len() {
+        let c = s.inputs[i]
+        let index = offset + i
+        if !sent(c, bus) || e.paths[i] != .Primary || !mixmodel.media(c.source) || !e.meters.inputs[i].audible {
+            e.meters.media[index] = .None
+            continue
+        }
+        let p = e.meters.media[index] ?? MediaPeak {}
+        p.stereo *= 0.94
+        p.mono *= 0.94
+        for frame in 0..BLOCK_FRAMES {
+            let l = inputs[i][frame * 2]
+            let r = inputs[i][frame * 2 + 1]
+            let gain = e.duck_gains[frame]
+            p.stereo = p.stereo.max(frame_level(l, r) * gain)
+            p.mono = p.mono.max(mono(l, r).abs() * gain)
+        }
+        e.meters.media[index] = .Some(p)
+    }
+}
+
+priv fn Ceiling.limit(mut c: Ceiling, bus: mixmodel.Bus, mut out: [f32]) {
+    let gain = amp(bus.gain.to_f32())
+    let ceiling: f32 = 0.988
+    for i in 0..BLOCK_FRAMES {
+        let j = i * 2
+        let l = out[j]
+        let r = out[j + 1]
+        if bus.mode == .Mono {
+            let x = mono(l, r)
+            out[j] = x
+            out[j + 1] = x
+        } else if bus.mode == .Swap {
+            out[j] = finite(r)
+            out[j + 1] = finite(l)
+        } else {
+            out[j] = finite(l)
+            out[j + 1] = finite(r)
+        }
+    }
+    if c.gain == 1.0 && peak(out) * gain <= ceiling {
+        if gain != 1.0 { for sample in mut out { sample *= gain } }
+        return
+    }
+    let recovery = coeff(85.0)
+    for i in 0..BLOCK_FRAMES {
+        let j = i * 2
+        let value = frame_level(out[j], out[j + 1]) * gain
+        c.gain = smooth(c.gain, 1.0, recovery).min(ceiling / value.max(ceiling))
+        let applied = gain * c.gain
+        out[j] *= applied
+        out[j + 1] *= applied
+    }
+}
+
+priv fn Engine.mix_bus(mut e: Engine, s: mixmodel.Session, bus: u64, inputs: Vec<Vec<f32>>, mut out: [f32]) {
+    let output = s.outputs[bus]
+    clear_block(mut out)
+    if output.mute || output.duck_db <= 0.0 {
+        e.ceilings[bus].ducking = Ducking {}
+        e.clear_bus_media(bus)
+        if output.mute {
+            e.ceilings[bus].gain = 1.0
+            return
+        }
+        for i in 0..s.inputs.len() {
+            let c = s.inputs[i]
+            if sent(c, bus) && e.paths[i] != .Offline { add_send(mut out, inputs[i], amp(send_db(c, bus))) }
+        }
+    } else {
+        e.mix_ducked(s, bus, inputs, mut out)
+    }
+    e.ceilings[bus].limit(output, mut out)
+}
+
+priv fn capture_peak(b: [f32]) -> f32 {
+    let value = peak(b)
+    if value.is_finite() { return value }
+    let valid: f32 = 0.0
+    for x in b { valid = valid.max(finite(x).abs()) }
+    valid
+}
+
+priv fn Engine.set_path(mut e: Engine, i: u64, path: CapturePath, c: mixmodel.Channel) {
+    if e.paths[i] == path { return }
+    e.paths[i] = path
+    let changes = e.meters.inputs[i].capture_changes + 1
+    e.meters.inputs[i] = InputMeter { backup: path == .Backup, offline: path == .Offline, capture_changes: changes }
+    e.clear_input_media(i)
+    if path != .Offline { e.chains[i].reset_capture(c) }
+}
+
+priv fn Engine.update_bus(mut e: Engine, i: u64, bus: mixmodel.Bus, output: [f32]) {
+    let ceiling = e.ceilings[i]
+    let value = e.analyzers[i].push(output, ceiling.gain)
+    value.duck_reduction_db = if ceiling.ducking.attenuation > 0.0 { -db(1.0 - ceiling.ducking.attenuation) } else { 0.0 }
+    e.meters.loudness[i] = value
+    if bus.mute { e.meters.stereo_outputs[i] = StereoMeter {} }
+    e.meters.outputs[i] = e.meters.stereo_outputs[i].update(block_peaks(output).stereo)
+}
+
+/// Process one 10 ms block, reusing caller-allocated 960-sample stereo vectors.
+/// Rendered channel blocks replace the input samples. Empty inputs are offline.
+pub fn process(mut e: Engine, s: mixmodel.Session, mut inputs: Vec<Vec<f32>>, pressed: Vec<bool>, mut outputs: Vec<Vec<f32>>) {
+    process_with_io(mut e, s, mut inputs, pressed, mut outputs, [], [], no_insert)
+}
+
+/// Supply a host insert and optional capture paths and echo-render samples.
+/// An empty reference indicates a failed configured loopback. With no configured loopback it represents silence.
+pub fn process_with_io(mut e: Engine, s: mixmodel.Session, mut inputs: Vec<Vec<f32>>, pressed: Vec<bool>, mut outputs: Vec<Vec<f32>>, paths: Vec<CapturePath>, reference: Vec<f32>, insert: (u64, mixmodel.Channel, mut Vec<f32>) -> bool) {
+    process_with_capture(mut e, s, mut inputs, pressed, mut outputs, paths, [], reference, insert)
+}
+
+/// On re-open, the host can exclude old queued frames while retaining their raw meter peak.
+pub fn process_with_capture(mut e: Engine, s: mixmodel.Session, mut inputs: Vec<Vec<f32>>, pressed: Vec<bool>, mut outputs: Vec<Vec<f32>>, paths: Vec<CapturePath>, blocked_frames: Vec<u64>, reference: Vec<f32>, insert: (u64, mixmodel.Channel, mut Vec<f32>) -> bool) {
+    if s.inputs.len() != e.chains.len() || s.outputs.len() != e.ceilings.len() {
+        for output in mut outputs { clear_block(mut output) }
+        return
+    }
+    if e.meters.frames > 0 && e.meters.frames % (4 * BLOCK_FRAMES) == 0 { e.meters.reset_window() }
+    let solo = any_solo(s)
+    let reference_ready = reference.len() == BLOCK_SAMPLES || s.reference.is_none()
+    e.meters.reference_ready = reference_ready
+    for i in 0..s.inputs.len() {
+        let c = s.inputs[i]
+        let path: CapturePath = if i >= inputs.len() || inputs[i].len() != BLOCK_SAMPLES { .Offline }
+            else if i < paths.len() { paths[i] }
+            else { .Primary }
+        e.set_path(i, path, c)
+        if path == .Offline {
+            if i < inputs.len() { clear_block(mut inputs[i]) }
+            continue
+        }
+        let raw = capture_peak(inputs[i])
+        let blocked = !reference_ready && mixmodel.active(c, .Echo)
+        if blocked {
+            clear_block(mut inputs[i])
+        } else if i < blocked_frames.len() {
+            let count = std.num.min(BLOCK_FRAMES, blocked_frames[i]) * 2
+            for j in 0..count { inputs[i][j] = 0.0 }
+        }
+        let switches = mixmodel.Switches { any_solo: solo, pressed: i < pressed.len() && pressed[i] }
+        let audible = !blocked && mixmodel.audible(c, switches)
+        e.chains[i].configure(c)
+        chain_run(mut e.chains[i], c, mut inputs[i], reference, audible, i, insert)
+        if e.meters.inputs[i].plugin_meter_dry != e.chains[i].plugin_meter_dry {
+            let backup = e.meters.inputs[i].backup
+            let capture_changes = e.meters.inputs[i].capture_changes
+            e.meters.inputs[i] = InputMeter { backup, capture_changes }
+            e.clear_input_media(i)
+        }
+        e.meters.inputs[i].update(raw, block_peaks(inputs[i]), audible, e.chains[i])
+        if !audible { clear_block(mut inputs[i]) }
+    }
+    for bus in 0..s.outputs.len() {
+        if bus >= outputs.len() || outputs[bus].len() != BLOCK_SAMPLES {
+            e.reset_output(bus)
+            if bus < outputs.len() { clear_block(mut outputs[bus]) }
+            continue
+        }
+        e.mix_bus(s, bus, inputs, mut outputs[bus])
+        e.update_bus(bus, s.outputs[bus], outputs[bus])
+    }
+    e.meters.frames += BLOCK_FRAMES
+}

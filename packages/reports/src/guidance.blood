@@ -1,0 +1,274 @@
+namespace reports
+
+@derive(std.Json)
+pub struct Diagnosis {
+    output: Option<str> = .None
+    status: str
+    summary: str
+    action: Option<str> = .None
+}
+
+priv fn guidance(status: str, summary: str, action: str) -> Diagnosis {
+    Diagnosis { status: status.clone(), summary: summary.clone(), action: .Some(action.clone()) }
+}
+
+priv fn observation(status: str, summary: str) -> Diagnosis {
+    Diagnosis { status: status.clone(), summary: summary.clone() }
+}
+
+priv fn standby_issue(mic: MicrophoneStatus) -> Option<Diagnosis> {
+    if !mic.configured { return .None }
+    match mic.state {
+        .Unsupported => .Some(guidance("Unavailable", "Faderbird Mic requires Windows. Choose a playback output in Routing.", "Open Routing")),
+        .SetupNeeded => .Some(guidance("Setup needed", "Set up Faderbird Mic or remove it in Routing before starting the mix.", "Open Routing")),
+        .Installing => .Some(guidance("Setting up…", "Wait for Faderbird Mic setup to finish before starting the mix.", "Open Routing")),
+        .Connecting => .Some(guidance("Connecting…", "Wait for Faderbird Mic to connect before starting the mix.", "Open Routing")),
+        .Offline => .Some(guidance("Offline", "Faderbird Mic is offline. Reconnect it or remove it in Routing before starting the mix.", "Open Routing")),
+        .Connected => .None,
+    }
+}
+
+priv fn short_name(d: mixmodel.Device) -> str {
+    let name = d.name.trim()
+    if app(d) {
+        let parts = name.split("·")
+        let file = (parts.get_cloned(0) ?? name.clone()).trim()
+        if file.ends_with(".exe") { return file[..file.len() - 4].clone() }
+        return file
+    }
+    if name.starts_with("Microphone (") && name.ends_with(")") { return name[12..name.len() - 1].clone() }
+    if name.starts_with("Playback · ") { return name[12..].clone() }
+    name
+}
+
+priv fn capture_name(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64) -> str {
+    let ch = s.inputs[i]
+    if live_input(s, meters, meta, i) is .Some(m) {
+        if m.backup && !m.offline {
+            let name = if ch.fallback is .Some(fallback) { short_name(fallback) } else { "Backup microphone" }
+            return "$name (backup)"
+        }
+    }
+    short_name(ch.source)
+}
+
+priv fn detail(error: Option<str>) -> str {
+    if error is .Some(message) { " ($message)" } else { "" }
+}
+
+priv fn one_decimal(value: f32) -> str {
+    let digits = (value.abs() * 10.0).round().to_u64()
+    let prefix = if value < 0.0 { "-" } else { "" }
+    "$prefix${digits / 10}.${digits % 10}"
+}
+
+priv fn standby_diagnosis(s: mixmodel.Session, meta: Metadata, ch: mixmodel.Channel, name: str) -> Diagnosis {
+    if standby_issue(microphone_status(s, meta)) is .Some(issue) { return issue }
+    if ch.mute {
+        return guidance("Standby · Muted", "The mix is in standby and $name is muted. Review mute in Mixer, then click Start mix.", "Open Mixer to review mute")
+    }
+    if !ch.solo && any_solo(s) {
+        return guidance("Standby · Solo", "The mix is in standby and another channel is soloed. Review solos in Mixer, then click Start mix.", "Open Mixer to review solos")
+    }
+    if !mixmodel.media(ch.source) && meta.missing_inputs.contains(ch.source.id) {
+        return guidance("Standby · Offline", "$name was not found in the last device scan. Reconnect it and refresh in Routing.", "Open Routing")
+    }
+    guidance("Standby", "The mix is in standby. Click Start mix in the top-right bar to pass audio and read live levels.", "Open First call guide")
+}
+
+priv fn diagnose_route(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, j: u64, path: Route) -> Diagnosis {
+    let ch = s.inputs[i]
+    let bus = s.outputs[j]
+    let source = capture_name(s, meters, meta, i)
+    let output = short_name(bus.device)
+    match path.label {
+        "Send off" => return guidance("Send off", "$source is not sending to $output. Review and enable its send in Mixer.", "Open Mixer to review send"),
+        "Output muted" => return guidance("Output muted", "$output is muted. Review and unmute the output in Mixer to pass audio.", "Open Mixer to review output"),
+        "Stopping" => return observation("Stopping", "Audio devices are closing. Wait for standby before starting the mix or replacing a source."),
+        "Standby" => return standby_diagnosis(s, meta, ch, source),
+        "Refreshing" => return guidance("Refreshing", "Broadcast return routes pause briefly while Faderbird confirms NVIDIA Broadcast's microphone.",
+            if meta.broadcast_detected { "Open NVIDIA Broadcast" } else { "Open Routing" }),
+        "Input muted" => return guidance("Input muted", "$source is muted. Raw and chain meters still move, but nothing reaches $output.", "Open Mixer to review mute"),
+        "Solo blocked" => {
+            let summary = if offline_app_solo(s, meters).is_some() {
+                "An offline app channel still has Solo on. Clear solos in Mixer to hear this input."
+            } else {
+                "Another channel is soloed, blocking $source. Review Solo buttons in Mixer."
+            }
+            return guidance("Solo blocked", summary, "Open Mixer to review solos")
+        }
+        _ => {},
+    }
+    if !meters_fresh(s, meters, meta, i, j) || path.label == "Starting" || path.label == "Updating meters" {
+        return observation("Updating meters", "Waiting for fresh live readings matching the current routing. Hold on before judging silence.")
+    }
+    match path.label {
+        "Output offline" => guidance("Output offline", "$output is offline${detail(meta.output_errors.lookup(bus.device.id))}. Reconnect it or pick another output in Routing.", "Open Routing"),
+        "Offline" => guidance("App offline", "$source stopped or restarted. Re-add the app source in Mixer.", "Add app in Mixer"),
+        "Check mic ID" => guidance("Check mic ID", "$source has a different device ID. In Standby, open + Mic and review the replacement.", "Open Mixer"),
+        "Reconnecting" => guidance("Input offline", "$source is unavailable${detail(meta.capture_errors.lookup(ch.source.id))}. Reconnect it or choose another source in Routing.", "Open Routing"),
+        "Echo offline" => guidance("Echo offline", "Echo cancellation is waiting for its speaker reference${detail(meta.reference_error)}. Update it in Routing.", "Open Routing"),
+        "Push key" => guidance("Push key", if ch.talk {
+            "Hold-to-talk is blocking $source. Hold the push key to speak or change it in Input settings."
+        } else {
+            "Hold-to-mute is blocking $source. Release the push key or change it in Input settings."
+        }, "Open Input settings"),
+        "Blocked" => guidance("Blocked", "$source is currently blocked. Check push key, mute, solo and device settings.", "Open Input settings"),
+        "Input quiet" => guidance("Input quiet", "Route is open, but raw capture on $source is below −80 dBFS. Speak and check mic hardware mute or input device.", "Check devices in Routing"),
+        "Preview quiet" => observation("Preview quiet", "The preset preview on $source is quiet. Keep or cancel it before checking the saved effects."),
+        "Gate closed" => guidance("Gate closed", "Raw audio is arriving on $source, but the noise gate is closed. Lower the gate threshold while speaking.", "Tune Noise gate"),
+        "Chain quiet" => {
+            if first_quiet_effect(s, meters, meta, i) is .Some(fx) {
+                let label = mixmodel.label(fx)
+                guidance("Chain quiet", "Raw audio is present, but signal drops below −80 dBFS at $label.", "Tune $label")
+            } else {
+                guidance("Chain quiet", "Raw audio is present on $source, but post-chain level is below −80 dBFS. Check input gain and effects.", "Open Mixer to check gain")
+            }
+        }
+        "Mono quiet" => guidance(MONO_QUIET, "Averaging left and right puts $source below −80 dBFS on $output. Opposite signals can cancel. Try Stereo in the Mixer.", "Check output mode"),
+        "Media ducked" => guidance(DUCK_QUIET, "Media ducking is lowering $source by ${one_decimal(path.duck_reduction_db)} dB on $output. Check again after speech stops or reduce Duck media.", "Review ducking"),
+        "Low send" => guidance("Low send", "Processed signal is present, but send (${send_gain(s, i, j)} dB) + output (${bus.gain} dB) gain puts $output below −80 dBFS.", "Adjust send in Mixer"),
+        "Signal" => guidance("Signal passing", "$source is reaching $output at ${one_decimal(dsp.db(path.contribution))} dB. If your call app is still quiet, confirm its selected microphone.", "Call app setup"),
+        _ => observation("Checking", "Checking live signal status."),
+    }
+}
+
+pub fn why_silent(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, output: Option<u64>) -> Diagnosis {
+    if output is .Some(j) {
+        if i < s.inputs.len() && j < s.outputs.len() {
+            return route_diagnosis(s, meters, meta, i, j, route(s, meters, meta, i, j))
+        }
+    }
+    guidance("No output", "No output destination is configured yet. Add Faderbird Mic or a playback output in Routing.", "Open Routing")
+}
+
+priv fn route_diagnosis(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, j: u64, path: Route) -> Diagnosis {
+    let result = diagnose_route(s, meters, meta, i, j, path)
+    result.output = .Some(s.outputs[j].device.id.clone())
+    result
+}
+
+pub fn main_diagnosis(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64) -> Diagnosis {
+    why_silent(s, meters, meta, i, mixmodel.main_output(s))
+}
+
+priv fn capture_notes(mut notes: Vec<str>, ch: mixmodel.Channel, m: dsp.InputMeter, meta: Metadata) {
+    if ch.source.id.starts_with("loopback:") && (m.offline || m.backup) {
+        notes.push("Playback source unavailable. Faderbird will reconnect when the same device returns.")
+    } else if app(ch.source) && (m.offline || m.backup) {
+        notes.push(if m.backup { "Backup mic active. Re-add the app to restore its audio." }
+            else { "Source unavailable. Re-add it in Mixer." })
+    } else if !m.backup && (m.offline || !meta.context.running) && meta.replacements.contains(ch.source.id) {
+        notes.push("A microphone with the same name has a different device ID. In Standby, open + Mic and review the replacement.")
+    } else if m.offline {
+        notes.push("Microphone unavailable. Faderbird will retry the saved device ID.")
+    } else if m.backup {
+        notes.push("Backup mic active. Faderbird will switch back when the primary returns.")
+    }
+}
+
+priv fn quiet_notes(mut notes: Vec<str>, s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64, m: dsp.InputMeter) {
+    let low_send = false
+    let mono_quiet = false
+    let duck_quiet = false
+    let signal_present = false
+    for j in 0..s.outputs.len() {
+        let path = route(s, meters, meta, i, j)
+        signal_present = signal_present || path.signal_present
+        low_send = low_send || path.label == "Low send"
+        mono_quiet = mono_quiet || path.label == MONO_QUIET
+        duck_quiet = duck_quiet || path.label == DUCK_QUIET
+    }
+    if duck_quiet {
+        notes.push("Media ducking is lowering the quiet send. Check again after the microphone goes quiet.")
+    }
+    if mono_quiet {
+        notes.push("Mono averages left and right. Opposite phases can cancel. Try Stereo on the quiet output.")
+    } else if !signal_present && !duck_quiet && m.raw < FLOOR {
+        notes.push("No raw signal above −80 dBFS. Speak and check the device mute and input level.")
+    } else if !signal_present && !duck_quiet && m.peak < FLOOR {
+        if auditioning(meta, s.inputs[i].source.id) {
+            notes.push("Finish the preset preview to check the saved chain.")
+        } else if gate_blocked(s, meters, meta, i, m) {
+            notes.push("Gate closed. Check the threshold while speaking.")
+        } else {
+            notes.push("The raw signal is present. Check gain and the first quiet effect in the chain.")
+        }
+    }
+    if low_send { notes.push("Check the send and output gain on the quiet route.") }
+}
+
+priv fn direct_broadcast_send(s: mixmodel.Session, ch: mixmodel.Channel) -> bool {
+    for j in 0..std.num.min(ch.sends.len(), s.outputs.len()) {
+        if ch.sends[j] && mixmodel.is_mixer(s.outputs[j].device) { return true }
+    }
+    false
+}
+
+priv fn chain_notes(mut notes: Vec<str>, s: mixmodel.Session, meta: Metadata, ch: mixmodel.Channel) {
+    if mixmodel.active(ch, .Agc) && mixmodel.active(ch, .Normalize) {
+        notes.push("Auto gain and normalisation are both adjusting level. Try one at a time.")
+    }
+    if mixmodel.active(ch, .Limit) {
+        let k = ch.stages.len()
+        while k > 0 {
+            k -= 1
+            if !ch.stages[k].on { continue }
+            if ch.stages[k].kind != .Limit {
+                notes.push("Move the limiter after the final active effect to protect the output.")
+            }
+            break
+        }
+    }
+    if mixmodel.active(ch, .Suppression) && meta.broadcast_noise_removal &&
+        (ch.source.name.contains("NVIDIA Broadcast") || ((meta.broadcast_mix ?? s.broadcast_mix) && direct_broadcast_send(s, ch))) {
+        notes.push("Two denoisers on the Broadcast path can dull consonants. Try just one.")
+    }
+}
+
+pub fn route_notes(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64) -> Vec<str> {
+    if i >= s.inputs.len() { return [] }
+    let live = live_input(s, meters, meta, i)
+    if meta.context.running && live.is_none() { return ["Waiting for updated meter readings."] }
+    let ch = s.inputs[i]
+    let m = live ?? dsp.InputMeter {}
+    let notes: Vec<str> = []
+    if meta.context.stopping {
+        notes.push("Wait for the mix to finish stopping.")
+    } else if !meta.context.running {
+        notes.push("Start the mix for live readings.")
+    }
+    if live.is_some() {
+        if meta.capture_errors.lookup(ch.source.id) is .Some(error) { notes.push(error) }
+    }
+    capture_notes(mut notes, ch, m, meta)
+    let echo = echo_blocked(ch, s, meters, meta)
+    if echo {
+        notes.push("Waiting for the echo reference. Reconnect it or choose another device in Routing.")
+        if meta.reference_error is .Some(error) { notes.push(error.clone()) }
+    }
+    if ch.solo && m.offline && app(ch.source) {
+        notes.push("This offline app still has Solo on. Clear all solos in Mixer to hear blocked inputs.")
+    }
+    if m.plugin_meter_dry { notes.push(DRY_PLUGIN_NOTE.clone()) }
+    if ch.mute {
+        notes.push("Input muted. Meters before mute still show processing.")
+    } else if !ch.solo && any_solo(s) {
+        notes.push(if offline_app_solo(s, meters).is_some() {
+            "An offline app still has Solo on. Clear all solos in Mixer to hear blocked inputs."
+        } else { "Another source is soloed." })
+    } else if live.is_some() && !m.offline && !echo && ch.key != 0 && !m.audible {
+        notes.push("Push key is blocking this input.")
+    }
+    if !ch.sends.contains(true) {
+        notes.push("No sends enabled. Choose an output in Routing.")
+    } else {
+        let unmuted = false
+        for j in 0..s.outputs.len() { if enabled(s, i, j) && !s.outputs[j].mute { unmuted = true } }
+        if !unmuted { notes.push("All selected outputs are muted.") }
+    }
+    if m.raw >= 0.999 { notes.push("Input at full scale. Lower the device gain before processing.") }
+    if live.is_some() && m.audible { quiet_notes(mut notes, s, meters, meta, i, m) }
+    if !auditioning(meta, ch.source.id) { chain_notes(mut notes, s, meta, ch) }
+    notes
+}

@@ -1,0 +1,340 @@
+namespace compare;
+
+pub const MAX_SECONDS: u64 = 10
+pub const TAKE_TTL_MS: u64 = 300000
+priv const MAX_FRAMES: u64 = MAX_SECONDS * dsp.SAMPLE_RATE
+priv const RECORD_MS: u64 = MAX_SECONDS * 1000
+priv const IO_GRACE_MS: u64 = 3000
+
+@derive(Copy, Eq)
+pub enum Phase { Empty, Recording, Captured, Rendering, Ready, Playing }
+
+@derive(Copy)
+pub struct Status {
+    pub phase: Phase
+    pub duration_frames: u64
+    pub progress_frames: u64
+    pub pair_peak: Peak
+    pub playback_gain: f32
+}
+
+pub struct Provenance {
+    pub take_id: u64
+    pub input: str
+    pub started_at_ms: u64
+    pub stage: Option<mixmodel.Fx>
+    pub paired: bool
+}
+
+@derive(Copy)
+pub struct Playback {
+    pub after: bool = false
+    pub stage: Option<mixmodel.Fx> = .None
+    pub live: bool
+}
+
+/// A worker-owned take. All clock arguments use the same monotonic millisecond clock.
+pub struct Lab {
+    priv phase: Phase = .Empty
+    priv input: str = ""
+    priv output: str = ""
+    priv after: bool = false
+    priv now_ms: u64 = 0
+    priv operation_ms: u64 = 0
+    priv started_at_ms: u64 = 0
+    priv first_packet_ms: Option<u64> = .None
+    priv take_id: u64 = 0
+    priv total_frames: u64 = 0
+    priv progress_frames: u64 = 0
+    priv raw: Vec<f32> = []
+    priv capture_peaks: Vec<f32> = []
+    priv before_audio: Vec<f32> = []
+    priv after_audio: Vec<f32> = []
+    priv envelope: Vec<Peak> = []
+    priv pair_peak: Peak = Peak {}
+    priv playback_gain: f32 = 1.0
+    priv tune: Option<Tuning> = .None
+    priv render_job: Option<RenderJob> = .None
+}
+
+pub fn Lab.new() -> Lab { Lab {} }
+
+pub fn Lab.busy(l: Lab) -> bool {
+    l.phase is .Recording | .Rendering | .Playing
+}
+
+pub fn Lab.recording(l: Lab) -> bool { l.phase == .Recording }
+
+pub fn Lab.ready(l: Lab) -> bool { l.phase is .Ready | .Playing }
+
+pub fn Lab.playing(l: Lab) -> Option<bool> {
+    if l.phase == .Playing { .Some(l.after) } else { .None }
+}
+
+pub fn Lab.input_id(l: Lab) -> str { l.input.clone() }
+
+pub fn Lab.output_id(l: Lab) -> str { l.output.clone() }
+
+pub fn Lab.provenance(l: Lab) -> Option<Provenance> {
+    if l.phase == .Empty { return .None }
+    let stage: Option<mixmodel.Fx> = if l.tune is .Some(t) { t.stage } else { .None }
+    .Some(Provenance {
+        take_id: l.take_id, input: l.input.clone(), started_at_ms: l.started_at_ms,
+        stage, paired: l.ready()
+    })
+}
+
+pub fn Lab.status(l: Lab) -> Status {
+    Status {
+        phase: l.phase, duration_frames: l.total_frames, progress_frames: l.progress_frames,
+        pair_peak: if l.ready() { l.pair_peak } else { Peak {} }, playback_gain: l.playback_gain
+    }
+}
+
+priv fn seconds(frames: u64) -> f32 { frames.to_f32() / dsp.SAMPLE_RATE.to_f32() }
+
+pub fn Lab.duration(l: Lab) -> f32 { seconds(l.total_frames) }
+
+pub fn Lab.position(l: Lab) -> f32 {
+    if l.phase == .Playing { seconds(l.progress_frames) } else { 0.0 }
+}
+
+pub fn Lab.peaks(l: Lab) -> Vec<Peak> {
+    if l.ready() { l.envelope.clone() } else { [] }
+}
+
+pub fn Lab.recording_peaks(l: Lab) -> Vec<f32> {
+    if l.recording() { l.capture_peaks.clone() } else { [] }
+}
+
+priv fn Lab.discard_render(mut l: Lab) {
+    l.tune = .None
+    l.render_job = .None
+    l.before_audio = []
+    l.after_audio = []
+    l.envelope = []
+    l.pair_peak = Peak {}
+    l.playback_gain = 1.0
+    l.output = ""
+    l.total_frames = l.raw.len() / 2
+    l.progress_frames = 0
+    l.phase = if l.raw.is_empty() { .Empty } else { .Captured }
+}
+
+/// Discard all retained audio, including a partially rendered pair.
+pub fn Lab.clear(mut l: Lab) {
+    l.raw = []
+    l.capture_peaks = []
+    l.input = ""
+    l.first_packet_ms = .None
+    l.discard_render()
+}
+
+@overflow(wrap)
+priv fn next_take_id(id: u64) -> u64 { id + 1 }
+
+pub fn Lab.start_record(mut l: Lab, input: str, session: mixmodel.Session, devices: mixmodel.Devices, now_ms: u64) fails { Error } {
+    l.check_time(now_ms)?
+    if l.busy() { fail .Busy }
+    check_input(input, session, devices)?
+    l.clear()
+    l.input = input.clone()
+    l.raw = Vec.with_capacity(MAX_FRAMES * 2)
+    l.capture_peaks = Vec.with_capacity(MAX_PEAKS)
+    l.started_at_ms = l.now_ms
+    l.operation_ms = l.now_ms
+    l.take_id = next_take_id(l.take_id)
+    l.phase = .Recording
+}
+
+/// Supply a verified raw primary packet at 48 kHz. A packet may be a partial block.
+pub fn Lab.offer(mut l: Lab, samples: Vec<f32>) fails { Error } {
+    if !l.recording() { return }
+    let count = samples.len()
+    if count == 0 || count > dsp.BLOCK_SAMPLES || count % 2 != 0 { fail .InvalidBlock }
+    l.capture(samples, count / 2)
+}
+
+priv fn Lab.capture(mut l: Lab, samples: [f32], count: u64) {
+    if l.first_packet_ms.is_none() { l.first_packet_ms = .Some(l.now_ms) }
+    let frames = std.num.min(count, MAX_FRAMES - l.total_frames)
+    for i in 0..frames {
+        let left = if samples.is_empty() { 0.0 } else { finite(samples[2 * i]) }
+        let right = if samples.is_empty() { 0.0 } else { finite(samples[2 * i + 1]) }
+        l.raw.push(left)
+        l.raw.push(right)
+        let bin = l.total_frames * MAX_PEAKS / MAX_FRAMES
+        if bin == l.capture_peaks.len() { l.capture_peaks.push(0.0) }
+        l.capture_peaks[bin] = l.capture_peaks[bin].max(left.abs()).max(right.abs())
+        l.total_frames += 1
+    }
+    l.progress_frames = l.total_frames
+    if l.total_frames == MAX_FRAMES { l.stop() }
+}
+
+/// Keep primary gaps only after the first real packet, and discard interrupted captures.
+pub fn Lab.offer_from(mut l: Lab, input: str, path: dsp.CapturePath, packet: Option<Vec<f32>>) fails { Error } {
+    if !l.recording() || l.input != input { return }
+    if path != .Primary {
+        l.clear()
+        fail .CaptureInterrupted
+    }
+    if packet is .Some(samples) {
+        l.offer(samples)?
+    } else if l.first_packet_ms.is_some() {
+        l.capture([], dsp.BLOCK_FRAMES)
+    }
+}
+
+pub fn Lab.stop(mut l: Lab) {
+    if l.phase == .Playing {
+        l.output = ""
+        l.phase = .Ready
+        l.progress_frames = 0
+    } else if l.recording() {
+        if l.raw.is_empty() {
+            l.clear()
+        } else {
+            l.capture_peaks = []
+            l.phase = .Captured
+            l.progress_frames = 0
+        }
+    }
+}
+
+pub fn Lab.render(mut l: Lab, channel: mixmodel.Channel, stage: Option<mixmodel.Fx>, now_ms: u64) fails { Error } {
+    l.check_time(now_ms)?
+    if l.busy() { fail .Busy }
+    if l.raw.is_empty() { fail .NoAudio }
+    if l.input != channel.source.id || !eligible(channel.source) { fail .MicrophoneUnavailable }
+    l.discard_render()
+    let plan = tuning(channel, stage)?
+    let delay = (plan.channel.delay.to_f32() * 48.0).to_u64()
+    l.total_frames += delay
+    l.envelope = Vec.filled(std.num.min(l.total_frames, MAX_PEAKS), Peak {})
+    if stage.is_some() { l.before_audio = Vec.with_capacity(l.total_frames * 2) }
+    l.after_audio = Vec.with_capacity(l.total_frames * 2)
+    l.render_job = .Some(new_render_job(plan))
+    l.tune = .Some(move plan)
+    l.operation_ms = l.now_ms
+    l.phase = .Rendering
+}
+
+priv fn Lab.check_time(mut l: Lab, now_ms: u64) fails { Error } {
+    l.now_ms = std.num.max(l.now_ms, now_ms)
+    if l.phase != .Empty && l.now_ms - l.started_at_ms >= TAKE_TTL_MS {
+        l.clear()
+        fail .Expired
+    }
+    let elapsed = l.now_ms - l.operation_ms
+    if l.phase == .Recording {
+        if l.first_packet_ms is .Some(first) {
+            if l.now_ms - first >= RECORD_MS || elapsed >= RECORD_MS + IO_GRACE_MS { l.stop() }
+        } else if elapsed >= RECORD_MS + IO_GRACE_MS {
+            l.clear()
+            fail .NoAudio
+        }
+    } else if l.phase == .Rendering && elapsed >= RECORD_MS {
+        l.discard_render()
+        fail .TimedOut
+    } else if l.phase == .Playing && elapsed >= (l.total_frames * 1000 / dsp.SAMPLE_RATE) + IO_GRACE_MS {
+        l.stop()
+        fail .TimedOut
+    }
+}
+
+/// Advance bounded offline work and enforce watchdogs before capture or output.
+pub fn Lab.tick(mut l: Lab, now_ms: u64) fails { Error } {
+    l.check_time(now_ms)?
+    if l.phase != .Rendering { return }
+    let pending = std.mem.replace(mut l.render_job, .None)
+    let .Some(job) = pending else { return }
+    let active = std.mem.replace(mut l.tune, .None)
+    let .Some(t) = active else { return }
+    for _ in 0..BLOCKS_PER_TICK {
+        render_block(mut l, mut job, t)
+        if job.frame == l.total_frames {
+            let peak = PLAYBACK_PEAK.max(l.pair_peak.before).max(l.pair_peak.after)
+            l.playback_gain = PLAYBACK_PEAK / peak
+            l.phase = .Ready
+            l.tune = .Some(move t)
+            return
+        }
+    }
+    l.tune = .Some(move t)
+    l.render_job = .Some(move job)
+}
+
+/// Revalidate against an edited session before continuing any work or playback.
+pub fn Lab.sync(mut l: Lab, session: mixmodel.Session, live: bool) fails { Error } {
+    if l.phase == .Empty { return }
+    let .Some(i) = input_index(session, l.input) else {
+        l.clear()
+        fail .MicrophoneUnavailable
+    }
+    if !eligible(session.inputs[i].source) {
+        l.clear()
+        fail .MicrophoneUnavailable
+    }
+    if l.tune is .Some(t) && !matches_tuning(t, session.inputs[i]) {
+        l.discard_render()
+        fail .Stale
+    }
+    if l.phase == .Playing && live && output_captured(session, l.output) {
+        l.stop()
+        fail .OutputCaptured
+    }
+}
+
+/// Revalidate an active endpoint against refreshed device discovery data.
+pub fn Lab.sync_devices(mut l: Lab, devices: mixmodel.Devices) fails { Error } {
+    if l.recording() {
+        for device in devices.inputs {
+            if device.id == l.input && eligible(device) { return }
+        }
+        l.clear()
+        fail .CaptureInterrupted
+    }
+    if l.phase == .Playing && (try check_output(l.output, devices)).is_err() {
+        l.stop()
+        fail .HeadphonesRequired
+    }
+}
+
+pub fn Lab.play(mut l: Lab, output: str, request: Playback, session: mixmodel.Session, devices: mixmodel.Devices, now_ms: u64) fails { Error } {
+    l.check_time(now_ms)?
+    if l.busy() { fail .Busy }
+    l.sync(session, request.live)?
+    let .Some(t) = l.tune else { fail .NotRendered }
+    if t.stage != request.stage {
+        l.discard_render()
+        fail .Stale
+    }
+    check_output(output, devices)?
+    if request.live && output_captured(session, output) { fail .OutputCaptured }
+    l.output = output.clone()
+    l.after = request.after
+    l.progress_frames = 0
+    l.operation_ms = l.now_ms
+    l.phase = .Playing
+}
+
+/// Fill a reusable stereo block. A true return includes the final, silence-padded block.
+pub fn Lab.next_block(mut l: Lab, mut samples: Vec<f32>) -> bool {
+    for sample in mut samples { sample = 0.0 }
+    if l.phase != .Playing || samples.len() != dsp.BLOCK_SAMPLES { return false }
+    let source = if l.after { l.after_audio.view_of() }
+        else if !l.before_audio.is_empty() { l.before_audio.view_of() }
+        else { l.raw.view_of() }
+    let count = std.num.min(dsp.BLOCK_FRAMES, l.total_frames - l.progress_frames)
+    let start = l.progress_frames * 2
+    for s in 0..(count * 2) {
+        if start + s < source.len() {
+            let sample = finite(source[start + s]) * l.playback_gain
+            samples[s] = sample.clamp(-PLAYBACK_PEAK, PLAYBACK_PEAK)
+        }
+    }
+    l.progress_frames += count
+    if l.progress_frames == l.total_frames { l.stop() }
+    true
+}

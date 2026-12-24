@@ -1,0 +1,7 @@
+Package {
+    name: "reports"
+    deps: [
+        Dep { name: "mixmodel", source: .Path { path: "../mixmodel" } }
+        Dep { name: "dsp", source: .Path { path: "../dsp" } }
+    ]
+}

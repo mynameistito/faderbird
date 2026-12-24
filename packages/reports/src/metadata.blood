@@ -1,0 +1,104 @@
+namespace reports
+
+@derive(std.Json)
+pub struct PresetPreview {
+    input: str
+    name: str
+}
+
+pub struct PresetMatch {
+    current: Option<str> = .None
+    alternate: Option<str> = .None
+}
+
+pub struct PluginControl {
+    id: str
+    name: str
+    initial: f64
+}
+
+pub struct Microphone {
+    driver_installed: bool = false
+    connecting: bool = false
+    installing: bool = false
+    error: str = ""
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MicrophoneState { Unsupported, SetupNeeded, Installing, Connecting, Offline, Connected }
+
+@derive(std.Json)
+pub struct MicrophoneStatus {
+    supported: bool
+    driver_installed: bool
+    connected: bool
+    connecting: bool
+    installing: bool
+    configured: bool
+    state: MicrophoneState
+    error: str
+}
+
+@derive(std.Json)
+pub struct AutosaveStatus {
+    state: str = "idle"
+    pending: bool = false
+    message: Option<str> = .None
+}
+
+pub struct Metadata {
+    context: mixmodel.Context = mixmodel.Context {}
+    microphone: Microphone = Microphone {}
+    autosave: AutosaveStatus = AutosaveStatus {}
+    preview: Option<PresetPreview> = .None
+    presets: Map<str, PresetMatch> = Map.new()
+    plugin_controls: Map<str, Vec<PluginControl>> = Map.new()
+    missing_inputs: Set<str> = Set.new()
+    replacements: Map<str, mixmodel.Device> = Map.new()
+    capture_errors: Map<str, str> = Map.new()
+    output_errors: Map<str, str> = Map.new()
+    reference_error: Option<str> = .None
+    error: str = ""
+    broadcast: str = ""
+    broadcast_detected: bool = false
+    broadcast_mix: Option<bool> = .None
+    broadcast_noise_removal: bool = false
+    refreshing: bool = false
+    mcp_url: str = ""
+    loopback_supported: bool = false
+
+    // The host compares the worker topology and capture generation before
+    // stamping this report. A synchronous host can set this on its own DSP snapshot.
+    topology_current: bool = false
+    meter_preview_input: Option<str> = .None
+    // Latest worker counters, keyed by input ID, for queued failover reports.
+    capture_changes: Map<str, u64> = Map.new()
+    // Host-maintained review revisions must survive fallback and source edits.
+    capture_revisions: Map<str, u64> = Map.new()
+    // Earliest valid DSP edit per output ID.
+    media_edits: Map<str, u64> = Map.new()
+    // Supply a delivery watermark even for uninterrupted outputs (zero).
+    last_missed_frames: Map<str, u64> = Map.new()
+    current_edit: Option<u64> = .None
+}
+
+pub fn microphone_status(s: mixmodel.Session, meta: Metadata) -> MicrophoneStatus {
+    let supported = meta.context.windows
+    let connected = meta.context.mic_connected
+    let mic = meta.microphone
+    let driver_installed = connected || mic.driver_installed
+    let state: MicrophoneState = if !supported { .Unsupported }
+        else if connected { .Connected }
+        else if mic.connecting && mic.installing { .Installing }
+        else if mic.connecting { .Connecting }
+        else if !driver_installed { .SetupNeeded }
+        else { .Offline }
+    let configured = for bus in s.outputs {
+        if mixmodel.is_mixer(bus.device) { break true }
+    } else { false }
+    MicrophoneStatus {
+        supported, connected, driver_installed, connecting: mic.connecting, installing: mic.installing,
+        configured, state, error: mic.error.clone()
+    }
+}
