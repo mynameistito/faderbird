@@ -1,0 +1,145 @@
+namespace mixmodel
+
+pub fn fail_if(condition: bool, message: str) fails { Error } {
+    if condition { fail Error { message: message.clone() } }
+}
+
+pub fn playback(d: Device) -> bool {
+    !is_mixer(d) && !media(d) && !std.text.ascii_lower_str(d.name).contains("16ch")
+}
+
+pub fn cable(d: Device) -> bool {
+    let name = std.text.ascii_lower_str(d.name)
+    name.contains("cable") && !name.contains("16ch")
+}
+
+pub fn main_output(s: Session) -> Option<u64> {
+    for j in 0..s.outputs.len() {
+        if is_mixer(s.outputs[j].device) { return .Some(j) }
+    }
+    if s.outputs.is_empty() { .None } else { .Some(0) }
+}
+
+pub fn migrate_main(mut s: Session) -> bool {
+    for bus in mut s.outputs {
+        if is_mixer(bus.device) {
+            let changed = bus.device != virtual_mic()
+            bus.device = virtual_mic()
+            return changed
+        }
+    }
+    if !s.outputs.is_empty() && cable(s.outputs[0].device) {
+        s.outputs[0].device = virtual_mic()
+        return true
+    }
+    false
+}
+
+pub fn add_bus(mut s: Session, d: Device) {
+    for bus in s.outputs {
+        if bus.device.id == d.id || (is_mixer(bus.device) && is_mixer(d)) { return }
+    }
+    s.outputs.push(Bus { device: d.clone() })
+    for ch in mut s.inputs {
+        ch.sends.push(false)
+        ch.send_gain.push(0.0)
+    }
+}
+
+pub fn remove_bus(mut s: Session, j: u64) fails { Error } {
+    fail_if(j >= s.outputs.len(), "Unknown output.")?
+    check_shape(s)?
+    if is_mixer(s.outputs[j].device) { s.broadcast_mix = false }
+    let _ = s.outputs.try_remove(j)
+    for ch in mut s.inputs {
+        let _ = ch.sends.try_remove(j)
+        let _ = ch.send_gain.try_remove(j)
+    }
+}
+
+pub fn input_index(s: Session, id: str) -> u64 fails { Error } {
+    for i in 0..s.inputs.len() {
+        if s.inputs[i].source.id == id { return i }
+    }
+    fail Error { message: "Unknown input ID. Check get_status." }
+}
+
+pub fn output_index(s: Session, id: str) -> u64 fails { Error } {
+    for j in 0..s.outputs.len() {
+        if s.outputs[j].device.id == id { return j }
+    }
+    fail Error { message: "Unknown output ID. Check get_status." }
+}
+
+pub fn check_shape(s: Session) fails { Error } {
+    for ch in s.inputs {
+        fail_if(ch.sends.len() != s.outputs.len() || ch.send_gain.len() != s.outputs.len(),
+            "Channel sends do not match output count.")?
+    }
+}
+
+// Reverse reachability also finds indirect returns via other playback buses.
+pub fn routes_to(s: Session, target: Device -> bool) -> Vec<bool> {
+    let reaches: Vec<bool> = []
+    let pending: Vec<u64> = []
+    for j in 0..s.outputs.len() {
+        let hit = target(s.outputs[j].device)
+        reaches.push(hit)
+        if hit { pending.push(j) }
+    }
+    while !pending.is_empty() {
+        let .Some(j) = pending.try_pop() else { break }
+        for ch in s.inputs {
+            if !ch.source.id.starts_with("loopback:") || j >= ch.sends.len() || !ch.sends[j] { continue }
+            if playback_index(ch.source.id, s) is .Some(i) {
+                if !reaches[i] {
+                    reaches[i] = true
+                    pending.push(i)
+                }
+            }
+        }
+    }
+    reaches
+}
+
+priv fn playback_index(id: str, s: Session) -> Option<u64> {
+    if !id.starts_with("loopback:") { return .None }
+    for i in 0..s.outputs.len() {
+        if s.outputs[i].device.id == id[9..id.len()] { return .Some(i) }
+    }
+    .None
+}
+
+// Peel buses with no incoming playback sends. Any remainder contains a cycle.
+pub fn playback_cycle(s: Session) -> bool {
+    let incoming: Vec<u64> = []
+    let sources: Vec<Option<u64>> = []
+    for _ in s.outputs {
+        incoming.push(0)
+        sources.push(.None)
+    }
+    for i in 0..s.inputs.len() {
+        let .Some(from) = playback_index(s.inputs[i].source.id, s) else { continue }
+        sources[from] = .Some(i)
+        for j in 0..std.num.min(s.outputs.len(), s.inputs[i].sends.len()) {
+            if s.inputs[i].sends[j] { incoming[j] += 1 }
+        }
+    }
+    let pending: Vec<u64> = []
+    for j in 0..incoming.len() {
+        if incoming[j] == 0 { pending.push(j) }
+    }
+    let count: u64 = 0
+    while !pending.is_empty() {
+        let .Some(from) = pending.try_pop() else { break }
+        count += 1
+        let .Some(i) = sources[from] else { continue }
+        for j in 0..std.num.min(s.outputs.len(), s.inputs[i].sends.len()) {
+            if s.inputs[i].sends[j] {
+                incoming[j] -= 1
+                if incoming[j] == 0 { pending.push(j) }
+            }
+        }
+    }
+    count != s.outputs.len()
+}

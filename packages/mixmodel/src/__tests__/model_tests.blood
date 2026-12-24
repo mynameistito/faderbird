@@ -1,0 +1,9 @@
+namespace mixmodel
+
+test "session codec uses existing string tags and maps" {
+    assert std.json.encode(Fx.Eq) == r#""Eq""#
+    let s = Session { outputs: [Bus { device: virtual_mic() }] }
+    let saved = std.json.encode(s)
+    let restored = std.json.decode<Session>(saved)?
+    assert restored.outputs[0].device == virtual_mic()
+}

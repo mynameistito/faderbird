@@ -1,4 +1,6 @@
 /target
+**/.blood/
+**/blood-out/
 /dist
 .env
 .env.*

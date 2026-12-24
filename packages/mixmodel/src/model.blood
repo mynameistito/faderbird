@@ -1,0 +1,128 @@
+namespace mixmodel
+
+pub struct Error {
+    message: str
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Fx {
+    HighPass
+    Echo
+    Suppression
+    Dereverb
+    Gate
+    Expand
+    Eq
+    DeEss
+    Compress
+    Agc
+    Normalize
+    LowPass
+    Pitch
+    Drive
+    Reverb
+    Plugin
+    Limit
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum OutputMode { Stereo, Mono, Swap }
+
+@derive(Eq, std.Json)
+pub struct Device {
+    id: str
+    name: str
+}
+
+@derive(std.Json)
+pub struct Stage {
+    kind: Fx
+    on: bool
+    values: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct Channel {
+    source: Device
+    fallback: Option<Device> = .None
+    gain: f64 = 0.0
+    pan: f64 = 0.0
+    delay: f64 = 0.0
+    mute: bool = false
+    solo: bool = false
+    mono: bool = true
+    stages: Vec<Stage>
+    sends: Vec<bool>
+    send_gain: Vec<f64> = []
+    plugin: Option<str> = .None
+    controls: Map<str, f64> = Map.new()
+    key: u8 = 0
+    talk: bool = true
+}
+
+@derive(std.Json)
+pub struct Bus {
+    device: Device
+    gain: f64 = 0.0
+    mute: bool = false
+    mode: OutputMode = .Stereo
+    duck_db: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Session {
+    inputs: Vec<Channel> = []
+    outputs: Vec<Bus> = []
+    reference: Option<Device> = .None
+    broadcast_mix: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct Volume {
+    percent: f64
+    mute: bool
+}
+
+@derive(std.Json)
+pub struct Devices {
+    inputs: Vec<Device> = []
+    outputs: Vec<Device> = []
+    apps: Vec<Device> = []
+    paused_apps: Vec<Device> = []
+    headphones: Vec<str> = []
+    volumes: Map<str, Volume> = Map.new()
+}
+
+pub fn virtual_mic() -> Device {
+    Device { id: "voxarc:mic", name: "Faderbird Mic" }
+}
+
+pub fn is_mixer(d: Device) -> bool {
+    d.id == "voxarc:mic" || d.id == "blood:mic"
+}
+
+pub fn media(d: Device) -> bool {
+    d.id.starts_with("pid:") || d.id.starts_with("loopback:")
+}
+
+pub fn loopback(d: Device) -> Device {
+    Device { id: "loopback:${d.id}", name: "Playback · ${d.name}" }
+}
+
+pub fn active(c: Channel, kind: Fx) -> bool {
+    for fx in c.stages {
+        if fx.kind == kind { return fx.on }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct Switches {
+    any_solo: bool = false
+    pressed: bool = false
+}
+
+pub fn audible(c: Channel, switches: Switches) -> bool {
+    !c.mute && (!switches.any_solo || c.solo) && (c.key == 0 || c.talk == switches.pressed)
+}

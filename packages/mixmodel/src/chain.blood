@@ -1,0 +1,103 @@
+namespace mixmodel
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EffectEdit {
+    input: str
+    effect: Fx
+    enabled: Option<bool>
+    parameters: Option<Map<str, f64>>
+    reset: Option<bool>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MoveEffect {
+    input: str
+    effect: Fx
+    position: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PluginEdit {
+    input: str
+    path: Option<str>
+    controls: Option<Map<str, f64>>
+}
+
+pub fn stage_index(ch: Channel, kind: Fx) -> u64 fails { Error } {
+    for k in 0..ch.stages.len() {
+        if ch.stages[k].kind == kind { return k }
+    }
+    fail Error { message: "Missing effect stage." }
+}
+
+priv fn parameter_index(spec: Vec<Param>, name: str) -> u64 fails { Error } {
+    let wanted = std.text.ascii_lower_str(name)
+    for k in 0..spec.len() {
+        if std.text.ascii_lower_str(spec[k].name) == wanted { return k }
+    }
+    fail Error { message: "Unknown parameter. Check get_chain." }
+}
+
+priv fn update_effect(mut s: Session, a: EffectEdit, ctx: Context) fails { Error } {
+    let i = input_index(s, a.input)?
+    let k = stage_index(s.inputs[i], a.effect)?
+    let fx = s.inputs[i].stages[k].clone()
+    if a.enabled is .Some(on) { fx.on = on }
+    if a.reset ?? false { fx.values = stage(a.effect).values }
+    if a.parameters is .Some(patch) {
+        let spec = params(a.effect)
+        let seen: Set<u64> = Set.new()
+        for name in patch.keys_view() {
+            let j = parameter_index(spec, name)?
+            fail_if(!seen.insert(j), "Duplicate effect parameter.")?
+            let .Some(value) = patch.lookup(name) else { continue }
+            bounded(value, spec[j].min, spec[j].max, name)?
+            fx.values[j] = value
+        }
+    }
+    if fx.kind == .Plugin && fx.on &&
+        (!s.inputs[i].stages[k].on || s.inputs[i].stages[k].values != fx.values) {
+        let .Some(path) = s.inputs[i].plugin else { fail Error { message: "Select a VST3 effect first." } }
+        fail_if(!ctx.plugins.contains(path), "VST3 effect unavailable. Rescan or select another effect.")?
+    }
+    s.inputs[i].stages[k] = move fx
+}
+
+priv fn move_effect(mut s: Session, a: MoveEffect) fails { Error } {
+    let i = input_index(s, a.input)?
+    let k = stage_index(s.inputs[i], a.effect)?
+    fail_if(a.position < 1 || a.position > s.inputs[i].stages.len(), "Invalid chain position.")?
+    let to = a.position - 1
+    while k != to {
+        let next = if k < to { k + 1 } else { k - 1 }
+        s.inputs[i].stages.swap(k, next)
+        k = next
+    }
+}
+
+priv fn update_plugin(mut s: Session, a: PluginEdit, ctx: Context) fails { Error } {
+    let i = input_index(s, a.input)?
+    if a.path is .Some(path) {
+        fail_if(a.controls.is_some(), "Set controls after enabling the selected plugin.")?
+        if path == "none" {
+            s.inputs[i].plugin = .None
+            s.inputs[i].controls = Map.new()
+        } else {
+            fail_if(!ctx.plugins.contains(path), "Use an exact scanned VST3 path.")?
+            if s.inputs[i].plugin != .Some(path.clone()) { s.inputs[i].controls = Map.new() }
+            s.inputs[i].plugin = .Some(path.clone())
+        }
+        bypass_plugin(mut s.inputs[i])
+    }
+    if a.controls is .Some(patch) {
+        let ids = ctx.controls.lookup(a.input) ?? []
+        for id in patch.keys_view() {
+            fail_if(!active(s.inputs[i], .Plugin) || !ids.contains(id),
+                "Unknown control. Enable the insert, start mixing and check get_chain.")?
+            if patch.lookup(id) is .Some(value) { s.inputs[i].controls.insert(id.clone(), value) }
+        }
+    }
+}

@@ -1,0 +1,103 @@
+namespace mixmodel
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CaptureState { Standby, Starting, Offline, Primary, Backup }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CaptureReview {
+    fallback_id: str
+    state: CaptureState
+    revision: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SendPatch {
+    input: str
+    output: str
+    expected_enabled: bool
+    enabled: bool
+    expected_capture: Option<CaptureReview> = .None
+}
+
+pub struct Context {
+    running: bool = false
+    stopping: bool = false
+    windows: bool = false
+    mic_connected: bool = false
+    reviews: Map<str, CaptureReview> = Map.new()
+    plugins: Vec<str> = []
+    controls: Map<str, Vec<str>> = Map.new()
+    broadcast_source: str = ""
+    pending_source: Option<str> = .None
+}
+
+pub fn active_sends(s: Session, i: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for j in 0..s.outputs.len() {
+        if s.inputs[i].sends[j] { ids.push(s.outputs[j].device.id.clone()) }
+    }
+    ids
+}
+
+pub fn broadcast_input(ch: Channel) -> bool {
+    if ch.source.name.contains("NVIDIA Broadcast") { return true }
+    if ch.fallback is .Some(fb) { return fb.name.contains("NVIDIA Broadcast") }
+    false
+}
+
+pub fn feedback(s: Session, source_name: str) -> bool {
+    let name = source_name.trim()
+    let dynamic = name.is_empty() || name.contains("System Default")
+    let to_cable = dynamic || std.text.lower(name).contains("cable")
+    let to_mic = dynamic || name.contains("Faderbird Mic") || name.contains("VoxArc Mic")
+    if !to_cable && !to_mic { return false }
+    let returns = routes_to(s, { d => (to_cable && cable(d)) || (to_mic && is_mixer(d)) })
+    for ch in s.inputs {
+        if !broadcast_input(ch) { continue }
+        for j in 0..std.num.min(ch.sends.len(), returns.len()) {
+            if ch.sends[j] && returns[j] { return true }
+        }
+    }
+    false
+}
+
+pub fn validate_edit(s: Session, ctx: Context) fails { Error } {
+    validate(s)?
+    fail_if(ctx.running && (s.inputs.is_empty() || s.outputs.is_empty()),
+        "Stop the mix before removing its last input or output.")?
+    fail_if(feedback(s, ctx.broadcast_source), "This would route NVIDIA Broadcast back into itself.")?
+    if ctx.pending_source is .Some(name) {
+        fail_if(feedback(s, name), "Routing would feed back through the pending Broadcast microphone.")?
+    }
+}
+
+priv fn check_review(ch: Channel, patch: SendPatch, ctx: Context) fails { Error } {
+    let stale = "Review the current primary and backup microphone again."
+    let .Some(fallback) = ch.fallback else {
+        fail_if(patch.expected_capture.is_some(), stale)?
+        return
+    }
+    let .Some(review) = ctx.reviews.lookup(ch.source.id) else { fail Error { message: stale } }
+    fail_if(fallback.id != review.fallback_id || patch.expected_capture != .Some(review.clone()), stale)?
+    fail_if(ctx.running && (review.state == .Starting || review.state == .Standby),
+        "Wait for a current microphone capture report before enabling this send.")?
+}
+
+priv fn patch_sends(mut s: Session, patches: Vec<SendPatch>, ctx: Context, devices: Devices) fails { Error } {
+    fail_if(patches.is_empty(), "Provide at least one send patch.")?
+    let seen: Set<str> = Set.new()
+    for p in patches {
+        let i = input_index(s, p.input)?
+        let j = output_index(s, p.output)?
+        fail_if(!seen.insert("$i/$j"), "Duplicate send in batch.")?
+        fail_if(s.inputs[i].sends[j] != p.expected_enabled, "Send changed since review. Check get_status.")?
+        if p.enabled && !p.expected_enabled {
+            check_review(s.inputs[i], p, ctx)?
+            check_app(devices, s.inputs[i].source)?
+        }
+        s.inputs[i].sends[j] = p.enabled
+    }
+}

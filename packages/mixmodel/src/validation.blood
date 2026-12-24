@@ -1,0 +1,166 @@
+namespace mixmodel
+
+priv fn bounded(x: f64, lo: f64, hi: f64, field: str) fails { Error } {
+    if !(x >= lo && x <= hi) {
+        fail Error { message: "$field must be between $lo and $hi." }
+    }
+}
+
+priv fn physical(d: Device) -> bool {
+    !d.id.trim().is_empty() && !media(d) && !is_mixer(d)
+}
+
+priv fn check_endpoints(s: Session, live: bool) fails { Error } {
+    let outputs: Set<str> = Set.new()
+    for bus in s.outputs {
+        let id = if is_mixer(bus.device) { "voxarc:mic" } else { bus.device.id.clone() }
+        fail_if(id.trim().is_empty() || media(bus.device), "Invalid playback device.")?
+        fail_if(!outputs.insert(move id), "Duplicate output device ID.")?
+        bounded(bus.gain, -48.0, 12.0, "Output gain")?
+        bounded(bus.duck_db, 0.0, 24.0, "Output ducking")?
+    }
+    if s.reference is .Some(d) { fail_if(!physical(d), "Invalid echo reference device.")? }
+    let inputs: Set<str> = Set.new()
+    for ch in s.inputs {
+        let id = ch.source.id.clone()
+        fail_if(id.trim().is_empty() || is_mixer(ch.source), "Invalid input source ID.")?
+        fail_if(!live && id.starts_with("pid:"), "Session-only app channels cannot be saved.")?
+        if id.starts_with("loopback:") {
+            fail_if(id[9..id.len()].trim().is_empty(), "Loopback source is missing a playback ID.")?
+        }
+        if ch.fallback is .Some(d) {
+            fail_if(!physical(d) || d.id == id, "Invalid fallback microphone.")?
+        }
+        fail_if(!inputs.insert(move id), "Duplicate input device ID.")?
+        bounded(ch.gain, -36.0, 24.0, "Input gain")?
+        bounded(ch.pan, -1.0, 1.0, "Balance")?
+        bounded(ch.delay, 0.0, 1000.0, "Sync delay")?
+        fail_if(ch.key != 0 && (ch.key < 118 || ch.key > 121), "Invalid push key binding.")?
+        for key in ch.controls.keys_view() {
+            let number = std.num.parse_u64(key) ?? std.u64.MAX
+            fail_if(number > 4294967295 || "$number" != key, "Invalid plugin control ID.")?
+            bounded(ch.controls.lookup(key) ?? -1.0, 0.0, 1.0, "Plugin control")?
+        }
+    }
+}
+
+priv fn check_chain(stages: Vec<Stage>) fails { Error } {
+    let kinds = order()
+    fail_if(stages.len() != kinds.len(), "Incorrect number of effects.")?
+    let seen: Vec<Fx> = []
+    for fx in stages {
+        fail_if(seen.contains(fx.kind), "Duplicate effect.")?
+        seen.push(fx.kind)
+        fail_if(fx.values.len() != params(fx.kind).len(), "Invalid parameter count.")?
+    }
+}
+
+pub fn validate_stages(stages: Vec<Stage>) fails { Error } {
+    check_chain(stages)?
+    for fx in stages {
+        let spec = params(fx.kind)
+        for k in 0..spec.len() {
+            bounded(fx.values[k], spec[k].min, spec[k].max, spec[k].name)?
+        }
+    }
+}
+
+priv fn validate_routes(s: Session) fails { Error } {
+    check_shape(s)?
+    for ch in s.inputs {
+        for gain in ch.send_gain { bounded(gain, -60.0, 12.0, "Send gain")? }
+        validate_stages(ch.stages)?
+        fail_if(s.reference.is_none() && active(ch, .Echo), "Echo cancellation requires an echo reference.")?
+    }
+    fail_if(playback_cycle(s), "Playback loop detected. Remove the return send first.")?
+}
+
+/// Validate a live edit, which may contain session-only app inputs.
+pub fn validate(s: Session) fails { Error } {
+    check_endpoints(s, true)?
+    validate_routes(s)?
+}
+
+pub fn validate_snapshot(s: Session) fails { Error } {
+    check_endpoints(s, false)?
+    validate_routes(s)?
+}
+
+priv fn normalize(mut ch: Channel, n: u64) fails { Error } {
+    check_chain(ch.stages)?
+    ch.sends.truncate(n)
+    ch.send_gain.truncate(n)
+    ch.sends.reserve(n - ch.sends.len())
+    while ch.sends.len() < n { ch.sends.push(false) }
+    ch.send_gain.reserve(n - ch.send_gain.len())
+    while ch.send_gain.len() < n { ch.send_gain.push(0.0) }
+    for i in 0..n {
+        fail_if(!ch.send_gain[i].is_finite(), "Non-finite send gain.")?
+        ch.send_gain[i] = std.num.clamp(ch.send_gain[i], -60.0, 12.0)
+    }
+    for fx in mut ch.stages {
+        let spec = params(fx.kind)
+        for i in 0..spec.len() {
+            fail_if(!fx.values[i].is_finite(), "Non-finite effect parameter.")?
+            fx.values[i] = std.num.clamp(fx.values[i], spec[i].min, spec[i].max)
+        }
+    }
+}
+
+pub fn bypass_plugin(mut ch: Channel) {
+    for fx in mut ch.stages {
+        if fx.kind == .Plugin { fx.on = false }
+    }
+}
+
+// A truncated document must enter recovery, even when the app has convenient
+// defaults for constructing new channels in memory.
+priv fn parse(text: str) -> Session fails { std.json.Bad } {
+    let s = std.json.decode<Session>(text)?
+    let document = std.json.Cursor.new(text)
+    let inputs = document.field("inputs")?
+    while inputs.next_elem()? is .Some(item) {
+        for key in ["gain", "pan", "delay", "mute", "solo", "mono", "key", "talk"] {
+            let _ = item.field(key)?
+        }
+    }
+    let outputs = document.field("outputs")?
+    while outputs.next_elem()? is .Some(item) {
+        let _ = item.field("gain")?
+        let _ = item.field("mute")?
+    }
+    s
+}
+
+priv fn read_session(text: str) -> Session fails { Error } {
+    let s = parse(text) catch {
+        std.json.Bad { at, .. } => fail Error { message: "Invalid session JSON at byte $at." }
+    }
+    for bus in mut s.outputs {
+        if is_mixer(bus.device) { bus.device = virtual_mic() }
+    }
+    for ch in mut s.inputs { bypass_plugin(mut ch) }
+    s
+}
+
+/// Restore a saved desk, including incomplete setups that need attention
+/// before playback. Live start and profile recall use the stricter checks.
+pub fn decode(text: str) -> Session fails { Error } {
+    let s = read_session(text)?
+    check_endpoints(s, false)?
+    let n = s.outputs.len()
+    for ch in mut s.inputs { normalize(mut ch, n)? }
+    s
+}
+
+pub fn decode_snapshot(text: str) -> Session fails { Error } {
+    let s = read_session(text)?
+    validate_snapshot(s)?
+    s
+}
+
+pub fn encode(s: Session) -> str {
+    let snapshot = s.clone()
+    snapshot.inputs.retain { ch => !ch.source.id.starts_with("pid:") }
+    std.json.encode(snapshot)
+}

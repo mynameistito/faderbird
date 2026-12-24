@@ -1,0 +1,143 @@
+namespace mixmodel
+
+@derive(std.Json)
+pub struct Param {
+    name: str
+    min: f64
+    max: f64
+    initial: f64
+    unit: str
+}
+
+priv fn param(move name: str, min: f64, max: f64, initial: f64, move unit: str) -> Param {
+    Param { name, min, max, initial, unit }
+}
+
+pub fn order() -> Vec<Fx> {
+    [.HighPass, .Echo, .Suppression, .Dereverb, .Gate, .Expand, .Eq, .DeEss,
+     .Compress, .Agc, .Normalize, .LowPass, .Pitch, .Drive, .Reverb, .Plugin, .Limit]
+}
+
+pub fn label(kind: Fx) -> str {
+    match kind {
+        .HighPass => "High-pass filter",
+        .Echo => "Echo cancellation",
+        .Suppression => "Noise suppression",
+        .Dereverb => "De-reverb",
+        .Gate => "Noise gate",
+        .Expand => "Expander",
+        .Eq => "Parametric EQ",
+        .DeEss => "De-esser",
+        .Compress => "Compressor",
+        .Agc => "Auto gain",
+        .Normalize => "Normalisation",
+        .LowPass => "Low-pass filter",
+        .Pitch => "Pitch shift",
+        .Drive => "Overdrive",
+        .Reverb => "Reverb",
+        .Plugin => "VST3 insert",
+        .Limit => "Limiter",
+    }
+}
+
+pub fn params(kind: Fx) -> Vec<Param> {
+    match kind {
+        .HighPass => [
+            param("Cutoff", 20.0, 400.0, 80.0, "Hz")
+        ],
+        .Echo => [
+            param("Render delay", 0.0, 500.0, 40.0, "ms")
+        ],
+        .Suppression => [],
+        .Dereverb => [
+            param("Tail reduction", 0.0, 95.0, 55.0, "%"),
+            param("Decay", 60.0, 1400.0, 350.0, "ms")
+        ],
+        .Gate => [
+            param("Threshold", -80.0, -10.0, -44.0, "dB"),
+            param("Hysteresis", 0.0, 18.0, 6.0, "dB"),
+            param("Attack", 1.0, 40.0, 3.0, "ms"),
+            param("Hold", 0.0, 600.0, 90.0, "ms"),
+            param("Release", 5.0, 700.0, 120.0, "ms")
+        ],
+        .Expand => [
+            param("Threshold", -80.0, -10.0, -45.0, "dB"),
+            param("Ratio", 1.0, 8.0, 2.0, ":1"),
+            param("Release", 10.0, 600.0, 120.0, "ms")
+        ],
+        .Eq => [
+            param("Low frequency", 30.0, 500.0, 140.0, "Hz"),
+            param("Low gain", -15.0, 15.0, 0.0, "dB"),
+            param("Low Q", 0.2, 8.0, 0.8, ""),
+            param("Mid frequency", 200.0, 5000.0, 1200.0, "Hz"),
+            param("Mid gain", -15.0, 15.0, 0.0, "dB"),
+            param("Mid Q", 0.2, 8.0, 1.0, ""),
+            param("High frequency", 2000.0, 18000.0, 6500.0, "Hz"),
+            param("High gain", -15.0, 15.0, 0.0, "dB"),
+            param("High Q", 0.2, 8.0, 0.8, "")
+        ],
+        .DeEss => [
+            param("Frequency", 2500.0, 12000.0, 5500.0, "Hz"),
+            param("Threshold", -60.0, 0.0, -28.0, "dB"),
+            param("Reduction", 0.0, 24.0, 9.0, "dB")
+        ],
+        .Compress => [
+            param("Threshold", -55.0, 0.0, -18.0, "dB"),
+            param("Ratio", 1.0, 16.0, 3.0, ":1"),
+            param("Attack", 1.0, 100.0, 8.0, "ms"),
+            param("Release", 10.0, 700.0, 140.0, "ms"),
+            param("Makeup", 0.0, 24.0, 3.0, "dB")
+        ],
+        .Agc => [
+            param("RMS target", -36.0, -8.0, -20.0, "dB"),
+            param("Max boost", 0.0, 24.0, 12.0, "dB")
+        ],
+        .Normalize => [
+            param("Peak target", -24.0, 0.0, -6.0, "dB")
+        ],
+        .LowPass => [
+            param("Cutoff", 1500.0, 21000.0, 15500.0, "Hz")
+        ],
+        .Pitch => [
+            param("Transpose", -12.0, 12.0, 3.0, "st")
+        ],
+        .Drive => [
+            param("Drive", 1.0, 25.0, 5.0, "×")
+        ],
+        .Reverb => [
+            param("Wet", 0.0, 70.0, 18.0, "%"),
+            param("Feedback", 0.0, 85.0, 45.0, "%")
+        ],
+        .Plugin => [
+            param("Wet", 0.0, 100.0, 100.0, "%")
+        ],
+        .Limit => [
+            param("Ceiling", -24.0, 0.0, -1.0, "dB"),
+            param("Release", 10.0, 500.0, 80.0, "ms")
+        ],
+    }
+}
+
+pub fn stage(kind: Fx) -> Stage {
+    let values: Vec<f64> = []
+    for p in params(kind) { values.push(p.initial) }
+    let on = kind == .HighPass || kind == .Gate || kind == .Compress || kind == .Limit
+    Stage { kind, on, values }
+}
+
+pub fn channel(d: Device, n: u64) -> Channel {
+    let mono = !media(d)
+    let stages: Vec<Stage> = []
+    for kind in order() {
+        let fx = stage(kind)
+        if !mono { fx.on = kind == .Limit }
+        stages.push(move fx)
+    }
+    let sends: Vec<bool> = []
+    let send_gain: Vec<f64> = []
+    for i in 0..n {
+        sends.push(mono && i == 0)
+        send_gain.push(0.0)
+    }
+    Channel { source: d.clone(), mono, stages, sends, send_gain }
+}

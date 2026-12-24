@@ -1,0 +1,251 @@
+namespace mixmodel
+
+pub fn arguments<T: std.Json>(text: str) -> T fails { Error } {
+    std.json.decode<T>(text) catch {
+        std.json.Bad { at, expected, .. } => fail Error { message: "Invalid arguments at byte $at. Expected $expected." }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InputId { input: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OutputId { output: str }
+
+@derive(Copy, std.Json)
+priv enum Key { Off, F7, F8, F9, F10 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InputEdit {
+    input: str
+    gain_db: Option<f64>
+    mute: Option<bool>
+    solo: Option<bool>
+    mono: Option<bool>
+    pan: Option<f64>
+    delay_ms: Option<f64>
+    fallback_id: Option<str>
+    key: Option<Key>
+    hold_to_talk: Option<bool>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OutputEdit {
+    output: str
+    gain_db: Option<f64>
+    mute: Option<bool>
+    mode: Option<OutputMode>
+    duck_db: Option<f64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SendEdit {
+    input: str
+    output: str
+    enabled: Option<bool>
+    gain_db: Option<f64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SendBatch { patches: Vec<SendPatch> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Replacement {
+    input: str
+    replacement: str
+    restore_sends: Option<bool>
+    expected_sends: Option<Vec<str>>
+}
+
+pub fn key_name(key: u8) -> str {
+    match key {
+        0 => "Off",
+        118 => "F7",
+        119 => "F8",
+        120 => "F9",
+        121 => "F10",
+        _ => "Invalid",
+    }
+}
+
+priv fn key_code(key: Key) -> u8 {
+    match key {
+        .Off => 0,
+        .F7 => 118,
+        .F8 => 119,
+        .F9 => 120,
+        .F10 => 121,
+    }
+}
+
+pub fn microphone(devices: Devices, id: str) -> Device fails { Error } {
+    for d in devices.inputs {
+        if d.id == id && physical(d) && !cable(d) { return d.clone() }
+    }
+    fail Error { message: "Unknown microphone. Run list_devices." }
+}
+
+pub fn playback_device(devices: Devices, id: str) -> Device fails { Error } {
+    for d in devices.outputs {
+        if d.id == id && playback(d) { return d.clone() }
+    }
+    fail Error { message: "Choose a playback output from list_devices without 16ch in its name." }
+}
+
+priv fn app_device(devices: Devices, id: str) -> Device fails { Error } {
+    for d in devices.apps { if d.id == id { return d.clone() } }
+    for d in devices.paused_apps { if d.id == id { return d.clone() } }
+    fail Error { message: "App closed or restarted. Refresh and re-add it in Mixer." }
+}
+
+priv fn check_app(devices: Devices, d: Device) fails { Error } {
+    if d.id.starts_with("pid:") { let _ = app_device(devices, d.id)? }
+}
+
+priv fn source_device(devices: Devices, id: str, windows: bool) -> Device fails { Error } {
+    if id.starts_with("pid:") { return app_device(devices, id)? }
+    if id.starts_with("loopback:") {
+        fail_if(!windows, "Playback capture requires Windows.")?
+        let d = playback_device(devices, id[9..id.len()])?
+        fail_if(cable(d), "Choose physical playback for loopback capture.")?
+        return loopback(d)
+    }
+    microphone(devices, id)?
+}
+
+priv fn replace_input(mut s: Session, a: Replacement, devices: Devices, ctx: Context) fails { Error } {
+    fail_if(ctx.running || ctx.stopping, "Stop the mix before replacing a source.")?
+    let i = input_index(s, a.input)?
+    let d = source_device(devices, a.replacement, ctx.windows)?
+    fail_if(a.input == a.replacement, "Choose a different source.")?
+    fail_if(a.input.starts_with("loopback:") || d.id.starts_with("loopback:") ||
+        a.input.starts_with("pid:") != d.id.starts_with("pid:"), "Replace a microphone or app with the same kind of source.")?
+    if a.restore_sends ?? false {
+        let .Some(expected) = a.expected_sends else {
+            fail Error { message: "Restoring sends requires expected_sends from get_status." }
+        }
+        let current = active_sends(s, i)
+        let stale = "Send destinations changed. Review the active sends again before replacing."
+        fail_if(current.len() != expected.len(), stale)?
+        for id in current { fail_if(!expected.contains(id), stale)? }
+    } else {
+        s.inputs[i].sends = Vec.filled(s.outputs.len(), false)
+    }
+    if s.inputs[i].fallback is .Some(fb) {
+        if d.id == fb.id { s.inputs[i].fallback = .None }
+    }
+    s.inputs[i].source = move d
+}
+
+priv fn update_input(mut s: Session, a: InputEdit, devices: Devices, ctx: Context) fails { Error } {
+    let i = input_index(s, a.input)?
+    if a.gain_db is .Some(g) { s.inputs[i].gain = g }
+    if a.mute is .Some(v) { s.inputs[i].mute = v }
+    if a.solo is .Some(v) { s.inputs[i].solo = v }
+    if a.mono is .Some(v) { s.inputs[i].mono = v }
+    if a.pan is .Some(v) { s.inputs[i].pan = v }
+    if a.delay_ms is .Some(v) { s.inputs[i].delay = v }
+    if a.hold_to_talk is .Some(v) { s.inputs[i].talk = v }
+    if a.key is .Some(key) {
+        let code = key_code(key)
+        fail_if(!ctx.windows && code != 0, "Global push keys require Windows.")?
+        s.inputs[i].key = code
+    }
+    if a.fallback_id is .Some(id) {
+        s.inputs[i].fallback = if id == "none" { .None } else { .Some(microphone(devices, id)?) }
+    }
+}
+
+priv fn bus_index(s: Session, id: str) -> u64 fails { Error } {
+    if id == "blood:mic" { return output_index(s, "voxarc:mic")? }
+    output_index(s, id)?
+}
+
+priv fn update_output(mut s: Session, text: str) fails { Error } {
+    let a = arguments<OutputEdit>(text)?
+    let j = bus_index(s, a.output)?
+    if a.mode is .Some(mode) {
+        fail_if(s.outputs[j].device.id != a.output, "Use the exact output ID from get_status.")?
+        s.outputs[j].mode = mode
+    } else if (try std.json.Cursor.new(text).field("mode")).is_ok() {
+        fail Error { message: "Output mode must be stereo, mono or swap." }
+    }
+    if a.gain_db is .Some(g) { s.outputs[j].gain = g }
+    if a.mute is .Some(v) { s.outputs[j].mute = v }
+    if a.duck_db is .Some(db) { s.outputs[j].duck_db = db }
+}
+
+priv fn update_send(mut s: Session, a: SendEdit, devices: Devices) fails { Error } {
+    let i = input_index(s, a.input)?
+    let j = bus_index(s, a.output)?
+    fail_if(a.enabled.is_none() && a.gain_db.is_none(), "Set enabled or gain_db.")?
+    if a.enabled is .Some(on) {
+        if on && !s.inputs[i].sends[j] { check_app(devices, s.inputs[i].source)? }
+        s.inputs[i].sends[j] = on
+    }
+    if a.gain_db is .Some(db) { s.inputs[i].send_gain[j] = db }
+}
+
+priv fn add_output(mut s: Session, id: str, devices: Devices, ctx: Context) fails { Error } {
+    fail_if((try bus_index(s, id)).is_ok(), "Output already present.")?
+    if ctx.windows && (id == "voxarc:mic" || id == "blood:mic") {
+        fail_if(ctx.running && !ctx.mic_connected, "Connect Faderbird Mic before adding it to a live mix.")?
+        add_bus(mut s, virtual_mic())
+    } else {
+        add_bus(mut s, playback_device(devices, id)?)
+    }
+}
+
+priv fn update_reference(mut s: Session, id: str, devices: Devices, ctx: Context) fails { Error } {
+    if id == "none" {
+        s.reference = .None
+        return
+    }
+    fail_if(!ctx.windows, "Echo loopback requires Windows.")?
+    let d = playback_device(devices, id)?
+    fail_if(cable(d), "Choose physical playback for the echo reference.")?
+    s.reference = .Some(move d)
+}
+
+/// Only publish the fully validated result. UI and MCP use the same transaction.
+pub fn edit(current: Session, devices: Devices, ctx: Context, name: str, text: str) -> Session fails { Error } {
+    check_shape(current)?
+    let s = current.clone()
+    match name {
+        "add_input" => {
+            let a = arguments<InputId>(text)?
+            let d = source_device(devices, a.input, ctx.windows)?
+            let ch = channel(d, s.outputs.len())
+            ch.sends = Vec.filled(s.outputs.len(), false)
+            s.inputs.push(move ch)
+        },
+        "remove_input" => {
+            let i = input_index(s, arguments<InputId>(text)?.input)?
+            let _ = s.inputs.try_remove(i)
+        },
+        "replace_input" => replace_input(mut s, arguments<Replacement>(text)?, devices, ctx)?,
+        "add_output" => add_output(mut s, arguments<OutputId>(text)?.output, devices, ctx)?,
+        "remove_output" => {
+            let j = bus_index(s, arguments<OutputId>(text)?.output)?
+            remove_bus(mut s, j)?
+        },
+        "set_echo_reference" => update_reference(mut s, arguments<OutputId>(text)?.output, devices, ctx)?,
+        "set_send" => update_send(mut s, arguments<SendEdit>(text)?, devices)?,
+        "set_sends" => patch_sends(mut s, arguments<SendBatch>(text)?.patches, ctx, devices)?,
+        "set_input" => update_input(mut s, arguments<InputEdit>(text)?, devices, ctx)?,
+        "set_output" => update_output(mut s, text)?,
+        "set_effect" => update_effect(mut s, arguments<EffectEdit>(text)?, ctx)?,
+        "move_effect" => move_effect(mut s, arguments<MoveEffect>(text)?)?,
+        "set_plugin" => update_plugin(mut s, arguments<PluginEdit>(text)?, ctx)?,
+        _ => fail Error { message: "Unknown Faderbird tool." },
+    }
+    validate_edit(s, ctx)?
+    s
+}

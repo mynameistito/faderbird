@@ -1,0 +1,118 @@
+namespace mixmodel
+
+priv fn named(id: str) -> Device { Device { id: id.clone(), name: id.clone() } }
+
+priv fn fixture() -> Session {
+    let s = Session {}
+    add_bus(mut s, virtual_mic())
+    add_bus(mut s, named("phones"))
+    s.inputs.push(channel(named("mic"), 2))
+    s
+}
+
+test "existing sessions default to stereo and preserve virtual mic gains and sends" {
+    let old = r#"{"inputs":[],"outputs":[{"device":{"id":"blood:mic","name":"Main"},"gain":-2.5,"mute":true}]}"#
+    let s = decode(old)?
+    assert s.outputs[0].device == virtual_mic()
+    assert s.outputs[0].gain == -2.5 && s.outputs[0].mute
+    assert s.outputs[0].mode == .Stereo && s.outputs[0].duck_db == 0.0
+    s.outputs[0].mode = .Swap
+    assert encode(s).contains(r#""mode":"swap""#)
+    assert decode_snapshot(encode(s))?.outputs[0].mode == .Swap
+}
+
+test "session restoration keeps tuning, isolates apps and bypasses inserts" {
+    let s = fixture()
+    s.inputs[0].fallback = .Some(named("backup"))
+    s.inputs[0].controls.insert("24", 0.5)
+    s.inputs[0].plugin = .Some("vocal.vst3")
+    s.inputs[0].stages[15].on = true
+    s.inputs[0].send_gain[1] = -6.5
+    s.inputs.push(channel(named("pid:42:12000"), 2))
+    validate(s)?
+    assert (try validate_snapshot(s)).is_err()
+    let text = encode(s)
+    assert !text.contains("pid:")
+    let saved = decode(text)?
+    assert saved.inputs.len() == 1
+    assert saved.inputs[0].fallback == .Some(named("backup"))
+    assert saved.inputs[0].controls.lookup("24") == .Some(0.5)
+    assert saved.inputs[0].send_gain[1] == -6.5
+    assert !active(saved.inputs[0], .Plugin)
+    assert active(s.inputs[0], .Plugin)
+}
+
+test "recover incomplete mixes, reject the same edits as live settings" {
+    let s = fixture()
+    s.inputs[0].sends.truncate(1)
+    s.inputs[0].send_gain[0] = 25.0
+    s.inputs[0].stages[0].values[0] = 700.0
+    s.inputs[0].stages[1].on = true
+    let doc = encode(s)
+    assert (try decode_snapshot(doc)).is_err()
+    let repaired = decode(doc)?
+    assert repaired.inputs[0].sends == [true, false]
+    assert repaired.inputs[0].send_gain[0] == 12.0
+    assert repaired.inputs[0].stages[0].values[0] == 400.0
+    assert (try validate(repaired)).is_err()
+    repaired.reference = .Some(named("phones"))
+    validate(repaired)?
+}
+
+test "malformed, partial, duplicate and unsafe endpoints enter recovery" {
+    for doc in ["{}", "[]", r#"{"inputs":[]}"#, r#"{"outputs":[]}"#, r#"{"inputs":[],"outputs":[{}]}"#] {
+        assert (try decode(doc)).is_err()
+    }
+    let s = fixture()
+    s.inputs[0].fallback = .Some(named("loopback:phones"))
+    assert (try decode(encode(s))).is_err()
+    s.inputs[0].fallback = .None
+    s.inputs[0].controls.insert("42", 1.5)
+    assert (try decode(encode(s))).is_err()
+    s.inputs[0].controls = Map.new()
+    s.outputs[1].device = named("blood:mic")
+    assert (try decode(encode(s))).is_err()
+}
+
+test "indirect playback returns cannot start even when muted" {
+    let s = fixture()
+    add_bus(mut s, named("speakers"))
+    s.inputs.push(channel(loopback(named("phones")), 3))
+    s.inputs.push(channel(loopback(named("speakers")), 3))
+    s.inputs[1].sends[2] = true
+    s.inputs[2].sends[0] = true
+    assert routes_to(s, is_mixer) == [true, true, true]
+    assert !playback_cycle(s)
+    validate(s)?
+    s.inputs[2].sends[1] = true
+    s.inputs[2].mute = true
+    assert playback_cycle(s)
+    assert (try validate(s)).is_err()
+}
+
+test "output removal preserves channel alignment and disconnects Broadcast" {
+    let s = fixture()
+    s.broadcast_mix = true
+    s.inputs[0].send_gain[1] = -12.0
+    remove_bus(mut s, 0)?
+    assert !s.broadcast_mix
+    assert s.inputs[0].sends == [false] && s.inputs[0].send_gain == [-12.0]
+    assert main_output(s) == .Some(0)
+    remove_bus(mut s, 0)?
+    assert main_output(s).is_none()
+}
+
+test "default voice and media profiles follow the original signal path" {
+    let ch = channel(named("mic"), 2)
+    assert ch.mono && ch.sends == [true, false]
+    assert active(ch, .HighPass) && active(ch, .Gate) && active(ch, .Compress) && active(ch, .Limit)
+    assert ch.stages.len() == 17
+    let music = channel(loopback(named("phones")), 2)
+    assert !music.mono && music.sends == [false, false]
+    for fx in music.stages { assert fx.on == (fx.kind == .Limit) }
+    ch.key = 118
+    assert !audible(ch, Switches {}) && audible(ch, Switches { pressed: true })
+    ch.talk = false
+    assert audible(ch, Switches {}) && !audible(ch, Switches { pressed: true })
+    assert !audible(ch, Switches { any_solo: true })
+}
