@@ -1,0 +1,156 @@
+namespace gainfixture
+
+@c_fn("gainfixture_initialize")
+priv fn initialize(object: u64, host: u64) -> i32 {
+    if host == 0 { return invalid() }
+    provide { std.Unsafe } {
+        // Exercise the host callback ABI before accepting an instance.
+        provide { Host } {
+            let application: u64 = 0
+            if Host.query(slot(host, 0), host, host_id(), mut application) != 0 || application == 0 {
+                return absent()
+            }
+            defer { Host.release(slot(application, 2), application) }
+            let label: [u16; 128] = [0; 128]
+            if Host.name(slot(application, 3), application, mut label) != 0 || label[0] == 0 {
+                return invalid()
+            }
+        }
+        let pointer = state(object)
+        let data = pointer.read()
+        if data.initialized != 0 { return invalid() }
+        data.initialized = 1
+        pointer.write(data)
+    }
+    0
+}
+
+@c_fn("gainfixture_terminate")
+priv fn terminate(object: u64) -> i32 {
+    provide { std.Unsafe } {
+        let pointer = state(object)
+        let data = pointer.read()
+        data.initialized = 0
+        data.active = 0
+        data.running = 0
+        pointer.write(data)
+    }
+    0
+}
+
+@c_fn("gainfixture_unsupported_stream")
+priv fn unsupported_stream(_object: u64, _address: u64) -> i32 { unsupported() }
+
+@c_fn("gainfixture_io_mode")
+priv fn io_mode(_object: u64, _mode: i32) -> i32 { 0 }
+
+@c_fn("gainfixture_bus_count")
+priv fn bus_count(_object: u64, media: i32, direction: i32) -> i32 {
+    if media == 0 && (direction == 0 || direction == 1) { 1 } else { 0 }
+}
+
+@c_fn("gainfixture_bus_info")
+priv fn bus_info(_object: u64, media: i32, direction: i32, index: i32, mut info: BusInfo) -> i32 {
+    if media != 0 || index != 0 || direction < 0 || direction > 1 { return invalid() }
+    info.media = media
+    info.direction = direction
+    info.channels = 2
+    info.kind = 0
+    info.flags = 1
+    wide(if direction == 0 { "Stereo Input" } else { "Stereo Output" }, mut info.name)
+    0
+}
+
+@c_fn("gainfixture_bus_routing")
+priv fn bus_routing(_object: u64, _input: u64, _output: u64) -> i32 { unsupported() }
+
+@c_fn("gainfixture_bus_activate")
+priv fn bus_activate(_object: u64, media: i32, direction: i32, index: i32, _active: u8) -> i32 {
+    if media == 0 && index == 0 && (direction == 0 || direction == 1) { 0 } else { invalid() }
+}
+
+@c_fn("gainfixture_set_active")
+priv fn set_active(object: u64, active: u8) -> i32 {
+    provide { std.Unsafe } {
+        let pointer = state(object)
+        let data = pointer.read()
+        if active != 0 && (data.initialized == 0 || data.frames == 0) { return invalid() }
+        data.active = active
+        pointer.write(data)
+    }
+    0
+}
+
+priv fn init_component_table(table: u64) needs { Symbols, std.Unsafe } {
+    let methods: [u64; 14] = [
+        Symbols.query().raw(), Symbols.addref().raw(), Symbols.release().raw(),
+        Symbols.initialize().raw(), Symbols.terminate().raw(), Symbols.unsupported_stream().raw(),
+        Symbols.io_mode().raw(), Symbols.bus_count().raw(), Symbols.bus_info().raw(),
+        Symbols.bus_routing().raw(), Symbols.bus_activate().raw(), Symbols.set_active().raw(),
+        Symbols.unsupported_stream().raw(), Symbols.unsupported_stream().raw()
+    ]
+    write_table(table, methods)
+}
+
+@c_fn("gainfixture_parameter_count")
+priv fn parameter_count(_object: u64) -> i32 { 1 }
+
+@c_fn("gainfixture_parameter_info")
+priv fn parameter_info(_object: u64, index: i32, mut info: ParameterInfo) -> i32 {
+    if index != 0 { return invalid() }
+    info.id = 0
+    wide("Gain", mut info.title)
+    wide("Gain", mut info.short_title)
+    info.units[0] = 0
+    info.steps = 0
+    info.default_value = 1.0
+    info.unit_id = 0
+    info.flags = 1
+    0
+}
+
+@c_fn("gainfixture_parameter_string")
+priv fn parameter_string(_object: u64, _id: u32, _value: f64, _out: u64) -> i32 { unsupported() }
+
+@c_fn("gainfixture_parameter_from_string")
+priv fn parameter_from_string(_object: u64, _id: u32, _text: u64, _out: u64) -> i32 { unsupported() }
+
+@c_fn("gainfixture_parameter_identity")
+priv fn parameter_identity(_object: u64, _id: u32, value: f64) -> f64 { value }
+
+@c_fn("gainfixture_parameter_value")
+priv fn parameter_value(object: u64, id: u32) -> f64 {
+    if id != 0 { return 0.0 }
+    provide { std.Unsafe } { state(object).read().gain }
+}
+
+@c_fn("gainfixture_parameter_set")
+priv fn parameter_set(object: u64, id: u32, value: f64) -> i32 {
+    if id != 0 || !std.f64.is_finite(value) { return invalid() }
+    provide { std.Unsafe } {
+        let pointer = state(object)
+        let data = pointer.read()
+        data.gain = std.num.clamp(value, 0.0, 1.0)
+        pointer.write(data)
+    }
+    0
+}
+
+@c_fn("gainfixture_component_handler")
+priv fn component_handler(_object: u64, _handler: u64) -> i32 { unsupported() }
+
+@c_fn("gainfixture_create_view")
+priv fn create_view(_object: u64, _name: u64) -> u64 { 0 }
+
+priv fn init_controller_table(table: u64) needs { Symbols, std.Unsafe } {
+    let methods: [u64; 18] = [
+        Symbols.query().raw(), Symbols.addref().raw(), Symbols.release().raw(),
+        Symbols.initialize().raw(), Symbols.terminate().raw(), Symbols.unsupported_stream().raw(),
+        Symbols.unsupported_stream().raw(), Symbols.unsupported_stream().raw(),
+        Symbols.parameter_count().raw(), Symbols.parameter_info().raw(), Symbols.parameter_string().raw(),
+        Symbols.parameter_from_string().raw(), Symbols.parameter_identity().raw(), Symbols.parameter_identity().raw(),
+        Symbols.parameter_value().raw(), Symbols.parameter_set().raw(), Symbols.component_handler().raw(),
+        Symbols.create_view().raw()
+    ]
+    write_table(table, methods)
+}

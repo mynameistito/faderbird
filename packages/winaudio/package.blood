@@ -1,0 +1,20 @@
+Package {
+    name: "winaudio"
+    entry: "winaudio.main"
+    deps: [Dep { name: "mixmodel", source: .Path { path: "../mixmodel" } }]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "CoInitializeEx", "CoUninitialize", "CoCreateInstance",
+            "CoTaskMemAlloc", "CoTaskMemFree", "PropVariantClear", "ActivateAudioInterfaceAsync",
+            "WideCharToMultiByte", "CompareStringOrdinal",
+            "GetLastError", "GetTickCount64", "GetCurrentProcessId",
+            "GetCurrentThreadId", "GetAsyncKeyState", "OpenProcess", "GetProcessTimes",
+            "QueryFullProcessImageNameW", "CloseHandle", "WaitForSingleObject",
+            "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW",
+            "CreateEventW", "SetEvent", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+            "faderbird_activation_query", "faderbird_activation_add",
+            "faderbird_activation_release", "faderbird_activation_signal",
+        ]
+        windows: Link { libs: ["ole32", "mmdevapi", "kernel32", "user32"] }
+    }
+}

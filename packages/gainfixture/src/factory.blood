@@ -1,0 +1,202 @@
+namespace gainfixture
+
+@repr(C)
+@derive(Copy)
+priv struct Object {
+    refs: u32 = 1,
+    initialized: u8 = 0,
+    active: u8 = 0,
+    running: u8 = 0,
+    frames: i32 = 0,
+    gain: f64 = 1.0
+}
+
+@derive(Copy)
+priv enum Interface { Component, Processor, Controller }
+
+priv const COMPONENT_METHODS: u64 = 14
+priv const PROCESSOR_METHODS: u64 = 11
+priv const CONTROLLER_METHODS: u64 = 18
+priv const FACTORY_METHODS: u64 = 7
+priv const HANDLE_BYTES: u64 = 16
+
+priv fn owner(object: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(object).read_at(1)
+}
+
+priv fn state(object: u64) -> std.ffi.MutPtr<Object> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Object>(owner(object))
+}
+
+priv fn handle(base: u64, index: u64) -> u64 {
+    base + std.mem.size_of<Object>() + index * HANDLE_BYTES
+}
+
+priv fn init_handle(address: u64, table: u64, base: u64) needs { std.Unsafe } {
+    let header = std.ffi.MutPtr.from_raw<u64>(address)
+    header.write(table)
+    header.write_at(1, base)
+}
+
+priv fn write_table(table: u64, methods: [u64]) needs { std.Unsafe } {
+    let slots = std.ffi.MutPtr.from_raw<u64>(table)
+    for index in 0..methods.len { slots.write_at(index, methods[index]) }
+}
+
+priv fn retain(object: u64) -> u32 needs { std.Unsafe } {
+    let pointer = state(object)
+    let data = pointer.read()
+    data.refs += 1
+    pointer.write(data)
+    data.refs
+}
+
+@c_fn("gainfixture_addref")
+priv fn addref(object: u64) -> u32 {
+    provide { std.Unsafe } { retain(object) }
+}
+
+@c_fn("gainfixture_release")
+priv fn release(object: u64) -> u32 {
+    provide { std.Unsafe, Heap } {
+        let pointer = state(object)
+        let data = pointer.read()
+        data.refs -= 1
+        if data.refs == 0 { Heap.free(pointer.raw()) }
+        else { pointer.write(data) }
+        data.refs
+    }
+}
+
+priv fn interface(requested: u64) -> Option<Interface> needs { std.Unsafe } {
+    if matches(requested, component_id()) || matches(requested, base_id()) || matches(requested, unknown_id()) {
+        return .Some(.Component)
+    }
+    if matches(requested, processor_id()) { return .Some(.Processor) }
+    if matches(requested, controller_id()) { return .Some(.Controller) }
+    .None
+}
+
+priv fn interface_index(interface: Interface) -> u64 {
+    match interface { .Component => 0, .Processor => 1, .Controller => 2 }
+}
+
+@c_fn("gainfixture_query")
+priv fn query(object: u64, requested: u64, out: u64) -> i32 {
+    if out == 0 { return invalid() }
+    provide { std.Unsafe } {
+        let result = std.ffi.MutPtr.from_raw<u64>(out)
+        result.write(0)
+        if interface(requested) is .Some(found) {
+            result.write(handle(owner(object), interface_index(found)))
+            let _ = retain(object)
+            return 0
+        }
+        absent()
+    }
+}
+
+@c_fn("gainfixture_factory_query")
+priv fn factory_query(object: u64, requested: u64, out: u64) -> i32 {
+    if out == 0 { return invalid() }
+    provide { std.Unsafe } {
+        let result = std.ffi.MutPtr.from_raw<u64>(out)
+        result.write(0)
+        if matches(requested, unknown_id()) || matches(requested, factory_id()) {
+            result.write(object)
+            let _ = retain(object)
+            return 0
+        }
+        absent()
+    }
+}
+
+@c_fn("gainfixture_factory_info")
+priv fn get_factory_info(_factory: u64, mut info: FactoryInfo) -> i32 {
+    ascii("Faderbird", mut info.vendor)
+    info.url[0] = 0
+    info.email[0] = 0
+    info.flags = 0
+    0
+}
+
+@c_fn("gainfixture_factory_count")
+priv fn count_classes(_factory: u64) -> i32 { 1 }
+
+@c_fn("gainfixture_class_info")
+priv fn get_class_info(_factory: u64, index: i32, mut info: ClassInfo) -> i32 {
+    if index != 0 { return invalid() }
+    info.id = gain_class()
+    info.cardinality = 2147483647
+    ascii("Audio Module Class", mut info.category)
+    ascii("Faderbird Gain Fixture", mut info.name)
+    0
+}
+
+priv fn new_instance(interface: Interface) -> u64 needs { Heap, Symbols, std.Unsafe } {
+    let bytes = std.mem.size_of<Object>() + 3 * HANDLE_BYTES +
+        8 * (COMPONENT_METHODS + PROCESSOR_METHODS + CONTROLLER_METHODS)
+    let base = Heap.alloc(1, bytes)
+    if base == 0 { return 0 }
+    std.ffi.MutPtr.from_raw<Object>(base).write(Object {})
+    let component_table = handle(base, 3)
+    let processor_table = component_table + COMPONENT_METHODS * 8
+    let controller_table = processor_table + PROCESSOR_METHODS * 8
+    init_handle(handle(base, 0), component_table, base)
+    init_handle(handle(base, 1), processor_table, base)
+    init_handle(handle(base, 2), controller_table, base)
+    init_component_table(component_table)
+    init_processor_table(processor_table)
+    init_controller_table(controller_table)
+    handle(base, interface_index(interface))
+}
+
+@c_fn("gainfixture_create")
+priv fn create(_factory: u64, class: u64, requested: u64, out: u64) -> i32 {
+    if out == 0 { return invalid() }
+    provide { std.Unsafe, Heap, Symbols } {
+        let result = std.ffi.MutPtr.from_raw<u64>(out)
+        result.write(0)
+        if !matches(class, gain_class()) { return invalid() }
+        let .Some(found) = interface(requested) else { return absent() }
+        let object = new_instance(found)
+        if object == 0 { return out_of_memory() }
+        result.write(object)
+        0
+    }
+}
+
+@export("GetPluginFactory")
+pub fn plugin_factory() -> u64 {
+    provide { std.Unsafe, Heap, Symbols } {
+        let bytes = std.mem.size_of<Object>() + HANDLE_BYTES + 8 * FACTORY_METHODS
+        let base = Heap.alloc(1, bytes)
+        if base == 0 { return 0 }
+        std.ffi.MutPtr.from_raw<Object>(base).write(Object {})
+        let object = handle(base, 0)
+        let table = handle(base, 1)
+        init_handle(object, table, base)
+        let methods: [u64; 7] = [
+            Symbols.factory_query().raw(), Symbols.addref().raw(), Symbols.release().raw(),
+            Symbols.factory_info().raw(), Symbols.factory_count().raw(), Symbols.class_info().raw(), Symbols.create().raw()
+        ]
+        write_table(table, methods)
+        object
+    }
+}
+
+@target(os: "windows")
+@export("InitDll")
+pub fn init_dll() -> u8 { 1 }
+
+@target(os: "windows")
+@export("ExitDll")
+pub fn exit_dll() -> u8 { 1 }
+
+@target(os: "linux")
+@export("ModuleEntry")
+pub fn module_entry(_module: u64) -> u8 { 1 }
+
+@target(os: "linux")
+@export("ModuleExit")
+pub fn module_exit() -> u8 { 1 }

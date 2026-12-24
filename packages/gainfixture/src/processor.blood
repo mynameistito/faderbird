@@ -1,0 +1,115 @@
+namespace gainfixture
+
+@c_fn("gainfixture_set_arrangement")
+priv fn set_arrangement(_object: u64, inputs: u64, inputs_count: i32, outputs: u64, outputs_count: i32) -> i32 {
+    if inputs_count != 1 || outputs_count != 1 || inputs == 0 || outputs == 0 { return 1 }
+    provide { std.Unsafe } {
+        if std.ffi.Ptr.from_raw<u64>(inputs).read() == 3 && std.ffi.Ptr.from_raw<u64>(outputs).read() == 3 { 0 }
+        else { 1 }
+    }
+}
+
+@c_fn("gainfixture_get_arrangement")
+priv fn get_arrangement(_object: u64, direction: i32, index: i32, mut arrangement: u64) -> i32 {
+    if direction < 0 || direction > 1 || index != 0 { return invalid() }
+    arrangement = 3
+    0
+}
+
+@c_fn("gainfixture_sample_size")
+priv fn sample_size(_object: u64, size: i32) -> i32 { if size == 0 { 0 } else { 1 } }
+
+@c_fn("gainfixture_no_samples")
+priv fn no_samples(_object: u64) -> u32 { 0 }
+
+@c_fn("gainfixture_setup")
+priv fn setup(object: u64, mut config: ProcessSetup) -> i32 {
+    if config.size != 0 || config.max_frames <= 0 || config.sample_rate <= 0.0 { return invalid() }
+    provide { std.Unsafe } {
+        let pointer = state(object)
+        let data = pointer.read()
+        if data.initialized == 0 || data.active != 0 { return invalid() }
+        data.frames = config.max_frames
+        pointer.write(data)
+    }
+    0
+}
+
+@c_fn("gainfixture_set_processing")
+priv fn set_processing(object: u64, running: u8) -> i32 {
+    provide { std.Unsafe } {
+        let pointer = state(object)
+        let data = pointer.read()
+        if running != 0 && data.active == 0 { return invalid() }
+        data.running = running
+        pointer.write(data)
+    }
+    0
+}
+
+priv fn automated_gain(changes: u64, original: f64) -> f64 needs { Host, std.Unsafe } {
+    if changes == 0 { return original }
+    let count = Host.count(slot(changes, 3), changes)
+    if count <= 0 { return original }
+    for index in 0..count.to_u64() {
+        let queue = Host.queue(slot(changes, 4), changes, index.to_i32())
+        if queue == 0 || Host.parameter_id(slot(queue, 3), queue) != 0 { continue }
+        let points = Host.count(slot(queue, 4), queue)
+        if points <= 0 { continue }
+        let offset: i32 = 0
+        let value: f64 = 0.0
+        if Host.point(slot(queue, 5), queue, points - 1, mut offset, mut value) == 0 &&
+            std.f64.is_finite(value) {
+            return std.num.clamp(value, 0.0, 1.0)
+        }
+    }
+    original
+}
+
+priv fn render(gain: f32, frames: u64, input_bus: u64, output_bus: u64) -> i32 needs { std.Unsafe } {
+    let input = std.ffi.Ptr.from_raw<AudioBus>(input_bus).read()
+    let output = std.ffi.MutPtr.from_raw<AudioBus>(output_bus)
+    let bus = output.read()
+    if input.channels != 2 || bus.channels != 2 || input.buffers == 0 || bus.buffers == 0 { return invalid() }
+    let input_channels = std.ffi.Ptr.from_raw<u64>(input.buffers)
+    let output_channels = std.ffi.Ptr.from_raw<u64>(bus.buffers)
+    for channel in 0..2 {
+        let source = std.ffi.Ptr.from_raw<f32>(input_channels.read_at(channel))
+        let target = std.ffi.MutPtr.from_raw<f32>(output_channels.read_at(channel))
+        if source.is_null() || target.is_null() { return invalid() }
+        for frame in 0..frames { target.write_at(frame, source.read_at(frame) * gain) }
+    }
+    bus.silence = if gain == 0.0 { 3u64 } else { input.silence & 3 }
+    output.write(bus)
+    0
+}
+
+@c_fn("gainfixture_process")
+priv fn process(object: u64, mut data: ProcessData) -> i32 {
+    provide { std.Unsafe } {
+        provide { Host } {
+            let pointer = state(object)
+            let plugin = pointer.read()
+            if plugin.running == 0 || data.frames < 0 || data.frames > plugin.frames || data.size != 0 {
+                return invalid()
+            }
+            plugin.gain = automated_gain(data.input_parameters, plugin.gain)
+            pointer.write(plugin)
+            if data.frames == 0 { return 0 }
+            if data.input_count != 1 || data.output_count != 1 || data.inputs == 0 || data.outputs == 0 {
+                return invalid()
+            }
+            render(plugin.gain.to_f32(), data.frames.to_u64(), data.inputs, data.outputs)
+        }
+    }
+}
+
+priv fn init_processor_table(table: u64) needs { Symbols, std.Unsafe } {
+    let methods: [u64; 11] = [
+        Symbols.query().raw(), Symbols.addref().raw(), Symbols.release().raw(),
+        Symbols.set_arrangement().raw(), Symbols.get_arrangement().raw(), Symbols.sample_size().raw(),
+        Symbols.no_samples().raw(), Symbols.setup().raw(), Symbols.set_processing().raw(),
+        Symbols.process().raw(), Symbols.no_samples().raw()
+    ]
+    write_table(table, methods)
+}

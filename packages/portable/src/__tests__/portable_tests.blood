@@ -1,0 +1,88 @@
+namespace portable
+
+test "capture preserves caller samples until a complete stereo block" {
+    let src = Source { handle: 0, block: silent_block(), filled: 0 }
+    let block = silent_block()
+    block[0] = 0.75
+    block[1] = -0.125
+    src.block[0] = 0.25
+    src.block[1] = -0.5
+    src.block[SAMPLES - 2] = -0.25
+    src.block[SAMPLES - 1] = 0.5
+    assert !capture_complete(mut src, mut block, FRAMES - 1)
+    assert block[0] == 0.75
+    assert block[1] == -0.125
+    assert capture_complete(mut src, mut block, 1)
+    assert block[0] == 0.25
+    assert block[1] == -0.5
+    assert block[SAMPLES - 2] == -0.25
+    assert block[SAMPLES - 1] == 0.5
+    assert src.filled == 0
+    let Source { handle, block: _, filled: _ } = move src
+    assert handle == 0
+}
+
+test "a callback larger than the Core Audio ring discards complete old frames" {
+    let state = MacState {
+        queue: 0, run_loop: 0, mode: 0, data: 0, head: MAC_RING - 4, count: 6, status: 0
+    }
+    assert mac_reserve(mut state, MAC_RING + 8) == 8
+    assert state.head == 2
+    assert state.count == 0
+}
+
+test "Core Audio ring wraps and evicts only the deficit" {
+    let state = MacState {
+        queue: 0, run_loop: 0, mode: 0, data: 0, head: MAC_RING - 2, count: MAC_RING - 4, status: 0
+    }
+    assert mac_reserve(mut state, 8) == 0
+    assert state.head == 2
+    assert state.count == MAC_RING - 8
+}
+
+test "stereo block size is fixed and virtual output labels cannot imply headphones" {
+    assert RATE == 48000
+    assert FRAMES * 2 == SAMPLES
+    assert (try check_block(SAMPLES)).is_ok()
+    assert (try check_block(SAMPLES - 1)).is_err()
+    assert (try check_block(SAMPLES + 1)).is_err()
+    assert headphone("USB HEADSET")
+    assert headphone("Bluetooth Earbuds")
+    assert !headphone("Virtual Headphones")
+    assert !headphone("Headphone Monitor")
+    assert !pressed(0x76)
+}
+
+test "ALSA directions and descriptions preserve discoverable endpoint identity" {
+    let devices = mixmodel.Devices {}
+    add_device(mut devices, mixmodel.Device { id: "alsa:capture", name: "Sound Card" }, true, false)
+    add_device(mut devices, mixmodel.Device { id: "alsa:playback", name: "USB Headphones" }, false, true)
+    assert devices.inputs.len() == 1
+    assert devices.outputs.len() == 1
+    assert devices.headphones[0] == "alsa:playback"
+    assert alsa_label("USB Audio\nDigital output", "hw:test") == "USB Audio · Digital output"
+    assert alsa_label("", "default") == "default"
+}
+
+test "Linux ALSA null PCM opens, transfers a block, and closes without speakers" {
+    if std.os.target() is .Linux {
+        provide { Alsa, CoreAudio, std.Unsafe, std.sys.Env.Empty } {
+            let devices = scan()?
+            for input in devices.inputs { assert input.id != "alsa:null" }
+            for output in devices.outputs { assert output.id != "alsa:null" }
+            let device = mixmodel.Device { id: "alsa:null", name: "Discard" }
+            let sink = open_output(device)?
+            defer { close_output(move sink) }
+            let src = open_input(device)?
+            defer { close_input(move src) }
+            let samples = silent_block()
+            write(mut sink, samples)?
+            assert read(mut src, mut samples)?
+            assert (try write(mut sink, [])).is_err()
+            let short: Vec<f32> = []
+            assert (try read(mut src, mut short)).is_err()
+        }
+    } else {
+        assert std.os.target() is .Windows || std.os.target() is .MacOs || std.os.target() is .Wasm
+    }
+}

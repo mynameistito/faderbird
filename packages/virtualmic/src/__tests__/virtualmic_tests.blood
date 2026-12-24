@@ -1,0 +1,228 @@
+namespace virtualmic
+
+priv fn control_request(sequence: u32, setup: [u8]) -> std.bytes.Bytes {
+    let request = std.bytes.Bytes.new()
+    request.push_u32_be(1)
+    request.push_u32_be(sequence)
+    request.push_u32_be(0x00010001)
+    request.push_u32_be(1)
+    request.push_u32_be(0)
+    request.push_u32_be(0)
+    request.push_u32_be(255)
+    request.push_u32_be(0)
+    request.push_u32_be(std.u32.MAX)
+    request.push_u32_be(0)
+    request.push_bytes(setup)
+    request
+}
+
+priv fn import_request() -> std.bytes.Bytes {
+    let request = std.bytes.Bytes.new()
+    request.push_bytes([1, 0x11, 0x80, 3, 0, 0, 0, 0])
+    request.push_str("1-1")
+    while request.len() < 40 { request.push_byte(0) }
+    request
+}
+
+priv fn iso_request(sequence: u32, packets: u32) -> std.bytes.Bytes {
+    let request = std.bytes.Bytes.new()
+    request.push_u32_be(1)
+    request.push_u32_be(sequence)
+    request.push_u32_be(0x00010001)
+    request.push_u32_be(1)
+    request.push_u32_be(2)
+    request.push_u32_be(0)
+    request.push_u32_be(packets * 48)
+    request.push_u32_be(0)
+    request.push_u32_be(packets)
+    request.push_u32_be(1)
+    request.push_u64_be(0)
+    for i in 0..packets.to_u64() {
+        request.push_u32_be((i * 48).to_u32())
+        request.push_u32_be(48)
+        request.push_u32_be(0)
+        request.push_u32_be(0)
+    }
+    request
+}
+
+priv fn unlink_request(sequence: u32, target: u32) -> std.bytes.Bytes {
+    let request = std.bytes.Bytes.new()
+    request.push_u32_be(2)
+    request.push_u32_be(sequence)
+    request.push_u32_be(0x00010001)
+    request.push_u32_be(1)
+    request.push_u32_be(2)
+    request.push_u32_be(target)
+    while request.len() < 48 { request.push_byte(0) }
+    request
+}
+
+priv fn read_reply(mut server: Server, client: std.os.Fd, feed: Feed, now: u64, size: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, MicError } {
+    let reply = std.bytes.Bytes.with_capacity(size)
+    for _ in 0..100 {
+        server.tick(feed, now)?
+        let remaining = size - reply.len()
+        let received = std.sys.Net.recv_upto(client, mut reply, remaining) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            },
+            e => fail e,
+        }
+        if received == 0 { fail MicError { message: "Loopback peer closed early." } }
+        if reply.len() == size { return reply }
+    }
+    fail MicError { message: "Timed out reading the loopback USB/IP reply." }
+}
+
+test "loopback import and fragmented UAC2 descriptor request" {
+    provide { std.sys.Host } {
+        let server = Server.open()?
+        defer Server.close(move server)
+        let feed = Feed.new()
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let import = import_request()
+        std.sys.Net.send(client, import.view_of()[0..9])?
+        server.tick(feed, 0)?
+        assert !server.imported()
+        std.sys.Net.send(client, import.view_of()[9..40])?
+        let reply = read_reply(mut server, client, feed, 0, 320)?
+        let header = reply.view_of()
+        assert header[0] == 1 && header[1] == 0x11 && header[3] == 3
+        assert header[260] == 0 && header[264] == 49
+        assert header[307] == 3 && header[308] == 0x12 && header[309] == 9
+        assert header[310] == 0 && header[311] == 1 && header[319] == 2
+        assert server.imported()
+
+        let request = control_request(42, [0x80, 6, 2, 3, 9, 4, 255, 0])
+        std.sys.Net.send(client, request.view_of()[0..43])?
+        server.tick(feed, 0)?
+        std.sys.Net.send(client, request.view_of()[43..48])?
+        let name = std.utf16.utf8_to_utf16(NAME)
+        let descriptor = read_reply(mut server, client, feed, 0, 50 + name.len() * 2)?
+        let data = descriptor.view_of()
+        assert data[3] == 3 && data[7] == 42 && data[27] == (2 + name.len() * 2).to_u8()
+        assert data[48] == data[27] && data[49] == 3
+        for i in 0..name.len() { assert le16(data, 50 + i * 2) == name[i] }
+
+        let config = control_request(43, [0x80, 6, 0, 2, 0, 0, 255, 0])
+        std.sys.Net.send(client, config.view_of())?
+        let configuration = read_reply(mut server, client, feed, 0, 48 + 127)?
+        let bytes = configuration.view_of()
+        assert le16(bytes, 50) == 127
+        assert bytes[48 + 114] == 0x82 && bytes[48 + 116] == 48
+    }
+}
+
+test "loopback sends timed stereo PCM and clears to silence" {
+    provide { std.sys.Host } {
+        let server = Server.open()?
+        defer Server.close(move server)
+        let feed = Feed.new()
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let import = import_request()
+        std.sys.Net.send(client, import.view_of())?
+        let _ = read_reply(mut server, client, feed, 0, 320)?
+        let block = Vec.with_capacity<f32>(BLOCK_SAMPLES)
+        for _ in 0..480 {
+            block.push(0.25)
+            block.push(-0.5)
+        }
+        feed.write(block, 0)?
+        let request = iso_request(11, 80)
+        std.sys.Net.send(client, request.view_of())?
+        let barrier = control_request(10, [0x80, 8, 0, 0, 0, 0, 1, 0])
+        std.sys.Net.send(client, barrier.view_of())?
+        let _ = read_reply(mut server, client, feed, 20000000, 49)?
+        assert std.sys.Net.readable(client)? == 0
+        let reply = read_reply(mut server, client, feed, 30000000, 48 + 3840 + 1280)?
+        let bytes = reply.view_of()
+        assert bytes[3] == 3 && bytes[7] == 11 && bytes[26] == 15 && bytes[27] == 0
+        for i in 0..480 {
+            let at = 48 + i * 8
+            assert le16(bytes, at) == 0 && le16(bytes, at + 2) == 0x2000
+            assert le16(bytes, at + 4) == 0 && le16(bytes, at + 6) == 0xc000
+        }
+        for i in 0..80 {
+            let at = 48 + 3840 + i * 16
+            assert bytes[at + 7] == 48 && bytes[at + 11] == 48 && bytes[at + 15] == 0
+        }
+        feed.clear()
+        let later = iso_request(12, 1)
+        std.sys.Net.send(client, later.view_of())?
+        std.sys.Net.send(client, barrier.view_of())?
+        let _ = read_reply(mut server, client, feed, 30000000, 49)?
+        let quiet = read_reply(mut server, client, feed, 30125000, 48 + 48 + 16)?
+        for byte in quiet.view_of()[48..96] { assert byte == 0 }
+    }
+}
+
+test "loopback unlink cancels the matching capture and stalls unsupported control requests" {
+    provide { std.sys.Host } {
+        let server = Server.open()?
+        defer Server.close(move server)
+        let feed = Feed.new()
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let import = import_request()
+        std.sys.Net.send(client, import.view_of())?
+        let _ = read_reply(mut server, client, feed, 0, 320)?
+        let request = iso_request(77, 8)
+        std.sys.Net.send(client, request.view_of())?
+        let cancel = unlink_request(78, 77)
+        std.sys.Net.send(client, cancel.view_of())?
+        let reply = read_reply(mut server, client, feed, 0, 48)?
+        assert reply.view_of()[3] == 4 && reply.view_of()[7] == 78
+        assert reply.view_of()[20] == 0xff && reply.view_of()[23] == 0x98
+        server.tick(feed, 2000000)?
+        assert std.sys.Net.readable(client)? == 0
+        let invalid = control_request(79, [0x80, 6, 9, 3, 9, 4, 255, 0])
+        std.sys.Net.send(client, invalid.view_of())?
+        let stall = read_reply(mut server, client, feed, 2000000, 48)?
+        assert stall.view_of()[3] == 3 && stall.view_of()[7] == 79
+        assert stall.view_of()[20] == 0xff && stall.view_of()[23] == 0xe0
+    }
+}
+
+test "controller attach payload uses the pinned x64 loopback layout" {
+    let request = attach_request(65535)
+    let bytes = request.view_of()
+    assert bytes.len == 1124 && le16(bytes, 0) == 1124
+    assert (std.text.from_utf8_slice(bytes[12..15])?) == "1-1"
+    assert (std.text.from_utf8_slice(bytes[44..49])?) == "65535"
+    assert (std.text.from_utf8_slice(bytes[76..85])?) == "127.0.0.1"
+    for byte in bytes[85..1124] { assert byte == 0 }
+}
+
+test "USB/IP validates transfer bounds before allocating or scheduling audio" {
+    let protocol = Protocol { imported: true }
+    let oversized = iso_request(13, 1025)
+    assert (try protocol.message_size(oversized.view_of())).is_err()
+    let request = iso_request(14, 1)
+    let invalid = std.bytes.Bytes.into_vec(move request)
+    invalid[55] = 49
+    assert (try protocol.message(invalid, 0)).is_err()
+    let empty = protocol.complete_due(Feed.new(), 1000000)
+    assert empty.is_empty()
+}
+
+test "feed rejects malformed blocks and never replays stale samples" {
+    let feed = Feed.new()
+    assert (try feed.write([1.0], 0)).is_err()
+    let block = Vec.with_capacity<f32>(BLOCK_SAMPLES)
+    for _ in 0..480 {
+        block.push(2.0)
+        block.push(-2.0)
+    }
+    feed.write(block, 10000000)?
+    assert feed.sample(2 * BLOCK_SAMPLES) == 0
+    assert feed.sample(3 * BLOCK_SAMPLES) == 0x7fffff00
+    assert feed.sample(3 * BLOCK_SAMPLES + 1) == 0x80000000
+    assert feed.sample(19 * BLOCK_SAMPLES) == 0
+}

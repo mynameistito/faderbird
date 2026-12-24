@@ -1,0 +1,56 @@
+namespace portable
+
+priv const PLAYBACK_JSON: str = """
+[
+  {
+    "index": 42, "sink": 17, "client": "25",
+    "volume": {
+      "front-left": {"value": 32768, "value_percent": "50%"},
+      "front-right": {"value": 16384, "value_percent": "25%"}
+    },
+    "properties": {
+      "application.name": "Player", "media.name": "Preview", "object.serial": "312"
+    }
+  },
+  {"index": 7, "sink": 19, "client": null, "volume": {}, "properties": {}}
+]
+"""
+
+test "PipeWire list decodes names and each channel level" {
+    let streams = decode_streams(PLAYBACK_JSON)?
+    assert streams.len() == 2
+    assert streams[0].properties.lookup("application.name") == .Some("Player")
+    assert streams[0].properties.lookup("media.name") == .Some("Preview")
+    assert streams[0].levels() == ["50%", "25%"]
+    assert pulse_client(streams[0].client) == .Some(25)
+    assert pulse_client(streams[1].client).is_none()
+    assert (try decode_streams("{")).is_err()
+}
+
+test "PipeWire selection preserves order, deduplicates, and rejects a disappeared stream" {
+    let active = decode_streams(PLAYBACK_JSON)?
+    let selected = select_streams(active, [7, 42, 7])?
+    assert selected.len() == 2
+    assert selected[0].index == 7
+    assert selected[1].index == 42
+    assert (try select_streams(active, [42, 99])).is_err()
+    let unbound = decode_streams(r#"[{"index":9,"sink":4294967295,"volume":{},"properties":{}}]"#)?
+    assert (try select_streams(unbound, [9])).is_err()
+}
+
+test "PipeWire restoration rejects reused stream IDs and modules with a different target" {
+    let active = decode_streams(PLAYBACK_JSON)?
+    let current = active[0].clone()
+    current.sink = 100
+    assert same_stream(current, active[0])
+    current.client = std.json.decode<std.json.Value>("25")?
+    assert same_stream(current, active[0])
+    current.properties.insert("object.serial", "813")
+    assert !same_stream(current, active[0])
+    assert !same_stream(active[1], active[1])
+    let module = BridgeModule { index: "7", name: "module-null-sink", target: "sink_name=faderbird_apps" }
+    assert module_matches("7\tmodule-null-sink\tsink_name=faderbird_apps rate=48000", module)
+    assert !module_matches("7\tmodule-null-sink\tsink_name=faderbird_apps_2", module)
+    assert !module_matches("7\tmodule-remap-source\tsink_name=faderbird_apps", module)
+    assert !module_matches("8\tmodule-null-sink\tsink_name=faderbird_apps", module)
+}

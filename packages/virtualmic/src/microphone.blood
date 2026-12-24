@@ -1,0 +1,179 @@
+namespace virtualmic
+
+@derive(Eq, Show)
+pub struct MicError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum Status {
+    Stopped
+    Connecting
+    Connected(str)
+    Failed(str)
+}
+
+pub linear struct Mic {
+    priv server: Server
+    priv attachment: Option<Attachment>
+    priv feed: Feed
+    priv state: Status
+    priv origin: u64
+    priv next_probe: u64
+    priv attached: bool
+}
+
+pub fn Mic.new() -> Mic {
+    Mic {
+        server: Server.idle(), attachment: .None, feed: Feed.new(), state: .Stopped,
+        origin: 0, next_probe: 0, attached: false,
+    }
+}
+
+pub fn Mic.status(mic: Mic) -> Status { mic.state.clone() }
+
+pub fn installed() -> bool needs { Windows } {
+    if !(std.os.target() is .Windows) { return false }
+    let path = controller_path() ?? []
+    !path.is_empty()
+}
+
+pub fn endpoint() -> Option<str> needs { Windows } fails { MicError } {
+    if !(std.os.target() is .Windows) { return .None }
+    capture_endpoint()?
+}
+
+pub fn Mic.start(mut mic: Mic) needs { Windows, std.sys.Net, std.sys.Clock } fails { MicError } {
+    if mic.state is .Connecting | .Connected(_) { return }
+    try {
+        if !(std.os.target() is .Windows) { fail MicError { message: "The USB/IP microphone is only available on Windows." } }
+        if !installed() { fail MicError { message: "Install the Faderbird Mic driver before connecting." } }
+        let listener = Server.open() catch {
+            e => fail MicError { message: "Could not open the USB/IP loopback listener ($e)." },
+        }
+        let previous = std.mem.replace(mut mic.server, move listener)
+        Server.close(move previous)
+        mic.origin = std.sys.Clock.now()
+        mic.next_probe = 0
+        mic.state = .Connecting
+    } catch {
+        e => {
+            mic.state = .Failed(e.message.clone())
+            fail e
+        },
+    }
+}
+
+pub fn Mic.write(mut mic: Mic, samples: Vec<f32>) needs { std.sys.Clock } fails { MicError } {
+    if !(mic.state is .Connecting | .Connected(_)) {
+        fail MicError { message: "Start Faderbird Mic before writing audio." }
+    }
+    mic.feed.write(samples, std.sys.Clock.now() - mic.origin)?
+}
+
+/// Discard already queued audio while keeping the endpoint attached.
+pub fn Mic.silence(mut mic: Mic) { mic.feed.clear() }
+
+priv fn close_attachment(move attachment: Option<Attachment>) needs { Windows } {
+    match move attachment {
+        .Some(handle) => Attachment.close(move handle),
+        .None => (),
+    }
+}
+
+priv fn Mic.reset(mut mic: Mic) needs { Windows, std.sys.Net } {
+    let server = std.mem.replace(mut mic.server, Server.idle())
+    Server.close(move server)
+    let attachment = std.mem.replace(mut mic.attachment, .None)
+    close_attachment(move attachment)
+    mic.feed.clear()
+    mic.attached = false
+}
+
+pub fn Mic.stop(mut mic: Mic) needs { Windows, std.sys.Net } {
+    mic.reset()
+    mic.state = .Stopped
+}
+
+/// Consume the microphone and detach its endpoint. Stop keeps it reusable.
+pub fn Mic.close(move mic: Mic) needs { Windows, std.sys.Net } {
+    let Mic { server, attachment, .. } = move mic
+    Server.close(move server)
+    close_attachment(move attachment)
+}
+
+priv fn Mic.connect(mut mic: Mic, now: u64) needs { Windows } fails { MicError } {
+    if mic.attachment is .None && !mic.attached && now >= mic.next_probe {
+        mic.next_probe = now + 100000000
+        let existing = try capture_endpoint()
+        if existing is .Ok(.None) {
+            let path = controller_path()?
+            if !path.is_empty() {
+                let link = Attachment.start(path, mic.server.port)?
+                let previous = std.mem.replace(mut mic.attachment, .Some(move link))
+                close_attachment(move previous)
+            }
+        } else if now >= 2000000000 {
+            match move existing {
+                .Ok(_) => fail MicError { message: "Windows still lists Faderbird Mic. Close other instances or run Repair." },
+                .Err(error) => fail error,
+            }
+        }
+    }
+    if mic.attachment is .Some {
+        let handle = std.mem.replace(mut mic.attachment, .None)
+        match move handle {
+            .None => (),
+            .Some(link) => {
+                let result = try Attachment.poll(mut link)
+                match move result {
+                    .Ok(true) => {
+                        Attachment.close(move link)
+                        mic.attached = true
+                    },
+                    .Ok(false) => {
+                        let previous = std.mem.replace(mut mic.attachment, .Some(move link))
+                        close_attachment(move previous)
+                    },
+                    .Err(error) => {
+                        Attachment.close(move link)
+                        fail MicError { message: error.message.clone() }
+                    },
+                }
+            },
+        }
+    }
+    if mic.attached && mic.server.imported() && now >= mic.next_probe {
+        mic.next_probe = now + 150000000
+        let result = try capture_endpoint()
+        match move result {
+            .Ok(.Some(name)) => mic.state = .Connected(move name),
+            .Err(error) if now >= 17000000000 => fail error,
+            _ => (),
+        }
+    }
+    if mic.state is .Connecting && now >= 17000000000 {
+        fail MicError { message: "Windows did not activate Faderbird Mic. Verify USBip and try again." }
+    }
+}
+
+pub fn Mic.tick(mut mic: Mic) needs { Windows, std.sys.Net, std.sys.Clock } fails { MicError } {
+    if !(std.os.target() is .Windows) { return }
+    if !(mic.state is .Connecting | .Connected(_)) { return }
+    let now = std.sys.Clock.now() - mic.origin
+    try {
+        if mic.attachment is .Some || mic.attached {
+            try { mic.server.tick(mic.feed, now)? } catch {
+                std.sys.IoError { kind, .. } => fail MicError { message: "USB/IP transport failed ($kind)." },
+                e => fail e,
+            }
+        }
+        if mic.state is .Connecting { mic.connect(now)? }
+    } catch {
+        e => {
+            mic.reset()
+            mic.state = .Failed(e.message.clone())
+            fail e
+        },
+    }
+}

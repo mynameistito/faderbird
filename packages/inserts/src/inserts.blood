@@ -1,0 +1,332 @@
+namespace inserts
+
+priv const FRAMES: u64 = 480
+priv const SAMPLES: u64 = FRAMES * 2
+priv const SAMPLE_RATE: f64 = 48000.0
+priv const CHANNEL_POINTER_BYTES: u64 = 4 * 8
+priv const CONTEXT_OFFSET: u64 = CHANNEL_POINTER_BYTES + 2 * std.mem.size_of<AudioBusBuffers>()
+
+pub enum Error {
+    InvalidPath,
+    UnsupportedPlatform,
+    Load { path: str, detail: str },
+    MissingExport { symbol: str },
+    NoEffect,
+    Native { stage: str, code: i32 },
+    UnsupportedAudio,
+    Allocation,
+    Discovery { path: str },
+    Closed,
+    BlockSize { samples: u64 },
+    InvalidControl { id: str },
+    InvalidOutput
+}
+
+pub fn diagnostic(error: Error) -> str {
+    match error {
+        .InvalidPath => "Choose a VST3 file or bundle",
+        .UnsupportedPlatform => "Native VST3 inserts are unavailable on this platform",
+        .Load { path, detail } => "Could not load VST3 '$path' ($detail)",
+        .MissingExport { symbol } => "VST3 module is missing $symbol",
+        .NoEffect => "VST3 module has no audio effect class",
+        .Native { stage, code } => "VST3 $stage failed (result $code)",
+        .UnsupportedAudio => "VST3 insert requires a stereo input and output with 32-bit audio",
+        .Allocation => "Could not allocate VST3 host buffers",
+        .Discovery { path } => "Could not read VST3 directory '$path'",
+        .Closed => "VST3 insert is closed",
+        .BlockSize { samples } => "VST3 insert requires $SAMPLES interleaved samples, got $samples",
+        .InvalidControl { id } => "VST3 parameter $id has a non-finite value",
+        .InvalidOutput => "VST3 processor returned non-finite audio"
+    }
+}
+
+pub struct Control {
+    id: str,
+    name: str,
+    value: f64
+}
+
+priv struct Parameter {
+    native_id: u32,
+    control: Control,
+    applied: bool = false,
+    pending: Option<f64> = .None
+}
+
+/// An active headless VST3 effect. Keep a single owner and call close when finished.
+pub struct Plugin {
+    priv module: Module,
+    priv component: u64,
+    priv processor: u64,
+    priv controller: u64,
+    priv separate_controller: bool,
+    priv callbacks: u64,
+    priv queues: u64,
+    priv samples: u64,
+    priv buses: u64,
+    priv position: i64 = 0,
+    priv parameters: Vec<Parameter>,
+    priv error: Option<Error> = .None
+}
+
+pub fn controls(plugin: Plugin) -> Vec<Control> {
+    let output: Vec<Control> = []
+    for parameter in plugin.parameters {
+        let control = parameter.control
+        output.push(Control { id: control.id.clone(), name: control.name.clone(), value: control.value })
+    }
+    output
+}
+
+pub fn last_error(plugin: Plugin) -> Option<Error> { plugin.error.clone() }
+
+priv fn check(code: i32, stage: str) fails { Error } {
+    if code != 0 { fail .Native { stage: stage.clone(), code } }
+}
+
+priv fn allocate(count: u64, size: u64) -> u64 needs { Native } fails { Error } {
+    let address = Native.alloc(count, size)
+    if address == 0 { fail .Allocation }
+    address
+}
+
+priv fn effect(factory: u64) -> u64 needs { Native, std.Unsafe } fails { Error } {
+    let count = Native.status(slot(factory, 4), factory)
+    if count < 0 || count > 4096 { fail .Native { stage: "class enumeration", code: count } }
+    for index in 0..count.to_u64() {
+        let info = ClassInfo { id: [0; 16], cardinality: 0, category: [0; 32], name: [0; 64] }
+        check(Native.class_info(slot(factory, 5), factory, index.to_i32(), mut info), "getClassInfo")?
+        let category: [u8] = info.category
+        // VST3 audio classes share the factory category "Audio Module Class".
+        let full = std.text.from_utf8_slice(category[0..18]) ?? ""
+        if full != "Audio Module Class" || category[18] != 0 { continue }
+        let component = create(factory, info.id, iid(0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802))
+        if component != 0 { return component }
+        fail .Native { stage: "createInstance(IComponent)", code: -1 }
+    }
+    fail .NoEffect
+}
+
+priv fn normalized(value: f64) -> f64 { std.num.clamp(value, 0.0, 1.0) }
+
+priv fn read_parameters(controller: u64) -> Vec<Parameter> needs { Native, std.Unsafe } fails { Error } {
+    let result: Vec<Parameter> = []
+    if controller == 0 { return result }
+    let count = Native.status(slot(controller, 8), controller)
+    if count < 0 || count > 16384 {
+        fail .Native { stage: "getParameterCount", code: count }
+    }
+    for index in 0..count.to_u64() {
+        let info = ParameterInfo { id: 0, title: [0; 128], short_title: [0; 128], units: [0; 128],
+            steps: 0, default_value: 0.0, unit_id: 0, flags: 0 }
+        check(Native.param_info(slot(controller, 9), controller, index.to_i32(), mut info), "getParameterInfo")?
+        if (info.flags & 1) == 0 || (info.flags & 2) != 0 { continue }
+        let title: [u16] = info.title
+        let length: u64 = 0
+        while length < 128 && title[length] != 0 { length += 1 }
+        let name = std.utf16.utf16_to_utf8_lossy(title[0..length])
+        let current = Native.get_normalized(slot(controller, 14), controller, info.id)
+        let value = if std.f64.is_finite(current) { normalized(current) }
+            else if std.f64.is_finite(info.default_value) { normalized(info.default_value) }
+            else { 0.0 }
+        let id = info.id
+        result.push(Parameter { native_id: id, control: Control { id: "$id", name, value } })
+    }
+    result
+}
+
+priv fn stereo_bus(component: u64, direction: i32) -> bool needs { Native, std.Unsafe } {
+    let info = BusInfo { media: 0, direction: 0, channels: 0, name: [0; 128], kind: 0, flags: 0 }
+    Native.bus_info(slot(component, 8), component, 0, direction, 0, mut info) == 0 &&
+        info.channels == 2 && info.kind == 0
+}
+
+priv fn configure(component: u64, processor: u64) needs { Native, std.Unsafe } fails { Error } {
+    if Native.bus_count(slot(component, 7), component, 0, 0) != 1 ||
+        Native.bus_count(slot(component, 7), component, 0, 1) != 1 ||
+        Native.sample_size(slot(processor, 5), processor, 0) != 0 {
+        fail .UnsupportedAudio
+    }
+    let inputs: u64 = 3
+    let outputs: u64 = 3
+    // Some processors decline setBusArrangements when their default stereo layout is fixed.
+    Native.arrangement(slot(processor, 3), processor, mut inputs, 1, mut outputs, 1)
+    if !stereo_bus(component, 0) || !stereo_bus(component, 1) { fail .UnsupportedAudio }
+    let setup = ProcessSetup { mode: 0, sample_size: 0, max_frames: FRAMES.to_i32(), sample_rate: SAMPLE_RATE }
+    check(Native.setup(slot(processor, 7), processor, mut setup), "setupProcessing")?
+    check(Native.activate_bus(slot(component, 10), component, 0, 0, 0, 1), "activate input bus")?
+    check(Native.activate_bus(slot(component, 10), component, 0, 1, 0, 1), "activate output bus")?
+}
+
+/// Open a trusted effect and start realtime stereo float32 processing at 48 kHz.
+pub fn open(path: str) -> Plugin needs { std.sys.Fs, Native, std.Unsafe } fails { Error } {
+    if !is_vst3(path) || path.contains("\x00") { fail .InvalidPath }
+    if std.os.target_os() > 2 || std.mem.size_of<std.ffi.Ptr<u8>>() != 8 { fail .UnsupportedPlatform }
+    let module = load_module(path)?
+    errdefer { unload_module(module) }
+    let getter = module_symbol(module, c"GetPluginFactory")
+    if getter == 0 { fail .MissingExport { symbol: "GetPluginFactory" } }
+    let factory = Native.factory(getter)
+    if factory == 0 { fail .Native { stage: "GetPluginFactory", code: -1 } }
+    defer { release(factory) }
+
+    let callbacks = allocate(CALLBACK_WORDS, 8)?
+    errdefer { Native.free(callbacks) }
+    init_callbacks(callbacks)
+    let component = effect(factory)?
+    errdefer { release(component) }
+    check(Native.initialize(slot(component, 3), component, callbacks), "initialize component")?
+    errdefer { Native.status(slot(component, 4), component) }
+
+    let processor = query(component, iid(0x42043F99, 0xB7DA453C, 0xA569E79D, 0x9AAEC33D))
+    if processor == 0 { fail .UnsupportedAudio }
+    errdefer { release(processor) }
+
+    let controller_iid = iid(0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E)
+    let controller = query(component, controller_iid)
+    let separate = controller == 0
+    if separate {
+        let cid: [u8; 16] = [0; 16]
+        if Native.controller_id(slot(component, 5), component, mut cid) == 0 {
+            controller = create(factory, cid, controller_iid)
+            if controller == 0 { fail .Native { stage: "createInstance(IEditController)", code: -1 } }
+        }
+    }
+    errdefer { release(controller) }
+    if separate && controller != 0 {
+        check(Native.initialize(slot(controller, 3), controller, callbacks), "initialize controller")?
+    }
+    errdefer {
+        if separate && controller != 0 { Native.status(slot(controller, 4), controller) }
+    }
+
+    let parameters = read_parameters(controller)?
+    let queues = allocate(std.num.max(parameters.len(), 1), std.mem.size_of<Queue>())?
+    errdefer { Native.free(queues) }
+    let samples = allocate(FRAMES * 4, 4)?
+    errdefer { Native.free(samples) }
+    let buses = allocate(CONTEXT_OFFSET + std.mem.size_of<ProcessContext>(), 1)?
+    errdefer { Native.free(buses) }
+    let pointers = std.ffi.MutPtr.from_raw<u64>(buses)
+    for channel in 0..4 {
+        pointers.write_at(channel, std.ffi.Ptr.from_raw<f32>(samples).add(channel * FRAMES).raw())
+    }
+
+    configure(component, processor)?
+    check(Native.toggle(slot(component, 11), component, 1), "setActive(true)")?
+    errdefer { Native.toggle(slot(component, 11), component, 0) }
+    let started = Native.toggle(slot(processor, 8), processor, 1)
+    if started != not_implemented() { check(started, "setProcessing(true)")? }
+
+    Plugin { module, component, processor, controller, separate_controller: separate,
+        callbacks, queues, samples, buses, parameters }
+}
+
+priv fn fill_changes(mut plugin: Plugin, values: Map<str, f64>) -> u64 needs { std.Unsafe } fails { Error } {
+    let pool = std.ffi.Ptr.from_raw<u64>(plugin.callbacks)
+    let queues = std.ffi.MutPtr.from_raw<Queue>(plugin.queues)
+    let count: u64 = 0
+    for parameter in mut plugin.parameters {
+        parameter.pending = .None
+        if values.get_view(parameter.control.id) is .Some(value) {
+            if !std.f64.is_finite(value) { fail .InvalidControl { id: parameter.control.id.clone() } }
+            let next = normalized(value)
+            if !parameter.applied || parameter.control.value != next {
+                parameter.pending = .Some(next)
+                queues.write_at(count, Queue { table: pool.add(QUEUE_VTABLE).raw(), id: parameter.native_id, value: next })
+                count += 1
+            }
+        }
+    }
+    if count == 0 { return 0 }
+    let changes = std.ffi.MutPtr.from_raw<Changes>(pool.add(CHANGES_OBJECT).raw())
+    changes.write(Changes { table: pool.add(CHANGES_VTABLE).raw(), queues: plugin.queues, count: count.to_i32() })
+    changes.raw()
+}
+
+priv fn write_audio(block: Vec<f32>, samples: std.ffi.MutPtr<f32>) -> u64 needs { std.Unsafe } {
+    let left: bool = true
+    let right: bool = true
+    for frame in 0..FRAMES {
+        let l = block[frame * 2]
+        let r = block[frame * 2 + 1]
+        left = left && l == 0.0
+        right = right && r == 0.0
+        samples.write_at(frame, l)
+        samples.write_at(FRAMES + frame, r)
+        samples.write_at(FRAMES * 2 + frame, 0.0)
+        samples.write_at(FRAMES * 3 + frame, 0.0)
+    }
+    (if left { 1u64 } else { 0u64 }) | (if right { 2u64 } else { 0u64 })
+}
+
+priv fn process_native(mut plugin: Plugin, mut block: Vec<f32>, values: Map<str, f64>) needs { Native, std.Unsafe } fails { Error } {
+    if plugin.processor == 0 { fail .Closed }
+    if block.len() != SAMPLES { fail .BlockSize { samples: block.len() } }
+    let changes = fill_changes(mut plugin, values)?
+    let samples = std.ffi.MutPtr.from_raw<f32>(plugin.samples)
+    let silence = write_audio(block, samples)
+    let buses = std.ffi.MutPtr.from_raw<AudioBusBuffers>(plugin.buses + CHANNEL_POINTER_BYTES)
+    buses.write_at(0, AudioBusBuffers { channels: 2, silence, buffers: plugin.buses })
+    buses.write_at(1, AudioBusBuffers { channels: 2, silence: 0, buffers: plugin.buses + CHANNEL_POINTER_BYTES / 2 })
+    let context = plugin.buses + CONTEXT_OFFSET
+    let clock = std.ffi.MutPtr.from_raw<ContextClock>(context)
+    // kContTimeValid is the only optional timing field supplied by the live mixer.
+    clock.write(ContextClock { state: 131072, sample_rate: SAMPLE_RATE, project_samples: plugin.position,
+        system_time: 0, continuous_samples: plugin.position })
+    plugin.position += FRAMES.to_i64()
+    let data = ProcessData { mode: 0, sample_size: 0, frames: FRAMES.to_i32(), inputs_count: 1,
+        outputs_count: 1, inputs: buses.raw(), outputs: buses.add(1).raw(), input_parameters: changes,
+        output_parameters: 0, input_events: 0, output_events: 0, context }
+    check(Native.process(slot(plugin.processor, 9), plugin.processor, mut data), "process")?
+    for parameter in mut plugin.parameters {
+        if parameter.pending is .Some(value) {
+            parameter.control.value = value
+            parameter.applied = true
+        }
+    }
+    let silence_out = buses.read_at(1).silence
+    for index in FRAMES * 2..FRAMES * 4 {
+        let channel = if index < FRAMES * 3 { 1u64 } else { 2u64 }
+        if (silence_out & channel) == 0 && !std.f32.is_finite(samples.read_at(index)) { fail .InvalidOutput }
+    }
+    for frame in 0..FRAMES {
+        block[frame * 2] = if (silence_out & 1) != 0 { 0.0 } else { samples.read_at(FRAMES * 2 + frame) }
+        block[frame * 2 + 1] = if (silence_out & 2) != 0 { 0.0 } else { samples.read_at(FRAMES * 3 + frame) }
+    }
+}
+
+/// Process one interleaved stereo block in place. False leaves the original block intact.
+pub fn process(mut plugin: Plugin, mut block: Vec<f32>, controls: Map<str, f64>) -> bool needs { std.Unsafe, Native } {
+    try { process_native(mut plugin, mut block, controls)? } catch {
+        error => {
+            plugin.error = .Some(move error)
+            return false
+        }
+    }
+    plugin.error = .None
+    true
+}
+
+/// Stop processing, release every interface and unload the module. Safe to call again.
+pub fn close(mut plugin: Plugin) needs { std.Unsafe, Native } {
+    if plugin.processor == 0 { return }
+    let _ = Native.toggle(slot(plugin.processor, 8), plugin.processor, 0)
+    let _ = Native.toggle(slot(plugin.component, 11), plugin.component, 0)
+    let _ = Native.activate_bus(slot(plugin.component, 10), plugin.component, 0, 0, 0, 0)
+    let _ = Native.activate_bus(slot(plugin.component, 10), plugin.component, 0, 1, 0, 0)
+    if plugin.controller != 0 && plugin.separate_controller {
+        let _ = Native.status(slot(plugin.controller, 4), plugin.controller)
+    }
+    release(plugin.controller)
+    release(plugin.processor)
+    let _ = Native.status(slot(plugin.component, 4), plugin.component)
+    release(plugin.component)
+    Native.free(plugin.buses)
+    Native.free(plugin.samples)
+    Native.free(plugin.queues)
+    Native.free(plugin.callbacks)
+    unload_module(plugin.module)
+    plugin.processor = 0
+    plugin.parameters.clear()
+}

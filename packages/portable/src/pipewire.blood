@@ -1,0 +1,332 @@
+namespace portable
+
+priv const APPS: str = "faderbird_apps"
+priv const MIX: str = "faderbird_mix"
+priv const MIC: str = "faderbird_mic"
+
+pub struct PipeWireStatus {
+    available: bool
+    active: bool
+    default_sink: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct PulseChannel {
+    value_percent: str
+}
+
+@derive(std.Json)
+pub struct PlaybackStream {
+    index: u32
+    sink: u32
+    priv client: std.json.Value = .Null
+    properties: Map<str, str>
+    priv volume: Map<str, PulseChannel>
+}
+
+pub fn PlaybackStream.levels(stream: PlaybackStream) -> Vec<str> {
+    let levels: Vec<str> = []
+    for key in stream.volume.keys_view() {
+        if stream.volume.get_view(key) is .Some(channel) {
+            levels.push(channel.value_percent.clone())
+        }
+    }
+    levels
+}
+
+@derive(std.Json)
+priv struct PulseEndpoint {
+    index: u32
+    name: str
+}
+
+priv struct BridgeModule {
+    index: str
+    name: str
+    target: str
+}
+
+pub fn pipewire_status() -> PipeWireStatus needs { std.sys.Process, std.sys.Env } {
+    pipewire_status_checked() catch {
+        Error { message } => PipeWireStatus { available: false, active: false, default_sink: "", message: message }
+    }
+}
+
+priv fn pipewire_status_checked() -> PipeWireStatus needs { std.sys.Process, std.sys.Env } fails { Error } {
+    pulse_check_server()?
+    let sinks = pulse_endpoints("sinks")?
+    let sources = pulse_endpoints("sources")?
+    let sink = pactl(["get-default-sink"])?
+    let active = pulse_endpoint(sinks, APPS).is_some() && pulse_endpoint(sinks, MIX).is_some() &&
+        pulse_endpoint(sources, MIC).is_some()
+    PipeWireStatus { available: true, active: active, default_sink: sink, message: "" }
+}
+
+pub fn pipewire_list() -> Vec<PlaybackStream> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    pulse_check_server()?
+    pulse_streams()?
+}
+
+pub fn pipewire_volume(index: u32, percent: u32) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if percent > 100 { fail Error { message: "Choose a volume from 0 to 100" } }
+    pulse_check_server()?
+    if pulse_stream(pulse_streams()?, index).is_none() {
+        fail Error { message: "Choose an active playback stream ID" }
+    }
+    let _ = pactl(["set-sink-input-volume", "$index", "$percent%"])?
+}
+
+/// Route only the selected playback streams for the lifetime of the application.
+pub fn pipewire_run(executable: str, args: Vec<str>, streams: Vec<u32>) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals } fails { Error } {
+    pulse_check_server()?
+    let initial_sinks = pulse_endpoints("sinks")?
+    let initial_sources = pulse_endpoints("sources")?
+    if has_bridge_name(initial_sinks) || has_bridge_name(initial_sources) {
+        fail Error { message: "Faderbird PipeWire devices already exist. Close the previous session." }
+    }
+    let original_default = pactl(["get-default-sink"])?
+    if original_default == "auto_null" || pulse_endpoint(initial_sinks, original_default).is_none() {
+        fail Error { message: "Connect a playback device before starting Faderbird" }
+    }
+    let selected = select_streams(pulse_streams()?, streams)?
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+        std.sys.IoError { .. } => fail Error { message: "Watch launcher termination signals" }
+    }
+    defer {
+        std.sys.Signals.close(move signals) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("PipeWire cleanup failed to close the signal watcher")
+        }
+    }
+    let apps = pulse_load("module-null-sink", "sink_name=$APPS",
+        ["sink_properties='device.description=Faderbird_Apps priority.session=0 node.virtual=true'", "rate=48000", "channels=2"])?
+    defer { pulse_unload(apps) }
+    let mix = pulse_load("module-null-sink", "sink_name=$MIX",
+        ["sink_properties='device.description=Faderbird_Mix priority.session=0 node.virtual=true'", "rate=48000", "channels=2"])?
+    defer { pulse_unload(mix) }
+    let mic = pulse_load("module-remap-source", "source_name=$MIC",
+        ["master=$MIX.monitor", "source_properties='device.description=Faderbird_Mic priority.session=0'"])?
+    defer { pulse_unload(mic) }
+
+    let sinks = pulse_endpoints("sinks")?
+    let .Some(apps_sink) = pulse_endpoint(sinks, APPS) else {
+        fail Error { message: "PipeWire did not create the Faderbird Apps sink" }
+    }
+    if pulse_endpoint(sinks, MIX).is_none() || pulse_endpoint(pulse_endpoints("sources")?, MIC).is_none() {
+        fail Error { message: "PipeWire did not create the Faderbird Mix and Mic devices" }
+    }
+    if pactl(["get-default-sink"])? != original_default {
+        fail Error { message: "Default playback device changed during PipeWire setup" }
+    }
+
+    let moved: Vec<PlaybackStream> = []
+    defer { pulse_restore(moved, apps_sink) }
+    for stream in selected {
+        let .Some(current) = pulse_stream(pulse_streams()?, stream.index) else {
+            fail Error { message: "A selected playback stream disappeared during setup" }
+        }
+        if !same_stream(current, stream) || current.sink != stream.sink {
+            fail Error { message: "A selected playback stream changed during setup" }
+        }
+        let _ = pactl(["move-sink-input", "${stream.index}", APPS])?
+        moved.push(stream.clone())
+    }
+
+    let monitor_command = pulse_command(["subscribe"])
+    std.sys.timeout(mut monitor_command, 0)
+    let monitor = std.sys.spawn_io(monitor_command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    }) catch {
+        std.sys.IoError { .. } => fail Error { message: "Subscribe to PipeWire" }
+    }
+    defer { monitor.abort() }
+
+    let child = std.sys.command(executable)
+    child.args = args.clone()
+    child.env = .Some(child_environment(BRIDGE_ENV, "1"))
+    let app = std.sys.spawn_io(child, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    }) catch {
+        std.sys.IoError { .. } => fail Error { message: "Launch $executable" }
+    }
+    defer { app.abort() }
+    loop {
+        let exit = app.try_wait() catch {
+            std.sys.IoError { .. } => fail Error { message: "Read Faderbird child status" }
+        }
+        if exit is .Some(status) { return exit_code(status) }
+        let monitored = monitor.try_wait() catch {
+            std.sys.IoError { .. } => fail Error { message: "Read PipeWire subscription status" }
+        }
+        if monitored.is_some() { fail Error { message: "Lost the PipeWire subscription" } }
+        let sink = pactl(["get-default-sink"])?
+        if sink.is_empty() || sink == "@DEFAULT_SINK@" || sink == "auto_null" || sink == APPS || sink == MIX {
+            fail Error { message: "Lost the desktop playback device or the bridge became the system default" }
+        }
+        let stop = std.sys.Signals.wait(signals, .Some(250000000)) catch {
+            std.sys.IoError { .. } => fail Error { message: "Wait for launcher termination signal" }
+        }
+        if stop is .Some(signal) { return (128 + signal.number()).to_u8() }
+    }
+}
+
+priv fn child_environment(key: str, value: str) -> Vec<str> needs { std.sys.Env } {
+    let terms: Vec<str> = []
+    for (name, contents) in std.sys.Env.vars() {
+        if name != key { terms.push("$name=$contents") }
+    }
+    terms.push("$key=$value")
+    terms
+}
+
+priv fn pulse_command(args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("pactl")
+    cmd.args = args.clone()
+    cmd.env = .Some(child_environment("LC_ALL", "C.UTF-8"))
+    std.sys.timeout(mut cmd, 5000000000)
+    cmd
+}
+
+priv fn pactl(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let output = std.sys.Process.run(pulse_command(args)) catch {
+        std.sys.Nonzero { output } => fail Error { message: "pactl ${std.text.join(args, " ")} (${output.stderr.trim()})" }
+        std.sys.IoError { .. } => fail Error { message: "Could not run pactl ${std.text.join(args, " ")}" }
+    }
+    output.stdout.trim()
+}
+
+priv fn pulse_check_server() needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if !(std.os.target() is .Linux) { fail Error { message: "The PipeWire launcher requires Linux" } }
+    let info = pactl(["info"])?
+    if !info.contains("PipeWire") {
+        fail Error { message: "Start pipewire-pulse in your desktop session first" }
+    }
+}
+
+priv fn pulse_endpoints(kind: str) -> Vec<PulseEndpoint> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let response = pactl(["-f", "json", "list", kind.clone()])?
+    std.json.decode<Vec<PulseEndpoint>>(response) catch {
+        std.json.Bad { .. } => fail Error { message: "Invalid pactl $kind response" }
+    }
+}
+
+priv fn pulse_streams() -> Vec<PlaybackStream> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    decode_streams(pactl(["-f", "json", "list", "sink-inputs"])?)?
+}
+
+priv fn decode_streams(text: str) -> Vec<PlaybackStream> fails { Error } {
+    std.json.decode<Vec<PlaybackStream>>(text) catch {
+        std.json.Bad { .. } => fail Error { message: "Invalid pactl playback stream response" }
+    }
+}
+
+priv fn pulse_endpoint(endpoints: Vec<PulseEndpoint>, name: str) -> Option<u32> {
+    for endpoint in endpoints {
+        if endpoint.name == name { return .Some(endpoint.index) }
+    }
+    .None
+}
+
+priv fn has_bridge_name(endpoints: Vec<PulseEndpoint>) -> bool {
+    for endpoint in endpoints {
+        if endpoint.name == APPS || endpoint.name == MIX || endpoint.name == MIC { return true }
+    }
+    false
+}
+
+priv fn pulse_stream(streams: Vec<PlaybackStream>, id: u32) -> Option<PlaybackStream> {
+    for stream in streams {
+        if stream.index == id { return .Some(stream.clone()) }
+    }
+    .None
+}
+
+priv fn select_streams(active: Vec<PlaybackStream>, ids: Vec<u32>) -> Vec<PlaybackStream> fails { Error } {
+    let selected: Vec<PlaybackStream> = []
+    let seen = Set.new<u32>()
+    for id in ids {
+        if !seen.insert(id) { continue }
+        let .Some(stream) = pulse_stream(active, id) else {
+            fail Error { message: "Playback stream $id disappeared. Run the PipeWire list command again." }
+        }
+        if stream.sink == std.u32.MAX {
+            fail Error { message: "Playback stream $id has no output yet. Run the PipeWire list command again." }
+        }
+        selected.push(move stream)
+    }
+    selected
+}
+
+priv fn same_stream(current: PlaybackStream, original: PlaybackStream) -> bool {
+    let client = pulse_client(original.client)
+    if current.index != original.index || pulse_client(current.client) != client { return false }
+    let before = original.properties.lookup("object.serial")
+    if before.is_some() { return current.properties.lookup("object.serial") == before }
+    client.is_some()
+}
+
+priv fn pulse_client(value: std.json.Value) -> Option<u64> {
+    // pactl uses a quoted client index on some releases.
+    if value.as_str() is .Some(text) {
+        let index: Option<u64> = try std.num.parse_u64(text)
+        return index
+    }
+    value.as_u64()
+}
+
+priv fn pulse_load(name: str, target: str, options: Vec<str>) -> BridgeModule
+    needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args: Vec<str> = ["load-module", name.clone(), target.clone()]
+    for option in options { args.push(option.clone()) }
+    let index = pactl(args)?
+    let _ = std.num.parse_u64(index) catch {
+        std.Malformed { .. } => fail Error { message: "Invalid pactl module ID" }
+        std.Overflow { .. } => fail Error { message: "Invalid pactl module ID" }
+    }
+    BridgeModule { index: index, name: name.clone(), target: target.clone() }
+}
+
+priv fn module_matches(line: str, module: BridgeModule) -> bool {
+    let fields = line.split("\t")
+    if fields.len() < 3 || fields[0] != module.index || fields[1] != module.name { return false }
+    fields[2].split(" ").contains(module.target)
+}
+
+priv fn pulse_unload(module: BridgeModule) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    try {
+        let modules = pactl(["list", "short", "modules"])?
+        for line in modules.lines() {
+            if module_matches(line, module) {
+                let _ = pactl(["unload-module", module.index.clone()])?
+                break
+            }
+        }
+    } catch {
+        Error { message } => std.sys.Stdio.eprintln("PipeWire cleanup failed to unload ${module.target}. $message")
+    }
+}
+
+priv fn pulse_restore(moved: Vec<PlaybackStream>, apps: u32)
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    for original in moved {
+        try {
+            let current = pulse_stream(pulse_streams()?, original.index)
+            if current is .Some(stream) {
+                if stream.sink == apps && same_stream(stream, original) {
+                    let _ = pactl(["move-sink-input", "${original.index}", "${original.sink}"])?
+                }
+            }
+        } catch {
+            Error { message } => std.sys.Stdio.eprintln("PipeWire cleanup failed to restore stream ${original.index}. $message")
+        }
+    }
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => (128u16 + number.to_u16()).to_u8()
+        .Unknown => 1
+    }
+}

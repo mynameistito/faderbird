@@ -1,0 +1,10 @@
+Package {
+    name: "gainfixture"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "GetPluginFactory", "InitDll", "ExitDll", "ModuleEntry", "ModuleExit",
+            "gainfixture_*", "calloc", "free", "@indirect"
+        ]
+    }
+}

@@ -1,0 +1,113 @@
+namespace portable
+
+pub const RATE: u32 = 48000
+pub const FRAMES: u64 = 480
+pub const SAMPLES: u64 = 960
+
+pub struct Error {
+    message: str
+}
+
+pub linear struct Source {
+    priv handle: u64
+    priv block: Vec<f32>
+    priv filled: u64
+}
+
+pub linear struct Sink {
+    priv handle: u64
+    priv block: Vec<f32>
+    priv pending: u64
+}
+
+pub fn scan() -> mixmodel.Devices needs { Alsa, CoreAudio, std.Unsafe, std.sys.Env } fails { Error } {
+    if std.os.target() is .Linux { return alsa_scan()? }
+    if std.os.target() is .MacOs { return mac_scan()? }
+    mixmodel.Devices {}
+}
+
+/// Use the same native thread for opening, processing, and closing a Core Audio stream.
+pub fn open_input(d: mixmodel.Device) -> Source needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    let handle = open_device(d, true)?
+    Source { handle: handle, block: silent_block(), filled: 0 }
+}
+
+pub fn open_output(d: mixmodel.Device) -> Sink needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    let handle = open_device(d, false)?
+    Sink { handle: handle, block: silent_block(), pending: 0 }
+}
+
+/// Leave samples intact until a complete stereo block is available.
+pub fn read(mut src: Source, mut samples: Vec<f32>) -> bool needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    check_block(samples.len())?
+    if std.os.target() is .Linux {
+        return alsa_read(mut src, mut samples)?
+    }
+    if std.os.target() is .MacOs {
+        return mac_read(src.handle, mut samples)?
+    }
+    false
+}
+
+/// Submit a stereo block. Backpressure is bounded so a slow device cannot pace the caller.
+pub fn write(mut sink: Sink, samples: Vec<f32>) needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    check_block(samples.len())?
+    if std.os.target() is .Linux {
+        alsa_write(mut sink, samples)?
+    } else if std.os.target() is .MacOs {
+        mac_write(sink.handle, samples)?
+    }
+}
+
+pub fn close_input(move src: Source) needs { Alsa, CoreAudio, std.Unsafe } {
+    let Source { handle, block: _, filled: _ } = move src
+    close_device(handle)
+}
+
+pub fn close_output(move sink: Sink) needs { Alsa, CoreAudio, std.Unsafe } {
+    let Sink { handle, block: _, pending: _ } = move sink
+    close_device(handle)
+}
+
+/// Global push keys are unavailable on the portable backend.
+pub fn pressed(_key: u8) -> bool {
+    false
+}
+
+priv fn open_device(d: mixmodel.Device, input: bool) -> u64 needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    if std.os.target() is .Linux { return alsa_open(d, input)? }
+    if std.os.target() is .MacOs { return mac_open(d, input)? }
+    fail Error { message: "Portable audio is available on Linux and macOS" }
+}
+
+priv fn close_device(handle: u64) needs { Alsa, CoreAudio, std.Unsafe } {
+    if std.os.target() is .Linux {
+        alsa_close(handle)
+    } else if std.os.target() is .MacOs {
+        mac_close(handle)
+    }
+}
+
+priv fn silent_block() -> Vec<f32> {
+    let samples = Vec.with_capacity<f32>(SAMPLES)
+    for _ in 0..SAMPLES { samples.push(0.0) }
+    samples
+}
+
+priv fn check_block(n: u64) fails { Error } {
+    if n != SAMPLES { fail Error { message: "Expected 960 interleaved stereo samples" } }
+}
+
+priv fn headphone(name: str) -> bool {
+    let s = std.text.lower(name)
+    (s.contains("headphone") || s.contains("headset") || s.contains("earbud")) &&
+        !(s.contains("virtual") || s.contains("monitor") || s.contains("sink"))
+}
+
+priv fn add_device(mut devices: mixmodel.Devices, d: mixmodel.Device, input: bool, output: bool) {
+    if input { devices.inputs.push(d.clone()) }
+    if output {
+        if headphone(d.name) { devices.headphones.push(d.id.clone()) }
+        devices.outputs.push(d.clone())
+    }
+}

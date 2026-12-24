@@ -1,0 +1,313 @@
+namespace portable
+
+priv const MAC_SYSTEM: u32 = 1
+priv const MAC_GLOBAL: u32 = 0x676c6f62 // glob
+priv const MAC_INPUT: u32 = 0x696e7074 // inpt
+priv const MAC_OUTPUT: u32 = 0x6f757470 // outp
+priv const MAC_STREAMS: u32 = 0x73746d73 // stms
+priv const MAC_DEVICES: u32 = 0x64657623 // dev#
+priv const MAC_UID: u32 = 0x75696420 // uid
+priv const MAC_NAME: u32 = 0x6c6e616d // lnam
+priv const MAC_TRANSPORT: u32 = 0x7472616e // tran
+priv const MAC_VIRTUAL: u32 = 0x76697274 // virt
+priv const MAC_AGGREGATE: u32 = 0x67727570 // grup
+priv const MAC_CURRENT_DEVICE: u32 = 0x61716364 // aqcd
+priv const MAC_UTF8: u32 = 0x08000100
+priv const MAC_BYTES: u32 = 3840
+priv const MAC_RING: u64 = 7680
+
+@repr(C)
+@derive(Copy)
+priv struct MacProperty {
+    selector: u32
+    scope: u32
+    element: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct MacFormat {
+    rate: f64 = 48000.0
+    id: u32 = 0x6c70636d // lpcm
+    flags: u32 = 9 // float, packed, little-endian
+    packet_bytes: u32 = 8
+    packet_frames: u32 = 1
+    frame_bytes: u32 = 8
+    channels: u32 = 2
+    bits: u32 = 32
+    reserved: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct MacBuffer {
+    capacity: u32
+    data: u64
+    bytes: u32
+    user_data: u64
+    packet_capacity: u32
+    packets: u64
+    packet_count: u32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct MacState {
+    queue: u64
+    run_loop: u64
+    mode: u64
+    data: u64
+    head: u64
+    count: u64
+    status: i32
+}
+
+@target(os: "macos")
+pub shareable extern service CoreAudio {
+    fn size(device: u32, property: MacProperty, qualifier_bytes: u32, qualifier: u64, mut size: u32) -> i32 = "AudioObjectGetPropertyDataSize"
+    fn words(device: u32, property: MacProperty, qualifier_bytes: u32, qualifier: u64, mut size: u32, @ptr mut out: [u32]) -> i32 = "AudioObjectGetPropertyData"
+    fn string(device: u32, property: MacProperty, qualifier_bytes: u32, qualifier: u64, mut size: u32, mut out: u64) -> i32 = "AudioObjectGetPropertyData"
+    fn cf_text(text: u64, @ptr mut out: [u8], capacity: i64, encoding: u32) -> u8 = "CFStringGetCString"
+    fn cf_make(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    fn cf_release(value: u64) = "CFRelease"
+    fn current_loop() -> u64 = "CFRunLoopGetCurrent"
+    fn pump(mode: u64, seconds: f64, one: u8) -> i32 = "CFRunLoopRunInMode"
+    @c_symbol("faderbird_queue_input") fn input_callback() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u64) -> ()>;
+    @c_symbol("faderbird_queue_output") fn output_callback() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    fn record(format: MacFormat, callback: std.ffi.CFn<fn(u64, u64, u64, u64, u32, u64) -> ()>,
+        state: u64, run_loop: u64, mode: u64, flags: u32, mut out: u64) -> i32 = "AudioQueueNewInput"
+    fn play(format: MacFormat, callback: std.ffi.CFn<fn(u64, u64, u64) -> ()>,
+        state: u64, run_loop: u64, mode: u64, flags: u32, mut out: u64) -> i32 = "AudioQueueNewOutput"
+    fn set_device(queue: u64, key: u32, value: MacRef, bytes: u32) -> i32 = "AudioQueueSetProperty"
+    fn allocate(queue: u64, bytes: u32, mut out: u64) -> i32 = "AudioQueueAllocateBuffer"
+    fn enqueue(queue: u64, buffer: u64, count: u32, descriptions: u64) -> i32 = "AudioQueueEnqueueBuffer"
+    fn start(queue: u64, time: u64) -> i32 = "AudioQueueStart"
+    fn dispose(queue: u64, immediate: u8) -> i32 = "AudioQueueDispose"
+    fn alloc_zero(count: u64, size: u64) -> u64 = "calloc"
+    fn free(memory: u64) = "free"
+}
+
+priv fn mac_check(status: i32, action: str) fails { Error } {
+    if status != 0 { fail Error { message: "$action (Core Audio status $status)" } }
+}
+
+priv fn mac_scan() -> mixmodel.Devices needs { CoreAudio } fails { Error } {
+    provide { CoreAudio } {
+        let property = MacProperty { selector: MAC_DEVICES, scope: MAC_GLOBAL }
+        let bytes: u32 = 0
+        mac_check(CoreAudio.size(MAC_SYSTEM, property, 0, 0, mut bytes), "List Core Audio devices")?
+        if bytes > 65536 { fail Error { message: "Core Audio device list is too large" } }
+        let ids = Vec.with_capacity<u32>(bytes.to_u64() / 4)
+        for _ in 0..(bytes.to_u64() / 4) { ids.push(0) }
+        mac_check(CoreAudio.words(MAC_SYSTEM, property, 0, 0, mut bytes, mut ids), "Read Core Audio devices")?
+        let devices = mixmodel.Devices {}
+        for index in 0..(bytes.to_u64() / 4) {
+            let id = ids[index]
+            let uid = mac_string(id, MAC_UID)
+            let name = mac_string(id, MAC_NAME)
+            if uid.is_empty() || name.is_empty() { continue }
+            let d = mixmodel.Device { id: "coreaudio:$uid", name: name }
+            if mac_has_streams(id, MAC_INPUT) { devices.inputs.push(d.clone()) }
+            if mac_has_streams(id, MAC_OUTPUT) {
+                let transport = mac_transport(id)
+                if transport != MAC_VIRTUAL && transport != MAC_AGGREGATE && headphone(d.name) {
+                    devices.headphones.push(d.id.clone())
+                }
+                devices.outputs.push(move d)
+            }
+        }
+        devices
+    }
+}
+
+priv fn mac_string(id: u32, selector: u32) -> str needs { CoreAudio } {
+    let property = MacProperty { selector: selector, scope: MAC_GLOBAL }
+    let value: u64 = 0
+    let bytes: u32 = 8
+    if CoreAudio.string(id, property, 0, 0, mut bytes, mut value) != 0 || value == 0 { return "" }
+    defer { CoreAudio.cf_release(value) }
+    let text: Vec<u8> = []
+    for _ in 0..1024 { text.push(0) }
+    if CoreAudio.cf_text(value, mut text, 1024, MAC_UTF8) == 0 { return "" }
+    for i in 0..text.len() {
+        if text[i] == 0 {
+            let data = text.view_of()
+            return std.text.from_utf8_slice(data[0..i]) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn mac_transport(id: u32) -> u32 needs { CoreAudio } {
+    let property = MacProperty { selector: MAC_TRANSPORT, scope: MAC_GLOBAL }
+    let bytes: u32 = 4
+    let value: Vec<u32> = [0]
+    let _ = CoreAudio.words(id, property, 0, 0, mut bytes, mut value)
+    value[0]
+}
+
+priv fn mac_has_streams(id: u32, scope: u32) -> bool needs { CoreAudio } {
+    let property = MacProperty { selector: MAC_STREAMS, scope: scope }
+    let bytes: u32 = 0
+    CoreAudio.size(id, property, 0, 0, mut bytes) == 0 && bytes > 0
+}
+
+priv fn mac_open(d: mixmodel.Device, input: bool) -> u64 needs { CoreAudio, std.Unsafe } fails { Error } {
+    if !d.id.starts_with("coreaudio:") || d.id.len() <= 10 {
+        fail Error { message: "Invalid Core Audio device ID" }
+    }
+    provide { CoreAudio, std.mem.Arena } {
+        let uid = std.ffi.CStr.from_str(d.id[10..d.id.len()]) catch {
+            std.Malformed { .. } => fail Error { message: "Invalid Core Audio device ID" }
+        }
+        let memory = CoreAudio.alloc_zero(1, std.mem.size_of<MacState>())
+        if memory == 0 { fail Error { message: "Allocate Core Audio queue state" } }
+        errdefer { CoreAudio.free(memory) }
+        let ring = CoreAudio.alloc_zero(MAC_RING, 4)
+        if ring == 0 { fail Error { message: "Allocate Core Audio sample buffer" } }
+        errdefer { CoreAudio.free(ring) }
+        let run_loop = CoreAudio.current_loop()
+        let mode = CoreAudio.cf_make(0, c"FaderbirdAudio", MAC_UTF8)
+        if mode == 0 { fail Error { message: "Create Core Audio run-loop mode" } }
+        errdefer { CoreAudio.cf_release(mode) }
+        let reference = CoreAudio.cf_make(0, uid, MAC_UTF8)
+        if reference == 0 { fail Error { message: "Create Core Audio device UID" } }
+        defer { CoreAudio.cf_release(reference) }
+        let queue: u64 = 0
+        let format = MacFormat {}
+        let status = if input {
+            CoreAudio.record(format, CoreAudio.input_callback(), memory, run_loop, mode, 0, mut queue)
+        } else {
+            CoreAudio.play(format, CoreAudio.output_callback(), memory, run_loop, mode, 0, mut queue)
+        }
+        mac_check(status, "Open ${d.name}")?
+        errdefer { let _ = CoreAudio.dispose(queue, 1) }
+        let state = std.ffi.MutPtr.from_raw<MacState>(memory)
+        state.write(MacState { queue: queue, run_loop: run_loop, mode: mode, data: ring, head: 0, count: 0, status: 0 })
+        mac_check(CoreAudio.set_device(queue, MAC_CURRENT_DEVICE, MacRef { value: reference }, 8),
+            "Select Core Audio device")?
+        for _ in 0..3 {
+            let buffer: u64 = 0
+            mac_check(CoreAudio.allocate(queue, MAC_BYTES, mut buffer), "Allocate Core Audio queue buffer")?
+            if !input {
+                let native = std.ffi.Ptr.from_raw<MacBuffer>(buffer).read()
+                let data = std.ffi.MutPtr.from_raw<f32>(native.data)
+                for i in 0..SAMPLES { data.write_at(i, 0.0) }
+                mac_buffer_size(buffer, MAC_BYTES)
+            }
+            mac_check(CoreAudio.enqueue(queue, buffer, 0, 0), "Queue Core Audio buffer")?
+        }
+        mac_check(CoreAudio.start(queue, 0), "Start ${d.name}")?
+        memory
+    }
+}
+
+@repr(C)
+@derive(Copy)
+priv struct MacRef { value: u64 }
+
+priv fn mac_buffer_size(buffer: u64, count: u32) needs { std.Unsafe } {
+    // AudioQueueBuffer.mAudioDataByteSize follows its capacity and pointer.
+    std.ffi.MutPtr.from_raw<u32>(buffer).byte_add(16).write(count)
+}
+
+@target(os: "macos")
+@c_fn("faderbird_queue_input")
+pub fn mac_record_callback(context: u64, queue: u64, buffer: u64, _time: u64, _packets: u32, _descriptions: u64) {
+    provide { CoreAudio, std.Unsafe } {
+        let ptr = std.ffi.MutPtr.from_raw<MacState>(context)
+        let state = ptr.read()
+        let native = std.ffi.Ptr.from_raw<MacBuffer>(buffer).read()
+        let data = std.ffi.Ptr.from_raw<f32>(native.data)
+        let ring = std.ffi.MutPtr.from_raw<f32>(state.data)
+        let count = (std.num.min(native.bytes, native.capacity) / 8).to_u64() * 2
+        let skip = mac_reserve(mut state, count)
+        for i in skip..count { ring.write_at((state.head + state.count + i - skip) % MAC_RING, data.read_at(i)) }
+        state.count += count - skip
+        let status = CoreAudio.enqueue(queue, buffer, 0, 0)
+        if status != 0 { state.status = status }
+        ptr.write(state)
+    }
+}
+
+@target(os: "macos")
+@c_fn("faderbird_queue_output")
+pub fn mac_play_callback(context: u64, queue: u64, buffer: u64) {
+    provide { CoreAudio, std.Unsafe } {
+        let ptr = std.ffi.MutPtr.from_raw<MacState>(context)
+        let state = ptr.read()
+        let native = std.ffi.Ptr.from_raw<MacBuffer>(buffer).read()
+        let output = std.ffi.MutPtr.from_raw<f32>(native.data)
+        let ring = std.ffi.Ptr.from_raw<f32>(state.data)
+        let capacity = (std.num.min(native.capacity, MAC_BYTES) / 8).to_u64() * 2
+        let count = std.num.min(capacity, state.count)
+        for i in 0..count { output.write_at(i, ring.read_at((state.head + i) % MAC_RING)) }
+        for i in count..capacity { output.write_at(i, 0.0) }
+        mac_consume(mut state, count)
+        mac_buffer_size(buffer, (capacity * 4).to_u32())
+        let status = CoreAudio.enqueue(queue, buffer, 0, 0)
+        if status != 0 { state.status = status }
+        ptr.write(state)
+    }
+}
+
+priv fn mac_reserve(mut state: MacState, count: u64) -> u64 {
+    let kept = std.num.min(count, MAC_RING)
+    if state.count + kept > MAC_RING { mac_consume(mut state, state.count + kept - MAC_RING) }
+    count - kept
+}
+
+priv fn mac_consume(mut state: MacState, count: u64) {
+    state.head = (state.head + count) % MAC_RING
+    state.count -= count
+}
+
+priv fn mac_pump(ptr: std.ffi.MutPtr<MacState>) -> MacState needs { CoreAudio, std.Unsafe } fails { Error } {
+    let before = ptr.read()
+    if before.run_loop != CoreAudio.current_loop() {
+        fail Error { message: "Core Audio stream belongs to another thread" }
+    }
+    for _ in 0..8 {
+        if CoreAudio.pump(before.mode, 0.0, 1) != 4 { break }
+    }
+    let after = ptr.read()
+    mac_check(after.status, "Transfer Core Audio buffer")?
+    after
+}
+
+priv fn mac_read(handle: u64, mut samples: Vec<f32>) -> bool needs { CoreAudio, std.Unsafe } fails { Error } {
+    provide { CoreAudio } {
+        let ptr = std.ffi.MutPtr.from_raw<MacState>(handle)
+        let state = mac_pump(ptr)?
+        if state.count < SAMPLES { return false }
+        let ring = std.ffi.Ptr.from_raw<f32>(state.data)
+        for i in 0..SAMPLES { samples[i] = ring.read_at((state.head + i) % MAC_RING) }
+        mac_consume(mut state, SAMPLES)
+        ptr.write(state)
+        true
+    }
+}
+
+priv fn mac_write(handle: u64, samples: Vec<f32>) needs { CoreAudio, std.Unsafe } fails { Error } {
+    provide { CoreAudio } {
+        let ptr = std.ffi.MutPtr.from_raw<MacState>(handle)
+        let state = mac_pump(ptr)?
+        let ring = std.ffi.MutPtr.from_raw<f32>(state.data)
+        let _ = mac_reserve(mut state, SAMPLES)
+        for i in 0..SAMPLES { ring.write_at((state.head + state.count + i) % MAC_RING, samples[i]) }
+        state.count += SAMPLES
+        ptr.write(state)
+    }
+}
+
+priv fn mac_close(handle: u64) needs { CoreAudio, std.Unsafe } {
+    provide { CoreAudio } {
+        let state = std.ffi.Ptr.from_raw<MacState>(handle).read()
+        // Only release callback state once Core Audio has synchronously removed the queue.
+        if CoreAudio.dispose(state.queue, 1) == 0 {
+            CoreAudio.cf_release(state.mode)
+            CoreAudio.free(state.data)
+            CoreAudio.free(handle)
+        }
+    }
+}

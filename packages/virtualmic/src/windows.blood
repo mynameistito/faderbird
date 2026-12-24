@@ -1,0 +1,193 @@
+namespace virtualmic
+
+@repr(C)
+@derive(Copy)
+pub struct Guid {
+    pub a: u32
+    pub b: u16
+    pub c: u16
+    pub d: [u8; 8]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DevPropertyKey {
+    pub guid: Guid
+    pub property: u32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct DeviceInfo {
+    size: u32 = 32
+    class_guid: Guid = Guid { a: 0, b: 0, c: 0, d: [0, 0, 0, 0, 0, 0, 0, 0] }
+    instance: u32 = 0
+    reserved: u64 = 0
+}
+
+@repr(C)
+pub struct TrustData {
+    pub size: u32 = 88
+    pub policy_data: u64 = 0
+    pub client_data: u64 = 0
+    pub ui: u32 = 2
+    pub revocation: u32 = 0
+    pub union_choice: u32 = 1
+    pub file: u64
+    pub action: u32 = 1
+    pub state: u64 = 0
+    pub url: u64 = 0
+    pub provider_flags: u32 = 0x100
+    pub ui_context: u32 = 1
+    pub signature_settings: u64 = 0
+}
+
+@repr(C)
+pub struct ShellExecute {
+    pub size: u32 = 112
+    pub mask: u32 = 0x540
+    pub window: u64 = 0
+    pub verb: u64
+    pub file: u64
+    pub arguments: u64
+    pub directory: u64
+    pub show: i32 = 0
+    pub instance: u64 = 0
+    pub id_list: u64 = 0
+    pub class: u64 = 0
+    pub registry_key: u64 = 0
+    pub hotkey: u32 = 0
+    pub icon: u64 = 0
+    pub process: u64 = 0
+}
+
+pub shareable extern service Windows {
+    fn interface_list_size(mut length: u32, guid: Guid, filter: u64, flags: u32) -> u32 = "CM_Get_Device_Interface_List_SizeW"
+    fn interface_list(guid: Guid, filter: u64, @ptr mut list: [u16], length: u32, flags: u32) -> u32 = "CM_Get_Device_Interface_ListW"
+    fn locate(mut instance: u32, @ptr id: [u16], flags: u32) -> u32 = "CM_Locate_DevNodeW"
+    fn parent(mut parent: u32, instance: u32, flags: u32) -> u32 = "CM_Get_Parent"
+    fn child(mut child: u32, instance: u32, flags: u32) -> u32 = "CM_Get_Child"
+    fn sibling(mut sibling: u32, instance: u32, flags: u32) -> u32 = "CM_Get_Sibling"
+    fn instance_id(instance: u32, @ptr mut id: [u16], length: u32, flags: u32) -> u32 = "CM_Get_Device_IDW"
+    fn property(instance: u32, key: DevPropertyKey, mut kind: u32, @ptr mut data: [u16], mut byte_len: u32, flags: u32) -> u32 = "CM_Get_DevNode_PropertyW"
+    fn device_set(guid: Guid, enumerator: u64, window: u64, flags: u32) -> u64 = "SetupDiGetClassDevsW"
+    fn enum_device(set: u64, member: u32, mut device: DeviceInfo) -> i32 = "SetupDiEnumDeviceInfo"
+    fn destroy_set(set: u64) -> i32 = "SetupDiDestroyDeviceInfoList"
+    fn open(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+    fn allocate(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn free(address: u64) -> u64 = "LocalFree"
+    fn ioctl(handle: u64, code: u32, input: u64, input_size: u32, output: u64, output_size: u32, mut transferred: u32, overlapped: u64) -> i32 = "DeviceIoControl"
+    fn ioctl_result(handle: u64, overlapped: u64, mut transferred: u32, wait: i32) -> i32 = "GetOverlappedResult"
+    fn cancel_ioctl(handle: u64, overlapped: u64) -> i32 = "CancelIoEx"
+    fn file_size(handle: u64, mut size: i64) -> i32 = "GetFileSizeEx"
+    fn read_file(handle: u64, @ptr mut data: [u8], size: u32, mut count: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn seek_file(handle: u64, distance: i64, position: u64, origin: u32) -> i32 = "SetFilePointerEx"
+    fn verify_trust(window: u64, policy: Guid, mut data: TrustData) -> i32 = "WinVerifyTrust"
+    fn execute(mut info: ShellExecute) -> i32 = "ShellExecuteExW"
+    fn wait(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject"
+    fn process_status(handle: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn copy_to(dest: u64, @ptr bytes: [u8], size: u64) = "RtlMoveMemory"
+    fn copy_from(@ptr mut bytes: [u8], source: u64, size: u64) = "RtlCopyMemory"
+    fn copy_wide(dest: u64, @ptr source: [u16]) -> u64 = "lstrcpyW"
+    fn init_com(reserved: u64, mode: u32) -> i32 = "CoInitializeEx"
+    fn uninit_com() = "CoUninitialize"
+}
+
+pub const INVALID_HANDLE: u64 = 0xffffffffffffffff
+pub const CR_NO_SUCH_DEVNODE: u32 = 13
+priv const CR_BUFFER_SMALL: u32 = 26
+priv const ERROR_NO_MORE_ITEMS: u32 = 259
+
+pub fn windows_error(operation: str, code: u32) -> MicError {
+    MicError { message: "$operation failed ($code)." }
+}
+
+pub fn wide_text(units: [u16]) -> str {
+    for i in 0..units.len {
+        if units[i] == 0 { return std.utf16.utf16_to_utf8_lossy(units[0..i]) }
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+pub fn zero_wide(size: u64) -> Vec<u16> {
+    let units = Vec.with_capacity<u16>(size)
+    for _ in 0..size { units.push(0) }
+    units
+}
+
+pub fn close_handle(handle: u64) needs { Windows } {
+    let _ = Windows.close(handle)
+}
+
+pub fn free_buffer(buffer: u64) needs { Windows } {
+    let _ = Windows.free(buffer)
+}
+
+priv fn close_set(set: u64) needs { Windows } {
+    let _ = Windows.destroy_set(set)
+}
+
+pub fn controller_path() -> Vec<u16> needs { Windows } fails { MicError } {
+    let guid = Guid { a: 0xb4030c06, b: 0xdc5f, c: 0x4fcc, d: [0x87, 0xeb, 0xe5, 0x51, 0x5a, 0x09, 0x35, 0xc0] }
+    for _ in 0..8 {
+        let length: u32 = 0
+        let sizes = Windows.interface_list_size(mut length, guid, 0, 0)
+        if sizes != 0 { fail windows_error("USB/IP controller lookup", sizes) }
+        if length < 2 { return [] }
+        let paths = zero_wide(length.to_u64())
+        let result = Windows.interface_list(guid, 0, mut paths.slice_mut(0, length.to_u64()), length, 0)
+        if result == CR_BUFFER_SMALL { continue }
+        if result != 0 { fail windows_error("USB/IP controller enumeration", result) }
+        if paths[0] == 0 { return [] }
+        for i in 1..paths.len() {
+            if paths[i] == 0 { return paths.slice(0, i + 1) }
+        }
+        fail MicError { message: "Windows returned an invalid USB/IP controller path." }
+    }
+    fail MicError { message: "The USB/IP controller is changing. Try connecting again." }
+}
+
+pub fn device_property(instance: u32, property: u32) -> str needs { Windows } fails { MicError } {
+    let key = DevPropertyKey {
+        guid: Guid { a: 0xa45c254e, b: 0xdf1c, c: 0x4efd, d: [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0] },
+        property,
+    }
+    let size: u32 = 1024
+    let data = zero_wide(size.to_u64() / 2)
+    let kind: u32 = 0
+    let result = Windows.property(instance, key, mut kind, mut data.slice_mut(0, data.len()), mut size, 0)
+    if result != 0 { fail windows_error("Windows device property lookup", result) }
+    if kind != 18 { fail MicError { message: "Windows returned an unexpected device property type." } }
+    wide_text(data)
+}
+
+pub fn device_id(instance: u32) -> str needs { Windows } fails { MicError } {
+    let id = zero_wide(200)
+    let code = Windows.instance_id(instance, mut id.slice_mut(0, 200), 200, 0)
+    if code != 0 { fail windows_error("Windows device identity lookup", code) }
+    wide_text(id)
+}
+
+pub fn capture_endpoint() -> Option<str> needs { Windows } fails { MicError } {
+    let guid = Guid { a: 0xc166523c, b: 0xfe0c, c: 0x4a94, d: [0xa5, 0x86, 0xf1, 0xa8, 0x0c, 0xfb, 0xbf, 0x3e] }
+    let set = Windows.device_set(guid, 0, 0, 2)
+    if set == INVALID_HANDLE { fail windows_error("Capture endpoint enumeration", Windows.last_error()) }
+    defer close_set(set)
+    let member: u32 = 0
+    loop {
+        let info = DeviceInfo {}
+        if Windows.enum_device(set, member, mut info) == 0 {
+            let code = Windows.last_error()
+            if code != ERROR_NO_MORE_ITEMS { fail windows_error("Capture endpoint enumeration", code) }
+            return .None
+        }
+        member += 1
+        let id = device_id(info.instance)?
+        if id.starts_with("SWD\\MMDEVAPI\\{0.0.1.") {
+            let name = device_property(info.instance, 14)?
+            if name.contains(NAME) { return .Some(name) }
+        }
+    }
+}
