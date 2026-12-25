@@ -1,0 +1,516 @@
+namespace desk
+
+@derive(Copy, Eq)
+enum Page { Mixer, Tune, Signal, Settings, Setup, Profiles, Matrix, Compare }
+
+@derive(Copy, Eq)
+enum SettingsPage { Routing, General, Broadcast, Automation, About }
+
+@derive(Copy, Eq)
+enum TunePage { Input, Effects, Presets }
+
+@derive(Copy, Eq)
+enum Picker { None, Microphone, App, Playback, Output, Replace }
+
+struct NumericEdit {
+    key: str
+    label: str
+    value: str
+    target: ValueTarget
+    field: ui.Id = ui.NO_KEY
+}
+
+struct Confirmation {
+    title: str
+    detail: str
+    label: str = "Confirm"
+    action: Action
+}
+
+struct ChainDrag {
+    input: str
+    order: Vec<mixmodel.Fx>
+    from: u64
+    target: u64
+}
+
+struct Local {
+    mark: ui.ImageId = ui.ImageId.none()
+    width: f32 = 1220.0
+    height: f32 = 810.0
+    page: Page = .Mixer
+    settings: SettingsPage = .Routing
+    tune: TunePage = .Effects
+    input: str = ""
+    output: str = ""
+    compare_output: str = ""
+    fx: mixmodel.Fx = .Compress
+    eq_band: u64 = 0
+    eq_levels: bool = false
+    remove_preset: Option<SoundEntry> = .None
+    preset_focus_seen: u64 = 0
+    picker: Picker = .None
+    guide_step: u64 = 0
+    guide_additions: Vec<GuideAddition> = []
+    guide_proof: GuideProof = GuideProof {}
+    guide_skipped: [bool; 6] = [false; 6]
+    guide_confirmed_output: str = ""
+    signal_report: bool = false
+    routing_paused: bool = false
+    picker_paused: bool = false
+    mic_review: Option<MicReview> = .None
+    broadcast_kind: str = "microphone"
+    credits_search: str = ""
+    credits_page: u64 = 0
+    credits_read: str = ""
+    updates_visible: bool = false
+    profile: Option<SoundEntry> = .None
+    profile_name: str = ""
+    preset_name: str = ""
+    port: Option<str> = .None
+    confirm: Option<Confirmation> = .None
+    removal: Option<Removal> = .None
+    patches: Vec<mixmodel.SendPatch> = []
+    compare_stage: Option<mixmodel.Fx> = .None
+    chain_drag: Option<ChainDrag> = .None
+    matrix_offset: u64 = 0
+    matrix: MatrixDraft = MatrixDraft {}
+    numeric: Option<NumericEdit> = .None
+    focus_after: ui.Id = ui.NO_KEY
+    error: str = ""
+    dismissed_error: str = ""
+    actions: Vec<Action> = []
+}
+
+enum Msg {
+    Go(Page)
+    Header(HeaderAction)
+    OpenRouting
+    Settings(SettingsPage)
+    SettingsPaused(bool)
+    SettingsUpdates { visible: bool, check: bool = false }
+    BroadcastKind(str)
+    CreditsSearch(str)
+    CreditsPage(u64)
+    CreditsRead(str)
+    Tune(TunePage)
+    Input(str)
+    TuneInput(str)
+    EditInput(str)
+    CheckInput(str)
+    TuneEffect(mixmodel.Fx)
+    EqBand(u64)
+    EqLevels(bool)
+    RemovePreset(Option<SoundEntry>)
+    Output(str)
+    Effect(mixmodel.Fx)
+    Picker(Picker)
+    PickerPaused(bool)
+    PickSource(str)
+    PickOutput(str)
+    ReviewMic(MicReview)
+    RestoreMicSends(bool)
+    ConfirmMicReplacement
+    CancelMicReplacement
+    Guide(u64)
+    GuideAdd(GuideAddition)
+    GuideSkip(u64)
+    GuideNext(u64)
+    GuideConfirm(str)
+    SignalReport(bool)
+    SignalRun
+    Profile(Option<SoundEntry>)
+    ProfileName(str)
+    PresetName(str)
+    Port(str)
+    CompareOutput(str)
+    CompareStage(Option<mixmodel.Fx>, Option<Action>)
+    BeginChainDrag(ChainDrag)
+    AimChainDrag(u64)
+    FinishChainDrag(mixmodel.Fx, Option<Action>)
+    CancelChainDrag
+    Send(Action)
+    Confirm(Confirmation)
+    Removal(RemovalEvent)
+    Commit
+    CommitProfile(str)
+    Cancel
+    Edit(NumericEdit)
+    Numeric(str)
+    SaveNumber
+    ClearNumber
+    Patch(mixmodel.SendPatch)
+    ResetMatrix
+    MatrixOffset(u64)
+    Matrix(MatrixEvent)
+    Dismiss(str)
+}
+
+fn dispatch(s: State, mut local: Local, move msg: Msg) {
+    if msg is .Removal(event) {
+        removal_event(s, mut local, event)
+        return
+    }
+    if msg is .GuideAdd(addition) {
+        queue_guide_addition(s, mut local, addition.clone())
+        return
+    }
+    if msg is .Go(_) | .OpenRouting | .Settings(_) | .Output(_) | .Picker(_) | .Confirm(_) | .Guide(_) | .TuneInput(_) | .CheckInput(_) | .ReviewMic(_) {
+        local.removal = .None
+    }
+    if msg is .ReviewMic(review) {
+        if local.picker != .Microphone || !validate_mic_review(s, mut local, review) { return }
+    }
+    if msg is .ConfirmMicReplacement {
+        let draft = local.mic_review.clone()
+        if draft is .Some(review) && validate_mic_review(s, mut local, review) {
+            let request = replace_mic_action(review)
+            local.input = review.candidate.id.clone()
+            local.mic_review = .None
+            handle(mut local, .Send(move request))
+        }
+        return
+    }
+    if msg is .PickSource(id) {
+        if input_index(s, id).is_none() { local.actions.push(action("add_input", arg("input", id))) }
+    }
+    if msg is .PickOutput(id) {
+        if output_index(s, id).is_none() { local.actions.push(action("add_output", arg("output", id))) }
+    }
+    if msg is .Matrix(event) {
+        matrix_event(s, mut local, event)
+        return
+    }
+    if local.page == .Matrix && msg is .Go(.Mixer) { return }
+    if msg is .Header(kind) && header_status(s).action != kind { return }
+    if msg is .Confirm(draft) && !sound_action_local_current(s, local, draft.action) {
+        report_stale_sound(mut local, sound_action_stale_message(draft.action))
+        return
+    }
+    if msg is .CommitProfile(key) {
+        let .Some(draft) = local.confirm else { return }
+        if profile_commit_key(draft.action) != .Some(key.clone()) { return }
+        if !sound_action_local_current(s, local, draft.action) {
+            report_stale_sound(mut local, sound_action_stale_message(draft.action))
+            local.confirm = .None
+            return
+        }
+        handle(mut local, .Commit)
+        return
+    }
+    if msg is .Commit && local.confirm is .Some(draft) && profile_commit_key(draft.action).is_some() { return }
+    if msg is .Send(request) {
+        if !sound_action_local_current(s, local, request) {
+            report_stale_sound(mut local, sound_action_stale_message(request))
+            return
+        }
+        if request.name == "delete_preset" { local.remove_preset = .None }
+    }
+    if msg is .Profile(.Some(target)) && find_profile_entry(s, target.name) != .Some(target.clone()) {
+        report_stale_sound(mut local, "This profile changed. Select it again to review the latest version.")
+        return
+    }
+    if msg is .RemovePreset(.Some(target)) && find_preset_entry(s, target.name) != .Some(target.clone()) {
+        report_stale_sound(mut local, "This preset changed. Review the latest version before deleting it.")
+        return
+    }
+    let previous = local.page
+    let previewing = preview_active(s, local)
+    let previous_preset_input = if local.page == .Tune && local.tune == .Presets {
+        selected_input(s, local.input)
+    } else { Option<u64>.None }
+    let comparing = local.page == .Compare
+    let before = if comparing { selected_input(s, local.input) } else { Option<u64>.None }
+    handle(mut local, move msg)
+    if local.mic_review is .Some(review) {
+        if local.page != .Tune || local.tune != .Input || local.input != review.source.id || local.picker != .None {
+            local.mic_review = .None
+        }
+    }
+    if local.page != previous {
+        if previous == .Setup { local.guide_additions.clear() }
+        if local.page == .Matrix || previous == .Matrix { reset_matrix(mut local) }
+        if local.page != .Signal { local.signal_report = false }
+        if local.page != .Settings { local.routing_paused = false }
+        if local.page == .Settings && local.settings == .Routing { local.actions.push(action("list_devices", "")) }
+    }
+    if previewing && !preview_active(s, local) {
+        if s.preview is .Some(preview) {
+            local.actions.push(finish_preview_action(preview, .Leave))
+        }
+    }
+    if previous_preset_input is .Some(i) {
+        let exited = s.session.inputs[i].source.id
+        if !selected_preset_input(s, local, exited) {
+            local.actions.retain { request =>
+                if request.name == "preview_preset" && request.sound_guard is .Some(.Preset { input: .Some(id), .. }) {
+                    id != exited
+                } else { true }
+            }
+        }
+    }
+    if comparing && (local.page != .Compare || selected_input(s, local.input) != before) {
+        local.compare_stage = .None
+        // Device discovery may still have a pending recording or playback request.
+        local.actions.push(action("ui_compare_discard", ""))
+    }
+}
+
+fn preview_active(s: State, local: Local) -> bool {
+    let .Some(preview) = s.preview else { return false }
+    selected_preset_input(s, local, preview.input)
+}
+
+fn compare_has_take(comparison: Comparison) -> bool {
+    comparison.has_take || comparison.ready || compare_busy(comparison)
+}
+
+fn compare_busy(comparison: Comparison) -> bool {
+    comparison.busy || comparison.recording || comparison.playing
+}
+
+fn handle(mut local: Local, move msg: Msg) {
+    match move msg {
+        .Header(kind) => {
+            match kind {
+                .Start | .Stop => handle(mut local, .Send(action("set_mix", flag("running", kind == .Start))))
+                .Routing => handle(mut local, .OpenRouting)
+                .Disabled => {}
+            }
+        }
+        .Go(page) => {
+            local.page = page
+            if page == .Settings { local.settings = .Routing }
+            local.picker = .None
+            local.confirm = .None
+            local.remove_preset = .None
+            local.numeric = .None
+            local.chain_drag = .None
+        }
+        .OpenRouting => {
+            local.page = .Settings
+            local.settings = .Routing
+            local.picker = .None
+            local.numeric = .None
+            local.confirm = .None
+        }
+        .Settings(page) => {
+            local.settings = page
+            local.numeric = .None
+        }
+        .SettingsPaused(paused) => local.routing_paused = paused
+        .SettingsUpdates { visible, check } => {
+            local.updates_visible = visible
+            if visible && check { local.actions.push(action("ui_check_updates", "")) }
+        }
+        .BroadcastKind(kind) => local.broadcast_kind = move kind
+        .CreditsSearch(query) => {
+            local.credits_search = move query
+            local.credits_page = 0
+        }
+        .CreditsPage(page) => local.credits_page = page
+        .CreditsRead(id) => {
+            local.credits_read = move id
+            local.updates_visible = false
+        }
+        .Tune(page) => {
+            local.tune = page
+            local.remove_preset = .None
+            local.numeric = .None
+            local.chain_drag = .None
+        }
+        .Input(id) => {
+            local.guide_additions.retain { pending => pending is .Output(_) }
+            local.input = move id
+            local.remove_preset = .None
+            local.numeric = .None
+            local.chain_drag = .None
+        }
+        .TuneInput(id) => {
+            local.input = move id
+            local.remove_preset = .None
+            local.page = .Tune
+            local.tune = .Effects
+            local.numeric = .None
+            local.picker = .None
+            local.chain_drag = .None
+        }
+        .EditInput(id) => {
+            handle(mut local, .TuneInput(move id))
+            local.tune = .Input
+        }
+        .CheckInput(id) => {
+            handle(mut local, .Input(move id))
+            local.signal_report = false
+            local.page = .Signal
+            local.picker = .None
+        }
+        .TuneEffect(fx) => {
+            local.page = .Tune
+            handle(mut local, .Effect(fx))
+        }
+        .EqBand(band) => local.eq_band = band
+        .EqLevels(levels) => local.eq_levels = levels
+        .RemovePreset(name) => local.remove_preset = move name
+        .Output(id) => {
+            local.guide_additions.retain { pending => pending is .Input(_) }
+            local.output = move id
+            local.numeric = .None
+        }
+        .Effect(fx) => {
+            local.fx = fx
+            local.tune = .Effects
+            local.numeric = .None
+        }
+        .Picker(picker) => {
+            local.picker = if local.picker == picker { .None } else { picker }
+            local.picker_paused = false
+            local.numeric = .None
+            if local.picker != .None && local.picker != .Replace {
+                local.actions.push(action("list_devices", ""))
+            }
+        }
+        .PickerPaused(on) => local.picker_paused = on
+        .PickSource(id) => {
+            local.picker = .None
+            handle(mut local, .Input(move id))
+        }
+        .PickOutput(id) => {
+            local.picker = .None
+            handle(mut local, .Output(move id))
+        }
+        .ReviewMic(review) => {
+            handle(mut local, .EditInput(review.source.id.clone()))
+            local.mic_review = .Some(move review)
+            local.error = ""
+        }
+        .RestoreMicSends(restore) => {
+            let old = std.mem.take(mut local.mic_review)
+            if move old is .Some(review) {
+                local.mic_review = .Some(MicReview { restore: restore && !review.sends.is_empty(), ..review })
+            }
+        }
+        .ConfirmMicReplacement => {}
+        .CancelMicReplacement => {
+            local.mic_review = .None
+            local.error = ""
+        }
+        .Guide(step) => {
+            local.page = .Setup
+            local.guide_step = step
+        }
+        .GuideAdd(_) => {}
+        .GuideSkip(step) => {
+            if step < 6 {
+                local.guide_skipped[step] = true
+                local.guide_step = step + 1
+            }
+        }
+        .GuideNext(step) => {
+            if step < 6 {
+                local.guide_skipped[step] = false
+                local.guide_step = step + 1
+            }
+        }
+        .GuideConfirm(id) => local.guide_confirmed_output = move id
+        .SignalReport(show) => local.signal_report = show
+        .SignalRun => {
+            local.signal_report = true
+            local.actions.push(action("ui_self_test", ""))
+        }
+        .Profile(target) => {
+            local.profile = move target
+            local.confirm = .None
+        }
+        .ProfileName(name) => {
+            if local.profile_name != name && local.confirm is .Some(draft) && draft.action.name == "save_profile" {
+                local.confirm = .None
+            }
+            local.profile_name = move name
+        }
+        .PresetName(name) => local.preset_name = move name
+        .Port(port) => local.port = .Some(move port)
+        .CompareOutput(id) => local.compare_output = move id
+        .CompareStage(fx, request) => {
+            if local.compare_stage == fx { return }
+            local.compare_stage = fx
+            if move request is .Some(request) { local.actions.push(move request) }
+        }
+        .BeginChainDrag(drag) => {
+            local.tune = .Effects
+            local.chain_drag = .Some(move drag)
+        }
+        .AimChainDrag(target) => {
+            let old = std.mem.take(mut local.chain_drag)
+            if move old is .Some(drag) { local.chain_drag = .Some(ChainDrag { target, ..drag }) }
+        }
+        .FinishChainDrag(fx, request) => {
+            local.chain_drag = .None
+            local.tune = .Effects
+            local.fx = fx
+            local.numeric = .None
+            if move request is .Some(request) { local.actions.push(move request) }
+        }
+        .CancelChainDrag => local.chain_drag = .None
+        .Send(request) => {
+            local.actions.push(move request)
+            local.error = ""
+            local.dismissed_error = ""
+        }
+        .Confirm(draft) => local.confirm = .Some(move draft)
+        .Commit => {
+            let draft = std.mem.take(mut local.confirm)
+            if move draft is .Some(draft) {
+                if draft.action.name == "set_sends" { local.patches.clear() }
+                local.actions.push(draft.action.clone())
+                local.dismissed_error = ""
+            }
+        }
+        .CommitProfile(_) => {}
+        .Cancel => local.confirm = .None
+        .Edit(edit) => {
+            local.focus_after = edit.field
+            local.numeric = .Some(move edit)
+            local.error = ""
+        }
+        .Numeric(value) => {
+            let old = std.mem.take(mut local.numeric)
+            if move old is .Some(edit) {
+                local.numeric = .Some(NumericEdit { value: move value, ..edit })
+            }
+        }
+        .SaveNumber => {
+            if local.numeric is .Some(edit) {
+                let value = std.num.parse_f64(edit.value.trim().replace("−", "-")) ?? std.f64.NAN
+                if value_action(edit.target, value) is .Some(request) {
+                    local.actions.push(move request)
+                    local.numeric = .None
+                    local.error = ""
+                    local.dismissed_error = ""
+                } else {
+                    local.error = "Enter ${edit.label} between ${amount(edit.target.min)} and ${amount(edit.target.max)}."
+                }
+            }
+        }
+        .ClearNumber => {
+            local.numeric = .None
+            local.error = ""
+        }
+        .Patch(patch) => {
+            let kept: Vec<mixmodel.SendPatch> = []
+            for pending in local.patches {
+                if pending.input != patch.input || pending.output != patch.output { kept.push(pending.clone()) }
+            }
+            if patch.enabled != patch.expected_enabled { kept.push(move patch) }
+            local.patches = move kept
+        }
+        .ResetMatrix => local.patches.clear()
+        .MatrixOffset(offset) => local.matrix_offset = offset
+        .Matrix(_) => {}
+        .Removal(_) => {}
+        .Dismiss(error) => {
+            local.error = ""
+            local.dismissed_error = move error
+        }
+    }
+}

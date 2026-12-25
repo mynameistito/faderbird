@@ -1,0 +1,69 @@
+namespace desk
+
+priv fn controls_fixture(s: State) -> View {
+    let scene = ui.Scene.new<Msg>(1220.0, 810.0)
+    scene.prefer(.Instant)
+    let local = Local {}
+    desk_test_draw(s, local, mut scene)
+    View { window: ui.Window.headless(.Dark), scene: move scene, local: move local }
+}
+
+priv fn control_request(operation: str, key: str, value: str = "", selector: str = "id") -> DesktopRequest {
+    DesktopRequest { operation: operation.clone(), selector: selector.clone(), key: key.clone(), value: value.clone() }
+}
+
+test "desktop controls match exact names, legacy navigation keys and only presented targets" {
+    let s = demo_state()
+    s.session.inputs[0].source.name = "Input \"one\""
+    let view = controls_fixture(s)
+    let list = view.presented_controls(s, control_request("list", ""))
+    assert list.ok && list.text.contains("Input \\\"one\\\"")
+    assert list.text.contains("\"selector\":\"node:") && list.text.contains("RangeValue")
+    assert !view.presented_controls(s, control_request("press", "Mute", "", "name")).ok
+    assert !view.presented_controls(s, control_request("press", "settings", "", "name")).ok
+    assert view.presented_controls(s, control_request("press", "Settings", "", "name")).ok
+    assert view.local.page == .Settings
+    desk_test_draw(s, view.local, mut view.scene)
+    assert !view.presented_controls(s, control_request("press", "deskMutefixture:mic")).ok
+    assert view.presented_controls(s, control_request("press", "nav3")).ok
+    assert view.local.settings == .Automation
+    s.automation.running = false
+    s.automation.stop_pending = true
+    desk_test_draw(s, view.local, mut view.scene)
+    assert view.presented_controls(s, control_request("press", "retrySavingStop")).ok
+    assert !view.local.actions.is_empty() && view.local.actions[view.local.actions.len() - 1].name == "ui_mcp_configure"
+    assert view.presented_controls(s, control_request("press", "nav0")).ok
+    assert view.local.page == .Mixer
+}
+
+test "desktop slider actions preserve exact values and reject invalid input without changing the mix" {
+    let s = demo_state()
+    let view = controls_fixture(s)
+    let key = "deskGainfixture:micTrack"
+    let track = desk_controls("fixture:mic").child("deskGainfixture:mic").child("fader").child("action")
+    assert view.presented_controls(s, control_request("focus", key)).ok
+    assert view.scene.focused() == track
+    for value in ["NaN", "Infinity", "24.01", "-36.01", ""] {
+        assert !view.presented_controls(s, control_request("set", key, value)).ok
+    }
+    assert view.local.actions.is_empty()
+    assert view.presented_controls(s, control_request("set", "${track.bits}", " -3.5 ", "node")).ok
+    assert view.local.actions.len() == 1
+    let request = view.local.actions[0]
+    let changed = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, request.name, request.args)?
+    assert changed.inputs[0].gain == -3.5
+    assert view.presented_controls(s, control_request("set", "deskGainfixture:micValue", "24")).ok
+    assert view.local.actions.len() == 2
+}
+
+test "desktop switches distinguish explicit state from toggle and block hidden windows" {
+    let s = demo_state()
+    let view = controls_fixture(s)
+    let mute = control_request("set", "deskMutefixture:mic", "ON")
+    assert !view.desktop_request(s, mute).ok
+    assert !view.presented_controls(s, control_request("set", "deskMutefixture:mic", "maybe")).ok
+    assert view.presented_controls(s, control_request("set", "deskMutefixture:mic", "off")).ok
+    assert view.local.actions.is_empty()
+    assert view.presented_controls(s, mute).ok
+    assert view.local.actions.len() == 1 && view.local.actions[0].args.contains("\"mute\":true")
+}

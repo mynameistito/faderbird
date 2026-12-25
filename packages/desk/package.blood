@@ -1,0 +1,10 @@
+Package {
+    name: "desk"
+    entry: "desk.main"
+    ffi: Ffi { symbols: ["ui_win_hwnd_for_host"] }
+    deps: [
+        Dep { name: "mixmodel", source: .Path { path: "../mixmodel" } }
+        Dep { name: "library", source: .Path { path: "../library" } }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

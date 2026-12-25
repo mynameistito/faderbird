@@ -1,0 +1,8 @@
+namespace desk
+
+test "Tune filled charts fit the full stage history in the canvas" {
+    assert tune_area_segments(0u64) == 0u64
+    assert tune_area_segments(3u64) == 2u64
+    assert tune_area_segments(80u64) * 2u64 <= ui.canvas.CTX_TRIS
+    assert tune_area_segments(81u64) * 2u64 == ui.canvas.CTX_TRIS
+}

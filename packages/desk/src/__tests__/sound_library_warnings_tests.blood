@@ -1,0 +1,55 @@
+namespace desk
+
+test "profiles show load failure instead of an empty library and restore the normal list after reload" {
+    let s = demo_state()
+    let saved = s.profiles.clone()
+    let local = Local { page: .Profiles }
+    let scene = ui.Scene.new<Msg>(local.width, local.height)
+    scene.prefer(.Instant)
+    let sidebar = ui.Id.root().child("faderbird").child("profiles").child("profilesSidebar")
+    let list = sidebar.child("profilesList")
+    let count = sidebar.child("head").child("count")
+    let first = list.child("profile${saved[0].name}|${saved[0].revision}")
+    s.profiles = []
+    s.profiles_problem = .Some("Cannot read profiles.json. Invalid profile JSON.")
+    desk_test_draw(s, local, mut scene)
+    assert scene.rect_of(list.child("profilesProblem")).is_some()
+    assert scene.rect_of(list.child("profilesRepair")).is_some()
+    assert scene.rect_of(list.child("empty")).is_none()
+    assert scene.rect_of(count).is_none()
+
+    s.profiles_problem = .None
+    s.profiles = saved
+    desk_test_draw(s, local, mut scene)
+    assert scene.rect_of(list.child("profilesProblem")).is_none()
+    assert scene.rect_of(first).is_some()
+    assert scene.rect_of(count).is_some()
+
+    s.profiles = []
+    desk_test_draw(s, local, mut scene)
+    assert scene.rect_of(list.child("empty")).is_some()
+}
+
+test "presets show load failure alongside built-ins and restore saved presets after reload" {
+    let s = demo_state()
+    let complete = s.presets.clone()
+    let local = Local { page: .Tune, tune: .Presets }
+    let scene = ui.Scene.new<Msg>(local.width, local.height)
+    scene.prefer(.Instant)
+    let list = ui.Id.root().child("faderbird").child("tune").child("inspectorColumn").child("tuneInspector").child("presets")
+    let factory = list.child("preset${complete[0].name}|${complete[0].revision}")
+    let saved = list.child("preset${complete[1].name}|${complete[1].revision}")
+    s.presets = complete.filter { p => p.builtin }
+    s.presets_problem = .Some("Cannot read presets.json. Invalid preset JSON.")
+    desk_test_draw(s, local, mut scene)
+    assert scene.rect_of(list.child("presetsProblem")).is_some()
+    assert scene.rect_of(factory).is_some()
+    assert scene.rect_of(saved).is_none()
+
+    s.presets_problem = .None
+    s.presets = complete
+    desk_test_draw(s, local, mut scene)
+    assert scene.rect_of(list.child("presetsProblem")).is_none()
+    assert scene.rect_of(factory).is_some()
+    assert scene.rect_of(saved).is_some()
+}

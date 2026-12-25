@@ -1,0 +1,315 @@
+namespace desk
+
+fn settings_routing(s: State, local: Local, mut v: ui.View<Msg>) {
+    v.row("routing", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        let left = panel(mut v, fixed(316.0), .Fill)
+        v.col("sources", left) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                heading(mut v, "Sources")
+                tool(mut v, "routingRescan", "Refresh", INK, "list_devices")
+            }
+            v.scroll("source-picker", ui.Box { h: .Fill, gap: 10.0 }) { mut v => routing_sources(s, local, mut v) }
+        }
+        let center = panel(mut v, .Fill, .Fill)
+        v.col("mixes", center) { mut v =>
+            heading(mut v, "Output mixes")
+            note(mut v, "mix-minus", "For mix-minus, leave the return app off its own mix.")
+            v.scroll("buses", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                if s.session.outputs.is_empty() { note(mut v, "none", "Add an output, then turn on the input sends.") }
+                for i in 0..s.session.outputs.len() { routing_bus(s, local, i, mut v) }
+            }
+        }
+        let right = panel(mut v, fixed(308.0), .Fill)
+        v.col("devices", right) { mut v =>
+            heading(mut v, "Devices")
+            v.scroll("bus-picker", ui.Box { h: .Fill, gap: 10.0 }) { mut v => routing_devices(s, local, mut v) }
+        }
+    }
+}
+
+priv fn routing_sources(s: State, local: Local, mut v: ui.View<Msg>) {
+    settings_caption(mut v, "microphones", "MICROPHONES")
+    for device in s.devices.inputs {
+        if !mixmodel.cable(device) { routing_source(s, device, device.name, false, mut v) }
+    }
+    if std.os.target() is .Windows || !s.devices.apps.is_empty() || !s.devices.paused_apps.is_empty() {
+        divider(mut v, "app-rule")
+        v.row("app-head", ui.Box { align: .Center }) { mut v =>
+            settings_caption(mut v, "app-audio", "APP AUDIO")
+            if !s.devices.paused_apps.is_empty() {
+                settings_button(mut v, "routingPaused", if local.routing_paused { "Hide paused" } else { "Show paused" },
+                    local.routing_paused, .Hug, .SettingsPaused(!local.routing_paused))
+            }
+        }
+        note(mut v, "app-note", "Start playback or show paused apps. App sources last until you close Faderbird.")
+        for device in s.devices.apps { routing_source(s, device, device.name, false, mut v) }
+        if local.routing_paused {
+            for device in s.devices.paused_apps {
+                if !device_present(s.devices.apps, device.id) { routing_source(s, device, device.name, true, mut v) }
+            }
+        }
+    }
+    let has_playback = false
+    for device in s.devices.outputs {
+        if mixmodel.playback(device) && !mixmodel.cable(device) { has_playback = true }
+    }
+    if has_playback {
+        divider(mut v, "speaker-rule")
+        settings_caption(mut v, "speaker-audio", "SPEAKER AUDIO")
+        note(mut v, "speaker-note", "Capture everything playing on one device. Keep calls off their own return.")
+        for device in s.devices.outputs {
+            if mixmodel.playback(device) && !mixmodel.cable(device) { routing_source(s, mixmodel.loopback(device), device.name, false, mut v) }
+        }
+    }
+}
+
+priv fn routing_source(s: State, device: mixmodel.Device, name: str, paused: bool, mut v: ui.View<Msg>) {
+    let added = input_index(s, device.id).is_some()
+    let mark = if added { "✓  " } else { "+  " }
+    let suffix = if paused { " · Paused" } else { "" }
+    let message = if added { Msg.TuneInput(device.id.clone()) } else { Msg.Send(action("add_input", arg("input", device.id))) }
+    routing_device_button(mut v, "routingSource-${device.id}",
+        RoutingDeviceLabel { marker: move mark, name: name.clone(), suffix: move suffix }, added, 256.0, move message)
+}
+
+priv struct RoutingDeviceLabel {
+    name: str
+    marker: str = ""
+    suffix: str = ""
+}
+
+priv fn routing_device_button(mut v: ui.View<Msg>, key: str, device: RoutingDeviceLabel, active: bool,
+    text_width: f32, move message: Msg) {
+    let name = "${device.marker}${device.name}"
+    let label = "$name${device.suffix}"
+    let lines = routing_device_lines(mut v, name, device.suffix, text_width, device.marker.len())
+    let height = std.num.max<f32>(32.0, lines.len().to_f32() * 16.0 + 12.0)
+    let button = v.style(ui.Style {
+        bg: .Some(color(if active { RED_BG } else { RAISED })), hover_bg: .Some(color(0x353641)),
+        pressed_bg: .Some(color(WELL)), border: .Some(color(if active { 0x75404b } else { EDGE })), border_w: 1.0,
+        pad: ui.Insets.zero(), radius: 7.0, color: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, FONT_REGULAR)
+    })
+    v.stack(key, ui.Box { h: fixed(height) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, button, move message)
+        v.col("label", ui.Box { h: .Fill, pad: ui.Insets.xy(12.0, 0.0), justify: .Center }) { mut v =>
+            v.decorative()
+            for i in 0..lines.len() {
+                desk_line(mut v, "line$i", lines[i], 13.0, FONT_SEMIBOLD, if active { CORAL } else { INK }, .Fill, .Center, 16.0)
+            }
+        }
+    }
+}
+
+// The visible label is capped independently of the full accessible button name.
+fn routing_device_lines(mut v: ui.View<Msg>, label: str, suffix: str, width: f32, marker_len: u64) -> Vec<str> {
+    let font = ui.Font.sized(13.0, FONT_SEMIBOLD)
+    let lines: Vec<str> = []
+    let rest = label.clone()
+    for i in 0..3 {
+        let full = "$rest$suffix"
+        if v.measure_text(full, font) <= width {
+            lines.push(move full)
+            break
+        }
+        if i == 2 {
+            let room = width - v.measure_text("…$suffix", font)
+            let prefix = routing_prefix(mut v, rest, font, room * 0.65)
+            let head = rest[..prefix].trim()
+            let trailing_room = room - v.measure_text(head, font)
+            let trailing = routing_suffix(mut v, rest[prefix..], font, trailing_room)
+            lines.push("$head…${rest[(prefix + trailing)..].trim()}$suffix")
+            break
+        }
+        let fit = routing_prefix(mut v, rest, font, width)
+        if fit >= rest.len() {
+            lines.push(move rest)
+            lines.push(suffix.trim())
+            break
+        }
+        let end = fit
+        let minimum = if i == 0 { marker_len } else { 0u64 }
+        for n in minimum..fit {
+            if rest.byte(n) == 32u8 && n > fit / 2u64 { end = n }
+        }
+        if end == 0u64 {
+            end = 1u64
+            while !rest.is_char_boundary(end) { end += 1u64 }
+        }
+        lines.push(rest[..end].trim())
+        rest = rest[end..].trim()
+    }
+    move lines
+}
+
+priv fn routing_prefix(mut v: ui.View<Msg>, label: str, font: ui.Font, width: f32) -> u64 {
+    let low = 0u64
+    let high = label.len()
+    while low < high {
+        let mid = low + (high - low + 1u64) / 2u64
+        if v.measure_text(label[..label.floor_char_boundary(mid)], font) <= width { low = mid }
+        else { high = mid - 1u64 }
+    }
+    label.floor_char_boundary(low)
+}
+
+priv fn routing_suffix(mut v: ui.View<Msg>, label: str, font: ui.Font, width: f32) -> u64 {
+    let low = 0u64
+    let high = label.len()
+    while low < high {
+        let mid = low + (high - low + 1u64) / 2u64
+        let start = label.len() - mid
+        let boundary = start
+        while !label.is_char_boundary(boundary) { boundary += 1u64 }
+        if v.measure_text(label[boundary..], font) <= width { low = mid }
+        else { high = mid - 1u64 }
+    }
+    let start = label.len() - low
+    while !label.is_char_boundary(start) { start += 1u64 }
+    start
+}
+
+priv fn routing_bus(s: State, local: Local, j: u64, mut v: ui.View<Msg>) {
+    let bus = s.session.outputs[j]
+    let identity = arg("output", bus.device.id)
+    let badge = bus_badge(s, bus)
+    let style = v.style(ui.Style { bg: .Some(color(0x1e2027)), radius: 10.0 })
+    v.col("busCard${bus.device.id}", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 12.0, style }) { mut v =>
+        v.row("name", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            let index = j + 1
+            settings_mono(mut v, "number", if index < 10 { "0$index" } else { "$index" }, CORAL)
+            body(mut v, "device", bus.device.name)
+            if local.removal is .Some(review) && !review.input && review.device.id == bus.device.id {
+                settings_mono(mut v, "removing", "CONFIRM?", CORAL)
+            } else {
+                btn(mut v, "routingRemove${bus.device.id}", "Remove", INK, .Hug, remove_output(bus.device))
+            }
+        }
+        if local.removal is .Some(review) && !review.input && review.device.id == bus.device.id {
+            removal_review(s, review, mut v)
+        }
+        v.row("meter", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            stereo(mut v, "level", badge.meter, 176.0, MINT)
+            v.space()
+            desk_line(mut v, "routingOutputStatus${bus.device.id}", badge.text, 12.0,
+                if badge.signal { FONT_MONO } else { FONT_SEMIBOLD }, badge.ink, .Hug)
+        }
+        v.row("controls", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            slider(mut v, local, "busGain${bus.device.id}", "Output gain", bus.gain, "dB",
+                ValueTarget { tool: "set_output", identity: identity.clone(), field: "gain_db", min: -48.0, max: 12.0 }, 225.0)
+            v.space()
+            tool(mut v, "mute", "Mute", if bus.mute { CORAL } else { INK }, "set_output", "$identity,${flag("mute", !bus.mute)}")
+        }
+        divider(mut v, "send-rule")
+        settings_caption(mut v, "send-heading", "SEND TO THIS OUTPUT")
+        for channel in s.session.inputs { routing_send(s, local, channel, j, mut v) }
+    }
+}
+
+priv fn routing_send(s: State, local: Local, channel: mixmodel.Channel, j: u64, mut v: ui.View<Msg>) {
+    let target = s.session.outputs[j].device
+    let enabled = routed(channel, j)
+    let patch = send_patch(s, channel, j, !enabled)
+    v.col("${channel.source.id}|${target.id}", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            text_at(mut v, "input", channel.source.name, 14.0, FONT_MEDIUM, if enabled { INK } else { MUTED })
+            if !enabled && channel.fallback.is_some() && patch.expected_capture.is_none() {
+                note(mut v, "review", "Review the capture source first.")
+            } else {
+                let request = send_batch([patch])
+                let message = if !enabled && (s.mix is .Live || channel.fallback.is_some()) {
+                    Msg.Confirm(Confirmation { title: "Enable send", label: "Enable send",
+                        detail: "${capture_description(s, channel)} → ${target.name}. This capture will be heard at the destination when the mixer is live.",
+                        action: move request })
+                } else { Msg.Send(move request) }
+                desk_switch(mut v, "routingSend${channel.source.id}|${target.id}", "Send ${channel.source.name} to ${target.name}", enabled, move message)
+            }
+        }
+        let detail = if enabled && s.mix is .Standby { "Standby" } else { why_silent(s, channel, j) }
+        fader(mut v, local, "sendGain${channel.source.id}|${target.id}", "Send level", channel.send_gain.get_cloned(j) ?? 0.0, "dB",
+            ValueTarget { tool: "set_send", identity: "${arg("input", channel.source.id)},${arg("output", target.id)}",
+                field: "gain_db", min: -60.0, max: 12.0 }, 248.0,
+                .Some(FaderCaption { text: detail, ink: MUTED, dimmed: !enabled }))
+    }
+}
+
+priv fn routing_devices(s: State, local: Local, mut v: ui.View<Msg>) {
+    if s.microphone.supported {
+        routing_microphone(s, mut v)
+        divider(mut v, "virtual-rule")
+    }
+    settings_caption(mut v, "destination", "ADD DESTINATION")
+    for device in s.devices.outputs {
+        if mixmodel.playback(device) && output_index(s, device.id).is_none() {
+            routing_device_button(mut v, "routingAddOutput${device.id}", RoutingDeviceLabel { marker: "+   ", name: device.name.clone() }, false, 248.0,
+                .Send(action("add_output", arg("output", device.id))))
+        }
+    }
+    note(mut v, "send-default", "New sources and outputs start with sends off.")
+    if s.devices.volumes.len() != 0 {
+        divider(mut v, "volume-rule")
+        settings_caption(mut v, "windows-volume", "WINDOWS VOLUME")
+        note(mut v, "volume-hint", "Changes playback for all apps. Refresh to read changes made outside Faderbird.")
+        for device in s.devices.outputs {
+            if s.devices.volumes.lookup(device.id) is .Some(level) {
+                let output = arg("output", device.id)
+                v.col("volume${device.id}", ui.Box { gap: 9.0 }) { mut v =>
+                    v.row("name", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        body(mut v, "device", device.name)
+                        tool(mut v, "volumeMute${device.id}", "Mute", if level.mute { CORAL } else { INK },
+                            "set_playback_volume", "$output,${flag("mute", !level.mute)}")
+                    }
+                    slider(mut v, local, "volume${device.id}", "Volume", level.percent, "%",
+                        ValueTarget { tool: "set_playback_volume", identity: output, field: "percent", min: 0.0, max: 100.0 }, 244.0)
+                }
+            }
+        }
+    }
+    if std.os.target() is .Windows {
+        divider(mut v, "reference-rule")
+        settings_caption(mut v, "reference", "ECHO REFERENCE")
+        note(mut v, "reference-hint", "Choose the device playing remote voices.")
+        routing_device_button(mut v, "routingNoEcho", RoutingDeviceLabel { name: "None" }, s.session.reference.is_none(), 248.0,
+            .Send(action("set_echo_reference", arg("output", "none"))))
+        for device in s.devices.outputs {
+            if mixmodel.playback(device) && !mixmodel.cable(device) {
+                let selected = s.session.reference is .Some(ref) && ref.id == device.id
+                routing_device_button(mut v, "routingEcho${device.id}", RoutingDeviceLabel { name: device.name.clone() }, selected, 248.0,
+                    .Send(action("set_echo_reference", arg("output", device.id))))
+            }
+        }
+    }
+}
+
+priv fn routing_microphone(s: State, mut v: ui.View<Msg>) {
+    let mic = s.microphone
+    settings_caption(mut v, "mic", "VIRTUAL MICROPHONE")
+    if mic.connected {
+        readout(mut v, "mic-connected", "CONNECTED", MINT)
+        body(mut v, "mic-name", "Faderbird Mic")
+        note(mut v, "mic-hint", "Choose this mic in your call or recording app. Keep Faderbird open to stay connected.")
+    } else if mic.busy {
+        note(mut v, "mic-busy", if mic.status.is_empty() { "Connecting…" } else { mic.status.clone() })
+    } else if !mic.installed {
+        heading(mut v, "Faderbird Mic")
+        note(mut v, "mic-setup", "Install the signed USBip driver once to use Faderbird Mic as a Windows microphone. Windows will ask for administrator approval.")
+        note(mut v, "mic-warning", "USB devices reconnect briefly. Finish calls and file transfers before setup.")
+        settings_button(mut v, "installMic", "Install driver and connect", true, .Fill, .Confirm(Confirmation {
+            title: "Install the Faderbird Mic driver", detail: "Windows may request administrator approval.",
+            action: action("ui_install_microphone", "")
+        }))
+    } else {
+        settings_button(mut v, "connectMic", "Connect Faderbird Mic", false, .Fill, .Send(action("connect_microphone", "")))
+        let status = std.text.ascii_lower_str(mic.status)
+        if (status.contains("repair") || status.contains("restart usbip")) && s.mix is .Standby {
+            settings_button(mut v, "repairMic", "Restart USBip and connect", true, .Fill, .Confirm(Confirmation {
+                title: "Restart USBip", detail: "Windows may request administrator approval.",
+                action: action("ui_repair_microphone", "")
+            }))
+        }
+    }
+    if !mic.connected && !mic.busy && !mic.status.is_empty() { note(mut v, "mic-status", mic.status) }
+    let mic_output = mixmodel.virtual_mic()
+    if output_index(s, mic_output.id).is_none() && output_index(s, "blood:mic").is_none() {
+        settings_button(mut v, "addMicOutput", "+   Faderbird Mic", false, .Fill, .Send(action("add_output", arg("output", mic_output.id))))
+    }
+}

@@ -1,0 +1,85 @@
+namespace desk
+
+priv const WF_DIM: u32 = 0x85899a
+priv const WF_AMBER: u32 = 0xf0c574
+
+priv fn wf_cap(mut v: ui.View<Msg>, key: str, label: str) {
+    text_at(mut v, key, label, 11.0, FONT_BOLD, MUTED)
+}
+
+priv fn wf_space(mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { w: .Fill, h: fixed(0.0) })
+}
+
+priv fn wf_value(mut v: ui.View<Msg>, key: str, text: str, ink: u32) {
+    let style = v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(12.0, FONT_MONO) })
+    v.text_box(key, text, .Hug, .Hug, style)
+}
+
+priv fn wf_text(mut v: ui.View<Msg>, key: str, value: str, size: f32, ink: u32, width: ui.Sizing = .Fill) {
+    let style = v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(size, FONT_MEDIUM) })
+    v.text_box(key, value, width, .Hug, style)
+}
+
+priv fn wf_full_button(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(if active { RED_BG } else { RAISED })), hover_bg: .Some(color(0x353641)),
+        pressed_bg: .Some(color(WELL)), radius: 7.0, border_w: 1.0,
+        border: .Some(color(if active { 0x75404b } else { EDGE })), pad: ui.Insets.xy(12.0, 0.0),
+        color: .Some(color(if active { CORAL } else { INK })), font: ui.Font.aligned(13.0, FONT_BOLD, .Center),
+        text_align: .Some(.Center), text_trim: .Cap
+    })
+    v.button_box(key, label, .Fill, fixed(32.0), style, move msg)
+}
+
+priv fn wf_card(mut v: ui.View<Msg>, active: bool = false, interactive: bool = false, pad: f32 = 12.0, gap: f32 = 8.0) -> ui.Box {
+    let style = v.style(ui.Style {
+        bg: .Some(color(if active { 0x2b2129 } else { RAISED })),
+        border: .Some(color(if active { 0x994353 } else { EDGE })), border_w: 1.0, radius: 9.0,
+        hover_bg: if interactive { .Some(color(0x353641)) } else { .None },
+        pressed_bg: if interactive { .Some(color(0x39222c)) } else { .None }
+    })
+    ui.Box { h: .Hug, pad: ui.Insets.all(pad), gap, style }
+}
+
+priv fn wf_db(value: f64, unit: str = " dB") -> str {
+    if value <= -100.0 || !std.f64.is_finite(value) { return "−∞$unit" }
+    "${wf_decimal(value)}$unit"
+}
+
+priv fn wf_decimal(value: f64) -> str {
+    if !std.f64.is_finite(value) { return "—" }
+    let digits = (std.f64.abs(value) * 10.0).round().to_u64()
+    let sign = if value < 0.0 { "-" } else { "" }
+    "$sign${digits / 10}.${digits % 10}"
+}
+
+priv fn wf_short(d: mixmodel.Device) -> str {
+    let name = d.name.trim()
+    if name.starts_with("Microphone (") && name.ends_with(")") { return name[12..name.len() - 1].clone() }
+    if name.starts_with("Playback · ") { return name[12..].clone() }
+    if d.id.starts_with("pid:") {
+        let file = (name.split("·").get_cloned(0) ?? name.clone()).trim()
+        if file.ends_with(".exe") { return file[..file.len() - 4].clone() }
+        return file
+    }
+    name
+}
+
+priv fn wf_route(s: State, input: str, output: str) -> Option<RouteMeter> {
+    for route in s.route_meters {
+        if route.input == input && route.output == output { return .Some(route.clone()) }
+    }
+    .None
+}
+
+priv fn wf_level_bar(mut v: ui.View<Msg>, key: str, width: f32, level: f64, range: f64 = 60.0) {
+    let style = v.style(ui.Style { bg: .Some(color(0x353641)), radius: 3.5 })
+    v.stack(key, ui.Box { w: fixed(width), h: fixed(7.0), style }) { mut v =>
+        let ratio = std.num.clamp<f64>((level + range) / range, 0.0, 1.0).to_f32()
+        if ratio > 0.0 {
+            let fill = v.style(ui.Style { bg: .Some(color(if level > -0.6 { CORAL } else { MINT })), radius: 3.5 })
+            v.rect("fill", ui.Box { w: fixed(width * ratio), h: fixed(7.0), style: fill })
+        }
+    }
+}

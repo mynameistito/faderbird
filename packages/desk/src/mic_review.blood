@@ -1,0 +1,123 @@
+namespace desk
+
+struct MicReview {
+    source: mixmodel.Device
+    candidate: mixmodel.Device
+    sends: Vec<str>
+    restore: bool = false
+}
+
+// Match an absent saved physical endpoint against the current scan without guessing.
+fn mic_replacement(s: State, source: mixmodel.Device) -> Option<mixmodel.Device> {
+    if !physical_mic(source) || source.name.trim().is_empty() || device_present(s.devices.inputs, source.id) { return .None }
+    let candidate: Option<mixmodel.Device> = .None
+    for device in s.devices.inputs {
+        if device.name == source.name && physical_mic(device) {
+            if candidate.is_some() { return .None }
+            candidate = .Some(device.clone())
+        }
+    }
+    let .Some(found) = candidate else { return .None }
+    for ch in s.session.inputs {
+        if ch.source.id == found.id { return .None }
+        if ch.source.id != source.id && !mixmodel.media(ch.source) && ch.source.name == source.name { return .None }
+    }
+    .Some(found.clone())
+}
+
+priv fn physical_mic(device: mixmodel.Device) -> bool {
+    !mixmodel.media(device) && !mixmodel.cable(device) && !mixmodel.is_mixer(device)
+}
+
+fn validate_mic_review(s: State, mut local: Local, review: MicReview) -> bool {
+    if !(s.mix is .Standby) {
+        local.error = "Stop the mix before replacing a source."
+        return false
+    }
+    let .Some(i) = input_index(s, review.source.id) else {
+        local.error = "That input is no longer in the mix."
+        local.mic_review = .None
+        return false
+    }
+    let source = s.session.inputs[i].source
+    if source != review.source || mic_replacement(s, source) != .Some(review.candidate.clone()) {
+        local.error = "Microphones changed. Refresh and try again."
+        local.mic_review = .None
+        return false
+    }
+    let current = mixmodel.active_sends(s.session, i)
+    let stale = current.len() != review.sends.len()
+    for id in current { if !review.sends.contains(id) { stale = true } }
+    if stale {
+        local.error = "Send destinations changed. Review the active sends again before replacing."
+        if local.mic_review.is_some() {
+            local.mic_review = .Some(MicReview { source: review.source.clone(), candidate: review.candidate.clone(),
+                sends: move current })
+        }
+        return false
+    }
+    true
+}
+
+fn replace_mic_action(review: MicReview) -> Action {
+    let fields = "${arg("input", review.source.id)},${arg("replacement", review.candidate.id)},${flag("restore_sends", review.restore)},\"expected_sends\":${std.json.encode(review.sends)}"
+    action("replace_input", fields)
+}
+
+fn mic_replacement_review(s: State, ch: mixmodel.Channel, review: MicReview, mut v: ui.View<Msg>) {
+    let style = tune_fill(mut v, BG, EDGE, 9.0)
+    v.col("replaceSectionReview|${review.source.id}|${review.candidate.id}", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CancelMicReplacement)
+        desk_cap(mut v, "title", "REVIEW SOURCE REPLACEMENT", .Fill)
+        note(mut v, "currentLabel", "Current source")
+        body(mut v, "current", review.source.name)
+        note(mut v, "proposedLabel", "Proposed source")
+        text_at(mut v, "replaceProposedSource", review.candidate.name, 14.0, FONT_SEMIBOLD, MINT)
+        note(mut v, "preserved", "Preserves signal chain, presets A/B, gain, balance, delay, mono, push key, mute, solo, and send levels.")
+        note(mut v, "currentId", "Current ID: ${review.source.id}")
+        note(mut v, "proposedId", "Proposed ID: ${review.candidate.id}")
+        note(mut v, "verifyMic", "Verify the proposed microphone before restoring sends.")
+        if ch.fallback is .Some(fallback) && fallback.id == review.candidate.id {
+            text_at(mut v, "replaceFallbackNotice", "Backup mic matches the proposed source and will be cleared.", 12.0, FONT_MEDIUM, AMBER)
+        }
+        if ch.mute || ch.solo {
+            note(mut v, "replaceSafetyNotice", if ch.mute && ch.solo { "Mute and Solo remain enabled after replacement." }
+                else if ch.mute { "Mute remains enabled after replacement." } else { "Solo remains enabled after replacement." })
+        }
+        divider(mut v, "sendRule")
+        desk_cap(mut v, "sends", "SEND DESTINATIONS", .Fill)
+        mic_replacement_sends(s, ch, review, mut v)
+        if !(s.mix is .Standby) {
+            text_at(mut v, "replaceLiveError", "Stop the mix before replacing a source.", 12.0, FONT_MEDIUM, CORAL)
+        }
+        v.row("replaceReviewActions", ui.Box.row(6.0)) { mut v =>
+            btn(mut v, "cancelReplaceSource", "Cancel", INK, .Hug, .CancelMicReplacement)
+            btn(mut v, "confirmReplaceSource", "Replace", CORAL, .Hug, .ConfirmMicReplacement)
+        }
+    }
+}
+
+priv fn mic_replacement_sends(s: State, ch: mixmodel.Channel, review: MicReview, mut v: ui.View<Msg>) {
+    if review.sends.is_empty() {
+        note(mut v, "replaceSendSummary", "No active sends. All sends will remain off.")
+        return
+    }
+    for id in review.sends {
+        if output_index(s, id) is .Some(j) {
+            v.row("replaceDest-$id", ui.Box.row(6.0)) { mut v =>
+                body(mut v, "output", s.session.outputs[j].device.name)
+                tune_mono(mut v, "level", "${amount(ch.send_gain.get_cloned(j) ?? 0.0)} dB", MUTED)
+            }
+        } else {
+            note(mut v, "replaceDest-$id", "$id is no longer available.")
+        }
+    }
+    v.row("replaceRestoreRow", ui.Box.row(8.0)) { mut v =>
+        body(mut v, "restoreLabel", "Restore active sends")
+        tune_mono(mut v, "restoreState", if review.restore { "ON" } else { "OFF" }, if review.restore { AMBER } else { MUTED })
+        desk_switch(mut v, "replaceRestoreSends", "Restore active sends", review.restore, .RestoreMicSends(!review.restore))
+    }
+    let detail = if review.restore { "Will restore the listed sends. The mix stays in standby." }
+        else { "Safe default: all sends will start OFF after replacement. Send levels stay saved." }
+    text_at(mut v, "replaceSendSummary", detail, 12.0, FONT_MEDIUM, if review.restore { AMBER } else { MUTED })
+}

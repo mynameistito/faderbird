@@ -1,0 +1,118 @@
+namespace desk
+
+priv fn first_call_view(s: State, move local: Local) -> View {
+    let scene = ui.Scene.new<Msg>(1220.0, 810.0)
+    scene.prefer(.Instant)
+    desk_test_draw(s, local, mut scene)
+    View { window: ui.Window.headless(.Dark), scene: move scene, local: move local }
+}
+
+priv fn first_call_press(s: State, mut view: View, key: str) {
+    desk_test_draw(s, view.local, mut view.scene)
+    let reply = view.presented_controls(s, DesktopRequest { operation: "press", selector: "id", key: key.clone(), value: "" })
+    assert reply.ok
+}
+
+priv fn first_call_labels(s: State, mut view: View) -> str {
+    desk_test_draw(s, view.local, mut view.scene)
+    view.presented_controls(s, DesktopRequest { operation: "list", selector: "id", key: "", value: "" }).text
+}
+
+test "first call names the microphone that the call app should select" {
+    let s = demo_state()
+    let mic = mixmodel.virtual_mic()
+    s.session.outputs[0].device = mic.clone()
+    let view = first_call_view(s, Local { page: .Setup, guide_step: 5, output: mic.id.clone() })
+    let direct = first_call_labels(s, mut view)
+    assert direct.contains("Microphone (Faderbird Mic)")
+    assert direct.contains("Choose this microphone in the call app. Keep Faderbird open and the mix running.")
+
+    s.broadcast.through_mix = true
+    let broadcast = first_call_labels(s, mut view)
+    assert broadcast.contains("Microphone (NVIDIA Broadcast)")
+    assert broadcast.contains("Faderbird Mic feeds NVIDIA Broadcast. Select its microphone in the call app.")
+
+    view.local.output = s.session.outputs[1].device.id.clone()
+    let playback = first_call_labels(s, mut view)
+    assert playback.contains(s.session.outputs[1].device.name) && !playback.contains("Microphone (NVIDIA Broadcast)")
+}
+
+test "first call reviews the exact microphone and playback output that were added" {
+    let s = demo_state()
+    s.microphone.supported = false
+    // A second physical capture device with the same label must be selected by ID.
+    s.devices.inputs[1].name = s.devices.inputs[0].name.clone()
+    let view = first_call_view(s, Local {
+        page: .Setup, input: "fixture:mic", output: "fixture:phones", guide_skipped: [true; 6],
+    })
+    first_call_press(s, mut view, "guideAddMicfixture:backup")
+    assert view.local.actions.len() == 1 && view.local.actions[0].name == "add_input"
+    observe_guide(s, mut view.local)
+    assert view.local.input == "fixture:mic" && view.local.guide_skipped[0]
+
+    let request = view.local.actions[0]
+    s.session = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, request.name, request.args)?
+    view.local.actions.clear()
+    observe_guide(s, mut view.local)
+    assert view.local.input == "fixture:backup" && !view.local.guide_skipped[0]
+
+    first_call_press(s, mut view, "guideStep1")
+    assert view.local.output == "fixture:phones" && view.local.actions.is_empty()
+    first_call_press(s, mut view, "guideAddOutputfixture:speakers")
+    assert view.local.actions.len() == 1 && view.local.actions[0].name == "add_output"
+    assert view.local.output == "fixture:phones" && view.local.guide_skipped[1]
+    let request = view.local.actions[0]
+    s.session = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, request.name, request.args)?
+    view.local.actions.clear()
+    observe_guide(s, mut view.local)
+    assert view.local.output == "fixture:speakers" && !view.local.guide_skipped[1]
+
+    first_call_press(s, mut view, "guideStep2")
+    let labels = first_call_labels(s, mut view)
+    assert labels.contains("Send to Desktop speakers")
+    first_call_press(s, mut view, "guideToggleInputMute")
+    assert view.local.actions.len() == 1 && view.local.actions[0].args.contains("fixture:backup")
+    assert !s.session.inputs[input_index(s, "fixture:backup") ?? 0u64].sends[output_index(s, "fixture:speakers") ?? 0u64]
+}
+
+test "first call keeps its route when adds are rejected or devices are only discovered" {
+    let s = demo_state()
+    s.microphone.supported = false
+    let view = first_call_view(s, Local {
+        page: .Setup, input: "fixture:mic", output: "fixture:phones", guide_skipped: [true; 6],
+    })
+    first_call_press(s, mut view, "guideAddMicfixture:backup")
+    first_call_press(s, mut view, "guideStep1")
+    first_call_press(s, mut view, "guideAddOutputfixture:speakers")
+    assert view.local.actions.len() == 2
+    let devices = s.devices.clone()
+    s.devices.inputs.clear()
+    s.devices.outputs.clear()
+    for request in move std.mem.take(mut view.local.actions) {
+        let result = try mixmodel.edit(s.session, s.devices, mixmodel.Context {}, request.name, request.args)
+        assert result.is_err()
+    }
+    observe_guide(s, mut view.local)
+    assert view.local.input == "fixture:mic" && view.local.output == "fixture:phones"
+    assert view.local.guide_skipped[0] && view.local.guide_skipped[1]
+
+    s.devices = move devices
+    s.session = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, "add_input", r#"{"input":"fixture:backup"}"#)?
+    s.session = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, "add_output", r#"{"output":"fixture:speakers"}"#)?
+    observe_guide(s, mut view.local)
+    assert view.local.input == "fixture:mic" && view.local.output == "fixture:phones"
+}
+
+test "first call selects the virtual microphone output once it is in the mix" {
+    let s = demo_state()
+    s.microphone.supported = true
+    let view = first_call_view(s, Local { page: .Setup, guide_step: 1, output: "fixture:phones" })
+    first_call_press(s, mut view, "guideAddVirtualMic")
+    assert view.local.actions.len() == 1 && view.local.actions[0].name == "add_output"
+    assert view.local.output == "fixture:phones"
+    let request = view.local.actions[0]
+    s.session = mixmodel.edit(s.session, s.devices, mixmodel.Context { windows: true }, request.name, request.args)?
+    view.local.actions.clear()
+    observe_guide(s, mut view.local)
+    assert view.local.output == mixmodel.virtual_mic().id
+}

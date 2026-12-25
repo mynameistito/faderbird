@@ -1,0 +1,153 @@
+namespace desk
+
+struct FaderCaption {
+    text: str
+    ink: u32
+    mono: bool = false
+    dimmed: bool = false
+}
+
+fn slider(mut v: ui.View<Msg>, local: Local, key: str, label: str, value: f64, unit: str,
+    target: ValueTarget, width: f32 = 244.0) {
+    fader(mut v, local, key, label, value, unit, target, width, .None)
+}
+
+fn fader(mut v: ui.View<Msg>, local: Local, key: str, label: str, value: f64, unit: str,
+    target: ValueTarget, width: f32, caption: Option<FaderCaption>) {
+    let dimmed = if caption is .Some(info) { info.dimmed } else { false }
+    let entry_w = if width < 250.0 { 82.0 } else { 96.0 }
+    v.col(key, ui.Box { w: fixed(width), h: fixed(52.0), gap: 4.0 }) { mut v =>
+        v.row("label", ui.Box { h: fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+            if local.numeric is .Some(edit) && edit.key == key && edit.target.identity == target.identity {
+                if width > entry_w + 100.0 && caption.is_none() {
+                    desk_line(mut v, "name", label, 14.0, FONT_SEMIBOLD, INK, .Fill)
+                } else { v.space() }
+                number_editor(mut v, edit, unit, entry_w, !local.error.is_empty())
+            } else {
+                if caption is .Some(info) {
+                    let face = if info.mono { FONT_MONO } else { FONT_SEMIBOLD }
+                    desk_line(mut v, "caption", info.text, 12.0, face, info.ink, .Fill)
+                } else { desk_line(mut v, "name", label, 14.0, FONT_SEMIBOLD, INK, .Fill) }
+                let draft = NumericEdit { key: key.clone(), label: label.clone(), value: number_text(value),
+                    target: target.clone(), field: v.scope_id().child("entry").child("value") }
+                number_display(mut v, draft, unit, entry_w, dimmed)
+            }
+        }
+        fader_track(mut v, label, value, width, target, dimmed, caption.is_some())
+    }
+}
+
+fn number_text(value: f64) -> str {
+    let rounded = std.f64.round(value * 10000.0) / 10000.0
+    if rounded == 0.0 { return "0" }
+    let text = "$rounded"
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { move text }
+}
+
+priv fn number_display(mut v: ui.View<Msg>, edit: NumericEdit, unit: str, width: f32, dimmed: bool) {
+    let style = v.style(ui.Style {
+        radius: 6.0, bg: .Some(color(if dimmed { 0x262830 } else { 0x303139 })),
+        hover_bg: .Some(color(0x42434d)), pressed_bg: .Some(color(0x42434d))
+    })
+    v.stack("number", ui.Box { w: fixed(width), h: fixed(28.0) }) { mut v =>
+        let action_style = v.style(numeric_action_style())
+        v.button_box("edit", "Edit ${edit.label}", .Fill, .Fill, action_style, .Edit(edit.clone()))
+        v.describe(0u8, "${edit.value} $unit")
+        v.row("display", ui.Box { h: .Fill, pad: ui.Insets { left: 7.0, right: 12.0 }, align: .Center, style }) { mut v =>
+            v.decorative()
+            desk_line(mut v, "amount", edit.value, 13.0, FONT_MONO, if dimmed { MUTED } else { INK }, .Fill)
+            if !unit.is_empty() { desk_line(mut v, "unit", unit, 12.0, FONT_MONO, MUTED, .Hug) }
+        }
+    }
+}
+
+fn numeric_action_style() -> ui.Style {
+    ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()),
+        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, FONT_REGULAR) }
+}
+
+priv fn number_editor(mut v: ui.View<Msg>, edit: NumericEdit, unit: str, width: f32, invalid: bool) {
+    btn(mut v, "cancel", "×", MUTED, fixed(24.0), .ClearNumber, 26.0, 0.0)
+    v.describe(0u8, "Cancel edit")
+    btn(mut v, "apply", "✓", MINT, fixed(24.0), .SaveNumber, 26.0, 0.0)
+    v.describe(0u8, "Apply value")
+    let suffix = if unit.is_empty() { 0.0f32 } else { 24.0f32 }
+    let style = v.style(ui.Style {
+        radius: 6.0, border_w: 1.0, border: .Some(color(if invalid { CORAL } else { MINT })),
+        bg: .Some(color(BG)), color: .Some(color(INK)), font: ui.Font.sized(13.0, FONT_MONO),
+        pad: ui.Insets { left: 6.0, right: 6.0 + suffix, top: 3.0, bottom: 3.0 }
+    })
+    v.stack("entry", ui.Box.fixed(width, 28.0)) { mut v =>
+        v.field("value", edit.label, edit.value, ui.FieldSpec { w: fixed(width), h: fixed(28.0), style },
+            |move next| { Msg.Numeric(move next) })
+        v.on_key(.Enter, ui.Mods {}, .SaveNumber)
+        v.on_key(.Escape, ui.Mods {}, .ClearNumber)
+        if !unit.is_empty() {
+            v.row("suffix", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: 12.0 } }) { mut v =>
+                v.decorative()
+                v.space()
+                desk_line(mut v, "unit", unit, 12.0, FONT_MONO, MUTED, .Hug)
+            }
+        }
+    }
+}
+
+fn fader_message(target: ValueTarget, value: f64) -> Msg {
+    let stepped = std.f64.round(value / target.step) * target.step
+    let next = std.num.clamp<f64>(stepped, target.min, target.max)
+    if value_action(target, next) is .Some(request) { .Send(move request) } else { .ClearNumber }
+}
+
+fn fader_value(target: ValueTarget, ratio: f64) -> f64 {
+    target.min + std.num.clamp<f64>(ratio, 0.0, 1.0) * (target.max - target.min)
+}
+
+priv fn fader_track(mut v: ui.View<Msg>, label: str, value: f64, width: f32, target: ValueTarget,
+    dimmed: bool, unity: bool) {
+    let travel = width - 12.0
+    let range = target.max - target.min
+    let ratio = std.num.clamp<f64>((value - target.min) / range, 0.0, 1.0)
+    let thumb = travel * ratio.to_f32()
+    v.stack("fader", ui.Box { w: fixed(width), h: fixed(20.0) }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let hit = v.style(numeric_action_style())
+        let inc = fader_message(target, value + target.step)
+        let dec = fader_message(target, value - target.step)
+        v.button_box("action", label, .Fill, .Fill, hit, inc.clone())
+        v.describe(0u8, number_text(value))
+        v.on_drag(|event: ui.DragEvent| -> Option<Msg> {
+            if event.kind is .Cancel || event.rect.w <= 12.0 { return .None }
+            let r = (event.x - event.rect.x - 6.0) / (event.rect.w - 12.0)
+            .Some(fader_message(target, fader_value(target, r.to_f64())))
+        })
+        v.on_key(.Left, ui.Mods {}, dec.clone())
+        v.on_key(.Down, ui.Mods {}, move dec)
+        v.on_key(.Right, ui.Mods {}, inc.clone())
+        v.on_key(.Up, ui.Mods {}, move inc)
+        v.on_key(.PageUp, ui.Mods {}, fader_message(target, value + 10.0 * target.step))
+        v.on_key(.PageDown, ui.Mods {}, fader_message(target, value - 10.0 * target.step))
+        v.on_key(.Home, ui.Mods {}, fader_message(target, target.min))
+        v.on_key(.End, ui.Mods {}, fader_message(target, target.max))
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            let track = v.style(ui.Style { radius: 2.0, bg: .Some(color(0x393b46)) })
+            let active = v.style(ui.Style { radius: 2.0, bg: .Some(color(if dimmed { 0x646876 } else { CORAL })) })
+            v.row("groove", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.row("track", ui.Box { h: fixed(4.0), style: track }) { mut v =>
+                    v.rect("fill", ui.Box { w: fixed(thumb + 6.0), h: .Fill, style: active })
+                }
+            }
+            if unity && target.min < 0.0 && target.max > 0.0 {
+                let position = 5.0 + (-target.min / range).to_f32() * travel
+                v.row("unity", ui.Box { h: .Fill, pad: ui.Insets { left: position }, align: .Center }) { mut v =>
+                    let tick = v.style(ui.Style { radius: 1.0, bg: .Some(color(MUTED)) })
+                    v.rect("tick", ui.Box { w: fixed(2.0), h: fixed(10.0), style: tick })
+                }
+            }
+            v.row("position", ui.Box { h: .Fill, pad: ui.Insets { left: thumb }, align: .Center }) { mut v =>
+                let knob = v.style(ui.Style { corners: .Circle, bg: .Some(color(if dimmed { MUTED } else { INK })), focus_for: owner })
+                v.rect("thumb", ui.Box { w: fixed(12.0), h: fixed(12.0), style: knob })
+            }
+        }
+    }
+}

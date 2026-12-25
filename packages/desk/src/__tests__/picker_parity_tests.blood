@@ -1,0 +1,99 @@
+namespace desk
+
+priv fn replacement_fixture() -> State {
+    let s = demo_state()
+    let candidate = mixmodel.Device { id: "replacement", name: s.session.inputs[0].source.name.clone() }
+    s.devices.inputs = [candidate]
+    s.session.inputs[0].gain = -4.25
+    s.session.inputs[0].mute = true
+    s.session.inputs[0].send_gain[0] = -7.0
+    s
+}
+
+test "the microphone picker reviews a unique offline match without adding a channel" {
+    let s = replacement_fixture()
+    let local = Local { picker: .Microphone }
+    let scene = ui.Scene.new<Msg>(local.width, local.height)
+    scene.prefer(.Instant)
+    let button = ui.Id.root().child("faderbird").child("desk").child("picker").child("deskSources").child("reviewMicreplacement")
+    s.mix = .Live
+    desk_test_draw(s, local, mut scene)
+    assert scene.rect_of(button).is_none()
+    s.mix = .Standby
+    desk_test_draw(s, local, mut scene)
+    desk_test_click(s, mut local, mut scene, button)
+    assert local.page == .Tune && local.tune == .Input && local.picker == .None
+    assert local.input == s.session.inputs[0].source.id
+    assert local.actions.is_empty()
+    assert local.mic_review is .Some(review) && !review.restore && review.sends.len() == 1
+    assert scene.rect_of(ui.Id.root().child("faderbird").child("tune").child("inspectorColumn")
+        .child("tuneInspector").child("input-editorfixture:mic").child("replaceSectionReview|fixture:mic|replacement")).is_some()
+}
+
+test "microphone replacement preserves tuning and saved send levels for both routing choices" {
+    let s = replacement_fixture()
+    let source = s.session.inputs[0].source
+    let candidate = s.devices.inputs[0]
+    for restore in [true, false] {
+        let local = Local { picker: .Microphone }
+        dispatch(s, mut local, .ReviewMic(MicReview {
+            source: source.clone(), candidate: candidate.clone(), sends: mixmodel.active_sends(s.session, 0u64)
+        }))
+        dispatch(s, mut local, .RestoreMicSends(restore))
+        dispatch(s, mut local, .ConfirmMicReplacement)
+        assert local.actions.len() == 1 && local.input == candidate.id
+        let request = local.actions[0]
+        assert request.name == "replace_input"
+        let result = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, request.name, request.args)?
+        let ch = result.inputs[0]
+        assert result.inputs.len() == s.session.inputs.len() && ch.source == candidate
+        assert ch.gain == -4.25 && ch.mute && ch.send_gain[0] == -7.0
+        assert ch.sends[0] == restore
+        assert std.json.encode(ch.stages) == std.json.encode(s.session.inputs[0].stages)
+    }
+}
+
+test "microphone review rejects rerouted sends and an ambiguous fresh scan" {
+    let s = replacement_fixture()
+    let source = s.session.inputs[0].source
+    let candidate = s.devices.inputs[0]
+    let local = Local { picker: .Microphone }
+    dispatch(s, mut local, .ReviewMic(MicReview {
+        source: source.clone(), candidate: candidate.clone(), sends: mixmodel.active_sends(s.session, 0u64)
+    }))
+    s.mix = .Starting
+    dispatch(s, mut local, .ConfirmMicReplacement)
+    assert local.actions.is_empty() && local.error.contains("Stop the mix")
+    s.mix = .Standby
+    s.session.inputs[0].sends[0] = false
+    s.session.inputs[0].sends[1] = true
+    dispatch(s, mut local, .ConfirmMicReplacement)
+    assert local.actions.is_empty() && local.error.contains("Send destinations changed.")
+    assert local.mic_review is .Some(review) && !review.restore && review.sends == mixmodel.active_sends(s.session, 0u64)
+    s.devices.inputs.push(mixmodel.Device { id: "ambiguous", name: candidate.name.clone() })
+    assert mic_replacement(s, source).is_none()
+    dispatch(s, mut local, .ConfirmMicReplacement)
+    assert local.actions.is_empty() && local.mic_review.is_none()
+    assert local.error.contains("Microphones changed.")
+}
+
+test "routing device buttons wrap at minimum width and keep a single full-row pointer target" {
+    let s = demo_state()
+    let long_name = ""
+    for _ in 0..15 { long_name.push("ÉcouteursUSBStudioMonitor") }
+    s.devices.paused_apps = [mixmodel.Device { id: "pid:105", name: long_name }]
+    let local = Local { width: 1070.0, height: 650.0, page: .Settings, routing_paused: true }
+    let scene = ui.Scene.new<Msg>(local.width, local.height)
+    scene.prefer(.Instant)
+    desk_test_draw(s, local, mut scene)
+    let row = ui.Id.root().child("faderbird").child("settings").child("routing").child("sources")
+        .child("source-picker").child("routingSource-pid:105")
+    let .Some(bounds) = scene.rect_of(row.child("action")) else { assert false; return }
+    assert bounds.h == 60.0 && bounds.w <= 280.0
+    for i in 0..3 {
+        assert scene.rect_of(row.child("label").child("line$i")) is .Some(line) && line.w < bounds.w && line.y + line.h <= bounds.y + bounds.h
+    }
+    desk_test_click(s, mut local, mut scene, row.child("action"))
+    assert local.actions.len() == 1 && local.actions[0].name == "add_input"
+    assert local.actions[0].args == r#"{"input":"pid:105"}"#
+}

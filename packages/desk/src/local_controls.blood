@@ -1,0 +1,267 @@
+namespace desk
+
+pub struct DesktopRequest {
+    operation: str
+    selector: str
+    key: str
+    value: str
+}
+
+pub struct DesktopReply {
+    ok: bool
+    text: str
+}
+
+priv fn rejected(text: str) -> DesktopReply { DesktopReply { ok: false, text: text.clone() } }
+priv fn dispatched() -> DesktopReply { DesktopReply { ok: true, text: "{\"dispatched\":true}" } }
+
+priv fn control_text(bytes: Vec<u8>, start: u32, count: u32) -> str {
+    let lo = start.to_u64()
+    let hi = lo + count.to_u64()
+    if hi > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes.view_of()[lo..hi])
+}
+
+priv fn numeric_button(scene: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Id> {
+    let decl = scene.slab.v.decl
+    let ix = decl.find(id)?.to_u64()
+    if decl.parent[ix] == ui.NO_NODE { return .None }
+    let parent = decl.parent[ix].to_u64()
+    if decl.parent[parent] == ui.NO_NODE { return .None }
+    let root = decl.id[decl.parent[parent].to_u64()]
+    let edit = root.child("label").child("number").child("edit")
+    if root.child("fader").child("action") == id && scene.control(edit) is .Some(_) { return .Some(edit) }
+    if decl.parent[decl.parent[parent].to_u64()] == ui.NO_NODE { return .None }
+    let group = decl.id[decl.parent[decl.parent[parent].to_u64()].to_u64()]
+    if group.child("label").child("number").child("edit") == id && scene.control(id) is .Some(_) {
+        return .Some(id)
+    }
+    .None
+}
+
+priv fn scroll_viewport(scene: ui.Scene<Msg>, id: ui.Id) -> Option<(ui.Rect, ui.engine.ScrollRange)> {
+    let decl = scene.slab.v.decl
+    let ix = decl.find(id)?.to_u64()
+    let parent = decl.parent[ix]
+    while parent != ui.NO_NODE {
+        let i = parent.to_u64()
+        if decl.kind[i] is .Scroll | .List { at: _ } {
+            let box = scene.rect_of(decl.id[i])?
+            let shown = scene.slab.shown
+            let (inner, _) = ui.engine.inner_clip_box(shown.style[i], box)
+            let size = scene.vp()
+            let window = ui.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }
+            let clip = shown.clip[i]
+            let viewport = ui.engine.clip_to(inner, if clip.w > 0.0 && clip.h > 0.0 { clip } else { window })
+            if viewport.w <= 0.0 || viewport.h <= 0.0 { return .None }
+            for route in scene.routing.displayed.scrolls {
+                if route.key == decl.id[i].bits { return .Some((viewport, route)) }
+            }
+            // A scroll container only has an input route while its content overflows.
+            let height = ui.engine.scroll_viewport_h(decl, i, scene.slab.laid.target[i])
+            let extent = ui.engine.content_h_laid(decl, i, scene.slab.laid.target)
+            if extent <= height {
+                return .Some((viewport, ui.engine.ScrollRange { key: decl.id[i].bits, height, most: 0.0 }))
+            }
+        }
+        parent = decl.parent[i]
+    }
+    .None
+}
+
+priv fn control_row(scene: ui.Scene<Msg>, node: ui.engine.A11yNode, label: str, bytes: Vec<u8>) -> str {
+    let id = ui.Id { bits: node.id }
+    let numeric = node.role == 7u8 && numeric_button(scene, id) is .Some(_)
+    let windows = std.os.target() is .Windows
+    let role = if windows {
+        match node.role {
+            0u8 => "ControlType.Group", 1u8 => "ControlType.DataGrid",
+            3u8 => "ControlType.List", 4u8 => "ControlType.ListItem",
+            5u8 | 6u8 => "ControlType.Text",
+            7u8 if numeric => "ControlType.Slider",
+            7u8 => "ControlType.Button", 8u8 => "ControlType.Edit",
+            9u8 => "ControlType.CheckBox", 10u8 => "ControlType.Window",
+            _ => "ControlType.Pane",
+        }
+    } else { match node.role {
+        3u8 => "list", 4u8 => "list item", 5u8 => "heading", 6u8 => "label",
+        7u8 if numeric => "slider", 7u8 => "button", 8u8 => "text field",
+        9u8 => "switch", 10u8 => "dialog", _ => "group",
+    } }
+    let enabled = (node.flags & ui.DISABLED) == 0u8
+    let patterns: Vec<str> = []
+    if scene.control(id) is .Some(_) {
+        patterns.push("Focus")
+        if node.role == 7u8 { patterns.push(if windows { "Invoke" } else { "Action" }) }
+        if node.role == 9u8 { patterns.push(if windows { "Toggle" } else { "Action" }) }
+        if node.role == 8u8 && (node.flags & ui.READ_ONLY) == 0u8 {
+            patterns.push(if windows { "Value" } else { "EditableText" })
+        }
+        if numeric { patterns.push("RangeValue") }
+    }
+    if scroll_viewport(scene, id) is .Some(_) { patterns.push("ScrollItem") }
+    let result = "{\"selector\":\"node:${node.id}\",\"id\":\"\",\"name\":${std.json.encode(label)},\"type\":${std.json.encode(role)},\"enabled\":${std.json.encode(enabled)},\"patterns\":${std.json.encode(patterns)}"
+    if node.role == 9u8 {
+        let toggle = if (node.flags & ui.CHECKED) == 0u8 { "Off" } else { "On" }
+        result.push(",\"toggle\":${std.json.encode(toggle)}")
+    }
+    if (node.flags & ui.SELECTABLE) != 0u8 {
+        result.push(",\"selected\":${std.json.encode((node.flags & ui.SELECTED) != 0u8)}")
+    }
+    if numeric {
+        let text = control_text(bytes, node.value_at, node.value_len)
+        let number = (try std.num.parse_f64(text.trim())).ok()
+        if number is .Some(value) && std.f64.is_finite(value) {
+            result.push(",\"value\":${std.json.encode(value)}")
+        }
+    }
+    result.push("}")
+    result
+}
+
+priv fn View.control_input(mut view: View, state: State, input: ui.Input) {
+    control_input(mut view.scene, state, mut view.local, input)
+}
+
+priv fn View.control_field(mut view: View, state: State, node: ui.engine.A11yNode, value: str) -> DesktopReply {
+    let id = ui.Id { bits: node.id }
+    view.control_input(state, .Focus { id })
+    let .Some(route) = view.scene.field_route(id) else { return rejected("The text field is unavailable.") }
+    let operation = if value.is_empty() { ui.FieldOperation.Backspace } else { ui.FieldOperation.Paste }
+    let change = ui.FieldChange {
+        operation
+        selection: ui.FieldSelection { anchor: 0u64, caret: node.value_len.to_u64() }
+        text: value.clone()
+        basis: .Some(route.text_rev)
+    }
+    if view.scene.edit_field_with(mut view.local, id, change,
+        |local, mut v| { draw(state, local, mut v) },
+        |mut local, move msg, move cmds| {
+            dispatch(state, mut local, move msg)
+            move cmds
+        }) { dispatched() } else { rejected("The text field rejected the change.") }
+}
+
+priv fn View.control_set(mut view: View, state: State, node: ui.engine.A11yNode, value: str) -> DesktopReply {
+    let id = ui.Id { bits: node.id }
+    if node.role == 8u8 && (node.flags & ui.READ_ONLY) == 0u8 {
+        return view.control_field(state, node, value)
+    }
+    if node.role == 9u8 {
+        let on = (node.flags & ui.CHECKED) != 0u8
+        let next = match std.text.ascii_lower_str(value.trim()) {
+            "on" => true,
+            "off" => false,
+            _ => return rejected("Expected on or off."),
+        }
+        if next != on { view.control_input(state, .Activate { id }) }
+        return dispatched()
+    }
+    let .Some(edit_id) = numeric_button(view.scene, id) else {
+        return rejected("This control does not support setting a value.")
+    }
+    let .Some(number) = (try std.num.parse_f64(value.trim())).ok() else { return rejected("Expected a slider number.") }
+    let before = view.local.actions.len()
+    view.scene.input_with(mut view.local, .Activate { id: edit_id },
+        |local, mut v| { draw(state, local, mut v) },
+        |mut local, move msg, move cmds| {
+            if msg is .Edit(edit) && value_action(edit.target, number) is .Some(action) {
+                dispatch(state, mut local, .Send(move action))
+            }
+            move cmds
+        })
+    if view.local.actions.len() > before { dispatched() } else { rejected("Value outside slider range.") }
+}
+
+priv fn View.control_scroll(mut view: View, id: ui.Id) -> DesktopReply {
+    let .Some((box, range)) = scroll_viewport(view.scene, id) else {
+        return rejected("This control is outside a scrollable area.")
+    }
+    let .Some(rect) = view.scene.rect_of(id) else { return rejected("The control moved. Run faderbird ui list.") }
+    let dy = if rect.y < box.y || rect.h > box.h { rect.y - box.y }
+        else { std.num.max<f32>(0.0, rect.y + rect.h - box.y - box.h) }
+    if dy != 0.0 && range.most > 0.0 {
+        let now = view.scene.now_ns
+        let _ = view.scene.eph.scroll_by(ui.Id { bits: range.key }, dy, range.most, now)
+    }
+    dispatched()
+}
+
+priv fn private_control(label: str) -> bool { label == "Copy key" || label == "Replace key" }
+
+// Reconstruct the scoped key from the presented parent. A key is only
+// accepted when one accessible control in the current view matches it.
+priv fn control_key(scene: ui.Scene<Msg>, id: ui.Id, key: str) -> bool {
+    if key.is_empty() { return false }
+    let decl = scene.slab.v.decl
+    let .Some(index) = decl.find(id) else { return false }
+    let parent = decl.parent[index.to_u64()]
+    if parent == ui.NO_NODE { return false }
+    if decl.id[parent.to_u64()].child(key) == id { return true }
+    let track = key.ends_with("Track")
+    if !track && !key.ends_with("Value") { return false }
+    let at = parent
+    let levels = if track { 2u64 } else { 3u64 }
+    for _ in 0..levels {
+        at = decl.parent[at.to_u64()]
+        if at == ui.NO_NODE { return false }
+    }
+    let root = decl.id[at.to_u64()].child(key[0..key.len() - 5u64])
+    if track { root.child("fader").child("action") == id }
+    else { root.child("label").child("number").child("edit") == id }
+}
+
+/// Routes a verified desktop request through the presented window's own controls.
+pub fn View.desktop_request(mut view: View, state: State, request: DesktopRequest) -> DesktopReply {
+    if !view.visible || !view.window.is_open() { return rejected("Open the Faderbird window first.") }
+    view.presented_controls(state, request)
+}
+
+fn View.presented_controls(mut view: View, state: State, request: DesktopRequest) -> DesktopReply {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = view.scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    if request.operation == "list" {
+        let text = "["
+        for node in nodes {
+            if node.label_len == 0u32 { continue }
+            let label = control_text(bytes, node.label_at, node.label_len)
+            if private_control(label) { continue }
+            if text.len() > 1u64 { text.push(",") }
+            text.push(control_row(view.scene, node, label, bytes))
+            if text.len() > 200000u64 { return rejected("The visible control list is too large.") }
+        }
+        text.push("]")
+        return DesktopReply { ok: true, text: move text }
+    }
+    let found: Option<ui.engine.A11yNode> = .None
+    for node in nodes {
+        let label = control_text(bytes, node.label_at, node.label_len)
+        if private_control(label) { continue }
+        if (request.selector == "id" && control_key(view.scene, ui.Id { bits: node.id }, request.key)) ||
+            (request.selector == "node" && request.key == "${node.id}") ||
+            (request.selector == "name" && !label.is_empty() && request.key == label) {
+            if found.is_some() { return rejected("Expected one matching control. Run faderbird ui list.") }
+            found = .Some(node)
+        }
+    }
+    let .Some(node) = found else { return rejected("Expected one matching control. Run faderbird ui list.") }
+    let id = ui.Id { bits: node.id }
+    if request.operation == "scroll" { return view.control_scroll(id) }
+    if (node.flags & ui.DISABLED) != 0u8 || view.scene.control(id) is .None {
+        return rejected("The control is unavailable.")
+    }
+    match request.operation {
+        "press" if node.role == 7u8 || node.role == 9u8 => {
+            view.control_input(state, .Activate { id })
+            dispatched()
+        },
+        "focus" => {
+            view.control_input(state, .Focus { id })
+            if view.scene.focused() == id { dispatched() } else { rejected("The control could not receive focus.") }
+        },
+        "set" => view.control_set(state, node, request.value),
+        _ => rejected("This control does not support the requested operation."),
+    }
+}

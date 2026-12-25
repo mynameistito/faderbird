@@ -1,0 +1,252 @@
+namespace desk
+
+fn settings_about(s: State, local: Local, mut v: ui.View<Msg>) {
+    v.row("about", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        let sidebar = panel(mut v, fixed(308.0), .Fill)
+        v.col("about-sidebar", sidebar) { mut v =>
+            v.row("about-brand", ui.Box { h: fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
+                v.image("mark", ui.Size { w: 40.0, h: 40.0 }, local.mark)
+                desk_line(mut v, "name", "Faderbird", 21.0, FONT_BOLD, INK, .Hug)
+            }
+            readout(mut v, "version", "v${s.version}   /   MIT", MINT)
+            let phase = s.updater.phase
+            let check = phase == .Idle || phase == .Current
+            let label = if check { "Check for updates" } else if phase == .Error { "View update error" }
+                else if phase == .Checking || phase == .Downloading || phase == .Installing { "View progress" } else { "View update" }
+            settings_button(mut v, "checkForUpdates", label, false, .Fill, .SettingsUpdates { visible: true, check })
+            divider(mut v, "brand-rule")
+            body(mut v, "stack", "Built with Blood.")
+            note(mut v, "notice-help", "Select a license to read the included notices. Links marked ↗ open a website or download source files.")
+            let license = license_entry(s.licenses, "faderbird")
+            let read = if license.is_some() { Msg.CreditsRead("faderbird") } else { Msg.Send(action("ui_open_licenses", "")) }
+            settings_button(mut v, "faderbirdLicense", "Faderbird license", false, .Fill, move read)
+            about_link(mut v, "project", "Faderbird on GitHub", .Fill, action("ui_open_project", arg("item", "github")))
+            about_link(mut v, "guide", "Setup guide", .Fill, action("ui_open_project", arg("item", "guide")))
+            v.space()
+            note(mut v, "copyright", "© 2026 My Name is Tito and Faderbird contributors")
+        }
+        let content = panel(mut v, .Fill, .Fill)
+        v.col("about-content", content) { mut v =>
+            if local.updates_visible {
+                settings_updater(s, mut v)
+            } else if license_entry(s.licenses, local.credits_read) is .Some(license) {
+                license_reader(license, mut v)
+            } else {
+                license_catalog(s.licenses, local, mut v)
+            }
+        }
+    }
+}
+
+priv fn about_link(mut v: ui.View<Msg>, key: str, title: str, width: ui.Sizing, request: Action) {
+    v.stack(key, ui.Box { w: width, h: fixed(32.0) }) { mut v =>
+        let box = v.style(ui.Style { bg: .Some(color(RAISED)), hover_bg: .Some(color(EDGE)), radius: 7.0,
+            color: .Some(color(INK)), text_align: .Some(.Left), text_trim: .Cap,
+            font: ui.Font.sized(14.0, FONT_BOLD), pad: ui.Insets.xy(12.0, 0.0) })
+        v.button_box("open", title, .Fill, .Fill, box, .Send(request.clone()))
+        v.row("arrow", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.space()
+            settings_mono(mut v, "mark", "↗", MINT)
+        }
+    }
+}
+
+priv fn license_entry(licenses: Vec<LicenseEntry>, id: str) -> Option<LicenseEntry> {
+    if id.is_empty() { return .None }
+    for entry in licenses {
+        if entry.id == id || (id == "faderbird" && std.text.ascii_lower_str(entry.name) == "faderbird") {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+fn settings_license_matches(licenses: Vec<LicenseEntry>, query: str) -> Vec<LicenseEntry> {
+    let words = std.text.split_whitespace(std.text.lower(query))
+    let found: Vec<LicenseEntry> = []
+    for entry in licenses {
+        if entry.id == "faderbird" || std.text.ascii_lower_str(entry.name) == "faderbird" { continue }
+        let name = std.text.lower(entry.name)
+        let version = std.text.lower(entry.version)
+        let license = std.text.lower(entry.license)
+        let matches = for term in words {
+            if !name.contains(term) && !version.contains(term) && !license.contains(term) {
+                break false
+            }
+        } else { true }
+        if matches { found.push(entry.clone()) }
+    }
+    found
+}
+
+priv fn license_catalog(licenses: Vec<LicenseEntry>, local: Local, mut v: ui.View<Msg>) {
+    heading(mut v, "Third-party software")
+    if licenses.is_empty() {
+        note(mut v, "noCatalog", "The package list is unavailable. Open the license notices to read the included terms.")
+        tool(mut v, "notices", "Open license notices", INK, "ui_open_licenses")
+        return
+    }
+    v.row("credits-filter", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        settings_field(mut v, "creditsSearch", "Search by package, version or license", local.credits_search, .Fill,
+            |move value| { .CreditsSearch(move value) })
+        settings_button(mut v, "clearCredits", "Clear", false, .Hug, .CreditsSearch(""))
+    }
+    let items = settings_license_matches(licenses, local.credits_search)
+    let page_size: u64 = 32
+    let pages = (items.len() + page_size - 1) / page_size
+    let page = if pages == 0 { 0u64 } else { std.num.min(local.credits_page, pages - 1) }
+    let first = page * page_size
+    let last = std.num.min(first + page_size, items.len())
+    v.scroll("license-list-$page", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        for i in first..last {
+            let entry = items[i]
+            v.row("license-$i", ui.Box { align: .Center, gap: 8.0, min_h: 40.0 }) { mut v =>
+                v.col("package", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    body(mut v, "name", entry.name)
+                    note(mut v, "version", entry.version)
+                }
+                let terms = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(RAISED)), radius: 6.0,
+                    text_align: .Some(.Left), pad: ui.Insets.xy(6.0, 0.0), color: .Some(color(MINT)),
+                    font: ui.Font.sized(12.0, FONT_MONO), text_trim: .Cap })
+                let read = if !entry.text.is_empty() { Msg.CreditsRead(entry.id.clone()) } else {
+                    Msg.Send(action("ui_open_licenses", ""))
+                }
+                v.button_box("license$i", "${entry.license}  ›", fixed(194.0), fixed(32.0), terms, move read)
+                if !entry.source.is_empty() {
+                    about_link(mut v, "source", license_source_label(entry), fixed(136.0),
+                        action("ui_open_project", "${arg("item", "source")},${arg("url", entry.source)}"))
+                }
+            }
+            divider(mut v, "licenseRule$i")
+        }
+    }
+    v.row("credits-footer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        note(mut v, "count", if items.is_empty() { "No matches. Try another name or license." } else { "${first + 1}–$last of ${items.len()}" })
+        if page > 0 { settings_button(mut v, "creditsPrevious", "Previous", false, .Hug, .CreditsPage(page - 1)) }
+        if page + 1 < pages { settings_button(mut v, "creditsNext", "Next", false, .Hug, .CreditsPage(page + 1)) }
+    }
+}
+
+priv fn license_reader(license: LicenseEntry, mut v: ui.View<Msg>) {
+    v.row("reader-header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        settings_button(mut v, "backToCredits", "‹  Back", false, .Hug, .CreditsRead(""))
+        heading(mut v, license.name)
+        if !license.source.is_empty() {
+            about_link(mut v, "source", license_source_label(license), fixed(136.0),
+                action("ui_open_project", "${arg("item", "source")},${arg("url", license.source)}"))
+        }
+    }
+    v.row("terms", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        settings_mono(mut v, "version", license.version, MUTED)
+        readout(mut v, "type", license.license, MINT)
+    }
+    divider(mut v, "reader-rule")
+    v.scroll("license-text-${license.id}", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+        let lines = license.text.lines()
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if line.is_empty() { v.spacer("line$i", .Fill, fixed(8.0)) }
+            else { text_at(mut v, "line$i", line, 13.0, FONT_REGULAR, INK) }
+        }
+    }
+}
+
+priv fn license_source_label(license: LicenseEntry) -> str {
+    if license.source.starts_with("https://crates.io/api/") { "Source .crate" } else { "Project" }
+}
+
+priv fn settings_updater(s: State, mut v: ui.View<Msg>) {
+    let update = s.updater
+    v.row("update-header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        heading(mut v, "Software update")
+        settings_button(mut v, "backToLicenses", "Back to licenses", false, .Hug, .SettingsUpdates { visible: false })
+    }
+    readout(mut v, "installed", "INSTALLED    ${s.version}", MUTED)
+    divider(mut v, "installed-rule")
+    v.scroll("desktopUpdates", ui.Box { h: .Fill, gap: 15.0 }) { mut v => updater_content(s, mut v) }
+    divider(mut v, "update-rule")
+    v.row("update-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        settings_button(mut v, "releases", "Releases on GitHub", false, fixed(192.0), .Send(action("ui_open_release", "")))
+        v.space()
+        match update.phase {
+            .Idle | .Current | .Error => tool(mut v, "checkAgain", "Check again", INK, "ui_check_updates"),
+            .Available => tool(mut v, "downloadUpdate", "Download and verify", CORAL, "ui_download_update", arg("version", update.version)),
+            .Verified => updater_install(s, mut v),
+            .InstallerOpened if !update.install_command.is_empty() =>
+                tool(mut v, "copyInstallCommand", "Copy install command", INK, "ui_copy_install_command"),
+            _ => (),
+        }
+    }
+}
+
+priv fn updater_content(s: State, mut v: ui.View<Msg>) {
+    let update = s.updater
+    match update.phase {
+        .Idle => (),
+        .Checking | .Downloading | .Installing => {
+            body(mut v, "progress", update.status)
+            note(mut v, "mixing", "You can keep mixing.")
+        },
+        .Current => {
+            text_at(mut v, "current", "You're up to date", 18.0, FONT_BOLD, MINT)
+            note(mut v, "current-note", "There is no newer stable release on GitHub.")
+        },
+        .Available => {
+            text_at(mut v, "offer", "Faderbird ${update.version} is available", 18.0, FONT_BOLD, MINT)
+            note(mut v, "package", "${update.filename}  ·  ${amount(update.bytes.to_f64() / 1000000.0)} MB")
+            note(mut v, "download-hint", "Downloading keeps your mix running. You decide when to install.")
+            divider(mut v, "notes-rule")
+            settings_caption(mut v, "changes", "WHAT'S NEW")
+            for i in 0..update.notes.len() {
+                let line = update.notes[i]
+                v.row("note$i", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                    settings_mono(mut v, "bullet", "•", MINT)
+                    body(mut v, "text", line)
+                }
+            }
+        },
+        .Verified => {
+            text_at(mut v, "ready", "Faderbird ${update.version} is ready", 18.0, FONT_BOLD, MINT)
+            body(mut v, "filename", update.filename)
+            readout(mut v, "sha", "SHA-256 verified", MINT)
+            note(mut v, "signature", "The checksum matches the GitHub release. These builds do not have publisher certificates.")
+            divider(mut v, "ready-rule")
+            if s.mix is .Live {
+                text_at(mut v, "live-mix", "Your mix is live. Closing Faderbird interrupts audio.", 14.0, FONT_MEDIUM, AMBER)
+            }
+            let note = if std.os.target() is .Windows {
+                "Faderbird will close and open the verified update. Finish setup, then open the updated app in standby."
+            } else {
+                "Finish the upgrade in your system installer. Quit Faderbird before applying the update, then open the updated app."
+            }
+            body(mut v, "upgrade", note)
+        },
+        .InstallerOpened => {
+            if !update.install_command.is_empty() {
+                body(mut v, "finish", "If a package installer opened, finish there. Otherwise paste this command into a terminal, close Faderbird and run the command.")
+                body(mut v, "command", update.install_command)
+            } else {
+                body(mut v, "finish", "Complete the update in your system installer.")
+                note(mut v, "path", update.installer_path)
+            }
+        },
+        .Error => {
+            text_at(mut v, "failure", "Update stopped", 17.0, FONT_BOLD, CORAL)
+            body(mut v, "problem", update.status)
+            about_link(mut v, "github-cli", "GitHub CLI", fixed(150.0), action("ui_open_project", arg("item", "cli")))
+        },
+    }
+}
+
+priv fn updater_install(s: State, mut v: ui.View<Msg>) {
+    let update = s.updater
+    let label = if std.os.target() is .Windows { "Install and restart" } else { "Open installer" }
+    let detail = if s.mix is .Live {
+        "Faderbird will save the mix and open the verified installer. Closing Faderbird interrupts audio."
+    } else { "Faderbird will save the mix and open the verified installer." }
+    settings_button(mut v, "installUpdate", label, true, .Hug, .Confirm(Confirmation {
+        title: "Install Faderbird ${update.version}", detail, label: label.clone(),
+        action: action("ui_install_update", "${arg("version", update.version)},\"confirm\":true")
+    }))
+}

@@ -1,0 +1,19 @@
+namespace desk
+
+test "retrying an unsaved MCP stop cannot restart the listener" {
+    let state = demo_state()
+    let local = Local { page: .Settings, settings: .Automation }
+    let scene = ui.Scene.new<Msg>(local.width, local.height)
+    scene.prefer(.Instant)
+    let header = ui.Id.root().child("faderbird").child("settings").child("mcp").child("connection").child("header")
+    let retry = header.child("retrySavingStop")
+    state.automation.stop_pending = true
+    desk_test_draw(state, local, mut scene)
+    assert scene.rect_of(header.child("stopMcpServer")).is_none()
+    desk_test_click(state, mut local, mut scene, retry)
+    assert local.actions.len() == 1 && local.actions[0].name == "ui_mcp_configure"
+    assert local.actions[0].args == r#"{"running":false}"#
+    state.automation.stop_pending = false
+    desk_test_draw(state, local, mut scene)
+    assert scene.rect_of(retry).is_none()
+}

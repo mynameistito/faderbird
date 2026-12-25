@@ -1,0 +1,53 @@
+namespace desk
+
+// These slots belong to each window. Register the same typefaces for screenshots and the desktop.
+const FONT_REGULAR: u8 = ui.FACE_USER
+const FONT_MEDIUM: u8 = ui.FACE_USER + 1u8
+const FONT_SEMIBOLD: u8 = ui.FACE_USER + 2u8
+const FONT_MONO: u8 = ui.FACE_USER + 3u8
+const FONT_BOLD: u8 = ui.FACE_USER + 4u8
+
+priv fn assets_directory() -> str needs { std.sys.Fs, std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? ""
+    let flavor = std.path.host_flavor()
+    let dir = std.path.parent_in(flavor, exe) ?? ""
+    let installed = match std.os.target() {
+        .MacOs => "../Resources/assets",
+        .Linux => "../share/doc/faderbird/assets",
+        _ => "assets"
+    }
+    for location in [installed, "assets", "../../assets", "../assets"] {
+        let path = std.path.normalize_in(flavor, std.path.join_in(flavor, dir, location))
+        if std.sys.Fs.exists("$path/fonts/Inter-Regular.ttf") ?? false { return path }
+    }
+    ""
+}
+
+priv fn register_font(mut window: ui.Window, slot: u8, root: str, file: str, weight: u8)
+    needs { ui.WindowHost } {
+    if !root.is_empty() {
+        let path = std.path.join_in(std.path.host_flavor(), root, "fonts/$file")
+        if window.font(slot, path, weight) { return }
+    }
+    let mono = slot == FONT_MONO
+    let fallback = match std.os.target() {
+        .Windows => if mono { "Consolas" } else { "Segoe UI" },
+        .MacOs => if mono { "Menlo" } else { "Helvetica Neue" },
+        _ => if mono { "monospace" } else { "sans-serif" },
+    }
+    let _ = window.font(slot, fallback, weight)
+}
+
+fn load_artwork(mut window: ui.Window) -> ui.ImageId needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+    let root = assets_directory()
+    register_font(mut window, FONT_REGULAR, root, "Inter-Regular.ttf", 0u8)
+    register_font(mut window, FONT_MEDIUM, root, "Inter-Medium.ttf", 1u8)
+    register_font(mut window, FONT_SEMIBOLD, root, "Inter-SemiBold.ttf", 2u8)
+    register_font(mut window, FONT_BOLD, root, "Inter-Bold.ttf", 3u8)
+    register_font(mut window, FONT_MONO, root, "IBMPlexMono-Regular.ttf", 2u8)
+    if root.is_empty() { return ui.ImageId.none() }
+    // The small, straight-alpha texture is the original 160px launcher mark.
+    let pixels = try std.sys.Fs.read_regular_bounded_nofollow("$root/brand/faderbird-mark.rgba", 102400)
+    if pixels is .Ok(rgba) && rgba.len() == 102400 { return window.upload_image(rgba.view_of(), 160, 160) }
+    ui.ImageId.none()
+}

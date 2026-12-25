@@ -1,0 +1,243 @@
+namespace desk
+
+fn settings(s: State, local: Local, mut v: ui.View<Msg>) {
+    v.col("settings", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("settingsNav", ui.Box { h: fixed(36.0), align: .Center, gap: 4.0 }) { mut v =>
+            settings_tab(mut v, "settingsRouting", "Routing", .Routing, local.settings)
+            if std.os.target() is .Windows { settings_tab(mut v, "nav10", "General", .General, local.settings) }
+            if s.broadcast.detected { settings_tab(mut v, "nav2", "NVIDIA Broadcast", .Broadcast, local.settings) }
+            settings_tab(mut v, "nav3", "MCP", .Automation, local.settings)
+            settings_tab(mut v, "nav5", "About", .About, local.settings)
+        }
+        match local.settings {
+            .Routing => settings_routing(s, local, mut v),
+            .General => settings_general(s, mut v),
+            .Broadcast => settings_broadcast(s, local, mut v),
+            .Automation => settings_mcp(s, local, mut v),
+            .About => settings_about(s, local, mut v),
+        }
+    }
+}
+
+priv fn settings_tab(mut v: ui.View<Msg>, key: str, label: str, page: SettingsPage, selected: SettingsPage) {
+    let active = page == selected
+    let style = v.style(ui.Style {
+        bg: .Some(color(if active { 0x2b2c35 } else { BG })), hover_bg: .Some(color(RAISED)),
+        radius: 8.0, pad: ui.Insets.xy(12.0, 0.0),
+        color: .Some(color(if active { INK } else { MUTED })), font: ui.Font.sized(14.0, FONT_BOLD), text_trim: .Cap,
+    })
+    v.button_box(key, label, .Hug, fixed(36.0), style, .Settings(page))
+}
+
+fn settings_caption(mut v: ui.View<Msg>, key: str, title: str, width: ui.Sizing = .Fill) {
+    desk_cap(mut v, key, title, width)
+}
+
+fn settings_button(mut v: ui.View<Msg>, key: str, title: str, active: bool, w: ui.Sizing, move message: Msg) {
+    let pad = if std.text.char_count(title) > 40 { 5.0 } else { 12.0 }
+    let style = v.style(ui.Style {
+        bg: .Some(color(if active { RED_BG } else { RAISED })), hover_bg: .Some(color(if active { 0x452732 } else { EDGE })),
+        pressed_bg: .Some(color(WELL)), border: .Some(color(if active { 0x75404b } else { EDGE })), border_w: 1.0,
+        pad: ui.Insets.xy(pad, 0.0), radius: 7.0, text_align: .Some(.Center), text_trim: .Cap,
+        color: .Some(color(if active { CORAL } else { INK })), font: ui.Font.sized(14.0, FONT_BOLD),
+    })
+    v.button_box(key, title, w, fixed(32.0), style, move message)
+}
+
+priv fn preference(mut v: ui.View<Msg>, key: str, name: str, hint: str, enabled: bool, property: str) {
+    v.row(key, ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        v.col("description", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            body(mut v, "label", name)
+            note(mut v, "help", hint)
+        }
+        desk_switch(mut v, "toggle", name, enabled, .Send(action("ui_set_desktop", flag(property, !enabled))))
+    }
+}
+
+priv fn settings_general(s: State, mut v: ui.View<Msg>) {
+    let frame = panel(mut v, .Fill, .Fill)
+    v.col("general", frame) { mut v =>
+        v.scroll("desktopPreferences", ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
+            heading(mut v, "Startup and background")
+            divider(mut v, "start-rule")
+            preference(mut v, "startAtLogin", "Start Faderbird when I sign in",
+                "Reopen Faderbird at Windows sign-in. An active mix resumes on launch. Choose Stop mix before quitting to stay in standby.", s.desktop.login, "login")
+            divider(mut v, "minimized-rule")
+            preference(mut v, "startMinimized", "Start minimized at sign-in",
+                "When Windows starts Faderbird, keep it in the system tray. Open it from the icon near the clock.", s.desktop.minimized, "minimized")
+            divider(mut v, "tray-rule")
+            preference(mut v, "closeToTray", "Close to system tray",
+                "Keep the mix running when you close the window. Select the Faderbird icon near the clock to reopen it.", s.desktop.close_to_tray, "close_to_tray")
+            divider(mut v, "quit-rule")
+            v.row("quit", ui.Box { align: .Center, gap: 20.0 }) { mut v =>
+                v.col("description", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                    body(mut v, "label", "Quit Faderbird")
+                    note(mut v, "help", "Stop audio and exit completely. You can also right-click the tray icon and choose Quit.")
+                }
+                tool(mut v, "quitDesktop", "Quit Faderbird", INK, "ui_quit")
+            }
+            if !s.desktop.tray_available {
+                note(mut v, "no-tray", "The tray icon is unavailable. Closing the window will quit Faderbird.")
+            }
+        }
+    }
+}
+
+priv fn settings_mcp(s: State, local: Local, mut v: ui.View<Msg>) {
+    let server = s.automation
+    v.row("mcp", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        let connection = panel(mut v, .Fill, .Fill)
+        v.col("connection", connection) { mut v =>
+            v.row("header", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                heading(mut v, "Local MCP server")
+                if server.running {
+                    tool(mut v, "stopMcpServer", "Stop server", INK, "ui_mcp_configure", "\"running\":false")
+                } else if server.stop_pending {
+                    tool(mut v, "retrySavingStop", "Retry saving stop", AMBER, "ui_mcp_configure", "\"running\":false")
+                }
+            }
+            divider(mut v, "header-rule")
+            v.scroll("mcp-connection", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+                mcp_connection(server, local, mut v)
+            }
+        }
+        let clients = panel(mut v, fixed(408.0), .Fill)
+        v.col("clients", clients) { mut v =>
+            heading(mut v, "Connect a client")
+            divider(mut v, "header-rule")
+            v.scroll("mcp-clients", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+                mcp_clients(server, mut v)
+            }
+        }
+    }
+}
+
+priv fn mcp_connection(server: Automation, local: Local, mut v: ui.View<Msg>) {
+    v.row("transport", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        settings_caption(mut v, "label", "STREAMABLE HTTP")
+        settings_mono(mut v, "state", if server.running { "LISTENING" } else { "OFFLINE" }, if server.running { MINT } else { MUTED })
+    }
+    let surface = v.style(ui.Style { bg: .Some(color(BG)), radius: 9.0 })
+    v.row("server-url", ui.Box { align: .Center, pad: ui.Insets.all(12.0), gap: 8.0, style: surface }) { mut v =>
+        let url = if server.url.is_empty() { "http://127.0.0.1:${server.port}/mcp" } else { server.url.clone() }
+        readout(mut v, "url", url, INK)
+        tool(mut v, "copy-url", "Copy URL", INK, "ui_mcp_copy", arg("item", "url"))
+    }
+    v.row("server-port", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        settings_body_hug(mut v, "label", "Local port")
+        let current = local.port ?? "${server.port}"
+        settings_field(mut v, "mcpPort", "Local MCP port", current, fixed(120.0), |move value| { .Port(move value) })
+        let port = std.num.parse_u64(current.trim()) ?? 0u64
+        if port >= 1024 && port <= 65535 {
+            let request = action("ui_mcp_configure", "\"running\":true,\"port\":$port")
+            v.on_key(.Enter, ui.Mods {}, .Send(request.clone()))
+            settings_button(mut v, if server.running { "applyMcpPort" } else { "startMcpServer" },
+                if server.running { "Apply port" } else { "Start server" }, true, .Hug, .Send(move request))
+        } else {
+            note(mut v, "invalid", "Enter a port between 1024 and 65535.")
+        }
+    }
+    note(mut v, "port-range", "Choose a port from 1024 to 65535. Changing it leaves the audio mix running.")
+    divider(mut v, "access-rule")
+    settings_caption(mut v, "access", "ACCESS KEY")
+    note(mut v, "trust", "Only share your key with trusted clients. They can start microphones, route application audio and change NVIDIA Broadcast.")
+    v.row("key-actions", ui.Box { gap: 10.0 }) { mut v =>
+        tool(mut v, "copy-key", "Copy key", INK, "ui_mcp_copy", arg("item", "key"))
+        tool(mut v, "replace-key", "Replace key", INK, "ui_mcp_configure", "${flag("running", server.running)},\"replace_key\":true")
+    }
+    note(mut v, "replace-note", "Replacing the key disconnects direct HTTP clients until you update them.")
+    if !server.status.is_empty() {
+        text_at(mut v, "mcpNotice", server.status, 13.0, FONT_MEDIUM, if server.stop_pending { AMBER } else { MINT })
+    }
+}
+
+priv fn mcp_clients(server: Automation, mut v: ui.View<Msg>) {
+    v.row("cli-heading", ui.Box { align: .Center }) { mut v =>
+        settings_caption(mut v, "label", "COMMAND LINE")
+        settings_mono(mut v, "state", if server.cli_installed { "INSTALLED" } else { "OPTIONAL" }, if server.cli_installed { MINT } else { MUTED })
+    }
+    v.row("cli-actions", ui.Box { gap: 10.0 }) { mut v =>
+        tool(mut v, "openCli", if server.running { "Open CLI" } else { "Start server + CLI" }, CORAL, "ui_mcp_open_cli")
+        tool(mut v, "installCli", if server.cli_installed { "Reinstall CLI" } else { "Install CLI" }, INK, "ui_mcp_install_cli")
+    }
+    note(mut v, "command-help", if server.cli_installed { "Run faderbird in a terminal or open a connected prompt here." } else {
+        "Install faderbird for your account or open a connected prompt here."
+    })
+    readout(mut v, "example", "faderbird chain --input C1U", MINT)
+    divider(mut v, "stdio-rule")
+    settings_caption(mut v, "stdio", "STDIO")
+    body(mut v, "stdio-command", "Launch Faderbird with the argument --mcp-stdio.")
+    note(mut v, "stdio-help", "The local client follows your port and key automatically. Keep Faderbird open to control the mixer.")
+    divider(mut v, "http-rule")
+    settings_caption(mut v, "http", "DIRECT HTTP")
+    body(mut v, "http-setup", "Paste the URL and key into your client.")
+    note(mut v, "http-help", "Use Bearer authentication. The server accepts connections from this PC only.")
+    divider(mut v, "activity-rule")
+    settings_caption(mut v, "activity", "ACTIVITY THIS SESSION")
+    v.row("calls", ui.Box { align: .Center }) { mut v =>
+        body(mut v, "label", "Tool calls")
+        settings_mono(mut v, "count", "${server.tool_calls}", INK)
+    }
+    v.row("last", ui.Box { align: .Center }) { mut v =>
+        body(mut v, "label", "Last tool")
+        settings_mono(mut v, "tool", if server.last_tool.is_empty() { "None" } else { server.last_tool.clone() }, MUTED)
+    }
+}
+
+fn settings_mono(mut v: ui.View<Msg>, key: str, value: str, tone: u32) {
+    let style = v.style(ui.Style { color: .Some(color(tone)), font: ui.Font.sized(12.0, FONT_MONO) })
+    v.text_box(key, value, .Hug, .Hug, style)
+}
+
+fn settings_body_hug(mut v: ui.View<Msg>, key: str, value: str) {
+    let style = v.style(ui.Style { color: .Some(color(INK)), font: ui.Font.sized(14.0, FONT_MEDIUM) })
+    v.text_box(key, value, .Hug, .Hug, style)
+}
+
+fn settings_field(mut v: ui.View<Msg>, key: str, label: str, value: str, width: ui.Sizing, send: |move str| -> Msg) {
+    let style = v.style(ui.Style { bg: .Some(color(BG)), border: .Some(color(EDGE)), border_w: 1.0,
+        color: .Some(color(INK)), pad: ui.Insets.xy(8.0, 5.0), radius: 7.0, font: ui.Font.sized(14.0, FONT_REGULAR) })
+    v.field(key, label, value, ui.FieldSpec { w: width, h: fixed(36.0), style }, send)
+}
+
+fn microphone(s: State, mut v: ui.View<Msg>) {
+    v.col("virtual-microphone", ui.Box.col(8.0)) { mut v =>
+        body(mut v, "name", "Faderbird Mic")
+        let mic = s.microphone
+        let fallback = if mic.connected { "Connected" } else if mic.busy { "Connecting" } else if mic.installed {
+            "Driver installed · microphone offline"
+        } else if mic.supported { "Driver needs setup" } else { "Virtual microphone unavailable on this platform" }
+        note(mut v, "status", if mic.status.is_empty() { fallback } else { mic.status.clone() })
+        if mic.supported && !mic.busy {
+            v.row("actions", ui.Box.row(6.0)) { mut v =>
+                if mic.installed {
+                    tool(mut v, "connect", if mic.connected { "Reconnect microphone" } else { "Connect microphone" },
+                        MINT, "connect_microphone")
+                    btn(mut v, "repair", "Restart USBip and connect", INK, .Hug, .Confirm(Confirmation {
+                        title: "Restart USBip", detail: "Windows may request administrator approval to restart the microphone driver.",
+                        action: action("ui_repair_microphone", "")
+                    }))
+                } else {
+                    btn(mut v, "install", "Install driver", MINT, .Hug, .Confirm(Confirmation {
+                        title: "Install the Faderbird Mic driver", detail: "Windows may request administrator approval.",
+                        action: action("ui_install_microphone", "")
+                    }))
+                }
+            }
+        }
+    }
+}
+
+
+fn self_test(s: State, mut v: ui.View<Msg>) {
+    v.row("self-test", ui.Box.row(8.0)) { mut v =>
+        body(mut v, "name", "Audio self-test")
+        tool(mut v, "run", "Run checks", BLUE, "ui_self_test")
+    }
+    for check in s.checks {
+        v.row(check.name, ui.Box.row(8.0)) { mut v =>
+            body(mut v, "name", check.name)
+            readout(mut v, "result", check.result, if check.passed { MINT } else { AMBER })
+        }
+    }
+}

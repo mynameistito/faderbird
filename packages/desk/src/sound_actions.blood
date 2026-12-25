@@ -1,0 +1,159 @@
+namespace desk
+
+@derive(Eq)
+pub struct SoundEntry {
+    name: str
+    revision: u64
+}
+
+pub struct PresetSave {
+    draft: str
+    input: str
+    target: Option<SoundEntry>
+    tuning: Vec<mixmodel.Stage>
+}
+
+/// UI-only preconditions travel with queued actions outside the tool JSON.
+pub enum SoundGuard {
+    Profile(SoundEntry)
+    Preset { target: SoundEntry, input: Option<str> }
+    SavePreset(PresetSave)
+    Preview { shown: Preview, quiet: bool }
+}
+
+pub struct PresetFocus {
+    input: str
+    generation: u64
+}
+
+pub fn request_preset_focus(mut s: State, input: str) {
+    let previous = if s.preset_focus is .Some(focus) { focus.generation } else { 0u64 }
+    s.preset_focus = .Some(PresetFocus { input: input.clone(), generation: std.u64.wrapping_add(previous, 1) })
+}
+
+fn profile_entry(p: Profile) -> SoundEntry { SoundEntry { name: p.name.clone(), revision: p.revision } }
+fn preset_entry(p: Preset) -> SoundEntry { SoundEntry { name: p.name.clone(), revision: p.revision } }
+
+fn find_profile_entry(s: State, name: str) -> Option<SoundEntry> {
+    let key = library.name_key(name)
+    for p in s.profiles {
+        if library.name_key(p.name) == key { return .Some(profile_entry(p)) }
+    }
+    .None
+}
+
+fn find_preset_entry(s: State, name: str) -> Option<SoundEntry> {
+    let key = library.name_key(name)
+    for p in s.presets {
+        if library.name_key(p.name) == key { return .Some(preset_entry(p)) }
+    }
+    .None
+}
+
+fn saved_preset_entry(s: State, name: str) -> Option<SoundEntry> {
+    let key = library.name_key(name)
+    for p in s.presets {
+        if !p.builtin && library.name_key(p.name) == key { return .Some(preset_entry(p)) }
+    }
+    .None
+}
+
+fn sound_action(name: str, fields: str, move guard: SoundGuard) -> Action {
+    Action { name: name.clone(), args: "{$fields}", sound_guard: .Some(move guard) }
+}
+
+fn profile_commit_key(request: Action) -> Option<str> {
+    let .Some(.Profile(target)) = request.sound_guard else { return .None }
+    .Some("commit|${request.name}|${std.json.encode(target.name)}|${target.revision}")
+}
+
+@derive(Copy, Eq)
+enum PreviewAction { Keep, Revert, Leave }
+
+fn finish_preview_action(shown: Preview, selection: PreviewAction) -> Action {
+    sound_action("finish_preset_preview",
+        "${arg("input", shown.input)},${arg("name", shown.name)},${flag("keep", selection == .Keep)}",
+        .Preview { shown: shown.clone(), quiet: selection == .Leave })
+}
+
+/// Recheck queued UI actions against the latest library and mix immediately before dispatch.
+pub fn sound_action_current(s: State, request: Action) -> bool {
+    match request.sound_guard {
+        .None => true,
+        .Some(.Profile(target)) => find_profile_entry(s, target.name) == .Some(target.clone()),
+        .Some(.Preset { target, input }) => {
+            if find_preset_entry(s, target.name) != .Some(target.clone()) { return false }
+            if input is .Some(id) { return input_index(s, id).is_some() }
+            true
+        },
+        .Some(.SavePreset(guard)) => {
+            if saved_preset_entry(s, guard.draft) != guard.target { return false }
+            let .Some(i) = input_index(s, guard.input) else { return false }
+            library.same_stages(library.tuning(s.session.inputs[i]), guard.tuning)
+        },
+        .Some(.Preview { shown, .. }) => s.preview == .Some(shown.clone()),
+    }
+}
+
+pub fn sound_action_stale_message(request: Action) -> str {
+    match request.sound_guard {
+        .None => "",
+        .Some(.Profile(_)) => "This profile changed. Select it again to review the latest version.",
+        .Some(.Preset { .. }) => "This preset changed. Review the latest version before continuing.",
+        .Some(.SavePreset(_)) => "The preset, name, or input tuning changed. Review it before saving.",
+        .Some(.Preview { quiet: true, .. }) => "",
+        .Some(.Preview { .. }) => "This audition changed. Review the current preview before continuing.",
+    }
+}
+
+fn selected_preset_input(s: State, local: Local, id: str) -> bool {
+    if local.page != .Tune || local.tune != .Presets { return false }
+    let .Some(i) = selected_input(s, local.input) else { return false }
+    s.session.inputs[i].source.id == id
+}
+
+fn sound_action_local_current(s: State, local: Local, request: Action) -> bool {
+    if !sound_action_current(s, request) { return false }
+    match request.sound_guard {
+        .Some(.SavePreset(guard)) => local.preset_name == guard.draft && selected_preset_input(s, local, guard.input),
+        .Some(.Preset { target, input }) => {
+            if request.name == "delete_preset" { return local.remove_preset == .Some(target.clone()) }
+            if input is .Some(id) { return selected_preset_input(s, local, id) }
+            true
+        },
+        .Some(.Profile(target)) => {
+            if request.name == "recall_profile" { return local.page == .Profiles && local.profile == .Some(target.clone()) }
+            true
+        },
+        .Some(.Preview { shown, .. }) => selected_preset_input(s, local, shown.input),
+        .None => true,
+    }
+}
+
+fn report_stale_sound(mut local: Local, message: str) {
+    local.error = message.clone()
+    local.dismissed_error = ""
+}
+
+fn observe_sounds(s: State, mut local: Local) {
+    if s.preset_focus is .Some(focus) && focus.generation != local.preset_focus_seen {
+        local.preset_focus_seen = focus.generation
+        if input_index(s, focus.input).is_some() {
+            dispatch(s, mut local, .Go(.Tune))
+            handle(mut local, .TuneInput(focus.input.clone()))
+            handle(mut local, .Tune(.Presets))
+        }
+    }
+    if local.confirm is .Some(draft) && !sound_action_current(s, draft.action) {
+        report_stale_sound(mut local, sound_action_stale_message(draft.action))
+        local.confirm = .None
+    }
+    if local.profile is .Some(target) && find_profile_entry(s, target.name) != .Some(target.clone()) {
+        local.profile = .None
+        report_stale_sound(mut local, "This profile changed. Select it again to review the latest version.")
+    }
+    if local.remove_preset is .Some(target) && find_preset_entry(s, target.name) != .Some(target.clone()) {
+        local.remove_preset = .None
+        report_stale_sound(mut local, "This preset changed. Review the latest version before deleting it.")
+    }
+}

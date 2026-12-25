@@ -1,0 +1,291 @@
+namespace desk
+
+@derive(Copy)
+struct Columns {
+    source: f32
+    level: f32
+}
+
+fn mixer_columns(width: f32) -> Columns {
+    // Gutters, panel spacing, output panel, scroll inset, row padding, gaps and fixed controls.
+    let available = width - 40.0 - 14.0 - 260.0 - 38.0 - 24.0 - 50.0 - 100.0 - 34.0 - 66.0
+    let source = std.num.min<f32>(270.0, available * 0.34).floor()
+    Columns { source, level: ((available - source) * 0.5).floor() }
+}
+
+fn mixer(s: State, local: Local, mut v: ui.View<Msg>) {
+    v.row("desk", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        let main = panel(mut v, .Fill, .Fill)
+        let bus = selected_output(s, local.output)
+        let cols = mixer_columns(local.width)
+        v.col("channels", main) { mut v =>
+            v.row("header", ui.Box { h: fixed(32.0), gap: 10.0, align: .Center }) { mut v =>
+                desk_line(mut v, "title", "Channels", 19.0, FONT_BOLD, INK, .Hug)
+                desk_line(mut v, "count", "${s.session.inputs.len()}", 12.0, FONT_MONO, MUTED, .Hug)
+                v.spacer("space", .Fill, fixed(1.0))
+                btn(mut v, "deskMatrix", "Matrix", INK, .Hug, .Go(.Matrix))
+                btn(mut v, "deskProfiles", "Profiles", INK, .Hug, .Go(.Profiles))
+                picker_button(mut v, local, .Microphone, "deskAddMic", "+ Mic")
+                if std.os.windows() {
+                    picker_button(mut v, local, .App, "deskAddApp", "+ App")
+                    picker_button(mut v, local, .Playback, "deskAddPlayback", "+ Speaker audio")
+                }
+            }
+            if local.removal is .Some(target) { removal_review(s, target, mut v) }
+            if s.session.inputs.is_empty() {
+                v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                    desk_line(mut v, "title", "Add your first channel", 19.0, FONT_BOLD, INK, .Hug)
+                    desk_line(mut v, "hint", "Choose a source above, then turn on its send to an output.", 12.0, FONT_MEDIUM, MUTED, .Hug)
+                }
+            } else {
+                divider(mut v, "heading-rule")
+                let destination = if bus is .Some(j) { bus_alias(s.session.outputs[j].device.name) } else { "…" }
+                v.row("headings", ui.Box { gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), h: fixed(14.0) }) { mut v =>
+                    desk_cap(mut v, "source", "SOURCE", fixed(cols.source))
+                    desk_cap(mut v, "input", "INPUT GAIN", fixed(cols.level))
+                    desk_cap(mut v, "channel", "CHANNEL", fixed(100.0))
+                    desk_cap(mut v, "send", "SEND TO ${std.text.ascii_upper_str(destination)}", fixed(44.0 + cols.level))
+                }
+                v.scroll("deskChannels", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    for i in 0..s.session.inputs.len() { channel_strip(s, local, i, bus, cols, mut v) }
+                }
+            }
+            divider(mut v, "footer-rule")
+            mixer_footer(s, mut v)
+        }
+        if local.picker == .None { outputs(s, local, mut v) }
+        else { picker_panel(s, local, mut v) }
+    }
+}
+
+fn mixer_footer(s: State, mut v: ui.View<Msg>) {
+    for i in 0..s.session.inputs.len() {
+        let ch = s.session.inputs[i]
+        if !ch.solo || !ch.source.id.starts_with("pid:") || input_meter(s, ch.source.id).capture != "Offline" { continue }
+        v.row("offline", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            text_at(mut v, "warning", "CH ${channel_number(i)} · ${mixer_name(ch.source)} is offline. Clear all solos to hear blocked inputs.",
+                13.0, FONT_SEMIBOLD, AMBER)
+            tool(mut v, "clear-solo", "Clear solo", INK, "set_input", "${arg("input", ch.source.id)},${flag("solo", false)}")
+        }
+        return
+    }
+    v.row("guide", ui.Box { h: fixed(32.0), align: .Center, gap: 10.0 }) { mut v =>
+        let hint = if s.session.inputs.is_empty() { "New to Faderbird? Walk through setting up your first call." }
+            else { "Select an output to edit its sends. Choose Check to trace a channel to that output." }
+        note(mut v, "hint", hint)
+        btn(mut v, "deskFirstCall", "First call", INK, .Hug, .Guide(0))
+    }
+}
+
+fn channel_number(i: u64) -> str { if i < 9 { "0${i + 1}" } else { "${i + 1}" } }
+
+fn mixer_name(d: mixmodel.Device) -> str {
+    let name = d.name.trim()
+    if d.id.starts_with("pid:") {
+        let file = name.split("·")[0].trim()
+        if file.ends_with(".exe") { return file[..file.len() - 4].clone() }
+        return file.clone()
+    }
+    if name.starts_with("Microphone (") && name.ends_with(")") { return name[12..name.len() - 1].clone() }
+    if name.starts_with("Playback · ") { return name[12..].clone() }
+    name.clone()
+}
+
+fn bus_alias(name: str) -> str {
+    if name.ends_with(")") {
+        for prefix in ["Headphones (", "Speakers ("] {
+            if name.starts_with(prefix) { return name[prefix.len()..name.len() - 1].clone() }
+        }
+    }
+    name.clone()
+}
+
+fn source_kind(d: mixmodel.Device) -> str {
+    if d.id.starts_with("pid:") { return "Application" }
+    if d.id.starts_with("loopback:") { return "Speaker audio" }
+    "Microphone"
+}
+
+priv fn channel_tag(s: State, device: mixmodel.Device, meter: InputMeter) -> (str, u32) {
+    let app = device.id.starts_with("pid:")
+    if meter.capture == "Offline" { return (if app { "OFFLINE" } else { "RETRYING" }, AMBER) }
+    if meter.capture.starts_with("Backup") { return ("BACKUP MIC", AMBER) }
+    if app { return ("APP  ·  ${device.id[4..]}", MUTED) }
+    if mixmodel.media(device) { return ("PLAYBACK", MUTED) }
+    if !device_present(s.devices.inputs, device.id) {
+        for d in s.devices.inputs { if d.name == device.name { return ("CHECK MIC ID", AMBER) } }
+        return ("OFFLINE", AMBER)
+    }
+    ("MIC", MUTED)
+}
+
+priv fn channel_source(s: State, i: u64, meter: InputMeter, width: f32, mut v: ui.View<Msg>) {
+    let device = s.session.inputs[i].source
+    let (tag, tone) = channel_tag(s, device, meter)
+    v.col("source", ui.Box { w: fixed(width), gap: 5.0 }) { mut v =>
+        desk_line(mut v, "name", mixer_name(device), 15.0, FONT_BOLD, INK, fixed(width))
+        v.row("kind", ui.Box { h: fixed(21.0), align: .Center, gap: 5.0 }) { mut v =>
+            desk_line(mut v, "number", channel_number(i), 12.0, FONT_MONO, CORAL, .Hug)
+            desk_line(mut v, "type", tag, 12.0, FONT_MONO, tone, .Fill)
+            btn(mut v, "deskCheck${device.id}", "Check", INK, fixed(52.0), .CheckInput(device.id.clone()), 21.0, 4.0)
+        }
+    }
+}
+
+fn send_caption(s: State, ch: mixmodel.Channel, bus: mixmodel.Bus, enabled: bool) -> FaderCaption {
+    if !enabled { return FaderCaption { text: "Off", ink: MUTED, dimmed: true } }
+    for route in s.route_meters {
+        if route.input != ch.source.id || route.output != bus.device.id || route.label.is_empty() { continue }
+        if route.passing && route.contribution_db > -90.0 {
+            return FaderCaption { text: level_db(route.contribution_db), ink: MINT, mono: true }
+        }
+        let label = match route.label {
+            "Output muted" => "Out muted", "Input muted" => "Muted", "Solo blocked" => "Soloed out",
+            "Input quiet" => "Quiet", "Reconnecting" => "Retrying", "Output offline" => "Out offline",
+            "Send off" => "Off", _ => route.label.clone()
+        }
+        let idle = label == "Standby" || label == "Starting" || label == "Stopping" || label == "Off"
+        return FaderCaption { text: label, ink: if route.passing || idle { MUTED } else { AMBER } }
+    }
+    let text = match s.mix { .Live => "Quiet", .Starting => "Starting", .Stopping => "Stopping", .Standby => "Standby" }
+    FaderCaption { text, ink: MUTED }
+}
+
+fn channel_strip(s: State, local: Local, i: u64, bus: Option<u64>, columns: Columns, mut v: ui.View<Msg>) {
+    let ch = s.session.inputs[i]
+    let levels = input_meter(s, ch.source.id)
+    let id = ch.source.id
+    let input = arg("input", id)
+    let style = v.style(ui.Style { radius: 10.0, bg: .Some(color(RAISED)) })
+    let width = columns.source + 2.0 * columns.level + 250.0
+    let value = levels.post_db
+    let tone = if value >= -0.63 { CORAL } else if value > -80.0 { MINT } else { MUTED }
+    v.col("deskChannel$id", ui.Box { h: fixed(119.0), gap: 8.0, pad: ui.Insets.xy(12.0, 11.0), style }) { mut v =>
+        v.row("controls", ui.Box { h: fixed(56.0), gap: 10.0, align: .Center }) { mut v =>
+            channel_source(s, i, levels, columns.source, mut v)
+            fader(mut v, local, "deskGain$id", "Input gain", ch.gain, "dB",
+                ValueTarget { tool: "set_input", identity: input.clone(), field: "gain_db", min: -36.0, max: 24.0, step: 1.0 },
+                columns.level, .Some(FaderCaption { text: level_db(value), ink: tone, mono: true }))
+            v.row("listen", ui.Box { w: fixed(100.0), h: fixed(32.0), gap: 6.0 }) { mut v =>
+                btn(mut v, "deskMute$id", "Mute", if ch.mute { CORAL } else { INK }, fixed(49.0),
+                    .Send(action("set_input", "$input,${flag("mute", !ch.mute)}")), 32.0, 4.0)
+                v.describe_switch(ch.mute)
+                btn(mut v, "deskSolo$id", "Solo", if ch.solo { CORAL } else { INK }, fixed(45.0),
+                    .Send(action("set_input", "$input,${flag("solo", !ch.solo)}")), 32.0, 4.0)
+                v.describe_switch(ch.solo)
+            }
+            if bus is .Some(j) {
+                let target = s.session.outputs[j]
+                let out = target.device.id
+                send_button(s, ch, j, mut v)
+                fader(mut v, local, "deskLevel$id|$out", "Send level", ch.send_gain.get_cloned(j) ?? 0.0, "dB",
+                    ValueTarget { tool: "set_send", identity: "$input,${arg("output", out)}",
+                        field: "gain_db", min: -60.0, max: 12.0, step: 1.0 },
+                    columns.level, .Some(send_caption(s, ch, target, routed(ch, j))))
+            } else { v.spacer("send", fixed(columns.level + 44.0), fixed(1.0)) }
+            v.col("edit", ui.Box { w: fixed(66.0), h: .Fill, gap: 4.0 }) { mut v =>
+                btn(mut v, "deskTune$id", "Tune", INK, .Fill, .TuneInput(id.clone()), 26.0, 4.0)
+                btn(mut v, "deskRemove$id", "Remove", INK, .Fill, remove_input(ch.source), 26.0, 4.0)
+            }
+        }
+        stereo(mut v, "input-level", levels.processed, width, MINT, true)
+    }
+}
+
+fn send_button(s: State, ch: mixmodel.Channel, j: u64, mut v: ui.View<Msg>) {
+    let enabled = routed(ch, j)
+    let dest = s.session.outputs[j].device
+    let patch = send_patch(s, ch, j, !enabled)
+    let unavailable = !enabled && ch.fallback.is_some() && patch.expected_capture.is_none()
+    let request = send_batch([patch])
+    let msg = if unavailable { Msg.CheckInput(ch.source.id.clone()) }
+        else if !enabled && (s.mix is .Live || ch.fallback.is_some()) {
+            let capture = capture_description(s, ch)
+            Msg.Confirm(Confirmation { title: "Enable send", label: "Enable send",
+                detail: "$capture → ${dest.name}. This capture will be heard at the destination when the mixer is live.",
+                action: move request })
+        } else { Msg.Send(move request) }
+    let label = if unavailable { "Check the capture source before enabling this backup route" }
+        else { "Send ${ch.source.name} to ${dest.name}" }
+    desk_switch(mut v, "deskSend${ch.source.id}|${dest.id}", label, enabled, move msg)
+}
+
+fn outputs(s: State, local: Local, mut v: ui.View<Msg>) {
+    let side = panel(mut v, fixed(260.0), .Fill)
+    let selected = selected_output(s, local.output)
+    v.col("outputs", ui.Box { gap: 6.0, ..side }) { mut v =>
+        v.row("header", ui.Box { h: fixed(32.0), align: .Center }) { mut v =>
+            heading(mut v, "Outputs")
+            picker_button(mut v, local, .Output, "deskAddOutput", "+ Add")
+        }
+        if selected is .Some(index) {
+            v.scroll("deskOutputs", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                for j in 0..s.session.outputs.len() { output_card(s, local, j, index == j, mut v) }
+            }
+            divider(mut v, "divider")
+            bus_controls(s, local, s.session.outputs[index], mut v)
+        } else { note(mut v, "none", "Add a destination to start routing channels.") }
+    }
+}
+
+fn output_card(s: State, local: Local, j: u64, active: bool, mut v: ui.View<Msg>) {
+    let bus = s.session.outputs[j]
+    let device = bus.device
+    let id = device.id
+    let badge = bus_badge(s, bus)
+    let sends: u64 = 0
+    for ch in s.session.inputs { if routed(ch, j) { sends += 1 } }
+    let style = v.style(ui.Style {
+        bg: .Some(color(if active { 0x2b2129 } else { RAISED })), border_w: 1.0,
+        border: .Some(color(if active { 0x994353 } else { EDGE })), hover_bg: .Some(color(0x353641)), radius: 9.0
+    })
+    v.col("deskOutput$id", ui.Box { gap: 5.0, pad: ui.Insets.xy(12.0, 6.0), style }) { mut v =>
+        v.on_click(.Output(id.clone()))
+        v.describe(0u8, device.name)
+        v.row("label", ui.Box { min_h: 26.0, max_h: 38.0, gap: 7.0, align: .Center }) { mut v =>
+            dot(mut v, "dot", if active { CORAL } else { DIM })
+            output_name(mut v, device.name, 117.0, FONT_BOLD)
+            if local.removal is .Some(review) && !review.input && review.device.id == id {
+                desk_line(mut v, "removing", "CONFIRM?", 12.0, FONT_MONO, CORAL, fixed(62.0))
+            } else {
+                btn(mut v, "removeOutput$id", "Remove", INK, fixed(62.0), remove_output(device), 26.0, 3.0)
+                v.describe(0u8, "Remove ${device.name}")
+            }
+        }
+        stereo(mut v, "level", badge.meter, 194.0, MINT)
+        v.row("summary", ui.Box { h: fixed(15.0), align: .Center }) { mut v =>
+            note(mut v, "count", if sends == 1 { "1 send" } else { "$sends sends" })
+            draw_badge(mut v, badge)
+        }
+    }
+}
+
+fn bus_controls(s: State, local: Local, bus: mixmodel.Bus, mut v: ui.View<Msg>) {
+    let meter = output_meter(s, bus.device.id)
+    let id = bus.device.id
+    let identity = arg("output", id)
+    v.col("selected", ui.Box { gap: 3.0 }) { mut v =>
+        desk_cap(mut v, "heading", "SELECTED OUTPUT")
+        output_name(mut v, bus.device.name, 224.0, FONT_SEMIBOLD)
+    }
+    v.row("mode", ui.Box { h: fixed(32.0), gap: 6.0 }) { mut v =>
+        for mode in [mixmodel.OutputMode.Stereo, .Mono, .Swap] {
+            btn(mut v, "mode$id${mode_arg(mode)}", mode_label(mode), if mode == bus.mode { CORAL } else { INK }, fixed(70.0),
+                .Send(action("set_output", "$identity,${arg("mode", mode_arg(mode))}")), 32.0, 2.0)
+        }
+    }
+    slider(mut v, local, "deskMaster$id", "Gain", bus.gain, "dB",
+        ValueTarget { tool: "set_output", identity: identity.clone(), field: "gain_db", min: -48.0, max: 12.0, step: 1.0 }, 224.0)
+    v.col("duck", ui.Box { gap: 3.0 }) { mut v =>
+        slider(mut v, local, "deskDuck$id", "Duck media", bus.duck_db, "dB",
+            ValueTarget { tool: "set_output", identity: identity.clone(), field: "duck_db", min: 0.0, max: 24.0 }, 224.0)
+        v.row("reduction", ui.Box { h: fixed(15.0), align: .Center }) { mut v =>
+            note(mut v, "label", "Live reduction")
+            let reading = if bus.duck_db == 0.0 { "Off" } else { "${amount(meter.duck_reduction)} dB" }
+            desk_line(mut v, "deskDuckLive$id", reading, 12.0, FONT_MONO,
+                if meter.duck_reduction >= 0.05 { MINT } else { MUTED }, .Hug)
+        }
+    }
+    btn(mut v, "muteOutput$id", if bus.mute { "Unmute output" } else { "Mute output" },
+        if bus.mute { CORAL } else { INK }, .Fill, .Send(action("set_output", "$identity,${flag("mute", !bus.mute)}")))
+}

@@ -1,0 +1,398 @@
+namespace desk
+
+const MATRIX_SOURCE: f32 = 222.0
+const MATRIX_GAP: f32 = 8.0
+const MATRIX_AMBER: u32 = 0xf0c574
+const MATRIX_DIM: u32 = 0x828697
+
+struct MatrixDraft {
+    session: str = ""
+    reviewing: bool = false
+    applying: bool = false
+    notice: str = ""
+    applied: bool = false
+}
+
+enum MatrixEvent { Stage(mixmodel.SendPatch), Review, Edit, Apply, Close }
+
+fn reset_matrix(mut local: Local) {
+    local.matrix = MatrixDraft {}
+    local.patches.clear()
+    local.matrix_offset = 0
+}
+
+fn observe_matrix(s: State, mut local: Local) {
+    if local.page != .Matrix || local.patches.is_empty() { return }
+    let unchanged = local.matrix.session == std.json.encode(s.session)
+    if local.matrix.applying {
+        local.matrix.applying = false
+        if !s.error.is_empty() {
+            if unchanged {
+                local.matrix.notice = "Nothing applied. ${s.error}"
+                return
+            }
+            local.matrix.notice = s.error.clone()
+        } else if matrix_applied(s, local.patches) {
+            local.matrix.notice = "Changes applied to the mix."
+            local.matrix.applied = true
+        } else {
+            local.matrix.notice = "Pending sends discarded. Review the current mix before editing."
+        }
+        local.patches.clear()
+        return
+    }
+    if !unchanged {
+        local.patches.clear()
+        local.matrix.reviewing = false
+        local.matrix.notice = "Pending sends discarded. Review the current mix before editing."
+        return
+    }
+    if local.matrix.reviewing {
+        for patch in local.patches {
+            if patch.enabled && patch.expected_capture != matrix_capture(s, patch.input) {
+                local.matrix.reviewing = false
+                local.matrix.notice = "Microphone capture changed. Review the pending sends again."
+                return
+            }
+        }
+    }
+}
+
+fn matrix_applied(s: State, patches: Vec<mixmodel.SendPatch>) -> bool {
+    for patch in patches {
+        let .Some(i) = input_index(s, patch.input) else { return false }
+        let .Some(j) = output_index(s, patch.output) else { return false }
+        if s.session.inputs[i].sends.get_cloned(j) != .Some(patch.enabled) { return false }
+    }
+    true
+}
+
+fn matrix_capture(s: State, input: str) -> Option<mixmodel.CaptureReview> {
+    let .Some(i) = input_index(s, input) else { return .None }
+    let .Some(fallback) = s.session.inputs[i].fallback else { return .None }
+    let .Some(review) = input_meter(s, input).backup_review else { return .None }
+    if review.fallback_id == fallback.id { .Some(move review) } else { .None }
+}
+
+fn matrix_event(s: State, mut local: Local, event: MatrixEvent) {
+    if local.page != .Matrix || local.matrix.applying { return }
+    observe_matrix(s, mut local)
+    match event {
+        .Stage(patch) => {
+            if local.matrix.reviewing { return }
+            let .Some(i) = input_index(s, patch.input) else { return }
+            let .Some(j) = output_index(s, patch.output) else { return }
+            if s.session.inputs[i].sends.get_cloned(j) != .Some(patch.expected_enabled) { return }
+            if local.patches.is_empty() { local.matrix.session = std.json.encode(s.session) }
+            local.matrix.notice = ""
+            local.matrix.applied = false
+            handle(mut local, .Patch(patch.clone()))
+        },
+        .Review => {
+            if local.patches.is_empty() { return }
+            for patch in mut local.patches {
+                patch.expected_capture = if patch.enabled { matrix_capture(s, patch.input) } else { .None }
+            }
+            local.matrix.reviewing = true
+        },
+        .Edit => local.matrix.reviewing = false,
+        .Apply => {
+            if !local.matrix.reviewing { return }
+            local.matrix.reviewing = false
+            local.matrix.applying = true
+            local.actions.push(send_batch(local.patches))
+            local.dismissed_error = ""
+        },
+        .Close => {
+            reset_matrix(mut local)
+            handle(mut local, .Go(.Mixer))
+        }
+    }
+}
+
+@derive(Copy)
+struct MatrixPage {
+    index: u64
+    first: u64
+    end: u64
+    cell: f32
+}
+
+fn matrix_page(width: f32, outputs: u64, requested: u64) -> MatrixPage {
+    if outputs == 0 { return MatrixPage { index: 0, first: 0, end: 0, cell: 0.0 } }
+    let available = std.num.max(184.0f32, width - 40.0 - 38.0 - 12.0 - MATRIX_SOURCE)
+    let columns = std.num.min(outputs, (available / 184.0).to_u64())
+    let index = std.num.min(requested, (outputs - 1) / columns)
+    let first = index * columns
+    let end = std.num.min(first + columns, outputs)
+    MatrixPage { index, first, end, cell: std.f32.floor(available / (end - first).to_f32()) - MATRIX_GAP }
+}
+
+fn matrix(s: State, local: Local, mut v: ui.View<Msg>) {
+    let layout = panel(mut v, .Fill, .Fill)
+    if local.matrix.reviewing {
+        v.col("matrixReviewPanel", layout) { mut v => matrix_review_panel(s, local, mut v) }
+    } else {
+        v.col("matrixGrid", layout) { mut v => matrix_grid(s, local, mut v) }
+    }
+}
+
+fn matrix_grid(s: State, local: Local, mut v: ui.View<Msg>) {
+    let inputs = s.session.inputs.len()
+    let outputs = s.session.outputs.len()
+    let page = matrix_page(local.width, outputs, local.matrix_offset)
+    let pending = local.patches.len()
+    v.row("header", ui.Box.row(10.0)) { mut v =>
+        heading(mut v, "Send matrix")
+        if inputs > 0 && page.end - page.first < outputs {
+            matrix_mono(mut v, "output-range", "Outputs ${page.first + 1}–${page.end} of $outputs", .Hug, MUTED)
+            if page.index > 0 { btn(mut v, "matrixPrevious", "Previous", INK, .Hug, .MatrixOffset(page.index - 1)) }
+            if page.end < outputs { btn(mut v, "matrixNext", "Next", INK, .Hug, .MatrixOffset(page.index + 1)) }
+        }
+        btn(mut v, "matrixClose", if pending == 0 { "Back to rows" } else { "Cancel" }, INK, .Hug, .Matrix(.Close))
+    }
+    if inputs == 0 || outputs == 0 {
+        matrix_empty(inputs, outputs, mut v)
+        return
+    }
+    divider(mut v, "header-line")
+    let output_names = matrix_repeated_names(s.session, false)
+    let input_names = matrix_repeated_names(s.session, true)
+    v.row("columns", ui.Box.row(MATRIX_GAP)) { mut v =>
+        let cap = v.style(ui.Style { color: .Some(color(MUTED)), font: ui.Font.sized(11.0, FONT_SEMIBOLD) })
+        v.text_box("source", "INPUT", fixed(MATRIX_SOURCE), .Hug, cap)
+        for j in page.first..page.end {
+            let bus = s.session.outputs[j]
+            let detail = if bus.mute { "OUTPUT · MUTED" } else { "OUTPUT" }
+            matrix_device(mut v, bus.device.id, bus.device, j, detail, page.cell, output_names.contains(bus.device.name))
+        }
+    }
+    v.scroll("matrixRows", ui.Box { h: .Fill, gap: MATRIX_GAP }) { mut v =>
+        for i in 0..inputs {
+            let ch = s.session.inputs[i]
+            v.row("matrixInput${ch.source.id}", ui.Box.row(MATRIX_GAP)) { mut v =>
+                matrix_device(mut v, "source", ch.source, i, matrix_input_detail(ch), MATRIX_SOURCE, input_names.contains(ch.source.name))
+                for j in page.first..page.end { matrix_cell(s, local, i, j, page.cell, mut v) }
+            }
+        }
+    }
+    divider(mut v, "footer-line")
+    v.row("footer", ui.Box { h: fixed(32.0), gap: 10.0, align: .Center }) { mut v =>
+        if local.matrix.applying {
+            note(mut v, "matrixNotice", "Applying changes…")
+        } else if local.matrix.notice.is_empty() {
+            note(mut v, "hint", "Select a send to stage a change. Select it again to undo. The mix stays unchanged until Apply.")
+        } else {
+            text_at(mut v, "matrixNotice", local.matrix.notice, 13.0, FONT_MEDIUM, if local.matrix.applied { MINT } else { MATRIX_AMBER })
+        }
+        if pending > 0 && !local.matrix.applying {
+            matrix_mono(mut v, "matrixPending", "$pending pending", .Hug, MATRIX_AMBER)
+            btn(mut v, "matrixReview", "Review changes", CORAL, .Hug, .Matrix(.Review))
+        }
+    }
+}
+
+fn matrix_empty(inputs: u64, outputs: u64, mut v: ui.View<Msg>) {
+    let hint = if inputs == 0 && outputs == 0 { "Add a channel and an output in Mixer to start routing." }
+        else if inputs == 0 { "Add a channel in Mixer to send audio to your outputs." }
+        else { "Add an output in Mixer to choose where to send your channels." }
+    v.col("empty", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        let title = v.style(ui.Style { color: .Some(color(INK)), font: ui.Font.sized(19.0, FONT_BOLD) })
+        v.text_box("empty-heading", "No sends to show", .Hug, .Hug, title)
+        let body = v.style(ui.Style { color: .Some(color(INK)), font: ui.Font.sized(14.0, FONT_MEDIUM) })
+        v.text_box("empty-hint", hint, .Hug, .Hug, body)
+        btn(mut v, "matrixEmptyBack", "Back to Mixer", CORAL, .Hug, .Matrix(.Close))
+    }
+}
+
+fn matrix_input_detail(ch: mixmodel.Channel) -> str {
+    if ch.mute && ch.solo { return "MUTED · SOLO" }
+    if ch.mute { return "MUTED" }
+    if ch.solo { return "SOLO" }
+    if ch.source.id.starts_with("pid:") { return "APP" }
+    if mixmodel.media(ch.source) { "PLAYBACK" } else { "MIC" }
+}
+
+fn matrix_repeated_names(s: mixmodel.Session, inputs: bool) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    let repeated: Set<str> = Set.new()
+    let length = if inputs { s.inputs.len() } else { s.outputs.len() }
+    for i in 0..length {
+        let name = if inputs { s.inputs[i].source.name } else { s.outputs[i].device.name }
+        if !seen.insert(name.clone()) { let _ = repeated.insert(name.clone()) }
+    }
+    repeated
+}
+
+fn matrix_number(index: u64) -> str {
+    if index < 9 { "0${index + 1}" } else { "${index + 1}" }
+}
+
+fn matrix_mono(mut v: ui.View<Msg>, key: str, value: str, width: ui.Sizing, ink: u32) {
+    let style = v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(12.0, FONT_MONO) })
+    v.text_box(key, value, width, .Hug, style)
+}
+
+fn matrix_short_id(id: str, columns: u64) -> str {
+    if id.len() <= columns { return id.clone() }
+    if columns < 3 { return "…" }
+    let half = (columns - 1) / 2
+    let head = id.floor_char_boundary(half)
+    let tail = id.floor_char_boundary(id.len() - half)
+    "${id[0..head]}…${id[tail..id.len()]}"
+}
+
+fn matrix_gain(value: f64) -> str {
+    let text = "$value"
+    if text.ends_with(".0") { "${text[0..text.len() - 2]} dB" } else { "$text dB" }
+}
+
+fn matrix_device(mut v: ui.View<Msg>, key: str, device: mixmodel.Device, index: u64, detail: str, width: f32, duplicate: bool) {
+    v.col(key, ui.Box { w: fixed(width), max_h: 54.0, gap: 3.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.describe(ui.READ_ONLY, "${device.name}\n${device.id}")
+        v.row("caption", ui.Box { h: fixed(16.0), gap: 6.0, align: .Center }) { mut v =>
+            let caption = "${matrix_number(index)}  $detail"
+            matrix_mono(mut v, "number", caption, .Hug, MUTED)
+            if duplicate {
+                let columns = std.num.max(1.0f32, (width - 8.0) / 7.25 - caption.len().to_f32()).to_u64()
+                matrix_mono(mut v, "id", matrix_short_id(device.id, columns), .Fill, MATRIX_DIM)
+            }
+        }
+        text_at(mut v, "name", device.name, 14.0, FONT_SEMIBOLD, INK)
+    }
+}
+
+fn matrix_state(on: bool) -> str { if on { "On" } else { "Off" } }
+
+fn matrix_change(patch: mixmodel.SendPatch) -> str {
+    "${matrix_state(patch.expected_enabled)} → ${matrix_state(patch.enabled)}"
+}
+
+fn matrix_pending(patches: Vec<mixmodel.SendPatch>, input: str, output: str) -> bool {
+    for patch in patches {
+        if patch.input == input && patch.output == output { return true }
+    }
+    false
+}
+
+fn matrix_cell(s: State, local: Local, i: u64, j: u64, width: f32, mut v: ui.View<Msg>) {
+    let ch = s.session.inputs[i]
+    let destination = s.session.outputs[j].device
+    let on = routed(ch, j)
+    let pending = matrix_pending(local.patches, ch.source.id, destination.id)
+    let next = mixmodel.SendPatch {
+        input: ch.source.id.clone(), output: destination.id.clone(), expected_enabled: on, enabled: !on
+    }
+    let status = if pending { matrix_change(next) } else { matrix_state(on) }
+    let gain = ch.send_gain.get_cloned(j) ?? 0.0
+    let display_gain = std.f64.round(gain * 100.0) / 100.0
+    let fill = if pending { 0x362c24u32 } else if on { 0x1c302eu32 } else { RAISED }
+    let border = if pending { MATRIX_AMBER } else if on { 0x34574cu32 } else { EDGE }
+    let tone = if pending { MATRIX_AMBER } else if on { MINT } else { MUTED }
+    let style = v.style(ui.Style {
+        bg: .Some(color(fill)), hover_bg: .Some(color(0x353641)), pressed_border: .Some(color(INK)),
+        border: .Some(color(border)), border_w: 1.0, radius: 8.0, color: .Some(ui.Color.clear())
+    })
+    let key = "matrixSend${ch.source.id}|${destination.id}"
+    let pending_label = if pending { "pending " } else { "" }
+    let accessible = "Stage send from input ${i + 1} ${ch.source.name} to output ${j + 1} ${destination.name}, $pending_label$status, ${matrix_gain(gain)}"
+    v.stack("cell${destination.id}", ui.Box.fixed(width, 54.0)) { mut v =>
+        let toggle = mixmodel.SendPatch { enabled: if pending { on } else { !on }, ..next }
+        if local.matrix.applying {
+            v.rect(key, ui.Box { h: .Fill, style })
+        } else {
+            v.button_box(key, accessible, .Fill, .Fill, style, .Matrix(.Stage(move toggle)))
+            v.describe_switch(if pending { !on } else { on })
+        }
+        v.row("readout", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.decorative()
+            text_at(mut v, "status", status, 14.0, FONT_SEMIBOLD, tone)
+            matrix_mono(mut v, "send-gain", matrix_gain(display_gain), .Hug, if on || pending { INK } else { MUTED })
+        }
+    }
+}
+
+fn matrix_review_panel(s: State, local: Local, mut v: ui.View<Msg>) {
+    v.row("header", ui.Box.row(10.0)) { mut v =>
+        let style = v.style(ui.Style { color: .Some(color(INK)), font: ui.Font.sized(19.0, FONT_BOLD) })
+        v.text_box("heading", "Review sends", .Hug, .Hug, style)
+        matrix_mono(mut v, "matrixPending", "${local.patches.len()} pending", .Hug, MATRIX_AMBER)
+        v.spacer("stretch", .Fill, fixed(0.0))
+        btn(mut v, "matrixEdit", "Edit matrix", INK, .Hug, .Matrix(.Edit))
+        btn(mut v, "matrixCancel", "Cancel", INK, .Hug, .Matrix(.Close))
+    }
+    divider(mut v, "header-line")
+    v.scroll("matrixChanges", ui.Box { h: .Fill, gap: MATRIX_GAP }) { mut v =>
+        v.describe(ui.READ_ONLY, matrix_review(s, local.patches))
+        for patch in local.patches {
+            let .Some(i) = input_index(s, patch.input) else { continue }
+            let .Some(j) = output_index(s, patch.output) else { continue }
+            matrix_review_route(s, patch, i, j, mut v)
+        }
+    }
+    divider(mut v, "footer-line")
+    v.row("decision", ui.Box.row(10.0)) { mut v =>
+        btn(mut v, "matrixApply", "Apply", CORAL, .Hug, .Matrix(.Apply))
+        body(mut v, "warning", if s.mix is .Live {
+            "The mix is live. Applying these changes can send audio to other apps immediately."
+        } else {
+            "These sends take effect when you start the mix. Gains, mute and solo stay unchanged."
+        })
+    }
+}
+
+fn matrix_review_route(s: State, patch: mixmodel.SendPatch, i: u64, j: u64, mut v: ui.View<Msg>) {
+    let ch = s.session.inputs[i]
+    let destination = s.session.outputs[j].device
+    let style = v.style(ui.Style { bg: .Some(color(RAISED)), radius: 9.0 })
+    v.row("${patch.input}|${patch.output}", ui.Box { gap: 10.0, align: .Center, style, pad: ui.Insets.all(14.0) }) { mut v =>
+        v.col("input", ui.Box.col(4.0)) { mut v =>
+            matrix_review_device(mut v, "Input", i, ch.source)
+            if ch.fallback is .Some(backup) {
+                body(mut v, "backup", "Backup · ${backup.name}")
+                matrix_mono(mut v, "backup-id", backup.id, .Fill, MUTED)
+            }
+            if patch.expected_capture is .Some(review) {
+                let status = match review.state {
+                    .Standby => "Standby", .Starting => "Waiting for capture", .Offline => "Reconnecting",
+                    .Primary => "Using primary", .Backup => "Using backup"
+                }
+                let tone = match review.state { .Standby => MUTED, .Primary => MINT, _ => MATRIX_AMBER }
+                text_at(mut v, "capture", status, 13.0, FONT_SEMIBOLD, tone)
+            }
+        }
+        matrix_mono(mut v, "arrow", "→", .Hug, MUTED)
+        v.col("output", ui.Box.col(4.0)) { mut v => matrix_review_device(mut v, "Output", j, destination) }
+        let gain = ch.send_gain.get_cloned(j) ?? 0.0
+        matrix_mono(mut v, "gain", matrix_gain(gain), fixed(98.0), INK)
+        let status = v.style(ui.Style { color: .Some(color(MATRIX_AMBER)), font: ui.Font.sized(15.0, FONT_BOLD) })
+        v.text_box("status", matrix_change(patch), fixed(90.0), .Hug, status)
+    }
+}
+
+fn matrix_review_device(mut v: ui.View<Msg>, kind: str, index: u64, device: mixmodel.Device) {
+    body(mut v, "name", "$kind ${matrix_number(index)} · ${device.name}")
+    matrix_mono(mut v, "id", device.id, .Fill, MUTED)
+}
+
+fn matrix_review(s: State, patches: Vec<mixmodel.SendPatch>) -> str {
+    let lines: Vec<str> = []
+    for patch in patches {
+        let source = if input_index(s, patch.input) is .Some(i) {
+            if patch.expected_capture.is_some() { capture_description(s, s.session.inputs[i]) } else { s.session.inputs[i].source.name.clone() }
+        } else { patch.input.clone() }
+        let dest = if output_index(s, patch.output) is .Some(j) { s.session.outputs[j].device.name.clone() } else { patch.output.clone() }
+        let change = if patch.enabled { "Enable" } else { "Disable" }
+        lines.push("$change $source → $dest")
+    }
+    std.text.join(lines, "\n")
+}
+
+fn capture_description(s: State, ch: mixmodel.Channel) -> str {
+    if input_meter(s, ch.source.id).backup_review is .Some(review) {
+        if review.state == .Backup {
+            if ch.fallback is .Some(device) { return "${device.name} (backup for ${ch.source.name})" }
+        }
+    }
+    ch.source.name.clone()
+}

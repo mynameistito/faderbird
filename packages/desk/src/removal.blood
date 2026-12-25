@@ -1,0 +1,137 @@
+namespace desk
+
+@derive(Eq)
+struct Removal {
+    device: mixmodel.Device
+    input: bool
+}
+
+enum RemovalEvent { Review(Removal), Commit(Removal), Cancel }
+
+fn remove_input(device: mixmodel.Device) -> Msg {
+    .Removal(.Review(Removal { device: device.clone(), input: true }))
+}
+
+fn remove_output(device: mixmodel.Device) -> Msg {
+    .Removal(.Review(Removal { device: device.clone(), input: false }))
+}
+
+fn removal_key(target: Removal) -> str {
+    let prefix = if target.input { "inputRemovalConfirm" } else { "outputRemovalConfirm" }
+    "$prefix${target.device.id}"
+}
+
+priv fn cancel_key(target: Removal) -> str {
+    if target.input { "cancelRemoveInput" } else { "cancelRemoveOutput${target.device.id}" }
+}
+
+priv fn cancel_focus(local: Local, target: Removal) -> ui.Id {
+    let root = ui.Id.root().child("faderbird")
+    let parent = match local.page {
+        .Mixer => root.child("desk").child("channels"),
+        .Tune => root.child("tune").child("inspectorColumn"),
+        .Settings => root.child("settings").child("routing").child("mixes").child("buses").child("busCard${target.device.id}"),
+        _ => return ui.NO_KEY
+    }
+    parent.child(removal_key(target)).child("actions").child(cancel_key(target))
+}
+
+fn removal_error(s: State, target: Removal) -> str {
+    let live = s.mix is .Starting | .Live | .Stopping
+    let last = if target.input {
+        if input_index(s, target.device.id).is_none() { return "This input is no longer in the mix." }
+        s.session.inputs.len() <= 1
+    } else {
+        if output_index(s, target.device.id).is_none() { return "This output is no longer in the mix." }
+        s.session.outputs.len() <= 1
+    }
+    if live && last { "Stop the mix before removing its last input or output." } else { "" }
+}
+
+fn removal_event(s: State, mut local: Local, event: RemovalEvent) {
+    match event {
+        .Cancel => {
+            local.removal = .None
+            local.error = ""
+        },
+        .Review(target) => {
+            local.error = removal_error(s, target)
+            local.removal = .None
+            if !local.error.is_empty() { return }
+            local.numeric = .None
+            local.picker = .None
+            local.focus_after = cancel_focus(local, target)
+            local.removal = .Some(target.clone())
+        },
+        .Commit(target) => {
+            let .Some(review) = local.removal else { return }
+            if review != target { return }
+            local.removal = .None
+            local.error = removal_error(s, target)
+            if !local.error.is_empty() { return }
+            let kind = if target.input { "input" } else { "output" }
+            local.actions.push(action("remove_$kind", arg(kind, target.device.id)))
+        },
+    }
+}
+
+priv fn input_impact(s: State, i: u64, mut v: ui.View<Msg>) {
+    let ch = s.session.inputs[i]
+    let active: u64 = 0
+    for stage in ch.stages { if stage.on { active += 1 } }
+    let routes: Vec<str> = []
+    for j in 0..s.session.outputs.len() {
+        if routed(ch, j) { routes.push(s.session.outputs[j].device.name.clone()) }
+    }
+    let detail = if routes.is_empty() { "and saved settings. No active sends." }
+        else { "settings, and sends to ${std.text.join(routes, ", ")}." }
+    note(mut v, "detail", "Removes this channel, its signal chain ($active active), $detail")
+    if ch.solo && s.session.inputs.len() > 1 {
+        text_at(mut v, "solo", "Solo is active on this input. Removing it changes which other inputs are audible.", 12.0, FONT_MEDIUM, AMBER)
+    }
+}
+
+priv fn output_impact(s: State, j: u64, mut v: ui.View<Msg>) {
+    let senders: Vec<str> = []
+    for ch in s.session.inputs { if routed(ch, j) { senders.push(ch.source.name.clone()) } }
+    let count = senders.len()
+    let impact = match count {
+        0 => "No inputs are routed here. Saved send levels will be removed.",
+        1 => "This active send and its saved level will be removed.",
+        _ => "$count active sends and their saved levels will be removed."
+    }
+    if count > 3 { impact.push(" Scroll to review all senders.") }
+    note(mut v, "detail", impact)
+    if count > 0 {
+        v.scroll("senders", ui.Box { gap: 4.0, h: fixed(19.0 * std.num.min<u64>(count, 3).to_f32()) }) { mut v =>
+            for i in 0..count { note(mut v, "sender$i", "${i + 1}. ${senders[i]}") }
+        }
+    }
+    if mixmodel.is_mixer(s.session.outputs[j].device) && s.session.broadcast_mix {
+        text_at(mut v, "broadcast", "Also clears saved NVIDIA Broadcast mix routing.", 12.0, FONT_MEDIUM, AMBER)
+    }
+}
+
+fn removal_review(s: State, target: Removal, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { radius: 9.0, bg: .Some(color(BG)), border: .Some(color(0x75404b)), border_w: 1.0 })
+    let id = target.device.id
+    let warning = removal_error(s, target)
+    v.col(removal_key(target), ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Removal(.Cancel))
+        v.scroll("impact", ui.Box { max_h: 155.0, gap: 8.0 }) { mut v =>
+            body(mut v, "title", "Remove ${target.device.name}?")
+            if target.input {
+                if input_index(s, id) is .Some(i) { input_impact(s, i, mut v) }
+            } else if output_index(s, id) is .Some(j) { output_impact(s, j, mut v) }
+            if !warning.is_empty() { text_at(mut v, "warning", warning, 12.0, FONT_SEMIBOLD, CORAL) }
+        }
+        v.row("actions", ui.Box.row(8.0)) { mut v =>
+            btn(mut v, cancel_key(target), "Cancel", INK, .Hug, .Removal(.Cancel))
+            if warning.is_empty() {
+                let key = if target.input { "confirmRemoveInput" } else { "confirmRemoveOutput$id" }
+                btn(mut v, key, "Remove", CORAL, .Hug, .Removal(.Commit(target.clone())))
+                v.describe(0u8, "Confirm remove ${target.device.name}")
+            }
+        }
+    }
+}

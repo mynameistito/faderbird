@@ -1,0 +1,48 @@
+namespace desk
+
+const TUNE_CHART: u32 = 0x111217
+
+fn tune_fill(mut v: ui.View<Msg>, bg: u32, outline: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color(bg)), border: .Some(color(outline)), border_w: 1.0, radius })
+}
+
+fn tune_hug(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: u32) {
+    let style = v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(size, face) })
+    v.text_box(key, text, .Hug, .Hug, style)
+}
+
+fn tune_mono(mut v: ui.View<Msg>, key: str, text: str, ink: u32) {
+    tune_hug(mut v, key, text, 12.0, FONT_MONO, ink)
+}
+
+fn tune_cap(mut v: ui.View<Msg>, key: str, text: str) {
+    desk_cap(mut v, key, text, .Fill)
+}
+
+fn tune_name(name: str) -> str {
+    if name.starts_with("Microphone (") && name.ends_with(")") {
+        return "${name[12u64..(name.len() - 1u64)]}"
+    }
+    name.clone()
+}
+
+fn tune_channel_number(index: u64) -> str {
+    if index < 9 { "0${index + 1u64}" } else { "${index + 1u64}" }
+}
+
+fn tune_level(db: f64) -> str {
+    if !std.f64.is_finite(db) || db < -80.0 { return "−∞ dB" }
+    "${amount(db)} dB"
+}
+
+fn tune_clear_button(mut v: ui.View<Msg>, key: str, label: str, ink: u32, size: f32, face: u8,
+    w: ui.Sizing, h: f32, move msg: Msg, caption: str = "") {
+    let hover = if caption.is_empty() { ui.Color.clear() } else { color(0x353641) }
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(hover), pressed_bg: .Some(hover),
+        pad: ui.Insets.zero(), radius: 5.0, font: ui.Font.sized(size, face), color: .Some(color(ink)), text_trim: .Cap,
+        text_align: .Some(if caption.is_empty() { .Left } else { .Center })
+    })
+    v.button_box(key, label, w, fixed(h), style, move msg)
+    if !caption.is_empty() { v.describe(0u8, caption) }
+}

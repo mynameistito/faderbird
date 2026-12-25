@@ -1,0 +1,114 @@
+namespace desk
+
+fn matrix_test_state() -> State {
+    let s = demo_state()
+    for i in 2..6 {
+        mixmodel.add_bus(mut s.session, mixmodel.Device { id: "output$i", name: "Recorder $i" })
+    }
+    for i in 2..12 {
+        let device = mixmodel.Device { id: "mic$i", name: "Studio microphone" }
+        s.session.inputs.push(mixmodel.channel(device, s.session.outputs.len()))
+    }
+    s
+}
+
+test "matrix keeps the paged cells and review controls reachable at minimum size" {
+    let s = matrix_test_state()
+    let local = Local { page: .Matrix, width: 1070.0, height: 650.0 }
+    let scene = ui.Scene.new<Msg>(1070.0, 650.0)
+    scene.prefer(.Instant)
+    let root = ui.Id.root().child("faderbird")
+    let grid = root.child("matrixGrid")
+    let rows = grid.child("matrixRows")
+    let first = rows.child("matrixInputfixture:mic").child("cellfixture:phones").child("matrixSendfixture:mic|fixture:phones")
+    desk_test_draw(s, local, mut scene)
+    let .Some(first_rect) = scene.rect_of(first) else {
+        assert false
+        return
+    }
+    assert first_rect.w == 181.0 && first_rect.h == 54.0
+    assert scene.a11y_count() > 30
+    desk_test_click(s, mut local, mut scene, first)
+    assert local.actions.is_empty() && local.patches.len() == 1
+    assert scene.focused() == first
+    desk_test_input(s, mut local, mut scene, .Key { key: .Enter })
+    desk_test_draw(s, local, mut scene)
+    assert local.patches.is_empty()
+    desk_test_click(s, mut local, mut scene, first)
+    desk_test_click(s, mut local, mut scene, grid.child("header").child("matrixNext"))
+    assert local.matrix_offset == 1 && scene.rect_of(first).is_none()
+    desk_test_input(s, mut local, mut scene, .Wheel { x: 360.0, y: 220.0, dy: 800.0 })
+    desk_test_draw(s, local, mut scene)
+    assert scene.scroll_of(rows) > 0.0
+    let last = rows.child("matrixInputmic11").child("celloutput5").child("matrixSendmic11|output5")
+    let .Some(last_rect) = scene.rect_of(last) else {
+        assert false
+        return
+    }
+    let review = grid.child("footer").child("matrixReview")
+    let .Some(review_rect) = scene.rect_of(review) else {
+        assert false
+        return
+    }
+    assert last_rect.x + last_rect.w <= 1070.0
+    assert last_rect.y + last_rect.h <= review_rect.y
+    desk_test_click(s, mut local, mut scene, last)
+    assert local.patches.len() == 2 && local.actions.is_empty()
+    desk_test_click(s, mut local, mut scene, review)
+    let apply = root.child("matrixReviewPanel").child("decision").child("matrixApply")
+    let .Some(apply_rect) = scene.rect_of(apply) else {
+        assert false
+        return
+    }
+    assert apply_rect.x + apply_rect.w < review_rect.x
+    desk_test_click(s, mut local, mut scene, apply)
+    assert local.actions.len() == 1 && local.actions[0].name == "set_sends"
+    let batch = std.json.decode<SendBatch>(local.actions[0].args)?
+    assert batch.patches.len() == 2
+    assert batch.patches[0].input == "fixture:mic" && batch.patches[0].output == "fixture:phones"
+    assert batch.patches[1].input == "mic11" && batch.patches[1].output == "output5"
+    s.session = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, local.actions[0].name, local.actions[0].args)?
+    observe_matrix(s, mut local)
+    assert local.patches.is_empty() && local.matrix.notice == "Changes applied to the mix."
+}
+
+test "matrix review checks current capture again without touching the audio route" {
+    let s = demo_state()
+    s.mix = .Live
+    s.session.inputs[0].fallback = .Some(mixmodel.Device { id: "backup", name: "Backup microphone" })
+    s.input_meters[0].backup_review = .Some(mixmodel.CaptureReview { fallback_id: "backup", state: .Primary, revision: 1 })
+    let local = Local { page: .Matrix }
+    let turn_on = mixmodel.SendPatch { input: "fixture:mic", output: "fixture:cable", expected_enabled: false, enabled: true }
+    matrix_event(s, mut local, .Stage(move turn_on))
+    assert local.patches[0].expected_capture.is_none()
+    matrix_event(s, mut local, .Review)
+    assert local.matrix.reviewing && local.patches[0].expected_capture == s.input_meters[0].backup_review
+    s.input_meters[0].backup_review = .Some(mixmodel.CaptureReview { fallback_id: "backup", state: .Backup, revision: 2 })
+    matrix_event(s, mut local, .Apply)
+    assert !local.matrix.reviewing && local.matrix.notice.contains("capture changed")
+    assert local.actions.is_empty() && !s.session.inputs[0].sends[1]
+    matrix_event(s, mut local, .Review)
+    matrix_event(s, mut local, .Apply)
+    assert local.actions.len() == 1
+    let batch = std.json.decode<SendBatch>(local.actions[0].args)?
+    assert batch.patches[0].expected_capture == s.input_meters[0].backup_review
+    s.error = "Playback loop detected."
+    observe_matrix(s, mut local)
+    assert local.patches.len() == 1 && !local.matrix.reviewing
+    assert local.matrix.notice == "Nothing applied. Playback loop detected."
+    matrix_event(s, mut local, .Close)
+    assert local.patches.is_empty() && local.page == .Mixer
+}
+
+test "a changed session discards a draft before any reviewed sends can be applied" {
+    let s = demo_state()
+    let local = Local { page: .Matrix }
+    let edit = mixmodel.SendPatch { input: "fixture:mic", output: "fixture:cable", expected_enabled: false, enabled: true }
+    matrix_event(s, mut local, .Stage(edit))
+    matrix_event(s, mut local, .Review)
+    s.session.inputs[1].gain = -6.0
+    matrix_event(s, mut local, .Apply)
+    assert !local.matrix.reviewing && local.patches.is_empty()
+    assert local.matrix.notice.contains("Pending sends discarded")
+    assert local.actions.is_empty() && !s.session.inputs[0].sends[1]
+}
