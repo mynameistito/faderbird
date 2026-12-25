@@ -8,7 +8,7 @@ runs:
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends \
-          clang-19 dpkg-dev jq unzip \
+          clang-19 lld-19 dpkg-dev jq unzip \
           libasound2-dev libdbus-1-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev \
           libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
           dbus-daemon fonts-dejavu-core libvulkan1 mesa-vulkan-drivers xauth xvfb

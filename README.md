@@ -465,7 +465,7 @@ Use [Blood 0.0.22](https://blood-lang.org/) and the versions in [package.lock](p
 
 - **Windows x64** needs the MSVC x64 tools, Windows SDK, Clang and lld-link. Run the commands in a developer shell. Packaging also needs Inno Setup 6.
 - **Apple silicon** needs the Xcode command line tools. The build uses Core Audio and the native macOS window host.
-- **Linux amd64** needs ALSA, Clang 19, the desktop development libraries and the pinned wgpu-native archive. Follow [Linux desktop setup](.github/actions/setup-linux-desktop/action.yml), including the compiler wrapper and its `BLOOD_CC` and `BLOOD_DIRECT_LD` settings. The wrapper links the pinned renderer and desktop libraries.
+- **Linux amd64** needs ALSA, Clang 19, LLD 19, the desktop development libraries and the pinned wgpu-native archive. Follow [Linux desktop setup](.github/actions/setup-linux-desktop/action.yml), including the compiler wrapper and its `BLOOD_CC` and `BLOOD_DIRECT_LD` settings. The wrapper links the pinned renderer and desktop libraries.
 
 Run these checks at the repository root.
 
