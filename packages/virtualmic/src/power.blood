@@ -1,0 +1,44 @@
+namespace virtualmic
+
+/// The UI borrows both handles while the transport's owning scope is alive.
+@derive(Copy)
+pub struct PowerSignal {
+    pub request: u64 = 0
+    pub detached: u64 = 0
+}
+
+pub linear struct Power {
+    priv signal: PowerSignal
+}
+
+pub fn Power.open() -> Power needs { Windows } fails { MicError } {
+    if !(std.os.target() is .Windows) { return Power { signal: PowerSignal {} } }
+    let request = Windows.create_event(0, 1, 0, 0)
+    if request == 0 { fail windows_error("Creating the microphone suspend event", Windows.last_error()) }
+    errdefer close_handle(request)
+    let detached = Windows.create_event(0, 1, 0, 0)
+    if detached == 0 { fail windows_error("Creating the microphone detach acknowledgement", Windows.last_error()) }
+    Power { signal: PowerSignal { request, detached } }
+}
+
+pub fn Power.signal(power: Power) -> PowerSignal { power.signal }
+
+pub fn Power.close(move power: Power) needs { Windows } {
+    let Power { signal } = move power
+    if std.os.target() is .Windows && signal.request != 0 {
+        close_handle(signal.detached)
+        close_handle(signal.request)
+    }
+}
+
+priv fn power_requested(power: PowerSignal) -> bool needs { Windows } {
+    std.os.target() is .Windows && power.request != 0 && Windows.wait(power.request, 0) == 0
+}
+
+priv fn detach_acknowledged(power: PowerSignal) -> bool needs { Windows } {
+    std.os.target() is .Windows && power.detached != 0 && Windows.wait(power.detached, 0) == 0
+}
+
+priv fn acknowledge_detach(power: PowerSignal) needs { Windows } {
+    if std.os.target() is .Windows && power.detached != 0 { let _ = Windows.signal(power.detached) }
+}

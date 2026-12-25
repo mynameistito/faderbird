@@ -15,13 +15,9 @@ priv struct Tuning {
     stage: Option<mixmodel.Fx>
 }
 
-priv fn supported(stage: mixmodel.Stage) -> bool {
-    stage.on && stage.kind != .Echo && stage.kind != .Plugin
-}
-
 pub fn stage_available(channel: mixmodel.Channel, kind: mixmodel.Fx) -> bool {
     for stage in channel.stages {
-        if stage.kind == kind && supported(stage) { return true }
+        if stage.kind == kind && mixmodel.comparable(stage) { return true }
     }
     false
 }
@@ -40,7 +36,7 @@ priv fn tuning(channel: mixmodel.Channel, stage: Option<mixmodel.Fx>) -> Tuning 
         || !bounded(isolated.delay, 0.0, 1000.0) { fail .InvalidTuning }
     let seen: Vec<mixmodel.Fx> = []
     for effect in channel.stages {
-        if !supported(effect) { continue }
+        if !mixmodel.comparable(effect) { continue }
         let params = mixmodel.params(effect.kind)
         if seen.contains(effect.kind) || effect.values.len() != params.len() { fail .InvalidTuning }
         for i in 0..params.len() {
@@ -60,7 +56,7 @@ priv fn matches_tuning(t: Tuning, channel: mixmodel.Channel) -> bool {
     if t.stage.is_none() && (planned.pan != channel.pan || planned.delay != channel.delay) { return false }
     let i: u64 = 0
     for effect in channel.stages {
-        if !supported(effect) { continue }
+        if !mixmodel.comparable(effect) { continue }
         if i == planned.stages.len() { return false }
         let previous = planned.stages[i]
         if previous.kind != effect.kind || previous.values.len() != effect.values.len() { return false }

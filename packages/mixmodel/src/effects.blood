@@ -125,6 +125,11 @@ pub fn stage(kind: Fx) -> Stage {
     Stage { kind, on, values }
 }
 
+/// The recorded take has no live reference signal or third-party plug-in state.
+pub fn comparable(stage: Stage) -> bool {
+    stage.on && stage.kind != .Echo && stage.kind != .Plugin
+}
+
 pub fn channel(d: Device, n: u64) -> Channel {
     let mono = !media(d)
     let stages: Vec<Stage> = []

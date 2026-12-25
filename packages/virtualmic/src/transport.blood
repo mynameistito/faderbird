@@ -18,20 +18,22 @@ priv struct Mailbox {
 pub linear struct Transport {
     priv mailbox: std.sync.Mutex<Mailbox>
     priv wake: std.sync.Channel<bool>
+    priv power: PowerSignal
 }
 
-priv fn new_transport(state: Status = .Stopped) -> Transport {
+priv fn new_transport(state: Status = .Stopped, power: PowerSignal = PowerSignal {}) -> Transport {
     Transport {
         mailbox: std.sync.Mutex.new(Mailbox {
             running: state is .Connecting | .Connected(_),
             status: state.clone(),
         }),
         wake: std.sync.Channel.new<bool>(1),
+        power,
     }
 }
 
 priv fn release_transport(move transport: Transport) {
-    let Transport { mailbox, wake } = move transport
+    let Transport { mailbox, wake, .. } = move transport
     std.sync.Channel.release(move wake)
     let _ = std.sync.Mutex.into_inner(move mailbox)
 }
@@ -49,7 +51,8 @@ pub fn Transport.status(transport: Transport) -> Status {
 }
 
 /// Queue a connect request. Driver and link failures are reported through status.
-pub fn Transport.start(transport: Transport) fails { MicError } {
+pub fn Transport.start(transport: Transport) needs { Windows } fails { MicError } {
+    if power_requested(transport.power) { fail MicError { message: "Faderbird Mic is suspended." } }
     let notify = transport.mailbox.with { mut state =>
         if state.closing { fail MicError { message: "Faderbird Mic transport is closed." } }
         if state.status is .Connecting | .Connected(_) { return false }
@@ -134,18 +137,42 @@ priv fn report_status(mailbox: std.sync.Mutex<Mailbox>, status: Status, connecti
     }
 }
 
-priv fn run_transport(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<bool>, move mic: Mic)
+priv fn suspend_transport(mailbox: std.sync.Mutex<Mailbox>, power: PowerSignal, mut mic: Mic)
+    needs { Windows, std.sys.Net } {
+    // Only this worker signals the acknowledgement, and the UI keeps the request
+    // latched while that acknowledgement is outstanding.
+    if detach_acknowledged(power) { return }
+    mailbox.with { mut state =>
+        state.connection += 1
+        state.running = false
+        state.pending = .None
+        state.status = .Stopped
+    }
+    if !(mic.state is .Stopped) { detach_mic_socket(mut mic) }
+    // Socket closure is sufficient to detach USB/IP. The pending IOCTL can finish afterward.
+    acknowledge_detach(power)
+    if !(mic.state is .Stopped) { mic.stop() }
+}
+
+priv fn run_transport(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<bool>, move mic: Mic,
+    power: PowerSignal = PowerSignal {})
     needs { Windows, std.sys.Clock, std.sys.Net } {
     defer Mic.close(move mic)
     let connection: u64 = 0
     let audio: u64 = 0
     while !std.tasks.scope_cancelled() {
+        if power_requested(power) {
+            if wake.is_closed() { return }
+            suspend_transport(mailbox, power, mut mic)
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
         let request = take_request(mailbox)
         if request.closing { return }
         if request.connection != connection {
             mic.stop()
             connection = request.connection
-            if request.running {
+            if request.running && !power_requested(power) {
                 mic.start() catch {
                     MicError { message } => {
                         report_status(mailbox, .Failed(message.clone()), connection)
@@ -167,29 +194,31 @@ priv fn run_transport(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<b
         let current = mailbox.with { mut state =>
             !state.closing && state.connection == connection && state.audio == audio
         }
-        if !current { continue }
+        if !current || power_requested(power) { continue }
         match try mic.tick() {
             .Ok(()) => report_status(mailbox, mic.state, connection),
             .Err(error) => report_status(mailbox, .Failed(error.message.clone()), connection),
         }
         if mic.state is .Connecting | .Connected(_) {
             std.sys.Clock.sleep(std.time.millis(1))
+        } else if power.request != 0 {
+            let _ = wake.recv_timeout(10000000)
         } else { let _ = wake.recv() catch { std.sync.ChannelClosed { .. } => return } }
     }
 }
 
 /// Run the USB/IP transport for the lifetime of the mixing scope.
 @inline
-pub fn with_transport<R: ?Discard>(body: |Transport| -> R from { body }) -> R from { body }
+pub fn with_transport<R: ?Discard>(power: PowerSignal = PowerSignal {}, body: |Transport| -> R from { body }) -> R from { body }
     needs { Windows, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
-    let transport = new_transport()
+    let transport = new_transport(.Stopped, power)
     defer release_transport(move transport)
     scope {
         let mailbox: view std.sync.Mutex<Mailbox> = transport.mailbox
         let wake: view std.sync.Channel<bool> = transport.wake
         let worker = fork {
             let mic = Mic.new()
-            run_transport(mailbox, wake, move mic)
+            run_transport(mailbox, wake, move mic, power)
         }
         let result = body(transport)
         shutdown_transport(transport)

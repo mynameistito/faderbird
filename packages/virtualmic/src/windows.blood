@@ -87,6 +87,8 @@ pub shareable extern service Windows {
     fn verify_trust(window: u64, policy: Guid, mut data: TrustData) -> i32 = "WinVerifyTrust"
     fn execute(mut info: ShellExecute) -> i32 = "ShellExecuteExW"
     fn wait(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject"
+    fn create_event(security: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
+    fn signal(event: u64) -> i32 = "SetEvent"
     fn process_status(handle: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
     fn copy_to(dest: u64, @ptr bytes: [u8], size: u64) = "RtlMoveMemory"
     fn copy_from(@ptr mut bytes: [u8], source: u64, size: u64) = "RtlCopyMemory"

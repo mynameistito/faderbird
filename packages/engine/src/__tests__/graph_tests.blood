@@ -9,6 +9,41 @@ priv fn graph_session() -> mixmodel.Session {
     }
 }
 
+test "worker send guard rejects a rebuilt or switched capture" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host } {
+            let s = graph_session()
+            s.inputs[0].fallback = .Some(mixmodel.Device { id: "backup", name: "Backup" })
+            s.inputs[0].send_gain = [0.0]
+            mixmodel.add_bus(mut s, mixmodel.Device { id: "spare", name: "Unused" })
+            let g = new_graph(s.clone())
+            defer { close_graph(move g) }
+            g.paths[0] = .Primary
+            process_inputs(mut g)
+            let before = capture_identity(g.generation, g.mixer.meters.inputs[0])
+            let guards: Vec<SendGuard> = [SendGuard { input: "mic", capture: before }]
+            assert guards_current(g, guards)
+
+            mixmodel.remove_bus(mut s, 1)?
+            configure_graph(mut g, move s, .None)
+            g.paths[0] = .Primary
+            process_inputs(mut g)
+            let rebuilt = capture_identity(g.generation, g.mixer.meters.inputs[0])
+            assert before.changes == rebuilt.changes && before.path == rebuilt.path
+            assert !guards_current(g, guards)
+
+            let reviewed: Vec<SendGuard> = [SendGuard { input: "mic", capture: rebuilt }]
+            assert guards_current(g, reviewed)
+            g.paths[0] = .Backup
+            assert !guards_current(g, reviewed)
+            process_inputs(mut g)
+            g.paths[0] = .Primary
+            process_inputs(mut g)
+            assert !guards_current(g, reviewed)
+        }
+    }
+}
+
 test "one queued mute and unmute masks only the captured prefix, even over empty reads" {
     provide { std.Unsafe } {
         provide { Runtime, std.sys.Host } {
@@ -60,9 +95,11 @@ test "appending an unconnected bus leaves the current capture, delay and meters 
             g.inputs[0][20] = 0.25
             process_inputs(mut g)
             assert g.outputs[0][20] == 0.0
+            let generation = g.generation
             s.outputs.push(mixmodel.Bus { device: mixmodel.Device { id: "spare", name: "Unused" } })
             s.inputs[0].sends.push(false)
             configure_graph(mut g, move s, .None)
+            assert g.generation == generation
             assert g.sources[0].primary.health.last_packet == 47
             zero(mut g.inputs[0])
             process_inputs(mut g)

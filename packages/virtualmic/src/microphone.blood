@@ -84,9 +84,13 @@ priv fn close_attachment(move attachment: Option<Attachment>) needs { Windows } 
     }
 }
 
-priv fn Mic.reset(mut mic: Mic) needs { Windows, std.sys.Net } {
+priv fn detach_mic_socket(mut mic: Mic) needs { std.sys.Net } {
     let server = std.mem.replace(mut mic.server, Server.idle())
     Server.close(move server)
+}
+
+priv fn Mic.reset(mut mic: Mic) needs { Windows, std.sys.Net } {
+    detach_mic_socket(mut mic)
     let attachment = std.mem.replace(mut mic.attachment, .None)
     close_attachment(move attachment)
     mic.feed.clear()

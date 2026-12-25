@@ -351,15 +351,16 @@ priv fn mac_playback_poll(handle: u64) -> PlaybackPoll needs { CoreAudio, std.Un
     }
 }
 
-priv fn mac_write(handle: u64, samples: Vec<f32>) needs { CoreAudio, std.Unsafe } fails { Error } {
+priv fn mac_write(handle: u64, samples: Vec<f32>) -> u64 needs { CoreAudio, std.Unsafe } fails { Error } {
     provide { CoreAudio } {
         let ptr = std.ffi.MutPtr.from_raw<MacState>(handle)
         let state = mac_pump(ptr)?
         let ring = std.ffi.MutPtr.from_raw<f32>(state.data)
-        if state.count + SAMPLES > MAC_RING { fail Error { message: "Playback queue is full" } }
-        for i in 0..SAMPLES { ring.write_at((state.head + state.count + i) % MAC_RING, samples[i]) }
-        state.count += SAMPLES
+        let count = playback_prefix(state.count, MAC_RING)
+        for i in 0..count { ring.write_at((state.head + state.count + i) % MAC_RING, samples[i]) }
+        state.count += count
         ptr.write(state)
+        (SAMPLES - count) / 2
     }
 }
 

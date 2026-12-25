@@ -308,13 +308,12 @@ pub fn open_output(d: mixmodel.Device) -> Sink needs { Win, Com, std.Unsafe } fa
     }
 }
 
-priv fn enqueue_playback(mut queue: SampleQueue, samples: Vec<f32>) fails { Error } {
-    if queue.length + BLOCK_FRAMES > PLAYBACK_LIMIT {
-        fail Error { message: "WASAPI playback queue is full. Dropped $BLOCK_FRAMES frames." }
-    }
-    for frame in 0..BLOCK_FRAMES {
+priv fn enqueue_playback(mut queue: SampleQueue, samples: Vec<f32>) -> u64 {
+    let frames = std.num.min(BLOCK_FRAMES, PLAYBACK_LIMIT - queue.length)
+    for frame in 0..frames {
         queue_push(mut queue, samples[frame * 2], samples[frame * 2 + 1])
     }
+    BLOCK_FRAMES - frames
 }
 
 priv fn observe_padding(mut progress: PlaybackProgress, capacity: u32, padding: u32, now: u64) fails { Error } {
@@ -379,17 +378,17 @@ pub fn ready(mut sink: Sink) -> bool needs { Win, Com, std.Unsafe } fails { Erro
     playback_ready(sink.queue.length, sink.capacity, sink.progress.padding)
 }
 
-/// Submit one interleaved stereo block. If backpressure fills the local
-/// queue, preserve the waiting audio and report the rejected block.
-pub fn write(mut sink: Sink, samples: Vec<f32>) needs { Win, Com, std.Unsafe } fails { Error } {
+/// Submit what fits from an interleaved stereo block and return the count of dropped frames.
+pub fn write(mut sink: Sink, samples: Vec<f32>) -> u64 needs { Win, Com, std.Unsafe } fails { Error } {
     if !(std.os.target() is .Windows) { fail Error { message: "WASAPI playback requires Windows" } }
     validate_block(samples.len())?
     poll_playback(mut sink)?
     if sink.queue.length + BLOCK_FRAMES > PLAYBACK_LIMIT {
         submit_playback(mut sink)?
     }
-    enqueue_playback(mut sink.queue, samples)?
+    let dropped = enqueue_playback(mut sink.queue, samples)
     submit_playback(mut sink)?
+    dropped
 }
 
 priv fn close_stream(stream: Stream) needs { Win, Com, std.Unsafe } {

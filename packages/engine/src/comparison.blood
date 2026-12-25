@@ -159,7 +159,11 @@ priv fn offer_live(mut st: Studio, graph: Graph) fails { compare.Error } {
         mixmodel.Error { .. } => fail .CaptureInterrupted
     }
     if graph.paths[i] != .Primary { fail .CaptureInterrupted }
-    if graph.sources[i].primary.health.ready { st.lab.offer(graph.inputs[i])? }
+    if graph.sources[i].primary.packet {
+        st.lab.offer(graph.inputs[i])?
+    } else {
+        st.lab.offer_from(input, .Primary, .None)?
+    }
 }
 
 priv const DRAIN_TIMEOUT_MS: u64 = 3000
@@ -208,8 +212,14 @@ priv fn advance(mut st: Studio, graph: Graph, now: u64)
     }
 }
 
-priv fn tick_studio(mut st: Studio, graph: Graph, now: u64) needs { Audio, std.Unsafe, std.sys.Clock } {
-    if st.lab.status().phase == .Empty && st.monitor.output.is_empty() { return }
+priv fn studio_phase(st: Studio) -> compare.Phase {
+    if st.monitor.output.is_empty() { st.lab.status().phase } else { compare.Phase.Playing }
+}
+
+/// Return true when the worker needs to publish a phase change, even in standby.
+priv fn tick_studio(mut st: Studio, graph: Graph, now: u64) -> bool needs { Audio, std.Unsafe, std.sys.Clock } {
+    let before = studio_phase(st)
+    if before == .Empty { return false }
     advance(mut st, graph, now) catch {
         Error { message } => {
             stop_studio(mut st)
@@ -220,11 +230,12 @@ priv fn tick_studio(mut st: Studio, graph: Graph, now: u64) needs { Audio, std.U
             st.detail = e.message()
         }
     }
+    studio_phase(st) != before
 }
 
 priv fn comparison(st: Studio) -> Comparison {
     let monitoring = !st.monitor.output.is_empty()
-    let phase = if monitoring { compare.Phase.Playing } else { st.lab.status().phase }
+    let phase = studio_phase(st)
     let info = Comparison {
         input: st.lab.input_id(), phase, detail: st.detail.clone(), duration: st.lab.duration().to_f64(),
         position: if monitoring { st.monitor.position.min(st.lab.duration()).to_f64() } else { 0.0 },

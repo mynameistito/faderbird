@@ -1,0 +1,28 @@
+namespace engine
+
+test "secondary playback records partial delivery without an endpoint error or retry" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host } {
+            let session = graph_session()
+            session.outputs.push(mixmodel.Bus {
+                device: mixmodel.Device { id: "slow", name: "Secondary headphones" }
+            })
+            session.inputs[0].sends.push(true)
+            let graph = new_graph(move session)
+            defer { close_graph(move graph) }
+            let missed = dsp.BLOCK_FRAMES
+            assert !record_delivery(mut graph.destinations[1].health, mut graph.destinations[1].last_missed_frame, missed, 1)
+            assert graph.destinations[1].health.retry == 0
+            assert record_delivery(mut graph.destinations[1].health, mut graph.destinations[1].last_missed_frame, missed * 2, 0)
+            let report = snapshot(graph, 1, .Stopped, .None)
+            assert report.output_last_missed_frames == [0, missed]
+            assert report.output_errors == [.None, .None]
+            assert primary_error(graph).is_none()
+
+            fail_endpoint(mut graph.destinations[1].health, 100, "Device disconnected")
+            let failed = snapshot(graph, 1, .Stopped, .None)
+            assert failed.output_errors[1] == .Some("Device disconnected")
+            assert graph.destinations[1].health.retry == 100 + SECOND
+        }
+    }
+}

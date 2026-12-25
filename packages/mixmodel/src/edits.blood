@@ -127,17 +127,16 @@ priv fn replace_input(mut s: Session, a: Replacement, devices: Devices, ctx: Con
     fail_if(a.input == a.replacement, "Choose a different source.")?
     fail_if(a.input.starts_with("loopback:") || d.id.starts_with("loopback:") ||
         a.input.starts_with("pid:") != d.id.starts_with("pid:"), "Replace a microphone or app with the same kind of source.")?
-    if a.restore_sends ?? false {
-        let .Some(expected) = a.expected_sends else {
-            fail Error { message: "Restoring sends requires expected_sends from get_status." }
-        }
+    let restore = a.restore_sends ?? false
+    if a.expected_sends is .Some(expected) {
         let current = active_sends(s, i)
         let stale = "Send destinations changed. Review the active sends again before replacing."
         fail_if(current.len() != expected.len(), stale)?
         for id in current { fail_if(!expected.contains(id), stale)? }
-    } else {
-        s.inputs[i].sends = Vec.filled(s.outputs.len(), false)
+    } else if restore {
+        fail Error { message: "Restoring sends requires expected_sends from get_status." }
     }
+    if !restore { s.inputs[i].sends = Vec.filled(s.outputs.len(), false) }
     if s.inputs[i].fallback is .Some(fb) {
         if d.id == fb.id { s.inputs[i].fallback = .None }
     }

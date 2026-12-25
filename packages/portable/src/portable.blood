@@ -80,14 +80,19 @@ pub fn blocked_on_reopen(mut src: Source) -> u64 needs { Alsa, CoreAudio, std.Un
     0
 }
 
-/// Submit a stereo block. Backpressure is bounded so a slow device cannot pace the caller.
-pub fn write(mut sink: Sink, samples: Vec<f32>) needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+/// Submit what fits from a stereo block and return the count of dropped frames.
+pub fn write(mut sink: Sink, samples: Vec<f32>) -> u64
+    needs { Alsa, CoreAudio, std.Unsafe, std.sys.Clock } fails { Error } {
     check_block(samples.len())?
-    if std.os.target() is .Linux {
+    let dropped = if std.os.target() is .Linux {
         alsa_write(mut sink, samples)?
     } else if std.os.target() is .MacOs {
         mac_write(sink.handle, samples)?
+    } else {
+        fail Error { message: "Portable audio is available on Linux and macOS" }
     }
+    if dropped > 0 { let _ = playback_poll(mut sink, false)? }
+    dropped
 }
 
 /// Service pending playback and report capacity for one more stereo block.
@@ -170,18 +175,21 @@ priv fn queued_samples(queue: PlaybackQueue) -> u64 {
     queue.end - queue.head
 }
 
-priv fn enqueue_samples(mut queue: PlaybackQueue, samples: Vec<f32>) fails { Error } {
+priv fn playback_prefix(pending: u64, limit: u64) -> u64 {
+    std.num.min(SAMPLES, limit - pending)
+}
+
+priv fn enqueue_samples(mut queue: PlaybackQueue, samples: Vec<f32>) -> u64 {
     let pending = queued_samples(queue)
-    if pending + SAMPLES > PLAYBACK_SAMPLES {
-        fail Error { message: "Playback queue is full" }
-    }
-    if queue.end + SAMPLES > PLAYBACK_SAMPLES {
+    let count = playback_prefix(pending, PLAYBACK_SAMPLES)
+    if queue.end + count > PLAYBACK_SAMPLES {
         for i in 0..pending { queue.samples[i] = queue.samples[queue.head + i] }
         queue.head = 0
         queue.end = pending
     }
-    for i in 0..SAMPLES { queue.samples[queue.end + i] = samples[i] }
-    queue.end += SAMPLES
+    for i in 0..count { queue.samples[queue.end + i] = samples[i] }
+    queue.end += count
+    (SAMPLES - count) / 2
 }
 
 priv fn consume_samples(mut queue: PlaybackQueue, samples: u64) {

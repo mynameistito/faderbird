@@ -126,7 +126,8 @@ priv fn pump_output(mut dest: Option<Sink>) -> bool needs { Audio, std.Unsafe, s
     poll_output(mut dest, .Drain)?
 }
 
-priv fn write(mut dest: Option<Sink>, samples: Vec<f32>) needs { Audio, std.Unsafe } fails { Error } {
+priv fn write_delivery(mut dest: Option<Sink>, samples: Vec<f32>) -> u64
+    needs { Audio, std.Unsafe, std.sys.Clock } fails { Error } {
     let current = std.mem.replace(mut dest, .None)
     match move current {
         .Some(.Win(stream)) => {
@@ -147,4 +148,10 @@ priv fn write(mut dest: Option<Sink>, samples: Vec<f32>) needs { Audio, std.Unsa
         },
         .None => fail Error { message: "Output is offline." },
     }
+}
+
+priv fn write(mut dest: Option<Sink>, samples: Vec<f32>)
+    needs { Audio, std.Unsafe, std.sys.Clock } fails { Error } {
+    let dropped = write_delivery(mut dest, samples)?
+    if dropped > 0 { fail Error { message: "Headphone playback dropped $dropped frames." } }
 }

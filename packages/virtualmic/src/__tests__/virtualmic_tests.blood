@@ -278,7 +278,8 @@ test "silence zeros the unsent portion of a prepared USB capture" {
     }
 }
 
-priv fn serve_loopback(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<bool>, ready: std.sync.Channel<u16>)
+priv fn serve_loopback(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<bool>, ready: std.sync.Channel<u16>,
+    power: PowerSignal = PowerSignal {})
     needs { Windows, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     let server = Server.open()?
     let port = server.port
@@ -287,7 +288,7 @@ priv fn serve_loopback(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<
         origin: std.sys.Clock.now(), next_probe: 0, attached: true,
     }
     let _ = ready.try_send(port)
-    run_transport(mailbox, wake, move mic)
+    run_transport(mailbox, wake, move mic, power)
 }
 
 priv fn receive_tcp(client: std.os.Fd, size: u64) -> std.bytes.Bytes
@@ -328,6 +329,10 @@ priv fn loopback_while_mixer_stalls(transport: Transport, port: u16) -> bool
     for sample in audio.view_of()[48..432] { if sample != 0 { return false } }
 
     transport.stop()
+    wait_tcp_eof(client)?
+}
+
+priv fn wait_tcp_eof(client: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
@@ -335,6 +340,50 @@ priv fn loopback_while_mixer_stalls(transport: Transport, port: u16) -> bool
     if std.sys.Poll.wait(mut poller, mut end, .Some(1000000000))? == 0 { return false }
     let tail = std.bytes.Bytes.new()
     std.sys.Net.recv_upto(client, mut tail, 1)? == 0
+}
+
+priv fn suspend_loopback(transport: Transport, port: u16, power: PowerSignal) -> bool
+    needs { Windows, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, MicError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move client)
+    let import = import_request()
+    std.sys.Net.send(client, import.view_of())?
+    let imported = receive_tcp(client, 320)?
+    if word(imported.view_of(), 4) != 0 { return false }
+    if Windows.signal(power.request) == 0 || Windows.wait(power.detached, 1000) != 0 { return false }
+    if !(transport.status() is .Stopped) || !wait_tcp_eof(client)? { return false }
+    power_requested(power)
+}
+
+test "power event detaches loopback without a mixer command and leaves connect gated" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, Windows } {
+        let owner = Power.open()?
+        defer Power.close(move owner)
+        let power = owner.signal()
+        let transport = new_transport(.Connected(NAME), power)
+        defer release_transport(move transport)
+        let ready = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move ready)
+        let detached = scope {
+            let mailbox: view std.sync.Mutex<Mailbox> = transport.mailbox
+            let wake: view std.sync.Channel<bool> = transport.wake
+            let task = fork { serve_loopback(mailbox, wake, ready, power)? }
+            let passed = if ready.recv_timeout(1000000000) is .Ok(port) {
+                suspend_loopback(transport, port, power) ?? false
+            } else { false }
+            shutdown_transport(transport)
+            std.tasks.Task.join(move task).is_ok() && passed
+        }
+        assert detached
+        // Exercise connect admission without any task that could open a real device.
+        let idle = new_transport(.Stopped, power)
+        defer release_transport(move idle)
+        let start = try idle.start()
+        assert start is .Err(error) && error.message == "Faderbird Mic is suspended."
+        let queued = take_request(idle.mailbox)
+        assert !queued.running && queued.connection == 0
+    }
 }
 
 test "transport serves USB/IP while the mixer stalls and stop closes its socket" {

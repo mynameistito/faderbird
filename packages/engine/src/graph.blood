@@ -52,6 +52,7 @@ pub struct Audition {
 }
 
 priv linear struct Graph {
+    generation: u64 = 0
     audition: Option<Audition>
     session: mixmodel.Session
     mixer: dsp.Engine
@@ -146,7 +147,9 @@ priv fn observe_gates(mut g: Graph) needs { winaudio.Win } {
 priv fn configure_graph(mut g: Graph, move session: mixmodel.Session, move audition: Option<Audition>)
     needs { Audio, std.Unsafe, inserts.Native, std.sys.Fs } {
     if !can_extend(g.session, session) {
-        close_graph(std.mem.replace(mut g, new_graph(move session)))
+        let next = new_graph(move session)
+        next.generation = g.generation + 1
+        close_graph(std.mem.replace(mut g, move next))
         g.audition = move audition
         observe_gates(mut g)
         return
@@ -230,7 +233,7 @@ priv fn render_outputs(mut g: Graph, now: u64, mic: virtualmic.Transport)
                 }
             }
             g.destinations[j].health.error = .None
-        } else if !send_block(mut g.destinations[j], d, now, g.outputs[j]) {
+        } else if !send_block(mut g.destinations[j], d, now, g.mixer.meters.frames, g.outputs[j]) {
             if g.destinations[j].health.retry == now + SECOND { g.mixer.reset_output(j) }
         }
     }

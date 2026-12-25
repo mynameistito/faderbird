@@ -94,10 +94,10 @@ priv fn stereo_packet(left: f32, right: f32) -> Vec<f32> {
 
 test "ALSA short writes and EAGAIN retain distinct stereo packets in order" {
     let queue = playback_queue()
-    enqueue_samples(mut queue, stereo_packet(0.25, -0.5))?
+    assert enqueue_samples(mut queue, stereo_packet(0.25, -0.5)) == 0
     assert alsa_commit(mut queue, 137)? == 137
     assert alsa_commit(mut queue, ALSA_AGAIN)? == 0
-    enqueue_samples(mut queue, stereo_packet(-0.125, 0.75))?
+    assert enqueue_samples(mut queue, stereo_packet(-0.125, 0.75)) == 0
     assert alsa_commit(mut queue, ALSA_AGAIN)? == 0
     assert queued_samples(queue) == (FRAMES * 2 - 137) * 2
     for i in queue.head..(queue.head + (FRAMES - 137) * 2) {
@@ -111,17 +111,26 @@ test "ALSA short writes and EAGAIN retain distinct stereo packets in order" {
     assert queued_samples(queue) == 0
 }
 
-test "ALSA queue rejects overflow and compacts without replacing the remaining packet" {
+test "ALSA backpressure compacts the queue, preserves partial writes and reports only missing frames" {
     let queue = playback_queue()
-    enqueue_samples(mut queue, stereo_packet(0.25, -0.5))?
-    for _ in 0..7 { enqueue_samples(mut queue, stereo_packet(-0.125, 0.75))? }
-    assert (try enqueue_samples(mut queue, stereo_packet(1.0, -1.0))).is_err()
+    assert enqueue_samples(mut queue, stereo_packet(0.25, -0.5)) == 0
+    for _ in 0..7 { assert enqueue_samples(mut queue, stereo_packet(-0.125, 0.75)) == 0 }
+    assert enqueue_samples(mut queue, stereo_packet(1.0, -1.0)) == FRAMES
     assert queue.samples[0] == 0.25 && queue.samples[1] == -0.5
-    assert alsa_commit(mut queue, (FRAMES + 1).to_i64())? == FRAMES + 1
-    enqueue_samples(mut queue, stereo_packet(1.0, -1.0))?
-    assert queued_samples(queue) == PLAYBACK_SAMPLES - 2
+    assert alsa_commit(mut queue, 137)? == 137
+    assert enqueue_samples(mut queue, stereo_packet(1.0, -1.0)) == FRAMES - 137
+    assert queued_samples(queue) == PLAYBACK_SAMPLES
+    assert queue.samples[queue.head] == 0.25 && queue.samples[queue.head + 1] == -0.5
+    assert queue.samples[queue.end - 137 * 2 - 2] == -0.125 && queue.samples[queue.end - 137 * 2 - 1] == 0.75
+    assert alsa_commit(mut queue, (FRAMES - 137).to_i64())? == FRAMES - 137
     assert queue.samples[queue.head] == -0.125 && queue.samples[queue.head + 1] == 0.75
     assert queue.samples[queue.end - 2] == 1.0 && queue.samples[queue.end - 1] == -1.0
+}
+
+test "Core Audio backpressure accepts whole stereo frames into the remaining ring space" {
+    assert playback_prefix(MAC_RING, MAC_RING) == 0
+    assert playback_prefix(MAC_RING - 137 * 2, MAC_RING) == 137 * 2
+    assert playback_prefix(MAC_RING - 2 * SAMPLES, MAC_RING) == SAMPLES
 }
 
 test "playback stall deadline follows progress and resets after draining" {
@@ -162,9 +171,9 @@ test "Linux ALSA null PCM opens, transfers a block, and closes without speakers"
             let samples = silent_block()
             assert ready(mut sink)?
             assert pump(mut sink)?
-            write(mut sink, samples)?
+            assert write(mut sink, samples)? == 0
             assert pump(mut sink)?
-            enqueue_samples(mut sink.queue, stereo_packet(0.25, -0.5))?
+            assert enqueue_samples(mut sink.queue, stereo_packet(0.25, -0.5)) == 0
             assert alsa_commit(mut sink.queue, 137)? == 137
             assert alsa_recover(sink.handle, ALSA_XRUN, false)?
             assert queued_samples(sink.queue) == (FRAMES - 137) * 2

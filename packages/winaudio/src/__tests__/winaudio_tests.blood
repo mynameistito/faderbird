@@ -62,22 +62,28 @@ test "capture returns complete stereo blocks and preserves the caller buffer whe
     assert !copy_capture(mut queue, mut phase, mut primed, mut samples)
 }
 
-test "render backpressure reports a dropped block and preserves queued audio" {
+test "render backpressure keeps queued audio and accepts the prefix that fits" {
     let queue = sample_queue(PLAYBACK_LIMIT)
     for block in 1..=5 {
         let samples = Vec.filled(BLOCK_SAMPLES, block.to_f32())
         samples[BLOCK_SAMPLES - 1] = -block.to_f32()
-        enqueue_playback(mut queue, samples)?
+        assert enqueue_playback(mut queue, samples) == 0
     }
     let replacement = Vec.filled(BLOCK_SAMPLES, 6.0f32)
-    let dropped = try enqueue_playback(mut queue, replacement)
-    assert dropped is .Err(error) && error.message.contains("Dropped 480 frames")
+    replacement[273] = -6.0
+    assert enqueue_playback(mut queue, replacement) == BLOCK_FRAMES
     assert queue.length == PLAYBACK_LIMIT
     assert queue_sample(queue, 0) == 1.0
     assert queue_sample(queue, PLAYBACK_LIMIT * 2 - 2) == 5.0
     assert queue_sample(queue, PLAYBACK_LIMIT * 2 - 1) == -5.0
-    queue_discard(mut queue, BLOCK_FRAMES)
-    enqueue_playback(mut queue, replacement)?
+    queue_discard(mut queue, 137)
+    assert enqueue_playback(mut queue, replacement) == BLOCK_FRAMES - 137
+    assert queue.length == PLAYBACK_LIMIT
+    assert queue_sample(queue, 0) == 1.0
+    assert queue_sample(queue, (PLAYBACK_LIMIT - 137) * 2 - 1) == -5.0
+    assert queue_sample(queue, PLAYBACK_LIMIT * 2 - 2) == 6.0
+    assert queue_sample(queue, PLAYBACK_LIMIT * 2 - 1) == -6.0
+    queue_discard(mut queue, BLOCK_FRAMES - 137)
     assert queue_sample(queue, 0) == 2.0
 }
 

@@ -55,7 +55,8 @@ priv fn probe(devices: mixmodel.Devices) needs { Win, Com, std.Unsafe, std.sys.C
     let app_blocks: u32 = 0
     for _ in 0..16 {
         if ready(mut sink)? {
-            write(mut sink, silence)?
+            let dropped = write(mut sink, silence)?
+            if dropped > 0 { fail Error { message: "WASAPI diagnostic playback dropped $dropped frames" } }
             submitted += 1
         }
         std.sys.Clock.sleep(std.time.millis(10))

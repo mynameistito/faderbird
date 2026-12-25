@@ -59,6 +59,8 @@ priv linear struct Slot {
     stream: Option<Source>
     health: Health
     gate: CaptureGate
+    // One poll's read result. Health.ready can stay set through gaps.
+    packet: bool = false
 }
 
 priv fn idle_slot() -> Slot { Slot { stream: .None, health: Health {}, gate: CaptureGate {} } }
@@ -72,6 +74,7 @@ priv fn Slot.reset(mut slot: Slot) needs { Audio, std.Unsafe } {
     close_input(std.mem.replace(mut slot.stream, .None))
     slot.health = Health {}
     slot.gate = CaptureGate {}
+    slot.packet = false
 }
 
 priv fn read_packet(mut slot: Slot, audible: bool, mut block: Vec<f32>) -> bool
@@ -89,6 +92,7 @@ priv fn read_packet(mut slot: Slot, audible: bool, mut block: Vec<f32>) -> bool
 
 priv fn capture_block(mut slot: Slot, d: mixmodel.Device, now: u64, mut block: Vec<f32>, audible: bool) -> bool
     needs { Audio, std.Unsafe } {
+    slot.packet = false
     zero(mut block)
     if slot.stream is .None {
         if now < slot.health.retry { return false }
@@ -113,6 +117,7 @@ priv fn capture_block(mut slot: Slot, d: mixmodel.Device, now: u64, mut block: V
             return false
         }
     }
+    slot.packet = packet
     let ready = received(mut slot.health, now, packet, d)
     if slot.health.retry != 0 { close_input(std.mem.replace(mut slot.stream, .None)) }
     ready
@@ -180,6 +185,7 @@ priv fn read_capture(mut c: Capture, ch: mixmodel.Channel, now: u64, mut block: 
 priv linear struct Destination {
     stream: Option<Sink>
     health: Health
+    last_missed_frame: u64 = 0
 }
 
 priv fn new_destination() -> Destination { Destination { stream: .None, health: Health {} } }
@@ -189,25 +195,37 @@ priv fn close_destination(move d: Destination) needs { Audio, std.Unsafe } {
     close_output(move stream)
 }
 
-priv fn send_block(mut dest: Destination, device: mixmodel.Device, now: u64, samples: Vec<f32>) -> bool
-    needs { Audio, std.Unsafe } {
+priv fn record_delivery(mut health: Health, mut last_missed_frame: u64, frame: u64, dropped: u64) -> bool {
+    health.error = .None
+    if dropped == 0 { return true }
+    last_missed_frame = frame
+    false
+}
+
+priv fn send_block(mut dest: Destination, device: mixmodel.Device, now: u64, frame: u64, samples: Vec<f32>) -> bool
+    needs { Audio, std.Unsafe, std.sys.Clock } {
     if dest.stream is .None {
-        if now < dest.health.retry { return false }
+        if now < dest.health.retry {
+            dest.last_missed_frame = frame
+            return false
+        }
         let handle = open_output(device) catch {
             Error { message } => {
                 fail_endpoint(mut dest.health, now, move message)
+                dest.last_missed_frame = frame
                 return false
             }
         }
         close_output(std.mem.replace(mut dest.stream, .Some(move handle)))
+        dest.health.retry = 0
     }
-    write(mut dest.stream, samples) catch {
+    let dropped = write_delivery(mut dest.stream, samples) catch {
         Error { message } => {
             close_output(std.mem.replace(mut dest.stream, .None))
             fail_endpoint(mut dest.health, now, move message)
+            dest.last_missed_frame = frame
             return false
         }
     }
-    dest.health.error = .None
-    true
+    record_delivery(mut dest.health, mut dest.last_missed_frame, frame, dropped)
 }

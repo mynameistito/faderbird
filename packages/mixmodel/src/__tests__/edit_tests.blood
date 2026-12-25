@@ -84,6 +84,10 @@ test "replacement preserves settings but requires fresh consent to restore sends
     assert replaced.inputs[0].source.id == "backup" && replaced.inputs[0].fallback.is_none()
     assert replaced.inputs[0].gain == -3.0 && replaced.inputs[0].sends[0]
     assert (try edit(s, hardware(), ctx, "replace_input", request.replace("voxarc:mic", "phones"))).is_err()
+    let stale = request.replace("voxarc:mic", "phones").replace("true", "false")
+    assert (try edit(s, hardware(), ctx, "replace_input", stale)).is_err()
+    let plain = r#"{"input":"mic","replacement":"backup"}"#
+    assert !edit(s, hardware(), ctx, "replace_input", plain)?.inputs[0].sends[0]
     assert !edit(s, hardware(), ctx, "replace_input", request.replace("true", "false"))?.inputs[0].sends[0]
     ctx.running = true
     assert (try edit(s, hardware(), ctx, "replace_input", request)).is_err()

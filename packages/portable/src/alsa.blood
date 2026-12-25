@@ -217,11 +217,12 @@ priv fn capture_complete(mut src: Source, mut samples: Vec<f32>, frames: u64) ->
     true
 }
 
-priv fn alsa_write(mut sink: Sink, samples: Vec<f32>) needs { Alsa } fails { Error } {
+priv fn alsa_write(mut sink: Sink, samples: Vec<f32>) -> u64 needs { Alsa } fails { Error } {
     provide { Alsa } {
         if queued_samples(sink.queue) + SAMPLES > PLAYBACK_SAMPLES { alsa_flush(mut sink)? }
-        enqueue_samples(mut sink.queue, samples)?
+        let dropped = enqueue_samples(mut sink.queue, samples)
         alsa_flush(mut sink)?
+        dropped
     }
 }
 
