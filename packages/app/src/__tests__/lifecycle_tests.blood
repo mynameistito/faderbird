@@ -371,8 +371,21 @@ test "playback-only wake resumes while a background microphone connection is pen
         let app = lifecycle_app(paths)
         let commands = std.sync.Channel.new<engine.Command>(0)
         defer std.sync.Channel.release(move commands)
-        app.meta.microphone.connecting = true
-        app.resume = true
+        let scans = new_discovery()
+        defer release_discovery(move scans)
+        app.meta.context.windows = true
+        app.meta.microphone.driver_installed = true
+        set_mix(mut app, commands, true)?
+        let .Ok(.Apply { revision, session, .. }) = commands.try_recv() else { assert false; return }
+        receive_audio(mut app, lifecycle_snapshot(session, revision, 0.4))
+        handle_power(mut app, commands, scans, false)?
+        assert commands.try_recv() is .Ok(.Compare { .. })
+        let .Ok(.Stop { revision: stop }) = commands.try_recv() else { assert false; return }
+        receive_audio(mut app, engine.Snapshot { revision: stop })
+        try_start(mut app, commands)
+        assert app.suspended && app.screen.mix is .Standby && commands.try_recv().is_err()
+        handle_power(mut app, commands, scans, true)?
+        assert commands.try_recv() is .Ok(.Connect) && app.meta.microphone.connecting
         try_start(mut app, commands)
         assert app.screen.mix is .Starting && !app.resume
         assert commands.try_recv() is .Ok(.Apply { .. })

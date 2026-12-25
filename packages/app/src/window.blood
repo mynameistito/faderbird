@@ -39,8 +39,8 @@ priv fn handle_power(mut app: App, commands: std.sync.Channel<engine.Command>, s
     microphone_view(mut app)
     stop_comparison(mut app, commands)
     if live {
-        app.resume = true
         set_mix(mut app, commands, false)?
+        app.resume = true
         app.marker = .None
     }
 }
