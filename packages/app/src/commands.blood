@@ -38,7 +38,8 @@ fn finish_send(mut app: App, receipt: Option<engine.SendReceipt>, now: u64) -> O
     if ack.accepted {
         // The send edit may have crossed a stop or a Broadcast metadata update.
         for i in 0..app.screen.session.inputs.len() {
-            app.screen.session.inputs[i].sends = pending.sends[i].clone()
+            app.screen.session.inputs[i].sends = pending.sends[i].enabled.clone()
+            app.screen.session.inputs[i].send_gain = pending.sends[i].gains.clone()
         }
         session_changed(mut app, now, true)
         sync_reviews(mut app)

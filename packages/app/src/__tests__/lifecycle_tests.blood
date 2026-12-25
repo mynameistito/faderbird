@@ -85,11 +85,16 @@ test "removing an unused output invalidates a capture review even when fresh met
         assert !app.screen.session.inputs[0].sends[0] && app.store.pending_at() == existing_save
 
         receive_audio(mut app, lifecycle_snapshot(rebuilt, send_rev, 0.4, 1, 1))
-        let _ = run_command(mut app, commands, "set_sends", args, 6)?
-        let .Ok(.ApplySends { revision: retry_rev, .. }) = commands.try_recv() else { assert false; return }
+        let send = r#"{"input":"lifecycle-mic","output":"lifecycle-phones","enabled":true,"gain_db":-18}"#
+        let _ = run_command(mut app, commands, "set_send", send, 6)?
+        let .Ok(.ApplySends { revision: retry_rev, session: proposed, .. }) = commands.try_recv() else { assert false; return }
+        assert proposed.inputs[0].send_gain[0] == -18.0 && app.screen.session.inputs[0].send_gain[0] == 0.0
         assert finish_send(mut app, .Some(engine.SendReceipt { revision: send_rev, accepted: false }), 7).is_none()
         assert finish_send(mut app, .Some(engine.SendReceipt { revision: retry_rev, accepted: true }), 7).is_some()
         assert app.screen.session.inputs[0].sends[0] && app.store.pending_at() == .Some(357)
+        housekeep(mut app, 357)
+        let .Loaded(saved) = library.load_from(temp.join("session.json")?) else { assert false; return }
+        assert saved.inputs[0].sends[0] && saved.inputs[0].send_gain[0] == -18.0
     }
 }
 

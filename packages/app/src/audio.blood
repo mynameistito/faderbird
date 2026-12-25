@@ -2,9 +2,14 @@ namespace faderbird
 
 priv const MARKER_WARNING: str = "Could not save mixer restart preference. Retrying automatically."
 
+struct ChannelSends {
+    enabled: Vec<bool>
+    gains: Vec<f64>
+}
+
 struct PendingSends {
     revision: u64
-    sends: Vec<Vec<bool>>
+    sends: Vec<ChannelSends>
     ticket: Option<u64>
 }
 
@@ -168,8 +173,10 @@ fn submit_live_sends(mut app: App, commands: std.sync.Channel<engine.Command>, n
     if app.meta.refreshing { pause_returns(mut session) }
     let revision = app.revision + 1
     submit_audio(commands, .ApplySends { revision, session, audition: audition_for(app.sounds, next), guards })?
-    let sends: Vec<Vec<bool>> = []
-    for ch in next.inputs { sends.push(ch.sends.clone()) }
+    let sends: Vec<ChannelSends> = []
+    for ch in next.inputs {
+        sends.push(ChannelSends { enabled: ch.sends.clone(), gains: ch.send_gain.clone() })
+    }
     app.pending_sends = .Some(PendingSends { revision, sends, ticket })
     session_submitted(mut app)
     true
