@@ -1,0 +1,194 @@
+namespace faderbird
+
+priv fn release_tray(move tray: Option<platform.Tray>) needs { platform.WinTray, std.Unsafe } {
+    match move tray {
+        .Some(t) => platform.Tray.close(move t),
+        .None => (),
+    }
+}
+
+fn show_window(mut app: App, mut view: desk.View) needs { ui.WindowHost } {
+    view.show()
+    app.hidden = false
+}
+
+priv fn hide_window(mut app: App, mut view: desk.View, commands: std.sync.Channel<engine.Command>)
+    needs { ui.WindowHost } {
+    cancel_preview(mut app, commands)
+    stop_comparison(mut app, commands)
+    view.hide()
+    app.hidden = true
+}
+
+priv fn handle_power(mut app: App, commands: std.sync.Channel<engine.Command>, scans: Discovery, wake: bool)
+    fails { mixmodel.Error } {
+    if wake {
+        if !app.suspended { return }
+        app.suspended = false
+        request_scan(mut app, scans, .None)?
+        if app.meta.microphone.driver_installed { connect_mic(mut app, commands)? }
+        return
+    }
+    if app.suspended { return }
+    app.suspended = true
+    let live = app.meta.context.running
+    app.meta.context.mic_connected = false
+    app.meta.microphone.connecting = false
+    app.connecting = false
+    app.mic_requested = false
+    microphone_view(mut app)
+    stop_comparison(mut app, commands)
+    if live {
+        app.resume = true
+        set_mix(mut app, commands, false)?
+        app.marker = .None
+    }
+}
+
+priv fn poll_tray(mut app: App, mut view: desk.View, tray: platform.Tray, commands: std.sync.Channel<engine.Command>,
+    scans: Discovery) -> bool needs { platform.WinTray, std.Unsafe, ui.WindowHost } {
+    let changed = false
+    for event in tray.poll() {
+        changed = true
+        match event {
+            .Open => show_window(mut app, mut view),
+            .Quit | .SessionEnd => app.quit = true,
+            .Suspend | .Resume => {
+                handle_power(mut app, commands, scans, event == .Resume) catch {
+                    mixmodel.Error { message } => set_error(mut app, message)
+                }
+            },
+            .Unavailable => {
+                if app.hidden { show_window(mut app, mut view) }
+            },
+        }
+    }
+    tray.set_live(app.meta.context.running)
+    let available = tray.available()
+    if app.screen.desktop.tray_available != available {
+        app.screen.desktop.tray_available = available
+        changed = true
+    }
+    changed
+}
+
+priv fn housekeep(mut app: App, now: u64) -> bool needs { std.sys.Fs } {
+    let changed = app.marker.is_some() && now >= app.retry_at
+    if app.store.flush_due(now, app.screen.session) || (app.store.pending_at().is_none() && app.meta.autosave.pending) {
+        sync_save(mut app)
+        changed = true
+    }
+    persist_marker(mut app, now)
+    changed
+}
+
+priv fn save_exit(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1000000
+    app.retry_at = 0
+    persist_marker(mut app, now)
+    app.store.flush_on_exit(now, app.screen.session)
+}
+
+fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
+    commands: std.sync.Channel<engine.Command>, reports_in: std.sync.Channel<engine.Snapshot>,
+    scans: Discovery, remote: gateway.Worker, power: virtualmic.PowerSignal) -> u8
+    needs { Desktop, Automation, winaudio.Win, winaudio.Com, std.sys.Clock, std.sys.Stdio } {
+    let .Some(view) = desk.View.open() else {
+        std.sys.Stdio.eprintln("Faderbird could not open a desktop window.")
+        return 1u8
+    }
+    defer view.close()
+    let desktop_ui = platform.open_ui_listener()
+    defer { if std.mem.take(mut desktop_ui) is .Some(listener) { listener.close() } }
+    if flags.setup { view.start_setup() }
+    let tray: Option<platform.Tray> = if std.os.windows() {
+        (try platform.open_tray(view.native_handle(), power.request, power.detached)).ok()
+    }
+        else { .None }
+    defer release_tray(move tray)
+    let server = bridge.Server.new()
+    defer bridge.Server.close(move server)
+    let app = load_app(flags, paths, config)
+    defer save_exit(mut app)
+    read_preferences(mut app)
+    load_licenses(mut app)
+    refresh_cli(mut app)
+    if flags.login && app.screen.desktop.minimized && tray is .Some(icon) && icon.confirm() {
+        hide_window(mut app, mut view, commands)
+    }
+    request_scan(mut app, scans, .None) catch {
+        mixmodel.Error { message } => {
+            set_error(mut app, message)
+            finish_launch(mut app, false)
+            start_server(mut app, mut server)
+        }
+    }
+    let repaint = true
+    while !app.quit {
+        let now = std.sys.Clock.now() / 1000000
+        if pump_devices(mut app, scans, commands, mut server) { repaint = true }
+        if engine.drain(reports_in) is .Some(report) {
+            let send = finish_send(mut app, report.send_receipt, now)
+            receive_audio(mut app, move report)
+            if send is .Some((ticket, accepted)) {
+                if std.mem.replace(mut app.resync_after_sends, false) && app.meta.context.running {
+                    update_audio(mut app, commands) catch {
+                        mixmodel.Error { message } => set_error(mut app, message)
+                    }
+                }
+                if accepted { reply(mut server, ticket, .Ok(status(app))) }
+                else {
+                    let message = "Review the current primary and backup microphone again."
+                    reject(mut server, ticket, message)
+                    if ticket.is_none() { set_error(mut app, message) }
+                }
+            }
+            repaint = true
+        }
+        if pump_services(mut app, commands, remote, mut server, now) { repaint = true }
+        if tray is .Some(icon) && poll_tray(mut app, mut view, icon, commands, scans) { repaint = true }
+        if app.quit { break }
+        let starting = app.autostart || app.resume
+        try_start(mut app, commands)
+        if starting && !app.autostart && !app.resume { repaint = true }
+        if app.hidden && !app.screen.error.is_empty() { show_window(mut app, mut view) }
+        if server.running() {
+            let calls = app.screen.automation.tool_calls
+            pump_mcp(mut app, commands, scans, remote, mut server, now)
+            if calls != app.screen.automation.tool_calls { repaint = true }
+        }
+        if housekeep(mut app, now) { repaint = true }
+        if std.mem.take(mut desktop_ui) is .Some(listener) {
+            if listener.poll() is .Some(request) {
+                let reply = view.desktop_request(app.screen, desk.DesktopRequest {
+                    operation: request.operation.clone(), selector: request.selector.clone(),
+                    key: request.key.clone(), value: request.value.clone(),
+                })
+                if reply.ok && request.operation != "list" { repaint = true }
+                listener.reply(platform.UiReply { ok: reply.ok, text: reply.text.clone() })
+            }
+            desktop_ui = .Some(move listener)
+        }
+        // Wait inside the native message pump so UI Automation, resizing and
+        // input wake the window immediately instead of waiting a frame per call.
+        let elapsed = std.sys.Clock.now() / 1000000 - now
+        let frame_ms: u64 = if app.hidden { 25 } else { 16 }
+        let wait = if repaint || elapsed >= frame_ms { 0u64 } else { frame_ms - elapsed }
+        let frame = view.tick(app.screen, repaint, wait)
+        repaint = !frame.actions.is_empty()
+        if !frame.open { break }
+        if frame.close_requested {
+            if app.screen.desktop.close_to_tray && tray is .Some(icon) && icon.confirm() {
+                hide_window(mut app, mut view, commands)
+            } else { break }
+        }
+        for action in frame.actions {
+            set_error(mut app, "")
+            apply_action(mut app, view, commands, scans, remote, mut server, action, now) catch {
+                mixmodel.Error { message } => set_error(mut app, message)
+            }
+            if app.quit { break }
+        }
+    }
+    0u8
+}

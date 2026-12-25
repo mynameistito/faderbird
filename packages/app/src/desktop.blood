@@ -1,0 +1,221 @@
+namespace faderbird
+
+bundle Desktop = { platform.WinTray, platform.Registry, platform.WinFiles, platform.MacDesktop, platform.LinuxUi, platform.DarwinUi, platform.WindowsUi,
+    desk.WindowsHandle, ui.WindowHost, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process }
+bundle Automation = { bridge.ProtectData, std.sys.Random, std.sys.Net, std.Unsafe, std.sys.Fs }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DesktopRequest {
+    login: Option<bool> = .None
+    minimized: Option<bool> = .None
+    close_to_tray: Option<bool> = .None
+}
+
+fn read_preferences(mut app: App) needs { platform.WinFiles, platform.Registry } {
+    if !std.os.windows() { return }
+    app.screen.desktop.login = platform.sign_in_enabled() ?? false
+    app.screen.desktop.minimized = platform.start_minimized() ?? false
+    app.screen.desktop.close_to_tray = platform.close_to_tray() ?? true
+}
+
+priv fn set_preferences(mut app: App, args: str) needs { platform.WinFiles, platform.Registry }
+    fails { platform.Error, mixmodel.Error } {
+    let prefs = mixmodel.arguments<DesktopRequest>(args)?
+    require(std.os.windows(), "Desktop startup settings require Windows.")?
+    if prefs.login is .Some(on) { platform.set_sign_in_enabled(on)? }
+    if prefs.minimized is .Some(on) { platform.set_start_minimized(on)? }
+    if prefs.close_to_tray is .Some(on) { platform.set_close_to_tray(on)? }
+    read_preferences(mut app)
+}
+
+fn refresh_cli(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, platform.WinFiles } {
+    if std.os.windows() && !app.flags.login {
+        try {
+            if app.flags.updated {
+                if platform.should_update_cli() { let _ = platform.install_cli()? }
+            } else if app.flags.setup { platform.refresh_cli()? }
+        } catch {
+            platform.Error { message } => set_error(mut app, "Could not refresh the CLI. Use Reinstall CLI to retry. $message")
+        }
+    }
+    app.screen.automation.cli_installed = platform.cli_available()
+}
+
+fn sync_server(mut app: App, server: bridge.Server) {
+    app.screen.automation.running = server.running()
+    app.screen.automation.stop_pending = server.stop_pending
+    app.screen.automation.port = server.port()
+    app.screen.automation.url = server.url()
+    app.meta.mcp_url = if server.running() { server.url() } else { "" }
+}
+
+fn start_server(mut app: App, mut server: bridge.Server) needs { Automation } {
+    server.init(app.config_path) catch {
+        bridge.Error { message } => app.screen.automation.status = move message
+    }
+    sync_server(mut app, server)
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ServerRequest {
+    running: bool
+    port: Option<u16> = .None
+    replace_key: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CopyRequest { item: str }
+
+priv fn copy_text(view: desk.View, text: str) needs { ui.WindowHost } fails { mixmodel.Error } {
+    require(!text.is_empty() && view.copy_text(text), "Could not copy to the clipboard.")?
+}
+
+priv fn configure_server(mut app: App, mut server: bridge.Server, request: ServerRequest)
+    needs { Automation } fails { bridge.Error } {
+    let port = request.port ?? server.port()
+    server.configure(app.config_path, bridge.ConfigureOptions {
+        port, enabled: request.running, rotate_key: request.replace_key ?? false
+    }) catch {
+        bridge.Error { message } => {
+            sync_server(mut app, server)
+            app.screen.automation.status = message.clone()
+            fail bridge.Error { message }
+        }
+    }
+    sync_server(mut app, server)
+    app.screen.automation.status = if request.replace_key ?? false { "Key replaced. Reconnect your clients." }
+        else if server.running() { "Listening on this computer." } else { "Server stopped." }
+}
+
+priv fn open_notices() needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { mixmodel.Error } {
+    let location = notice_path()
+    require(!location.is_empty(), "License notices were not found in the installation folder.")?
+    open_credit_target(location, true)?
+}
+
+priv fn open_credit_target(target: str, document: bool) needs { std.sys.Process, std.sys.Env } fails { mixmodel.Error } {
+    let program = if std.os.target() is .Windows {
+        let .Some(root) = std.sys.Env.var_non_empty("SystemRoot") else { fail mixmodel.Error { message: "Windows folder unavailable." } }
+        std.path.join_in(.Windows, root, if document { "System32/notepad.exe" } else { "explorer.exe" })
+    } else if std.os.target() is .MacOs { "/usr/bin/open" } else { "/usr/bin/xdg-open" }
+    let message = if document { "Could not open license notices." } else { "Could not open the link in your browser." }
+    let command = std.sys.argv_command([program, target.clone()])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    }) catch { std.sys.IoError { .. } => fail mixmodel.Error { message: message.clone() } }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: orphan, error: _ }) => {
+            std.sys.IoChild.abort(move orphan)
+            fail mixmodel.Error { message }
+        },
+    }
+}
+
+fn queue_open_cli(mut app: App, scans: Discovery) fails { mixmodel.Error } {
+    if app.opening_cli { return }
+    require(scans.submit(.OpenCli), "Could not schedule the CLI launch. Try again.")?
+    app.opening_cli = true
+    app.screen.automation.status = "Opening CLI…"
+}
+
+fn finish_open_cli(mut app: App, move result: Result<(), str>) {
+    app.opening_cli = false
+    app.screen.automation.status = match move result {
+        .Ok(()) => "CLI launched.",
+        .Err(message) => "Could not open CLI. $message",
+    }
+}
+
+fn desktop_action(mut app: App, view: desk.View, mut server: bridge.Server, scans: Discovery, name: str, args: str)
+    needs { Desktop, Automation } fails { mixmodel.Error } {
+    try {
+        match name {
+            "ui_quit" => app.quit = true,
+            "ui_open_licenses" => open_notices()?,
+            "ui_open_project" => open_credit_target(project_url(args, app.screen.licenses)?, false)?,
+            "ui_set_desktop" => set_preferences(mut app, args)?,
+            "ui_mcp_configure" => configure_server(mut app, mut server, mixmodel.arguments<ServerRequest>(args)?)?,
+            "ui_mcp_copy" => {
+                let item = mixmodel.arguments<CopyRequest>(args)?.item
+                let value = match item {
+                    "url" => server.url(),
+                    "key" => server.key()?,
+                    _ => fail mixmodel.Error { message: "Choose the server URL or key to copy." },
+                }
+                copy_text(view, value)?
+                app.screen.automation.status = if item == "url" { "URL copied." } else { "Access key copied." }
+            },
+            "ui_copy_install_command" => copy_text(view, app.screen.updater.install_command)?,
+            "ui_mcp_open_cli" => {
+                if app.opening_cli { return }
+                if !server.running() { configure_server(mut app, mut server, ServerRequest { running: true })? }
+                queue_open_cli(mut app, scans)?
+            },
+            "ui_mcp_install_cli" => {
+                app.screen.automation.status = platform.install_cli()?
+                app.screen.automation.cli_installed = platform.cli_available()
+            },
+            "ui_self_test" => {
+                app.screen.checks = []
+                let report = dsp.self_test()
+                for item in move report.checks {
+                    app.screen.checks.push(desk.Check { name: item.name, result: item.detail, passed: item.passed })
+                }
+            },
+            _ => fail mixmodel.Error { message: "Unknown desktop request." },
+        }
+    } catch {
+        platform.Error { message } => fail mixmodel.Error { message },
+        bridge.Error { message } => fail mixmodel.Error { message },
+        _ => ?,
+    }
+}
+
+fn recover(mut app: App, commands: std.sync.Channel<engine.Command>, name: str, now: u64)
+    needs { std.sys.Fs } fails { mixmodel.Error } {
+    try {
+        match name {
+            "ui_retry_session_load" => {
+                require(!app.meta.context.running && !app.meta.context.stopping, "Stop the mix before reloading the session.")?
+                let store = app.store.clone()
+                match move store.retry_load(now) {
+                    .Loaded(session) => {
+                        let preview = std.mem.replace(mut app.sounds.preview, .None)
+                        submit_session(app, commands, session) catch {
+                            e => {
+                                app.sounds.preview = move preview
+                                fail e
+                            }
+                        }
+                        app.screen.session = move session
+                        app.sounds.reset()
+                        app.autostart = false
+                        app.nv_route = .None
+                        app.restore_nv = false
+                        changed(mut app, now, false)
+                    },
+                    .Missing => (),
+                    .Failed(message) => set_error(mut app, message),
+                }
+                app.store = move store
+            },
+            "ui_retry_session_save" => { let _ = app.store.flush_now(now, app.screen.session)? },
+            "ui_recover_session" => {
+                require(app.store.is_blocked(), "This session does not need recovery.")?
+                let _ = app.store.backup_and_replace(app.screen.session)?
+            },
+            _ => fail mixmodel.Error { message: "Unknown recovery request." },
+        }
+    } catch {
+        library.Error { message } => {
+            sync_save(mut app)
+            fail mixmodel.Error { message }
+        },
+        _ => ?,
+    }
+    sync_save(mut app)
+}

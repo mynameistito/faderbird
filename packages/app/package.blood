@@ -1,0 +1,24 @@
+Package {
+    name: "faderbird"
+    version: "0.9.2"
+    entry: "faderbird.main"
+    deps: [
+        Dep { name: "mixmodel" }
+        Dep { name: "dsp" }
+        Dep { name: "reports" }
+        Dep { name: "compare" }
+        Dep { name: "library", caps: [.Env, .Fs] }
+        Dep { name: "engine", allow_ffi: true, caps: [.Scheduler, .Clock, .Env, .Fs, .Net, .Process, .Stdio] }
+        Dep { name: "inserts", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "winaudio", allow_ffi: true, caps: [.Env, .Clock, .Stdio] }
+        Dep { name: "portable", allow_ffi: true, caps: [.Env, .Process, .Stdio, .Clock, .Fs] }
+        Dep { name: "virtualmic", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Net, .Process] }
+        Dep { name: "platform", allow_ffi: true, caps: [.Env, .Fs, .Stdio, .Process] }
+        Dep { name: "gateway", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Process, .Net, .Scheduler, .Random] }
+        Dep { name: "desk", allow_ffi: true, caps: [.Fs, .Process] }
+        Dep { name: "brand", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "bridge", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Net, .Random, .Process, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["@indirect"] }
+}

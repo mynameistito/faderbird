@@ -1,0 +1,226 @@
+namespace faderbird
+
+@derive(Copy)
+struct Launch {
+    login: bool = false
+    setup: bool = false
+    updated: bool = false
+    migrate: bool = false
+    start: bool = false
+}
+
+fn launch_options(args: Vec<str>) -> Launch {
+    let flags = Launch {}
+    for arg in args {
+        match arg {
+            "--login" => flags.login = true,
+            "--setup" => flags.setup = true,
+            "--updated" => flags.updated = true,
+            "--migrate-mic" => flags.migrate = true,
+            "--start-mix" => flags.start = true,
+            _ => (),
+        }
+    }
+    if flags.login { flags.start = false }
+    flags
+}
+
+fn default_session(devices: mixmodel.Devices, windows: bool) -> mixmodel.Session {
+    let s = mixmodel.Session {}
+    if windows { mixmodel.add_bus(mut s, mixmodel.virtual_mic()) }
+    for d in devices.inputs {
+        if mixmodel.cable(d) || gateway.is_broadcast_endpoint(d.name) || mixmodel.media(d) { continue }
+        let ch = mixmodel.channel(d, s.outputs.len())
+        ch.mute = !s.inputs.is_empty()
+        s.inputs.push(move ch)
+    }
+    s
+}
+
+struct App {
+    flags: Launch
+    store: library.SessionStore
+    sounds: library.Sounds
+    screen: desk.State
+    meta: reports.Metadata
+    missing: bool = false
+    initial_scan: bool = true
+    autostart: bool = false
+    suspended: bool = false
+    resume: bool = false
+    hidden: bool = false
+    quit: bool = false
+    revision: u64 = 0
+    meters: Option<dsp.Meters> = .None
+    capture_generation: u64 = 0
+    history: History = History {}
+    capture_ids: Map<str, str> = Map.new()
+    pending_sends: Option<PendingSends> = .None
+    resync_after_sends: bool = false
+    marker: Option<bool> = .None
+    retry_at: u64 = 0
+    start_ticket: Option<u64> = .None
+    scan_tickets: Vec<u64> = []
+    next_tickets: Vec<u64> = []
+    scan_again: bool = false
+    scanning: bool = false
+    scanning_plugins: bool = false
+    volume_edits: Map<str, Option<mixmodel.Volume>> = Map.new()
+    opening_cli: bool = false
+    plugin_error: str = ""
+    device_error: str = ""
+    waiting_compare: Option<desk.Action> = .None
+    compare_next: bool = false
+    nv: gateway.Broadcast = gateway.Broadcast {}
+    nv_id: u64 = 0
+    nv_busy: bool = false
+    nv_ticket: Option<u64> = .None
+    nv_detected: bool = false
+    nv_status: str = ""
+    nv_route: Option<bool> = .None
+    pending_nv_id: Option<str> = .None
+    reads_mic: bool = false
+    restore_nv: bool = false
+    refresh_nv: bool = false
+    connecting: bool = false
+    mic_requested: bool = false
+    config_path: str
+}
+
+fn load_app(flags: Launch, paths: library.SettingsPaths, config_path: str) -> App needs { std.sys.Fs } {
+    let (store, outcome) = library.SessionStore.open(paths.session)
+    let screen = desk.State { loading: true, version: VERSION.clone() }
+    screen.automation.port = bridge.DEFAULT_PORT
+    let missing = outcome is .Missing
+    match move outcome {
+        .Loaded(session) => screen.session = move session,
+        .Failed(message) => screen.error = move message,
+        .Missing => (),
+    }
+    let meta = reports.Metadata { loopback_supported: std.os.windows() }
+    meta.context.windows = std.os.windows()
+    let app = App {
+        flags, store: move store, sounds: library.Sounds.open(paths), screen: move screen,
+        meta: move meta, missing, config_path: config_path.clone()
+    }
+    sync_sounds(mut app)
+    sync_save(mut app)
+    app
+}
+
+fn sync_save(mut app: App) {
+    let save = app.store.autosave_status()
+    app.screen.autosave = save.message.clone() ?? ""
+    app.screen.recovery_required = app.store.is_blocked()
+    app.meta.autosave = reports.AutosaveStatus { state: save.state, pending: save.pending, message: save.message }
+}
+
+fn sync_sounds(mut app: App) {
+    app.screen.profiles_problem = app.sounds.profiles.problem()
+    app.screen.presets_problem = app.sounds.presets.problem()
+    app.screen.profiles = []
+    for profile in move app.sounds.profiles.items() {
+        app.screen.profiles.push(desk.Profile { name: profile.name, session: profile.session, revision: profile.revision })
+    }
+    app.screen.presets = []
+    for p in move app.sounds.presets.items() {
+        let builtin = p.built_in()
+        app.screen.presets.push(desk.Preset { name: p.name, description: p.description, builtin, revision: p.revision })
+    }
+    app.meta.presets = Map.new()
+    app.screen.preset_status = Map.new()
+    for ch in app.screen.session.inputs {
+        let info = reports.PresetMatch { current: app.sounds.presets.current(ch) }
+        if app.sounds.alternates.get_view(ch.source.id) is .Some(stages) {
+            info.alternate = .Some(app.sounds.presets.alternate(stages))
+        }
+        app.screen.preset_status.insert(ch.source.id.clone(), desk.PresetStatus {
+            current: info.current.clone(), alternate: info.alternate.clone()
+        })
+        app.meta.presets.insert(ch.source.id.clone(), move info)
+    }
+    app.screen.preview = .None
+    app.meta.preview = .None
+    if app.sounds.preview is .Some(p) {
+        app.screen.preview = .Some(desk.Preview {
+            input: p.source_id.clone(), name: p.preset.clone(), generation: app.sounds.preview_generation
+        })
+        app.meta.preview = .Some(reports.PresetPreview { input: p.source_id.clone(), name: p.preset.clone() })
+    }
+}
+
+priv fn replacement(s: mixmodel.Session, devices: mixmodel.Devices, source: mixmodel.Device) -> Option<mixmodel.Device> {
+    if mixmodel.media(source) || mixmodel.cable(source) || source.name.trim().is_empty() { return .None }
+    let found: Option<mixmodel.Device> = .None
+    for d in devices.inputs {
+        if d.id == source.id { return .None }
+        if d.name != source.name || mixmodel.media(d) || mixmodel.cable(d) { continue }
+        if found.is_some() { return .None }
+        found = .Some(d.clone())
+    }
+    let .Some(candidate) = found else { return .None }
+    for ch in s.inputs {
+        if ch.source.id == candidate.id { return .None }
+        if ch.source.id != source.id && !mixmodel.media(ch.source) && ch.source.name == source.name { return .None }
+    }
+    found
+}
+
+fn sync_devices(mut app: App) {
+    app.meta.missing_inputs = Set.new()
+    app.meta.replacements = Map.new()
+    for ch in app.screen.session.inputs {
+        let d = ch.source
+        let present = false
+        if d.id.starts_with("pid:") {
+            for a in app.screen.devices.apps { if a.id == d.id { present = true } }
+        } else if d.id.starts_with("loopback:") {
+            for bus in app.screen.devices.outputs { if d.id == "loopback:${bus.id}" { present = true } }
+        } else {
+            for mic in app.screen.devices.inputs { if mic.id == d.id { present = true } }
+        }
+        if !present {
+            app.meta.missing_inputs.insert(d.id.clone())
+            if replacement(app.screen.session, app.screen.devices, d) is .Some(next) {
+                app.meta.replacements.insert(d.id.clone(), next.clone())
+            }
+        }
+    }
+}
+
+fn finish_launch(mut app: App, scan_ok: bool) needs { std.sys.Fs } {
+    app.initial_scan = false
+    app.screen.loading = false
+    if app.missing || app.store.is_blocked() {
+        app.screen.session = default_session(app.screen.devices, app.meta.context.windows)
+    }
+    if !app.store.is_blocked() && (!app.missing || scan_ok) {
+        let migrated = app.flags.migrate && mixmodel.migrate_main(mut app.screen.session)
+        if migrated || (app.flags.setup && app.missing) {
+            app.store.save(app.screen.session) catch {
+                library.Error { message } => {
+                    app.screen.error = move message
+                    app.store.schedule(0)
+                }
+            }
+        }
+    }
+    app.autostart = scan_ok && !app.store.is_blocked() && app.screen.error.is_empty() &&
+        (app.flags.start || (!app.missing && !app.flags.setup && app.store.resume_mix()))
+    sync_sounds(mut app)
+    sync_save(mut app)
+    sync_devices(mut app)
+}
+
+fn set_error(mut app: App, message: str) {
+    app.screen.error = message.clone()
+    app.meta.error = message.clone()
+}
+
+fn status(app: App) -> str {
+    reports.get_status(app.screen.session, app.meters, app.meta)
+}
+
+fn require(condition: bool, message: str) fails { mixmodel.Error } {
+    mixmodel.fail_if(!condition, message)?
+}

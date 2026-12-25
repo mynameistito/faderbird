@@ -1,0 +1,57 @@
+namespace faderbird
+
+test "discovery queues keep driver and plugin backpressure off device scans" {
+    let worker = new_discovery()
+    defer release_discovery(move worker)
+    assert worker.submit(.Install)
+    assert !worker.submit(.Repair)
+    assert worker.submit(.Plugins)
+    assert !worker.submit(.Plugins)
+    assert worker.submit(.Devices)
+    assert !worker.submit(.Devices)
+    assert worker.poll().is_none()
+
+    assert worker.plugins.events.try_send(.Plugins { result: .Ok(["first.vst3"]) }).is_ok()
+    assert worker.plugins.events.try_send(.Plugins { result: .Ok(["second.vst3"]) }).is_ok()
+    assert !worker.plugins.events.try_send(.Plugins { result: .Ok([]) }).is_ok()
+    assert worker.devices.events.try_send(.Devices {
+        result: .Ok(mixmodel.Devices {}), driver_installed: false, broadcast_detected: true,
+    }).is_ok()
+    assert worker.poll() is .Some(.Devices { result: .Ok(devices), driver_installed: false, broadcast_detected: true }) &&
+        devices.inputs.is_empty()
+    assert worker.poll() is .Some(.Plugins { result: .Ok(paths) }) && paths[0] == "first.vst3"
+    assert worker.poll() is .Some(.Plugins { result: .Ok(paths) }) && paths[0] == "second.vst3"
+    worker.drivers.jobs.close()
+    assert !worker.submit(.Repair)
+}
+
+test "discovery worker scans the caller's VST3 directory without loading the plugin" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, std.sys.SystemProcess, std.sys.Env.Test,
+            std.tasks.PoolTasks, winaudio.Win, winaudio.Com, portable.Alsa, portable.CoreAudio, virtualmic.Windows,
+            platform.WinFiles, platform.MacDesktop,
+        } {
+            let dir = std.r#test.TempDir.with_prefix("faderbird-scan")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            std.sys.Env.Test.set("CommonProgramFiles", dir.path())
+            std.sys.Env.Test.set("HOME", dir.path())
+            let relative = match std.os.target() {
+                .Windows => "VST3",
+                .MacOs => "Library/Audio/Plug-Ins/VST3",
+                .Linux => ".vst3",
+                .Wasm => return,
+            }
+            let plugins = std.path.join(dir.path(), relative)
+            std.sys.Fs.make_dir_all(plugins)?
+            let file = std.path.join(plugins, "DiscoveryFixture.vst3")
+            std.sys.write_text(file, "Plain text fixture")?
+            let found = with_discovery { worker =>
+                if worker.poll().is_some() || !worker.submit(.Plugins) { return false }
+                worker.plugins.events.recv_timeout(5000000000) is .Ok(.Plugins { result: .Ok(paths) }) &&
+                    paths.contains(file)
+            }
+            assert found
+        }
+    }
+}

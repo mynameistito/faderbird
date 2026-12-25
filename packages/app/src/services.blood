@@ -1,0 +1,231 @@
+namespace faderbird
+
+fn reply(mut server: bridge.Server, ticket: Option<u64>, result: Result<str, bridge.Error>) needs { std.sys.Clock } {
+    if ticket is .Some(id) { let _ = server.respond(id, result) }
+}
+
+fn reject(mut server: bridge.Server, ticket: Option<u64>, message: str) needs { std.sys.Clock } {
+    reply(mut server, ticket, .Err(bridge.Error { message: message.clone() }))
+}
+
+fn pause_returns(mut session: mixmodel.Session) {
+    let returns = mixmodel.routes_to(session, { d => mixmodel.is_mixer(d) || mixmodel.cable(d) })
+    for ch in mut session.inputs {
+        if !mixmodel.broadcast_input(ch) { continue }
+        for j in 0..std.num.min(returns.len(), ch.sends.len()) {
+            if returns[j] { ch.sends[j] = false }
+        }
+    }
+}
+
+fn project_broadcast(mut app: App) {
+    sync_broadcast(mut app.meta, app.nv, app.nv_detected)
+    app.screen.broadcast = broadcast_view(app.nv, app.nv_detected, app.nv_status)
+}
+
+priv fn guard_broadcast(app: App, action: gateway.BroadcastAction) fails { mixmodel.Error } {
+    if !(action is .Device { kind: .Microphone, .. }) { return }
+    require(app.pending_nv_id.is_none(), "Refresh Broadcast to confirm the previous microphone change first.")?
+    let .Some(target) = gateway.pending_mic_name(app.nv, action) else {
+        fail mixmodel.Error { message: "Refresh Broadcast to identify that microphone." }
+    }
+    if target.contains("Faderbird Mic") || target.contains("VoxArc Mic") {
+        require(app.meta.context.mic_connected && has_mic(app.screen.session),
+            "Connect Faderbird Mic and add it in Routing first.")?
+    }
+    require(!mixmodel.feedback(app.screen.session, target),
+        "That microphone would feed Broadcast back into itself. Select a physical mic instead.")?
+}
+
+priv fn validated_broadcast(app: App, name: str, args: str) -> gateway.BroadcastAction fails { mixmodel.Error } {
+    require(!app.nv_busy, "Broadcast request in progress. Retry shortly.")?
+    require(app.pending_sends.is_none(), "Wait for the current send change to finish.")?
+    let action = gateway.action(app.nv, name, args) catch {
+        gateway.BroadcastError { message } => fail mixmodel.Error { message }
+    }
+    guard_broadcast(app, action)?
+    action
+}
+
+fn start_broadcast(mut app: App, commands: std.sync.Channel<engine.Command>, worker: gateway.Worker,
+    name: str, args: str, ticket: Option<u64>) fails { mixmodel.Error } {
+    let action = validated_broadcast(app, name, args)?
+    submit_broadcast(mut app, commands, worker, move action, ticket)?
+}
+
+priv fn submit_broadcast(mut app: App, commands: std.sync.Channel<engine.Command>, worker: gateway.Worker,
+    move action: gateway.BroadcastAction, ticket: Option<u64>) fails { mixmodel.Error } {
+    let refresh = action is .Refresh
+    let pending = gateway.pending_mic_name(app.nv, action)
+    let pending_id: Option<str> = if action is .Device { kind: .Microphone, id } { .Some(id.clone()) } else { .None }
+    let id = app.nv_id + 1
+    let success = worker.submit(.Broadcast { id, snapshot: app.nv.clone(), action })
+    require(success, "The Broadcast worker is unavailable.")?
+    app.nv_id = id
+    app.nv_ticket = ticket
+    app.nv_busy = true
+    app.nv_status = "Waiting for NVIDIA Broadcast…"
+    app.reads_mic = pending_id.is_some() || refresh
+    if pending_id is .Some(selected) {
+        app.restore_nv = false
+        app.pending_nv_id = .Some(selected.clone())
+        app.meta.context.pending_source = pending.clone()
+        if has_mic(app.screen.session) {
+            let d = app.nv.mix_device() ?? .Null
+            app.nv_route = .Some((d.get("id") ?? .Null).as_str() == .Some(selected.clone()))
+        }
+    }
+    if refresh {
+        app.nv.devices = .Null
+        app.meta.refreshing = true
+        update_audio(mut app, commands)?
+    }
+    project_broadcast(mut app)
+}
+
+priv fn confirm_broadcast(mut app: App, now: u64) {
+    if !app.reads_mic || app.nv.transport.is_empty() { return }
+    let .Some(expected) = app.pending_nv_id else { return }
+    let microphones = app.nv.devices.get("microphones") ?? .Null
+    if !(microphones is .List { .. }) { return }
+    for i in 0..microphones.len() {
+        let d = microphones.at(i) ?? .Null
+        if !((d.get("active") ?? .Null).as_bool() ?? false) { continue }
+        let .Some(active) = (d.get("id") ?? .Null).as_str() else { return }
+        if app.nv_route is .Some(choice) && active == expected && has_mic(app.screen.session) &&
+            choice == app.nv.through_mix() && choice != app.screen.session.broadcast_mix {
+            app.screen.session.broadcast_mix = choice
+            app.store.schedule(now)
+        }
+        app.pending_nv_id = .None
+        app.meta.context.pending_source = .None
+        app.nv_route = .None
+        return
+    }
+}
+
+// Broadcast may show only the physical microphone until it notices the new endpoint.
+// A read through MCP can confirm the route, but must never trigger a switch.
+priv fn broadcast_restore(mut app: App, from_mcp: bool) -> Option<gateway.BroadcastAction> {
+    if !app.restore_nv || app.refresh_nv || !app.reads_mic || gateway.mic_name(app.nv).is_empty() {
+        return .None
+    }
+    if !app.screen.session.broadcast_mix || !has_mic(app.screen.session) || app.nv.through_mix() {
+        app.restore_nv = false
+        return .None
+    }
+    if from_mcp { return .None }
+    (try validated_broadcast(app, "route_broadcast_mix", "{}")).ok()
+}
+
+fn receive_broadcast(mut app: App, commands: std.sync.Channel<engine.Command>, worker: gateway.Worker,
+    mut server: bridge.Server, id: u64, move result: Result<gateway.Broadcast, gateway.BroadcastError>, now: u64)
+    needs { std.sys.Clock } fails { mixmodel.Error } {
+    if !app.nv_busy || id != app.nv_id { return }
+    let ticket = std.mem.replace(mut app.nv_ticket, .None)
+    app.nv_busy = false
+    let paused = app.meta.refreshing
+    app.meta.refreshing = false
+    match move result {
+        .Ok(data) => {
+            app.nv = move data
+            app.nv_detected = true
+            app.nv_status = ""
+            confirm_broadcast(mut app, now)
+            if ticket.is_some() { reply(mut server, ticket, .Ok(gateway.broadcast_json(app.nv))) }
+        },
+        .Err(e) => {
+            if app.reads_mic { app.nv.devices = .Null }
+            app.nv.transport = ""
+            app.nv_status = "Broadcast · ${e.message}"
+            reject(mut server, ticket, app.nv_status)
+        }
+    }
+    project_broadcast(mut app)
+    if app.meta.context.running && mixmodel.feedback(app.screen.session, app.meta.context.broadcast_source) {
+        set_mix(mut app, commands, false)?
+        set_error(mut app, "Mix stopped to prevent feedback through NVIDIA Broadcast. Choose a physical mic.")
+    } else if paused { update_audio(mut app, commands)? }
+    if broadcast_restore(mut app, ticket.is_some()) is .Some(action) {
+        submit_broadcast(mut app, commands, worker, move action, .None)?
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct UpdateRequest {
+    version: str
+    confirm: Option<bool> = .None
+}
+
+fn update_request(mut app: App, worker: gateway.Worker, name: str, args: str) fails { mixmodel.Error } {
+    let job: gateway.Job = match name {
+        "ui_check_updates" => .CheckUpdate,
+        "ui_cancel_update" => .CancelUpdate,
+        "ui_open_release" => .OpenReleases,
+        "ui_download_update" | "ui_install_update" => {
+            let request = mixmodel.arguments<UpdateRequest>(args)?
+            require(!request.version.is_empty() && request.version == app.screen.updater.version,
+                "The update changed. Review the new version first.")?
+            if name == "ui_download_update" {
+                require(app.screen.updater.phase == .Available, "Check for an update first.")?
+                .DownloadUpdate
+            } else {
+                require(request.confirm == .Some(true) && app.screen.updater.phase == .Verified,
+                    "Verify and confirm the installer before continuing.")?
+                require(!app.meta.microphone.installing, "Finish the microphone setup first.")?
+                .PrepareInstall
+            }
+        },
+        _ => fail mixmodel.Error { message: "Unknown update action." },
+    }
+    require(worker.submit(move job), "The update worker is unavailable.")?
+    if name == "ui_install_update" { app.screen.updater.phase = .Installing }
+}
+
+fn pump_services(mut app: App, commands: std.sync.Channel<engine.Command>, worker: gateway.Worker,
+    mut server: bridge.Server, now: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let changed = false
+    while worker.poll() is .Some(event) {
+        changed = true
+        match move event {
+            .Broadcast { id, result } => {
+                receive_broadcast(mut app, commands, worker, mut server, id, move result, now) catch {
+                    mixmodel.Error { message } => set_error(mut app, message)
+                }
+            },
+            .ReleasesOpened { result } => {
+                if result is .Err(e) { set_error(mut app, e.message()) }
+            },
+            .Update { status: progress } => app.screen.updater = update_view(progress),
+            .SaveBeforeInstall { ticket } => {
+                let saved = try {
+                    app.store.flush_for_update(now, app.screen.session)?
+                    true
+                } catch {
+                    library.Error { message } => {
+                        set_error(mut app, message)
+                        false
+                    }
+                }
+                sync_save(mut app)
+                if !worker.submit(.FinishInstall { ticket, saved }) {
+                    set_error(mut app, "Could not confirm the pending installer.")
+                }
+            },
+            .InstallerStarted { handoff } => {
+                app.screen.updater.installer_path = handoff.path
+                app.screen.updater.install_command = handoff.apt_command ?? ""
+                if handoff.quit_desktop { app.quit = true }
+            },
+        }
+    }
+    if app.refresh_nv && !app.nv_busy && app.pending_sends.is_none() {
+        changed = true
+        app.refresh_nv = false
+        start_broadcast(mut app, commands, worker, "get_broadcast", "{}", .None) catch {
+            mixmodel.Error { message } => set_error(mut app, message)
+        }
+    }
+    changed
+}

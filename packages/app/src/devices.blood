@@ -1,0 +1,232 @@
+namespace faderbird
+
+fn request_scan(mut app: App, scans: Discovery, ticket: Option<u64>) fails { mixmodel.Error } {
+    if app.scanning || app.scanning_plugins {
+        app.scan_again = true
+        if ticket is .Some(id) { app.next_tickets.push(id) }
+        return
+    }
+    app.scanning = scans.submit(.Devices)
+    app.scanning_plugins = scans.submit(.Plugins)
+    app.plugin_error = if app.scanning_plugins { "" } else { "Cannot start VST3 discovery." }
+    app.device_error = if app.scanning { "" } else { "Cannot start audio device discovery." }
+    require(app.scanning, app.device_error)?
+    require(app.scanning_plugins, app.plugin_error)?
+    if ticket is .Some(id) { app.scan_tickets.push(id) }
+}
+
+fn playback_volume(mut app: App, output: str, percent: Option<f64>, mute: Option<bool>,
+    read_write: |str, Option<f64>, Option<bool>| -> Result<mixmodel.Volume, winaudio.Error>)
+    -> mixmodel.Volume fails { mixmodel.Error } {
+    require(app.meta.context.windows && app.screen.devices.volumes.contains(output),
+        "Choose a Windows speaker or headphone endpoint.")?
+    if percent is .Some(n) { require(n >= 0.0 && n <= 100.0, "Volume must be between 0 and 100 percent.")? }
+    let level = match read_write(output, percent, mute) {
+        .Ok(value) => value,
+        .Err(winaudio.Error { message }) => {
+            // An earlier setter may have succeeded. Keep its readback and surface the original error.
+            if percent.is_some() || mute.is_some() {
+                let observed = read_write(output, .None, .None).ok()
+                observe_volume(mut app, output, observed)
+            }
+            fail mixmodel.Error { message }
+        },
+    }
+    observe_volume(mut app, output, .Some(level))
+    level
+}
+
+priv fn observe_volume(mut app: App, output: str, observed: Option<mixmodel.Volume>) {
+    if observed is .Some(level) { app.screen.devices.volumes.insert(output.clone(), level) }
+    else { let _ = app.screen.devices.volumes.remove(output) }
+    if app.scanning { app.volume_edits.insert(output.clone(), observed) }
+}
+
+priv fn accept_devices(mut app: App, move result: Result<mixmodel.Devices, str>) {
+    app.scanning = false
+    let edits = std.mem.take(mut app.volume_edits)
+    match move result {
+        .Ok(devices) => {
+            for id in edits.keys_view() {
+                let present = for output in devices.outputs {
+                    if output.id == id { break true }
+                } else { false }
+                if present && edits.lookup(id) is .Some(.Some(level)) {
+                    devices.volumes.insert(id.clone(), level)
+                } else { let _ = devices.volumes.remove(id) }
+            }
+            app.screen.devices = move devices
+            app.device_error = ""
+        },
+        .Err(message) => {
+            app.device_error = message.clone()
+            set_error(mut app, message)
+        },
+    }
+}
+
+priv fn accept_plugins(mut app: App, move result: Result<Vec<str>, str>) {
+    app.scanning_plugins = false
+    match move result {
+        .Ok(paths) => {
+            app.meta.context.plugins = paths.clone()
+            app.screen.plugin_paths = move paths
+            app.plugin_error = ""
+        },
+        .Err(message) => {
+            app.plugin_error = message.clone()
+            set_error(mut app, message)
+        },
+    }
+}
+
+fn driver_request(mut app: App, scans: Discovery, repair: bool) fails { mixmodel.Error } {
+    require(app.meta.context.windows, "USB/IP microphone setup requires Windows.")?
+    require(!app.meta.context.running && !app.meta.context.stopping, "Stop the mix before configuring the driver.")?
+    require(!app.meta.context.mic_connected && !app.meta.microphone.connecting, "Faderbird Mic is connected or connecting.")?
+    require(!app.screen.comparison.busy, "Stop voice comparison before configuring the driver.")?
+    if repair { require(app.meta.microphone.driver_installed, "Install the USB/IP driver first.")? }
+    require(scans.submit(if repair { .Repair } else { .Install }), "The driver worker is unavailable.")?
+    app.meta.microphone.connecting = true
+    app.meta.microphone.installing = true
+    app.meta.microphone.error = ""
+    microphone_view(mut app)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TakeRequest {
+    input: str
+    output: Option<str> = .None
+    effect: Option<mixmodel.Fx> = .None
+    after: Option<bool> = .None
+}
+
+priv fn send_take(app: App, commands: std.sync.Channel<engine.Command>, name: str, args: str) fails { mixmodel.Error } {
+    let op: engine.Take = match name {
+        "ui_compare_stop" => .Stop,
+        "ui_compare_discard" => .Clear,
+        _ => {
+            require(!app.meta.context.stopping && !app.meta.microphone.installing && !app.suspended, "Wait for audio to become ready.")?
+            let a = mixmodel.arguments<TakeRequest>(args)?
+            let _ = mixmodel.input_index(app.screen.session, a.input)?
+            match name {
+                "ui_compare_record" => .Record { input: a.input, stage: a.effect },
+                "ui_compare_render" => .Render { input: a.input, stage: a.effect },
+                "ui_compare_play" => {
+                    let .Some(after) = a.after else { fail mixmodel.Error { message: "Choose Before or After." } }
+                    let .Some(output) = a.output else { fail mixmodel.Error { message: "Choose a headphone output." } }
+                    .Play { input: a.input, output, after, stage: a.effect }
+                },
+                _ => fail mixmodel.Error { message: "Unknown voice comparison action." },
+            }
+        },
+    }
+    submit_audio(commands, .Compare {
+        op, session: app.sounds.effective(app.screen.session), devices: app.screen.devices.clone()
+    })?
+}
+
+fn compare_action(mut app: App, commands: std.sync.Channel<engine.Command>, scans: Discovery, name: str, args: str)
+    fails { mixmodel.Error } {
+    if name == "ui_compare_record" || name == "ui_compare_play" {
+        require(app.waiting_compare.is_none(), "Checking audio devices. Try again shortly.")?
+        app.compare_next = app.scanning
+        if !app.scanning {
+            require(scans.submit(.Devices), "Device discovery is busy.")?
+            app.scanning = true
+        } else { app.scan_again = true }
+        app.waiting_compare = .Some(desk.Action { name: name.clone(), args: args.clone() })
+        return
+    }
+    if name == "ui_compare_stop" || name == "ui_compare_discard" { app.waiting_compare = .None }
+    send_take(app, commands, name, args)?
+}
+
+fn stop_comparison(mut app: App, commands: std.sync.Channel<engine.Command>) {
+    app.waiting_compare = .None
+    send_take(app, commands, "ui_compare_discard", "{}") catch {
+        mixmodel.Error { message } => set_error(mut app, message)
+    }
+}
+
+priv fn finish_devices(mut app: App, commands: std.sync.Channel<engine.Command>, mut server: bridge.Server,
+    move result: Result<mixmodel.Devices, str>, installed: bool, detected: bool)
+    needs { Automation } fails { mixmodel.Error } {
+    app.nv_detected = detected || !app.nv.transport.is_empty()
+    app.meta.microphone.driver_installed = installed || app.meta.context.mic_connected
+    accept_devices(mut app, move result)
+    if app.initial_scan {
+        finish_launch(mut app, app.device_error.is_empty())
+        track_fallbacks(mut app)
+        sync_reviews(mut app)
+        start_server(mut app, mut server)
+        app.refresh_nv = app.nv_detected
+        if installed && !app.suspended { connect_mic(mut app, commands)? }
+    } else { sync_devices(mut app) }
+    project_broadcast(mut app)
+    microphone_view(mut app)
+    if !app.compare_next && std.mem.replace(mut app.waiting_compare, .None) is .Some(a) {
+        require(app.device_error.is_empty(), app.device_error)?
+        send_take(app, commands, a.name, a.args)?
+    }
+}
+
+priv fn finish_driver(mut app: App, commands: std.sync.Channel<engine.Command>, move result: Result<(), str>)
+    fails { mixmodel.Error } {
+    app.meta.microphone.connecting = false
+    app.meta.microphone.installing = false
+    match move result {
+        .Ok(()) => {
+            app.meta.microphone.driver_installed = true
+            if !app.suspended { connect_mic(mut app, commands)? }
+        },
+        .Err(message) => {
+            app.meta.microphone.error = message.clone()
+            set_error(mut app, message)
+        }
+    }
+    microphone_view(mut app)
+}
+
+priv fn complete_scans(mut app: App, scans: Discovery, mut server: bridge.Server) -> bool needs { std.sys.Clock } {
+    if app.scanning || app.scanning_plugins { return false }
+    let changed = !app.scan_tickets.is_empty() || app.scan_again
+    if !app.scan_tickets.is_empty() {
+        let error = if !app.device_error.is_empty() { app.device_error.clone() } else { app.plugin_error.clone() }
+        let json = reports.list_devices(app.screen.devices, app.meta)
+        for id in move std.mem.take(mut app.scan_tickets) {
+            if error.is_empty() { reply(mut server, .Some(id), .Ok(json.clone())) }
+            else { reject(mut server, .Some(id), error) }
+        }
+    }
+    if app.scan_again {
+        app.scan_again = false
+        app.compare_next = false
+        app.scan_tickets = std.mem.take(mut app.next_tickets)
+        request_scan(mut app, scans, .None) catch {
+            mixmodel.Error { message } => set_error(mut app, message)
+        }
+    }
+    changed
+}
+
+fn pump_devices(mut app: App, scans: Discovery, commands: std.sync.Channel<engine.Command>, mut server: bridge.Server)
+    -> bool needs { Automation, std.sys.Clock } {
+    let processed = false
+    while scans.poll() is .Some(event) {
+        processed = true
+        try {
+            match move event {
+                .Devices { result, driver_installed, broadcast_detected } =>
+                    finish_devices(mut app, commands, mut server, move result, driver_installed, broadcast_detected)?,
+                .Plugins { result } => accept_plugins(mut app, move result),
+                .Install { result } => finish_driver(mut app, commands, move result)?,
+                .Repair { result } => finish_driver(mut app, commands, move result)?,
+                .OpenCli { result } => finish_open_cli(mut app, move result),
+            }
+        } catch { mixmodel.Error { message } => set_error(mut app, message) }
+    }
+    let scan_changed = complete_scans(mut app, scans, mut server)
+    processed || scan_changed
+}

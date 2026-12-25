@@ -1,0 +1,22 @@
+namespace faderbird
+
+test "a missed playback frame invalidates delivery evidence without marking the output offline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-output-delivery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = lifecycle_app(library.SettingsPaths.in_dir(temp.path()))
+        let mixer = dsp.new_engine(app.screen.session)
+        mixer.meters.frames = 960
+        let id = app.screen.session.outputs[0].device.id.clone()
+        report_capture(mut app, engine.Snapshot { output_last_missed_frames: [480] }, mixer.meters)
+        assert app.meta.last_missed_frames.lookup(id) == .Some(480)
+        assert !app.meta.output_errors.contains(id)
+        assert !reports.delivered_since(app.screen.session, app.meta, 0, 479)
+        assert reports.delivered_since(app.screen.session, app.meta, 0, 480)
+
+        mixer.meters.frames = 1440
+        report_capture(mut app, engine.Snapshot {}, mixer.meters)
+        assert app.meta.last_missed_frames.lookup(id) == .Some(480)
+        assert !app.meta.output_errors.contains(id)
+    }
+}

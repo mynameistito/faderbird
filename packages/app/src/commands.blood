@@ -1,0 +1,220 @@
+namespace faderbird
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+struct Running { running: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VolumeRequest {
+    output: str
+    percent: Option<f64> = .None
+    mute: Option<bool> = .None
+}
+
+fn empty_args(args: str) fails { mixmodel.Error } {
+    let input = mixmodel.arguments<std.json.Value>(args)?
+    require(input.is_object() && input.len() == 0, "This command takes no arguments.")?
+}
+
+fn session_changed(mut app: App, now: u64, save: bool) {
+    if save { app.store.schedule(now) }
+    let _ = app.sounds.revalidate(app.screen.session)
+    track_fallbacks(mut app)
+    sync_sounds(mut app)
+    sync_devices(mut app)
+    sync_save(mut app)
+}
+
+fn changed(mut app: App, now: u64, save: bool) {
+    session_changed(mut app, now, save)
+    session_submitted(mut app)
+}
+
+fn finish_send(mut app: App, receipt: Option<engine.SendReceipt>, now: u64) -> Option<(Option<u64>, bool)> {
+    let .Some(ack) = receipt else { return .None }
+    if !(app.pending_sends is .Some(p) && p.revision == ack.revision) { return .None }
+    let .Some(pending) = std.mem.replace(mut app.pending_sends, .None) else { return .None }
+    if ack.accepted {
+        // The send edit may have crossed a stop or a Broadcast metadata update.
+        for i in 0..app.screen.session.inputs.len() {
+            app.screen.session.inputs[i].sends = pending.sends[i].clone()
+        }
+        session_changed(mut app, now, true)
+        sync_reviews(mut app)
+    }
+    .Some((pending.ticket, ack.accepted))
+}
+
+fn cancel_preview(mut app: App, commands: std.sync.Channel<engine.Command>) {
+    if app.sounds.preview.is_none() { return }
+    let preview = std.mem.replace(mut app.sounds.preview, .None)
+    update_audio(mut app, commands) catch {
+        mixmodel.Error { message } => {
+            app.sounds.preview = move preview
+            set_error(mut app, message)
+            return
+        }
+    }
+    sync_sounds(mut app)
+}
+
+priv fn preview_name(sounds: library.Sounds) -> Option<(str, str)> {
+    if sounds.preview is .Some(p) { return .Some((p.source_id.clone(), p.preset.clone())) }
+    .None
+}
+
+priv fn sounds_command(mut app: App, commands: std.sync.Channel<engine.Command>, name: str, args: str, now: u64)
+    -> str needs { std.sys.Fs } fails { mixmodel.Error } {
+    let next = app.screen.session.clone()
+    let preview = preview_name(app.sounds)
+    let previous_preview = app.sounds.preview.clone()
+    let previous_alternates = app.sounds.alternates.clone()
+    let reply = app.sounds.dispatch(mut next, app.screen.devices, app.meta.context, name, args) catch {
+        library.Error { message } => fail mixmodel.Error { message }
+    }
+    let save = std.json.encode(app.screen.session) != std.json.encode(next)
+    if save || preview != preview_name(app.sounds) {
+        submit_session(app, commands, next) catch {
+            err => {
+                // Saving or deleting a preset may already have invalidated its preview on disk.
+                app.sounds.preview = move previous_preview
+                app.sounds.alternates = move previous_alternates
+                let _ = app.sounds.revalidate(app.screen.session)
+                sync_sounds(mut app)
+                fail err
+            }
+        }
+        app.screen.session = move next
+        changed(mut app, now, save)
+    } else if !name.starts_with("list_") { sync_sounds(mut app) }
+    if name == "recall_profile" {
+        app.nv_route = .None
+        app.restore_nv = false
+        app.autostart = false
+        app.resume = false
+    }
+    match move reply {
+        .Data(data) => move data,
+        .Status => status(app),
+        .Chain(id) => reports.get_chain(app.screen.session, app.meters, app.meta, id)?,
+    }
+}
+
+fn set_volume(mut app: App, args: str) -> str
+    needs { std.Unsafe, winaudio.Win, winaudio.Com } fails { mixmodel.Error } {
+    let a = mixmodel.arguments<VolumeRequest>(args)?
+    let level = playback_volume(mut app, a.output, a.percent, a.mute, |output, percent, mute| {
+        try winaudio.set_volume(output, percent, mute)
+    })?
+    std.json.encode(level)
+}
+
+priv fn verify_plugins(old: mixmodel.Session, next: mixmodel.Session, paths: Vec<str>)
+    needs { std.sys.Fs } fails { mixmodel.Error } {
+    for ch in next.inputs {
+        let .Some(path) = ch.plugin else { continue }
+        if (try mixmodel.input_index(old, ch.source.id)) is .Ok(i) {
+            let prev = old.inputs[i]
+            if prev.plugin == ch.plugin {
+                let stage = ch.stages[mixmodel.stage_index(ch, .Plugin)?]
+                if !stage.on { continue }
+                let before = prev.stages[mixmodel.stage_index(prev, .Plugin)?]
+                if before.on && before.values == stage.values { continue }
+            }
+        }
+        let available = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File | .Dir
+        } catch { std.sys.IoError { .. } => false }
+        require(paths.contains(path) && available, "VST3 effect unavailable at $path. Rescan VST3 folders or select another effect.")?
+    }
+}
+
+// A cached application ID may outlive its process. Recheck the PID and
+// creation time before selecting it or enabling a send, including in a batch.
+priv fn verify_app_routes(old: mixmodel.Session, next: mixmodel.Session) needs { winaudio.Win } fails { mixmodel.Error } {
+    for i in 0..next.inputs.len() {
+        let id = next.inputs[i].source.id
+        if !id.starts_with("pid:") { continue }
+        if (try mixmodel.input_index(old, id)) is .Ok(previous) {
+            let before = mixmodel.active_sends(old, previous)
+            let enabling = for output in mixmodel.active_sends(next, i) {
+                if !before.contains(output) { break true }
+            } else { false }
+            if !enabling { continue }
+        }
+        winaudio.check_app(id) catch {
+            winaudio.Error { .. } => fail mixmodel.Error { message: "App closed or restarted. Refresh and re-add it in Mixer." }
+        }
+    }
+}
+
+fn run_command(mut app: App, commands: std.sync.Channel<engine.Command>, name: str, args: str, now: u64,
+    ticket: Option<u64> = .None)
+    -> str needs { std.sys.Fs, winaudio.Win } fails { mixmodel.Error } {
+    match name {
+        "get_status" => {
+            empty_args(args)?
+            status(app)
+        },
+        "get_chain" => {
+            let id = mixmodel.arguments<mixmodel.InputId>(args)?.input
+            reports.get_chain(app.screen.session, app.meters, app.meta, id)?
+        },
+        "check_signal" => {
+            let id = mixmodel.arguments<mixmodel.InputId>(args)?.input
+            reports.check_signal(app.screen.session, app.meters, app.meta, id)?
+        },
+        "connect_microphone" => {
+            empty_args(args)?
+            connect_mic(mut app, commands)?
+            status(app)
+        },
+        "set_mix" => {
+            let a = mixmodel.arguments<Running>(args)?
+            set_mix(mut app, commands, a.running)?
+            if !a.running {
+                persist_marker(mut app, now)
+                require(app.marker.is_none(), "Could not save mixer restart preference. Retrying automatically.")?
+            }
+            status(app)
+        },
+        "list_presets" | "save_preset" | "delete_preset" | "apply_preset" | "swap_preset" |
+        "preview_preset" | "finish_preset_preview" | "save_profile" | "list_profiles" |
+        "delete_profile" | "recall_profile" => sounds_command(mut app, commands, name, args, now)?,
+        _ => {
+            let next = mixmodel.edit(app.screen.session, app.screen.devices, app.meta.context, name, args)?
+            if name == "add_input" || name == "replace_input" || name == "set_send" || name == "set_sends" {
+                verify_app_routes(app.screen.session, next)?
+            }
+            if (name == "set_send" || name == "set_sends") && submit_live_sends(mut app, commands, next, ticket)? {
+                return status(app)
+            }
+            if name == "set_plugin" || name == "set_effect" { verify_plugins(app.screen.session, next, app.meta.context.plugins)? }
+            if std.json.encode(next) != std.json.encode(app.screen.session) {
+                submit_session(app, commands, next)?
+                if name == "replace_input" {
+                    // Keep the alternate with its channel before revalidation drops the old source ID.
+                    for i in 0..next.inputs.len() {
+                        let old = app.screen.session.inputs[i].source.id
+                        let id = next.inputs[i].source.id
+                        if old != id && app.sounds.alternates.lookup(old) is .Some(stages) {
+                            app.sounds.alternates.insert(id.clone(), move stages)
+                        }
+                    }
+                }
+                if has_mic(app.screen.session) != has_mic(next) {
+                    app.nv_route = .None
+                    app.restore_nv = false
+                }
+                app.screen.session = move next
+                changed(mut app, now, true)
+            }
+            if name == "set_plugin" || name == "set_effect" || name == "move_effect" {
+                let id = (mixmodel.arguments<std.json.Value>(args)?.get("input") ?? .Null).as_str() ?? ""
+                return reports.get_chain(app.screen.session, app.meters, app.meta, id)?
+            }
+            status(app)
+        },
+    }
+}

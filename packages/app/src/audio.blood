@@ -1,0 +1,329 @@
+namespace faderbird
+
+priv const MARKER_WARNING: str = "Could not save mixer restart preference. Retrying automatically."
+
+struct PendingSends {
+    revision: u64
+    sends: Vec<Vec<bool>>
+    ticket: Option<u64>
+}
+
+fn persist_marker(mut app: App, now: u64) needs { std.sys.Fs } {
+    let .Some(running) = app.marker else { return }
+    if now < app.retry_at { return }
+    app.store.remember_mix(running) catch {
+        library.Error { .. } => {
+            app.retry_at = now + 5000
+            if app.screen.error.is_empty() { set_error(mut app, MARKER_WARNING) }
+            return
+        }
+    }
+    app.marker = .None
+    if app.screen.error == MARKER_WARNING { set_error(mut app, "") }
+}
+
+fn has_mic(session: mixmodel.Session) -> bool {
+    for bus in session.outputs { if mixmodel.is_mixer(bus.device) { return true } }
+    false
+}
+
+fn ready_to_start(app: App) fails { mixmodel.Error } {
+    require(!app.screen.loading, "Wait for device discovery before starting the mix.")?
+    require(!app.suspended, "Audio is suspended.")?
+    require(!app.meta.context.stopping, "Audio devices are still closing. Try again in a moment.")?
+    require(!app.meta.microphone.installing, "Wait for microphone setup to finish.")?
+    require(!app.screen.comparison.busy && app.waiting_compare.is_none(), "Stop voice comparison before starting the mix.")?
+    let session = app.screen.session
+    require(!session.inputs.is_empty() && !session.outputs.is_empty(), "Select inputs and outputs first in Routing.")?
+    for ch in session.inputs {
+        require(!mixmodel.active(ch, .Echo) || session.reference.is_some(), "Choose an echo reference in Routing before starting the mix.")?
+    }
+    mixmodel.validate_edit(session, app.meta.context)?
+    if has_mic(session) {
+        require(app.meta.context.mic_connected, "Faderbird Mic is offline. Open Settings → Routing to reconnect.")?
+    }
+}
+
+fn submit_audio(commands: std.sync.Channel<engine.Command>, move cmd: engine.Command) fails { mixmodel.Error } {
+    require(engine.submit(commands, move cmd), "The audio worker is unavailable.")?
+}
+
+fn microphone_view(mut app: App) {
+    let m = reports.microphone_status(app.screen.session, app.meta)
+    let detail = if !m.error.is_empty() { m.error.clone() } else {
+        match m.state {
+            .Unsupported => "Use a system loopback device for the virtual microphone.",
+            .SetupNeeded => "Install the USB/IP driver to use Faderbird Mic.",
+            .Offline => "Faderbird Mic is offline.",
+            .Installing => "Setting up the USB/IP driver…",
+            .Connecting => "Connecting Faderbird Mic…",
+            .Connected => "Faderbird Mic is connected.",
+        }
+    }
+    app.screen.microphone = desk.Microphone {
+        supported: m.supported, installed: m.driver_installed, connected: m.connected,
+        busy: m.connecting || m.installing, status: move detail
+    }
+}
+
+fn connect_mic(mut app: App, commands: std.sync.Channel<engine.Command>) fails { mixmodel.Error } {
+    require(app.meta.context.windows, "Faderbird Mic is only available on Windows.")?
+    require(app.meta.microphone.driver_installed, "Install the USB/IP driver in Settings → Routing first.")?
+    require(!app.meta.microphone.installing, "Microphone setup is in progress.")?
+    if app.meta.context.mic_connected || app.connecting { return }
+    submit_audio(commands, .Connect)?
+    app.connecting = true
+    app.meta.microphone.connecting = true
+    app.meta.microphone.error = ""
+    microphone_view(mut app)
+}
+
+fn sync_reviews(mut app: App) {
+    app.meta.context.reviews = reports.capture_reviews(app.screen.session, app.meters, app.meta)
+    project_meters(mut app.screen, app.meters, app.meta, mut app.history)
+}
+
+fn track_fallbacks(mut app: App) {
+    let next: Map<str, str> = Map.new()
+    for ch in app.screen.session.inputs {
+        if ch.fallback is .Some(d) {
+            if app.capture_ids.lookup(ch.source.id) != .Some(d.id.clone()) {
+                let rev = app.meta.capture_revisions.lookup(ch.source.id) ?? 0
+                app.meta.capture_revisions.insert(ch.source.id.clone(), rev + 1)
+            }
+            next.insert(ch.source.id.clone(), d.id.clone())
+        }
+    }
+    app.capture_ids = move next
+}
+
+fn invalidate_audio(mut app: App) {
+    app.meta.topology_current = false
+    app.meta.current_edit = .None
+    app.meta.capture_errors = Map.new()
+    app.meta.output_errors = Map.new()
+    app.meta.reference_error = .None
+    app.meta.meter_preview_input = .None
+    app.meters = .None
+    sync_reviews(mut app)
+}
+
+priv fn set_mode(mut app: App, mode: desk.MixStatus) {
+    app.screen.mix = mode
+    app.meta.context.running = mode is .Starting | .Live
+    app.meta.context.stopping = mode is .Stopping
+    if !app.meta.context.running {
+        app.meta.plugin_controls = Map.new()
+        app.meta.context.controls = Map.new()
+        app.meta.capture_changes = Map.new()
+        app.meta.media_edits = Map.new()
+        app.meta.last_missed_frames = Map.new()
+        app.history = History {}
+    }
+}
+
+priv fn audition_for(sounds: library.Sounds, next: mixmodel.Session) -> Option<engine.Audition> {
+    let .Some(p) = sounds.preview else { return .None }
+    let .Ok(i) = try mixmodel.input_index(next, p.source_id) else { return .None }
+    if !sounds.presets.preview_valid(next.inputs[i], p) { return .None }
+    .Some(engine.Audition { input: p.source_id.clone(), preset: p.preset.clone() })
+}
+
+// The worker must accept an edit before it can change the displayed or saved session.
+fn submit_session(app: App, commands: std.sync.Channel<engine.Command>, next: mixmodel.Session) fails { mixmodel.Error } {
+    require(app.pending_sends.is_none(), "Wait for the current send change to finish.")?
+    if !app.meta.context.running && !app.screen.comparison.has_take && !app.screen.comparison.busy { return }
+    let session = app.sounds.effective(next)
+    if app.meta.refreshing { pause_returns(mut session) }
+    if !app.meta.context.running {
+        submit_audio(commands, .Compare { op: .Sync, session, devices: mixmodel.Devices {} })?
+    } else {
+        let audition = audition_for(app.sounds, next)
+        submit_audio(commands, .Apply { revision: app.revision + 1, session, audition })?
+    }
+}
+
+// Carry the reviewed meter identity into the worker, where capture can change
+// before the edit reaches the head of the command queue.
+fn submit_live_sends(mut app: App, commands: std.sync.Channel<engine.Command>, next: mixmodel.Session, ticket: Option<u64>) -> bool
+    fails { mixmodel.Error } {
+    require(app.pending_sends.is_none(), "Wait for the current send change to finish.")?
+    if !app.meta.context.running { return false }
+    reports.validate_live_sends(app.screen.session, next, app.meters, app.meta)?
+    let .Some(meters) = app.meters else { return false }
+    let guards: Vec<engine.SendGuard> = []
+    for i in 0..next.inputs.len() {
+        let old = app.screen.session.inputs[i]
+        if old.fallback.is_none() { continue }
+        for j in 0..old.sends.len() {
+            if old.sends[j] || !next.inputs[i].sends[j] { continue }
+            guards.push(engine.SendGuard {
+                input: old.source.id.clone(), capture: engine.capture_identity(app.capture_generation, meters.inputs[i])
+            })
+            break
+        }
+    }
+    if guards.is_empty() { return false }
+    let session = app.sounds.effective(next)
+    if app.meta.refreshing { pause_returns(mut session) }
+    let revision = app.revision + 1
+    submit_audio(commands, .ApplySends { revision, session, audition: audition_for(app.sounds, next), guards })?
+    let sends: Vec<Vec<bool>> = []
+    for ch in next.inputs { sends.push(ch.sends.clone()) }
+    app.pending_sends = .Some(PendingSends { revision, sends, ticket })
+    session_submitted(mut app)
+    true
+}
+
+fn session_submitted(mut app: App) {
+    if app.meta.context.running {
+        app.revision += 1
+        invalidate_audio(mut app)
+    } else {
+        sync_reviews(mut app)
+    }
+}
+
+fn update_audio(mut app: App, commands: std.sync.Channel<engine.Command>) fails { mixmodel.Error } {
+    if app.pending_sends.is_some() {
+        app.resync_after_sends = true
+        return
+    }
+    submit_session(app, commands, app.screen.session)?
+    session_submitted(mut app)
+}
+
+fn set_mix(mut app: App, commands: std.sync.Channel<engine.Command>, running: bool) fails { mixmodel.Error } {
+    app.autostart = false
+    if !running { app.resume = false }
+    if app.meta.context.running == running {
+        if !running { app.marker = .Some(false); app.retry_at = 0 }
+        return
+    }
+    if running {
+        ready_to_start(app)?
+        set_mode(mut app, .Starting)
+        update_audio(mut app, commands) catch {
+            e => {
+                set_mode(mut app, .Standby)
+                fail e
+            }
+        }
+    } else {
+        let rev = app.revision + 1
+        submit_audio(commands, .Stop { revision: rev })?
+        app.revision = rev
+        app.marker = .Some(false)
+        app.retry_at = 0
+        set_mode(mut app, .Stopping)
+        invalidate_audio(mut app)
+    }
+}
+
+priv fn report_mic(mut app: App, mic: virtualmic.Status) {
+    if app.meta.microphone.installing || app.suspended { return }
+    if app.connecting && mic is .Stopped { return }
+    app.connecting = mic is .Connecting
+    app.meta.context.mic_connected = mic is .Connected(_)
+    app.meta.microphone.connecting = app.connecting
+    match mic {
+        .Connected(_) => {
+            if !app.mic_requested {
+                app.refresh_nv = app.nv_detected
+                app.restore_nv = app.refresh_nv && app.screen.session.broadcast_mix &&
+                    has_mic(app.screen.session) && app.pending_nv_id.is_none()
+            }
+            app.mic_requested = true
+            app.meta.microphone.error = ""
+            app.meta.microphone.driver_installed = true
+        },
+        .Failed(message) => {
+            app.mic_requested = false
+            app.meta.microphone.error = message.clone()
+        },
+        _ => (),
+    }
+    microphone_view(mut app)
+}
+
+priv fn report_capture(mut app: App, report: engine.Snapshot, m: dsp.Meters) {
+    app.meta.capture_errors = Map.new()
+    app.meta.output_errors = Map.new()
+    app.meta.plugin_controls = Map.new()
+    app.meta.context.controls = Map.new()
+    app.meta.current_edit = .Some(m.edit)
+    app.meta.reference_error = report.reference_error.clone()
+    app.meta.meter_preview_input = .None
+    if app.sounds.preview is .Some(p) { app.meta.meter_preview_input = .Some(p.source_id.clone()) }
+    for i in 0..m.inputs.len() {
+        let id = app.screen.session.inputs[i].source.id
+        let changes = m.inputs[i].capture_changes
+        if app.capture_generation != report.capture_generation || app.meta.capture_changes.lookup(id) != .Some(changes) {
+            let rev = app.meta.capture_revisions.lookup(id) ?? 0
+            app.meta.capture_revisions.insert(id.clone(), rev + 1)
+            app.meta.capture_changes.insert(id.clone(), changes)
+        }
+        if report.capture_errors.get_cloned(i) is .Some(.Some(message)) {
+            app.meta.capture_errors.insert(id.clone(), message.clone())
+        }
+        if i >= report.controls.len() { continue }
+        let ids: Vec<str> = []
+        let controls: Vec<reports.PluginControl> = []
+        for c in report.controls[i] {
+            ids.push(c.id.clone())
+            controls.push(reports.PluginControl { id: c.id.clone(), name: c.name.clone(), initial: c.value })
+        }
+        app.meta.context.controls.insert(id.clone(), move ids)
+        app.meta.plugin_controls.insert(id.clone(), move controls)
+    }
+    app.capture_generation = report.capture_generation
+    for j in 0..m.outputs.len() {
+        let id = app.screen.session.outputs[j].device.id
+        app.meta.media_edits.insert(id.clone(), m.edit)
+        let missed = app.meta.last_missed_frames.lookup(id) ?? 0
+        if report.output_errors.get_cloned(j) is .Some(.Some(message)) {
+            app.meta.output_errors.insert(id.clone(), message.clone())
+            app.meta.last_missed_frames.insert(id.clone(), m.frames)
+        } else {
+            let reported = report.output_last_missed_frames.get_cloned(j) ?? 0
+            let latest = std.num.min(m.frames, std.num.max(missed, reported))
+            app.meta.last_missed_frames.insert(id.clone(), latest)
+        }
+    }
+}
+
+fn receive_audio(mut app: App, move report: engine.Snapshot) {
+    report_mic(mut app, report.mic)
+    let take = report.comparison
+    app.screen.comparison = desk.Comparison {
+        input: take.input.clone(), status: take.detail.clone(), ready: take.phase is .Ready,
+        busy: take.phase is .Playing | .Recording | .Rendering, recording: take.phase is .Recording,
+        playing: take.phase is .Playing, has_take: !(take.phase is .Empty),
+        duration: take.duration, position: take.position, playing_after: take.playing_after,
+        dry: take.dry.clone(), wet: take.wet.clone()
+    }
+    if report.revision != app.revision { return }
+    if app.meta.context.stopping && report.meters.is_none() {
+        set_mode(mut app, .Standby)
+        sync_reviews(mut app)
+        return
+    }
+    if !app.meta.context.running { return }
+    if report.meters is .Some(m) {
+        if m.frames == 0 || m.inputs.len() != app.screen.session.inputs.len() ||
+            m.outputs.len() != app.screen.session.outputs.len() { return }
+        if app.screen.mix is .Starting {
+            set_mode(mut app, .Live)
+            app.marker = .Some(true)
+            app.retry_at = 0
+        }
+        report_capture(mut app, report, m)
+        app.meters = report.meters
+        app.meta.topology_current = true
+        sync_reviews(mut app)
+    } else if report.error is .Some(message) {
+        set_error(mut app, message)
+        set_mode(mut app, .Standby)
+        invalidate_audio(mut app)
+    }
+}

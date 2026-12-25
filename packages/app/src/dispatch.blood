@@ -1,0 +1,111 @@
+namespace faderbird
+
+fn shared_action(mut app: App, commands: std.sync.Channel<engine.Command>, scans: Discovery,
+    remote: gateway.Worker, name: str, args: str, ticket: Option<u64>, now: u64)
+    -> Option<str> needs { std.sys.Fs, winaudio.Win, winaudio.Com, std.Unsafe } fails { mixmodel.Error } {
+    require(!app.screen.loading, "Wait for Faderbird to finish loading.")?
+    if app.screen.updater.phase == .Installing {
+        let read = name == "get_status" || name == "get_chain" || name == "check_signal" || name.starts_with("list_")
+        let stop = name == "set_mix" && !mixmodel.arguments<Running>(args)?.running
+        require(read || stop, "Wait for the installer to open before changing the mix.")?
+    }
+    match name {
+        "list_devices" => {
+            empty_args(args)?
+            request_scan(mut app, scans, ticket)?
+            .None
+        },
+        "get_broadcast" | "set_broadcast_device" | "set_broadcast_effect" |
+        "set_broadcast_resolution" | "route_broadcast_mix" => {
+            start_broadcast(mut app, commands, remote, name, args, ticket)?
+            .None
+        },
+        "set_playback_volume" => .Some(set_volume(mut app, args)?),
+        _ => {
+            let revision = app.revision
+            let result = run_command(mut app, commands, name, args, now, ticket)?
+            if (name == "set_send" || name == "set_sends") && app.revision != revision && app.pending_sends.is_some() {
+                return .None
+            }
+            if ticket.is_some() && name == "preview_preset" {
+                let input = (mixmodel.arguments<std.json.Value>(args)?.get("input") ?? .Null).as_str() ?? ""
+                desk.request_preset_focus(mut app.screen, input)
+            }
+            if name == "set_mix" && app.screen.mix is .Starting && ticket.is_some() && app.start_ticket.is_none() {
+                app.start_ticket = ticket
+                return .None
+            }
+            .Some(result)
+        },
+    }
+}
+
+fn pump_mcp(mut app: App, commands: std.sync.Channel<engine.Command>, scans: Discovery,
+    remote: gateway.Worker, mut server: bridge.Server, now: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, winaudio.Win, winaudio.Com, std.Unsafe } {
+    if app.start_ticket.is_some() && !(app.screen.mix is .Starting) {
+        let ticket = std.mem.replace(mut app.start_ticket, .None)
+        if app.screen.mix is .Live { reply(mut server, ticket, .Ok(status(app))) }
+        else { reject(mut server, ticket, "Could not start mix. ${app.screen.error}") }
+    }
+    for _ in 0..8 {
+        let .Some(req) = server.poll() else { break }
+        app.screen.automation.tool_calls += 1
+        app.screen.automation.last_tool = req.name.clone()
+        let ticket: Option<u64> = .Some(req.ticket)
+        if req.name.starts_with("ui_") {
+            reject(mut server, ticket, "Only MCP tools are available here.")
+            continue
+        }
+        let response = try shared_action(mut app, commands, scans, remote, req.name, req.args, ticket, now)
+        match move response {
+            .Ok(.Some(json)) => reply(mut server, ticket, .Ok(move json)),
+            .Ok(.None) => (),
+            .Err(mixmodel.Error { message }) => reject(mut server, ticket, message),
+        }
+    }
+}
+
+fn apply_action(mut app: App, view: desk.View, commands: std.sync.Channel<engine.Command>,
+    scans: Discovery, remote: gateway.Worker, mut server: bridge.Server, request: desk.Action, now: u64)
+    needs { Desktop, Automation, winaudio.Win, winaudio.Com } fails { mixmodel.Error } {
+    if !desk.sound_action_current(app.screen, request) {
+        let message = desk.sound_action_stale_message(request)
+        if !message.is_empty() { set_error(mut app, message) }
+        return
+    }
+    let name = request.name
+    let args = request.args
+    if name != "ui_quit" {
+        require(!app.screen.loading, "Wait for the device scan to finish.")?
+    }
+    match name {
+        "ui_retry_session_load" | "ui_retry_session_save" | "ui_recover_session" =>
+            recover(mut app, commands, name, now)?,
+        "ui_install_microphone" | "ui_repair_microphone" =>
+            driver_request(mut app, scans, name == "ui_repair_microphone")?,
+        "ui_compare_record" | "ui_compare_render" | "ui_compare_play" | "ui_compare_stop" | "ui_compare_discard" =>
+            compare_action(mut app, commands, scans, name, args)?,
+        "ui_check_updates" | "ui_cancel_update" | "ui_open_release" | "ui_download_update" | "ui_install_update" =>
+            update_request(mut app, remote, name, args)?,
+        _ => {
+            if name.starts_with("ui_") { desktop_action(mut app, view, mut server, scans, name, args)? }
+            else { let _ = shared_action(mut app, commands, scans, remote, name, args, .None, now)? }
+        },
+    }
+}
+
+fn try_start(mut app: App, commands: std.sync.Channel<engine.Command>) {
+    if app.screen.loading || app.nv_busy || app.refresh_nv ||
+        (app.meta.microphone.connecting && has_mic(app.screen.session)) ||
+        app.meta.context.stopping || app.suspended { return }
+    if app.autostart || app.resume {
+        let resume = app.resume
+        app.autostart = false
+        app.resume = false
+        if !resume && (app.store.is_blocked() || !app.screen.error.is_empty()) { return }
+        set_mix(mut app, commands, true) catch {
+            mixmodel.Error { message } => set_error(mut app, message)
+        }
+    }
+}

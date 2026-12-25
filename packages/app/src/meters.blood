@@ -1,0 +1,298 @@
+namespace faderbird
+
+priv const HISTORY_SIZE: u64 = 80
+priv const SILENCE_DB: f64 = -100.0
+
+@derive(Copy, Eq)
+priv struct CaptureStamp {
+    changes: u64
+    review_revision: u64
+    backup: bool
+    dry_insert: bool
+}
+
+priv struct InputHistory {
+    capture: CaptureStamp
+    preview: Option<str>
+    frames: Vec<[dsp.StageLevel; 17]> = []
+    next: u64 = 0
+}
+
+priv struct MeterTopology {
+    sources: Vec<(mixmodel.Device, Option<mixmodel.Device>)>
+    outputs: Vec<mixmodel.Device>
+    reference: Option<mixmodel.Device>
+}
+
+/// Keep one instance across desktop projections. The desk can switch the
+/// selected input or effect without sending an action to the host.
+pub struct History {
+    priv inputs: Map<str, InputHistory> = Map.new()
+    priv topology: Option<MeterTopology> = .None
+    priv edit: Option<u64> = .None
+    priv frame: u64 = 0
+}
+
+priv fn meter_topology(s: mixmodel.Session) -> MeterTopology {
+    let sources: Vec<(mixmodel.Device, Option<mixmodel.Device>)> = []
+    let outputs: Vec<mixmodel.Device> = []
+    for ch in s.inputs { sources.push((ch.source.clone(), ch.fallback.clone())) }
+    for bus in s.outputs { outputs.push(bus.device.clone()) }
+    MeterTopology { sources: move sources, outputs: move outputs, reference: s.reference.clone() }
+}
+
+priv fn topology_matches(s: mixmodel.Session, previous: Option<MeterTopology>) -> bool {
+    let .Some(topology) = previous else { return false }
+    if topology.sources.len() != s.inputs.len() || topology.outputs.len() != s.outputs.len() ||
+        topology.reference != s.reference { return false }
+    for i in 0..s.inputs.len() {
+        let (source, fallback) = topology.sources[i]
+        if source != s.inputs[i].source || fallback != s.inputs[i].fallback { return false }
+    }
+    for j in 0..s.outputs.len() {
+        if topology.outputs[j] != s.outputs[j].device { return false }
+    }
+    true
+}
+
+priv fn meter_db(level: f32) -> f64 {
+    if dsp.readout_db(level) is .Some(db) { db.to_f64() } else { SILENCE_DB }
+}
+
+priv fn meter_stereo(m: dsp.StereoMeter) -> desk.Stereo {
+    desk.Stereo {
+        left_db: meter_db(m.level[0]), right_db: meter_db(m.level[1]),
+        left_peak_db: meter_db(m.held[0]), right_peak_db: meter_db(m.held[1])
+    }
+}
+
+priv fn capture_label(ch: mixmodel.Channel, m: dsp.InputMeter) -> str {
+    if m.offline { return "Offline" }
+    if !m.backup { return "Primary" }
+    if ch.fallback is .Some(device) { return "Backup · ${device.name}" }
+    "Backup"
+}
+
+priv fn project_input(ch: mixmodel.Channel, live: Option<dsp.InputMeter>, review: Option<mixmodel.CaptureReview>,
+        quiet: Option<mixmodel.Fx>, waiting: str, move notes: Vec<str>) -> desk.InputMeter {
+    let result = desk.InputMeter { id: ch.source.id.clone(), backup_review: review.clone(), capture: waiting.clone(), notes: move notes }
+    if live is .Some(m) {
+        result.capture = capture_label(ch, m)
+        if !m.offline {
+            // The DSP reports a single raw peak. Held peaks belong to its stereo meter.
+            let raw = meter_db(m.raw)
+            result.raw = desk.Stereo { left_db: raw, right_db: raw }
+            result.processed = meter_stereo(m.stereo)
+            result.post_db = meter_db(m.peak)
+        }
+    }
+    if quiet is .Some(effect) { result.first_quiet_effect = mixmodel.label(effect) }
+    result
+}
+
+priv fn record_history(mut trace: InputHistory, m: dsp.InputMeter) {
+    if trace.frames.len() < HISTORY_SIZE {
+        trace.frames.push(m.levels)
+    } else {
+        trace.frames[trace.next] = m.levels
+        trace.next = (trace.next + 1) % HISTORY_SIZE
+    }
+}
+
+priv fn stage_meters(mut stages: Vec<desk.StageMeter>, ch: mixmodel.Channel, trace: InputHistory, m: dsp.InputMeter) {
+    for stage in ch.stages {
+        let index = dsp.stage_index(stage.kind)
+        let level = m.levels[index]
+        let count = trace.frames.len()
+        let before: Vec<f64> = Vec.with_capacity(count)
+        let after: Vec<f64> = Vec.with_capacity(count)
+        for n in 0..count {
+            let sample = trace.frames[(trace.next + n) % count][index]
+            before.push(meter_db(sample.before))
+            after.push(meter_db(sample.after))
+        }
+        stages.push(desk.StageMeter {
+            input: ch.source.id.clone(), effect: stage.kind, before_db: meter_db(level.before), after_db: meter_db(level.after),
+            reduction_db: level.reduction_db.to_f64(),
+            before_history: move before, after_history: move after
+        })
+    }
+}
+
+priv fn project_controls(mut controls: Vec<desk.PluginControl>, ch: mixmodel.Channel, meta: reports.Metadata) {
+    if ch.plugin.is_none() || !mixmodel.active(ch, .Plugin) { return }
+    if meta.plugin_controls.get_view(ch.source.id) is .Some(available) {
+        for control in available.view_of() {
+            controls.push(desk.PluginControl {
+                input: ch.source.id.clone(), id: control.id.clone(), label: control.name.clone(),
+                value: ch.controls.lookup(control.id) ?? control.initial
+            })
+        }
+    }
+}
+
+priv fn update_input_history(ch: mixmodel.Channel, m: dsp.InputMeter, meta: reports.Metadata, revision: u64,
+        move previous: Option<InputHistory>, is_new: bool) -> InputHistory {
+    let stamp = CaptureStamp {
+        changes: m.capture_changes, review_revision: revision, backup: m.backup, dry_insert: m.plugin_meter_dry
+    }
+    let preview: Option<str> = if meta.preview is .Some(p) {
+        if p.input == ch.source.id { .Some(p.name.clone()) } else { .None }
+    } else { .None }
+    let trace = previous ?? InputHistory { capture: stamp, preview: preview.clone() }
+    if trace.capture != stamp || trace.preview != preview {
+        trace = InputHistory { capture: stamp, preview: move preview }
+    }
+    if is_new || trace.frames.is_empty() { record_history(mut trace, m) }
+    trace
+}
+
+priv fn snapshot_current(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: reports.Metadata, history: History) -> bool {
+    if meta.context.stopping || !reports.meters_current(s, meters, meta) { return false }
+    let .Some(m) = meters else { return false }
+    if meta.current_edit is .Some(edit) {
+        if m.edit != edit { return false }
+    }
+    history.edit != .Some(m.edit) || m.frames >= history.frame
+}
+
+priv fn awaiting_capture(meters: Option<dsp.Meters>, meta: reports.Metadata) -> str {
+    if meta.context.stopping { return "Stopping" }
+    if !meta.context.running { return "" }
+    if meters is .Some(m) {
+        if m.frames > 0 { return "Updating meters" }
+    }
+    "Starting"
+}
+
+priv fn loudness_value(value: Option<f32>) -> Option<f64> {
+    if value is .Some(db) { .Some(db.to_f64()) } else { .None }
+}
+
+priv fn has_newer_missed_delivery(meters: Option<dsp.Meters>, meta: reports.Metadata, id: str) -> bool {
+    if meters is .Some(m) {
+        if meta.last_missed_frames.lookup(id) is .Some(missed) { return missed > m.frames }
+    }
+    false
+}
+
+priv fn project_output(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: reports.Metadata,
+        j: u64, current: bool) -> desk.OutputMeter {
+    let bus = s.outputs[j]
+    let result = desk.OutputMeter { id: bus.device.id.clone(), offline: meta.output_errors.contains(bus.device.id) }
+    if !current || bus.mute || result.offline { return result }
+    let .Some(m) = meters else { return result }
+    if m.stereo_outputs.get_cloned(j) is .Some(level) { result.level = meter_stereo(level) }
+    if m.loudness.get_cloned(j) is .Some(loudness) {
+        result.loudness = loudness_value(loudness.momentary_lufs)
+        result.short_loudness = loudness_value(loudness.short_term_lufs)
+        result.true_peak = loudness_value(loudness.true_peak_dbtp)
+        result.protection_reduction = loudness.protection_db.to_f64()
+    }
+    result.duck_reduction = reports.duck_reduction_db(s, meters, meta, j).to_f64()
+    result
+}
+
+priv fn project_route(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: reports.Metadata,
+        i: u64, j: u64, missed: bool) -> desk.RouteMeter {
+    let path = reports.route(s, meters, meta, i, j)
+    let input = s.inputs[i].source.id
+    let output = s.outputs[j].device.id
+    if path.passing && missed {
+        return desk.RouteMeter {
+            input: input.clone(), output: output.clone(), diagnosis: "Updating meters", label: "Updating meters",
+            summary: "Waiting for fresh live readings matching the current routing. Hold on before judging silence."
+        }
+    }
+    let why = reports.why_silent(s, meters, meta, i, .Some(j))
+    let diagnosis = if path.signal_present { "Route open" } else { why.status.clone() }
+    let (first_call_raw, first_call_signal, guide_reading) = first_call_projection(s, meters, meta, i, j)
+    desk.RouteMeter {
+        input: input.clone(), output: output.clone(), diagnosis: move diagnosis, passing: path.passing,
+        label: path.label.clone(), summary: why.summary.clone(), duck_reduction: path.duck_reduction_db.to_f64(),
+        contribution_db: meter_db(path.contribution), first_call_raw, first_call_signal, guide_reading
+    }
+}
+
+priv fn first_call_projection(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: reports.Metadata,
+        i: u64, j: u64) -> (bool, bool, Option<desk.GuideReading>) {
+    let id = s.inputs[i].source.id
+    if mixmodel.media(s.inputs[i].source) || !reports.first_call_current(s, meters, meta, i, j) { return (false, false, .None) }
+    let .Some(report) = meters else { return (false, false, .None) }
+    let .Some(m) = reports.live_input(s, meters, meta, i) else { return (false, false, .None) }
+    if m.backup || m.offline { return (false, false, .None) }
+    let path = reports.first_call_route(s, meters, meta, i, j)
+    let revision = if meta.capture_revisions.lookup(id) is .Some(revision) { revision }
+        else if meta.context.reviews.get_view(id) is .Some(review) { review.revision }
+        else { 0 }
+    let reading = desk.GuideReading {
+        edit: report.edit, frame: report.frames, capture_changes: m.capture_changes, capture_revision: revision,
+        last_missed: meta.last_missed_frames.lookup(s.outputs[j].device.id) ?? report.frames,
+        passing: path.passing
+    }
+    (m.window.raw >= reports.FLOOR, path.passing && path.signal_present, .Some(reading))
+}
+
+pub fn project_meters(mut state: desk.State, meters: Option<dsp.Meters>, meta: reports.Metadata, mut history: History) {
+    if !topology_matches(state.session, history.topology) {
+        history = History { topology: .Some(meter_topology(state.session)) }
+    }
+    let current = snapshot_current(state.session, meters, meta, history)
+    let guarded = meta.clone()
+    guarded.topology_current = current
+    let frame: u64 = 0
+    let edit: Option<u64> = .None
+    if current {
+        if meters is .Some(m) {
+            frame = m.frames
+            edit = .Some(m.edit)
+        }
+    }
+    if edit != history.edit { history.inputs = Map.new() }
+    let previous = std.mem.replace(mut history.inputs, Map.new())
+    let is_new = frame != history.frame
+    if current || !meta.context.running || meta.context.stopping || meters.is_none() {
+        history.edit = edit
+        history.frame = frame
+    }
+
+    state.input_meters = []
+    state.stage_meters = []
+    state.plugin_controls = []
+    state.output_meters = []
+    state.route_meters = []
+    let stale_mix = Vec.filled(state.session.outputs.len(), false)
+    let awaiting = awaiting_capture(meters, meta)
+    for i in 0..state.session.inputs.len() {
+        let ch = state.session.inputs[i]
+        let live = reports.live_input(state.session, meters, guarded, i)
+        let review = reports.capture_review(state.session, meters, guarded, i)
+        let quiet = reports.first_quiet_effect(state.session, meters, guarded, i)
+        state.input_meters.push(project_input(ch, live, review, quiet, awaiting, reports.route_notes(state.session, meters, guarded, i)))
+
+        if live is .Some(m) {
+            project_controls(mut state.plugin_controls, ch, guarded)
+            if !m.offline {
+                let revision = if review is .Some(r) { r.revision } else { 0 }
+                let trace = update_input_history(ch, m, guarded, revision, previous.remove(ch.source.id), is_new)
+                stage_meters(mut state.stage_meters, ch, trace, m)
+                history.inputs.insert(ch.source.id.clone(), move trace)
+            }
+        } else {
+            for j in 0..stale_mix.len() {
+                if reports.enabled(state.session, i, j) && !ch.mute { stale_mix[j] = true }
+            }
+        }
+    }
+    let missed_outputs: Vec<bool> = []
+    for j in 0..state.session.outputs.len() {
+        let missed = has_newer_missed_delivery(meters, guarded, state.session.outputs[j].device.id)
+        missed_outputs.push(missed)
+        state.output_meters.push(project_output(state.session, meters, guarded, j, current && !missed && !stale_mix[j]))
+    }
+    for i in 0..state.session.inputs.len() {
+        for j in 0..state.session.outputs.len() {
+            state.route_meters.push(project_route(state.session, meters, guarded, i, j, missed_outputs[j]))
+        }
+    }
+}
