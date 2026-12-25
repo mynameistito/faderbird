@@ -1,0 +1,138 @@
+namespace bridge
+
+priv const FORWARD_NS: u64 = 25000000000
+
+priv struct LineReader {
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    at: u64 = 0
+}
+
+priv enum Line {
+    Data(str),
+    Invalid,
+    Eof
+}
+
+priv fn read_input_line(mut reader: LineReader) -> Line needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let oversized = false
+    loop {
+        if reader.at == reader.buffer.len() {
+            reader.buffer.clear()
+            reader.at = 0
+            if std.sys.Stdio.read_in_max(mut reader.buffer, READ_CHUNK)? == 0 {
+                if data.is_empty() && !oversized {
+                    return .Eof
+                }
+                break
+            }
+        }
+        let from = reader.at
+        while reader.at < reader.buffer.len() && reader.buffer.byte(reader.at) != 10 {
+            reader.at += 1
+        }
+        if data.len() + reader.at - from > LIMIT + 1 {
+            oversized = true
+        }
+        if !oversized {
+            data.push_bytes(reader.buffer.view_of()[from..reader.at])
+        }
+        if reader.at < reader.buffer.len() {
+            reader.at += 1
+            let size = data.len()
+            if !oversized && size > 0 && data.byte(size - 1) == 13 {
+                data.truncate(size - 1)
+            }
+            break
+        }
+    }
+    if oversized || data.len() > LIMIT {
+        return .Invalid
+    }
+    let line = data.to_str() catch { std.Malformed { .. } => return .Invalid }
+    .Data(line)
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { .. } => fail problem("Could not write to stdout")
+    }
+}
+
+priv fn forward(path: str, message: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } fails { Error } {
+    let config = Config.load(path)?
+    if !config.enabled {
+        fail problem("MCP is off in Faderbird")
+    }
+    let token = config.token()?
+    let host = "127.0.0.1:${config.port.to_u64()}"
+    let deadline = std.sys.Clock.now() + FORWARD_NS
+    let request = "POST /mcp HTTP/1.1\r\nHost: $host\r\nAuthorization: Bearer $token\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: $PROTOCOL_VERSION\r\nContent-Type: application/json\r\nContent-Length: ${message.len()}\r\nConnection: close\r\n\r\n$message"
+    try {
+        let timeout = std.sys.poll_timespec(.Some(FORWARD_NS))
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(config.port), timeout)?
+        let stream = http.Socket.from_fd(move fd)?
+        defer stream.close_before(0)
+        stream.write_all(request, deadline)?
+        let wire = std.bytes.Bytes.new()
+        while wire.len() <= MAX_RESPONSE + http.MAX_HEAD {
+            if stream.read(mut wire, READ_CHUNK, deadline)? == 0 {
+                break
+            }
+        }
+        let reply = http.parse_reply_bounded(wire.view_of(), false, MAX_RESPONSE)?
+        if reply.status != 200 {
+            fail problem("Faderbird rejected the MCP request.")
+        }
+        let body = http.body_text(reply)?
+        let data = std.json.Value.parse(body)?
+        if field(data, "id").encode() != id || string(data, "jsonrpc") != "2.0" {
+            fail problem("Unexpected response")
+        }
+        body
+    } catch {
+        Error { message: detail } => fail problem(detail),
+        _ => fail problem(OFFLINE)
+    }
+}
+
+priv fn forward_tool_call(path: str, message: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } {
+    forward(path, message, id) catch {
+        Error { .. } => tool_failure(id, OFFLINE)
+    }
+}
+
+pub fn stdio(path: str) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } {
+    let reader = LineReader {}
+    loop {
+        let line = read_input_line(mut reader) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("faderbird  Could not read from stdin")
+                return 1
+            }
+        }
+        let reply = match line {
+            .Eof => return 0,
+            .Invalid => rpc_error("null", -32700, "Invalid or oversized JSON request"),
+            .Data(message) => {
+                if message.trim().is_empty() {
+                    continue
+                }
+                match parse_rpc(message) {
+                    .Notification => continue,
+                    .Reply(data) => data,
+                    .Call(call) => forward_tool_call(path, message, call.id)
+                }
+            }
+        }
+        write_line(reply) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("faderbird  $message")
+                return 1
+            }
+        }
+    }
+}

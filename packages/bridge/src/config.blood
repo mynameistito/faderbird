@@ -1,0 +1,166 @@
+namespace bridge
+
+pub const DEFAULT_PORT: u16 = 47381
+
+@derive(std.Json)
+pub struct Config {
+    pub port: u16,
+    pub enabled: bool,
+    priv protected_key: Vec<u8>
+}
+
+priv fn new_config() -> Config {
+    Config { port: DEFAULT_PORT, enabled: true, protected_key: [] }
+}
+
+pub fn Config.path() -> str needs { std.sys.Env } fails { Error } {
+    if std.os.target() is .Windows {
+        let .Some(dir) = std.sys.Env.var("LOCALAPPDATA") else { fail problem("Local app data unavailable") }
+        return join_path(join_path(dir, "VoxArc"), "mcp.json")
+    }
+    let .Some(dir) = std.sys.Env.var("HOME") else { fail problem("Home directory unavailable") }
+    join_path(dir, ".config/voxarc/mcp.json")
+}
+
+priv fn join_path(dir: str, leaf: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, leaf)
+}
+
+priv fn config_url(config: Config) -> str {
+    let port = config.port.to_u64()
+    "http://127.0.0.1:$port/mcp"
+}
+
+pub fn Config.load(path: str) -> Config needs { std.sys.Fs } fails { Error } {
+    try {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 16384)?
+        let config = std.json.decode<Config>(data.to_str()?)?
+        if config.port < 1024 {
+            fail problem("Port must be between 1024 and 65535")
+        }
+        config
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
+            fail problem("Could not read MCP settings. Apply to reset them."),
+        e => fail e
+    }
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let alphabet = "0123456789abcdef"
+    let result = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for byte in bytes {
+        result.push_byte(alphabet.byte((byte >> 4).to_u64()))
+        result.push_byte(alphabet.byte((byte & 15).to_u64()))
+    }
+    result.to_str() ?? ""
+}
+
+@repr(C)
+@derive(Copy)
+priv struct DataBlob {
+    length: u32,
+    data: u64
+}
+
+@target(os: "windows")
+pub extern service ProtectData {
+    fn protect(input: DataBlob, description: u64, entropy: u64, reserved: u64, prompt: u64, flags: u32, mut output: DataBlob) -> i32 = "CryptProtectData"
+    fn unprotect(input: DataBlob, description: u64, entropy: u64, reserved: u64, prompt: u64, flags: u32, mut output: DataBlob) -> i32 = "CryptUnprotectData"
+    fn allocate(flags: u32, length: u64) -> std.ffi.MutPtr<u8> = "LocalAlloc"
+    fn free(buffer: std.ffi.MutPtr<u8>) -> u64 = "LocalFree"
+}
+
+priv fn dpapi(bytes: [u8], encrypt: bool) -> Vec<u8> needs { ProtectData, std.Unsafe } fails { Error } {
+    if !(std.os.target() is .Windows) {
+        fail problem("Windows data protection is unavailable.")
+    }
+    {
+        let input_ptr = ProtectData.allocate(0, bytes.len())
+        if input_ptr.is_null() {
+            fail problem("Could not protect MCP key.")
+        }
+        defer { let _ = ProtectData.free(input_ptr) }
+        for i in 0..bytes.len() {
+            input_ptr.write_at(i, bytes[i])
+        }
+        defer {
+            for i in 0..bytes.len() {
+                input_ptr.write_at(i, 0)
+            }
+        }
+        let input = DataBlob { length: bytes.len().to_u32(), data: input_ptr.raw() }
+        let output = DataBlob { length: 0, data: 0 }
+        let ok = if encrypt {
+            ProtectData.protect(input, 0, 0, 0, 0, 1, mut output)
+        } else {
+            ProtectData.unprotect(input, 0, 0, 0, 0, 1, mut output)
+        }
+        if ok == 0 || output.data == 0 {
+            fail problem("Invalid key. Reset it in Faderbird.")
+        }
+        let output_ptr = std.ffi.MutPtr.from_raw<u8>(output.data)
+        defer { let _ = ProtectData.free(output_ptr) }
+        let result: Vec<u8> = []
+        for i in 0..output.length.to_u64() {
+            result.push(output_ptr.read_at(i))
+        }
+        defer {
+            if !encrypt {
+                for i in 0..output.length.to_u64() {
+                    output_ptr.write_at(i, 0)
+                }
+            }
+        }
+        result
+    }
+}
+
+pub fn Config.token(config: Config) -> str needs { ProtectData, std.Unsafe } fails { Error } {
+    let key = if std.os.target() is .Windows {
+        dpapi(config.protected_key.view_of(), false)?
+    } else {
+        config.protected_key.clone()
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    if key.len() != 32 {
+        fail problem("Invalid key. Reset it in Faderbird.")
+    }
+    hex(key.view_of())
+}
+
+priv fn generate_key(mut config: Config) needs { std.sys.Random, ProtectData, std.Unsafe } fails { Error } {
+    let key = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => fail problem("System random generator failed")
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    config.protected_key = if std.os.target() is .Windows {
+        dpapi(key.view_of(), true)?
+    } else {
+        key.clone()
+    }
+}
+
+priv fn save_settings(config: Config, path: str) needs { std.sys.Fs } fails { Error } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) catch {
+        std.NotFound { .. } => fail problem("Invalid MCP settings path")
+    }
+    let action = "create settings folder"
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        action = "create temporary settings file"
+        let bytes = std.json.encode(config)
+        let file = std.sys.AtomicFile.create(path, 384)?
+        action = "write settings"
+        file.write_all(bytes) catch {
+            err => {
+                file.abort()
+                fail err
+            }
+        }
+        action = "publish settings"
+        std.sys.AtomicFile.commit_with(move file, .Some(.Stable))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("Could not save MCP settings. Could not $action: ${kind.message()}")
+    }
+}

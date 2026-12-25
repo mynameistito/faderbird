@@ -1,0 +1,168 @@
+namespace bridge
+
+priv fn desktop(args: Vec<str>) -> u8 needs { Desktop, std.sys.Stdio } fails { Error } {
+    let op = option(args, 0)
+    if args.is_empty() || (args.len() == 1 && (op == "help" || op == "--help" || op == "-h")) {
+        write_line(UI_HELP)?
+        return 0
+    }
+    let count: u64 = match op {
+        "list" | "open" => 1,
+        "press" | "focus" | "scroll" => 2,
+        "set" => 3,
+        _ => fail problem(UI_HELP)
+    }
+    if args.len() != count && (args.len() != count + 1 || option(args, count) != "--json") {
+        fail problem(UI_HELP)
+    }
+    if op == "open" && !std.os.windows() {
+        fail problem("faderbird ui open is available only on Windows. Open Faderbird from your desktop.")
+    }
+    if count > 1 {
+        let selector = option(args, 1)
+        if selector.is_empty() || selector == "name:" || selector == "node:" {
+            fail problem("Missing control ID or name. Run faderbird ui list.")
+        }
+    }
+    Desktop.run(args)
+}
+
+priv fn desktop_exe() -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let binary = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => fail problem("Install the Faderbird desktop app first")
+    }
+    let flavor = std.path.host_flavor()
+    let dir = std.path.parent_in(flavor, binary) catch {
+        std.NotFound { .. } => fail problem("Install the Faderbird desktop app first")
+    }
+    if std.os.windows() {
+        let name = std.path.file_name_in(flavor, binary) ?? ""
+        let lower = std.text.ascii_lower_str(name)
+        if lower == "faderbird-cli.exe" {
+            return join_path(dir, "Faderbird.exe")
+        }
+        if lower != "faderbird.exe" {
+            fail problem("Run the installed faderbird command or the bundled faderbird-cli.exe")
+        }
+        let .Some(local) = std.sys.Env.var("LOCALAPPDATA") else { fail problem("Local app data unavailable") }
+        return join_path(join_path(join_path(local, "Programs"), "Faderbird"), "Faderbird.exe")
+    }
+    join_path(dir, "faderbird")
+}
+
+priv fn self_test() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let cmd = std.sys.command(desktop_exe()?)
+    std.sys.arg(mut cmd, "--self-test")
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail problem("Install the Faderbird desktop app first")
+    }
+    try {
+        std.sys.Stdio.write_out(result.stdout)?
+        std.sys.Stdio.write_err_bytes(result.stderr)?
+    } catch {
+        std.sys.IoError { .. } => fail problem("Could not write the offline audio report")
+    }
+    if result.status is .Code { code: 0 } {
+        return 0
+    }
+    fail problem("Faderbird self-test failed (${result.status})")
+}
+
+priv fn dispatch(path: str, args: Vec<str>, interactive: bool) -> u8
+    needs { Desktop, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Fs,
+        std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } fails { Error } {
+    let base: u64 = if option(args, 0) == "--json" { 1 } else { 0 }
+    let cmd = option(args, base)
+    let sub = option(args, base + 1)
+    if cmd == "ui" || (cmd == "help" && sub == "ui" && args.len() == base + 2) {
+        return desktop(if cmd == "ui" { args.slice(base + 1, args.len()) } else { [] })?
+    }
+    if cmd == "self-test" || (cmd == "help" && sub == "self-test" && args.len() == base + 2) {
+        if cmd == "help" || ((sub == "--help" || sub == "-h") && args.len() == base + 2) {
+            write_line(TEST_HELP)?
+            return 0
+        }
+        if args.len() != base + 1 {
+            fail problem(TEST_HELP)
+        }
+        return self_test()?
+    }
+    if args.len() == 1 && cmd == "--version" {
+        write_line("faderbird $VERSION")?
+        return 0
+    }
+    execute(path, args, interactive)?
+}
+
+priv fn shell(path: str) -> u8
+    needs { Desktop, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Fs,
+        std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } fails { Error } {
+    write_line("Faderbird CLI  •  ${catalog().len()} tools  •  help, status, chain --input C1U, exit")?
+    let _status: u8 = execute(path, ["status"], true) catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        }
+    }
+    let reader = LineReader {}
+    loop {
+        let line = try {
+            std.sys.Stdio.write_out("\nfaderbird> ")?
+            read_input_line(mut reader)?
+        } catch {
+            std.sys.IoError { .. } => fail problem("Could not read the interactive command")
+        }
+        match line {
+            .Eof => return 0,
+            .Invalid => std.sys.Stdio.eprintln("Invalid or oversized command."),
+            .Data(input) => {
+                let args = shell_words(input) catch {
+                    Error { message } => {
+                        std.sys.Stdio.eprintln(message)
+                        continue
+                    }
+                }
+                let cmd = option(args, 0)
+                if args.is_empty() {
+                    continue
+                }
+                if args.len() == 1 && (cmd == "exit" || cmd == "quit") {
+                    return 0
+                }
+                let _status: u8 = dispatch(path, args, true) catch {
+                    Error { message } => {
+                        std.sys.Stdio.eprintln("Error  $message")
+                        1
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn cli_at(args: Vec<str>, path: str) -> u8
+    needs { Desktop, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Fs,
+        std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } {
+    if args.len() == 1 && option(args, 0) == "--mcp-stdio" {
+        return stdio(path)
+    }
+    try {
+        if args.len() == 1 && option(args, 0) == "shell" {
+            shell(path)?
+        } else {
+            dispatch(path, args, false)?
+        }
+    } catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln("faderbird  $message")
+            1
+        }
+    }
+}
+
+pub fn cli(args: Vec<str>) -> u8
+    needs { Desktop, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Fs,
+        std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } {
+    let path = Config.path() ?? ""
+    cli_at(args, path)
+}

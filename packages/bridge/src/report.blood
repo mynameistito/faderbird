@@ -1,0 +1,288 @@
+namespace bridge
+
+priv fn number(value: std.json.Value) -> str {
+    let .Some(x) = value.as_f64() else { return "silent" }
+    std.text.show(x.to_f32())
+}
+
+priv fn decimal(data: std.json.Value, key: str, fallback: str) -> str {
+    let .Some(value) = field(data, key).as_f64() else { return fallback.clone() }
+    std.text.fmt_f64_fixed_ties_even(value, 1)
+}
+
+priv fn optional_line(mut out: str, data: std.json.Value, key: str, prefix: str) {
+    if field(data, key).as_str() is .Some(message) {
+        out.push("$prefix$message\n")
+    }
+}
+
+priv fn diagnosis(mut out: str, data: std.json.Value) {
+    let value = field(data, "why_silent")
+    if field(value, "summary").as_str() is .Some(summary) {
+        let status = string(value, "status")
+        out.push("    Why silent?  $status  $summary")
+        if field(value, "action").as_str() is .Some(action) {
+            out.push("  [$action]")
+        }
+        out.push("\n")
+    }
+}
+
+priv fn backup(mut out: str, data: std.json.Value) {
+    if flag(data, "using_fallback") {
+        let source = field(data, "active_source")
+        if field(source, "name").as_str() is .Some(name) && field(source, "id").as_str() is .Some(id) {
+            out.push("    Capturing from backup  $name  [$id]\n")
+        }
+    }
+}
+
+priv fn signal(mut out: str, s: std.json.Value) {
+    let name = string(s, "name")
+    let raw = decimal(s, "raw_peak_db", "—")
+    let processed = decimal(s, "processed_peak_db", "—")
+    let muted = decimal(s, "post_mute_peak_db", "—")
+    let compression = decimal(s, "compression_db", "—")
+    let limiting = decimal(s, "limiting_db", "—")
+    out.push("$name   raw $raw dB   processed $processed dB   after mute $muted dB\n")
+    out.push("Reduction   compressor $compression dB   limiter $limiting dB\n")
+    backup(mut out, s)
+    optional_line(mut out, s, "first_quiet_effect", "    First quiet effect  ")
+    let routes = field(s, "routes")
+    if routes.len() == 0 {
+        diagnosis(mut out, s)
+    }
+    for i in 0..routes.len() {
+        let route = item(routes, i)
+        let name = string(route, "name")
+        let mode = string(route, "mode")
+        let status = field(route, "status").as_str() ?? (
+            if field(route, "send").as_bool() == .Some(false) { "send off" }
+            else if flag(route, "mute") { "muted" }
+            else if flag(route, "passing") { "routed" }
+            else { "blocked" }
+        )
+        let contribution = decimal(route, "contribution_peak_db", "—")
+        let mix = field(route, "mix")
+        let lufs = decimal(mix, "short_term_lufs", "—")
+        let peak = decimal(mix, "true_peak_dbtp", "—")
+        out.push("$name   $mode   $status   input est. $contribution dB   mix $lufs LUFS (3s)   $peak dBTP\n")
+        if (field(route, "duck_reduction_db").as_f64() ?? 0.0) >= 0.05 {
+            let level = decimal(route, "duck_reduction_db", "0.0")
+            out.push("  Media ducking   $level dB reduction\n")
+        }
+        diagnosis(mut out, route)
+    }
+    let notes = field(s, "notes")
+    for i in 0..notes.len() {
+        let note = item(notes, i).as_str() ?? ""
+        out.push("• $note\n")
+    }
+}
+
+priv fn padded(value: str, width: u64) -> str {
+    let output = ""
+    std.text.push_pad_end(mut output, value, width, std.text.Char(32))
+    output
+}
+
+priv fn right(value: str, width: u64) -> str {
+    let output = ""
+    std.text.push_pad_start(mut output, value, width, std.text.Char(32))
+    output
+}
+
+priv fn availability(channel: std.json.Value, input: bool) -> str {
+    if flag(channel, "offline") {
+        if string(channel, "id").starts_with("pid:") {
+            return if flag(channel, "solo") { "  offline (solo on, clear all solos to hear blocked inputs)" } else { "  offline (re-add app)" }
+        }
+        if !input {
+            return "  offline"
+        }
+        if field(channel, "replacement_candidate").is_object() {
+            return "  check mic ID (input replace)"
+        }
+        return "  reconnecting"
+    }
+    if flag(channel, "using_fallback") { "  backup mic" } else { "" }
+}
+
+priv fn duck(channel: std.json.Value) -> str {
+    let value = field(channel, "duck_db")
+    let .Some(level) = value.as_f64() else { return "" }
+    if level == 0.0 {
+        return "  duck off"
+    }
+    let configured = number(value)
+    let live = decimal(channel, "duck_reduction_db", "0.0")
+    "  duck $configured dB  live reduction $live dB"
+}
+
+priv fn status_channel(mut out: str, list: str, channel: std.json.Value) {
+    let input = list == "inputs"
+    let name = padded(string(channel, "name"), 30)
+    let level = if field(channel, "peak_db").is_number() { "${decimal(channel, "peak_db", "silent")} dB" } else { "silent" }
+    let state = padded(if flag(channel, "mute") { "mute" } else if flag(channel, "solo") { "solo" } else { "on" }, 4)
+    let gain = right(number(field(channel, "gain_db")), 5)
+    let avail = availability(channel, input)
+    let details = if input {
+        "$avail  -> ${field(channel, "sends").encode()}"
+    } else if field(channel, "mode").as_str() is .Some(mode) {
+        "$avail  $mode${duck(channel)}"
+    } else {
+        "$avail${duck(channel)}"
+    }
+    out.push("  ${padded(list, 6)} $name $state   gain $gain dB   ${right(level, 10)}$details\n")
+    if input {
+        backup(mut out, channel)
+        diagnosis(mut out, channel)
+        optional_line(mut out, channel, "first_quiet_effect", "    First quiet effect  ")
+    }
+    let stereo = field(channel, if input { "processed_stereo" } else { "stereo" })
+    if stereo.is_object() {
+        let prefix = if input { "pre-mute " } else { "" }
+        let left = decimal(stereo, "left_db", "-inf")
+        let right_level = decimal(stereo, "right_db", "-inf")
+        let left_hold = decimal(stereo, "left_hold_db", "-inf")
+        let right_hold = decimal(stereo, "right_hold_db", "-inf")
+        out.push("    ${prefix}L $left  R $right_level dBFS   hold $left_hold / $right_hold\n")
+    }
+    optional_line(mut out, channel, "output_error", "    ")
+}
+
+priv fn status_report(name: str, data: std.json.Value) -> str {
+    let state = if flag(data, "stopping") { "Stopping" } else if flag(data, "running") { "Live" } else { "Standby" }
+    let out = "Faderbird  |  $state"
+    if field(data, "mcp_url").as_str() is .Some(url) {
+        out.push("  |  $url")
+    }
+    out.push("\n")
+    let mic = field(data, "microphone")
+    if field(mic, "state").as_str() is .Some(state) {
+        let use = if field(mic, "configured").as_bool() == .Some(false) { " (not in mix)" } else { "" }
+        let shown = state.replace("_", " ")
+        out.push("  Faderbird Mic  $shown$use\n")
+    }
+    let autosave = field(data, "autosave")
+    if field(autosave, "state").as_str() is .Some(state) {
+        out.push("  Autosave  $state")
+        if field(autosave, "message").as_str() is .Some(message) {
+            out.push("  $message")
+        }
+        out.push("\n")
+    }
+    for error in [string(data, "error"), string(mic, "error")] {
+        if !error.is_empty() {
+            out.push("  $error\n")
+        }
+    }
+    if name == "check_signal" {
+        signal(mut out, data)
+        return out
+    }
+    for list in ["inputs", "outputs"] {
+        let channels = field(data, list)
+        for i in 0..channels.len() {
+            status_channel(mut out, list, item(channels, i))
+        }
+    }
+    optional_line(mut out, data, "echo_reference_error", "  Waiting for echo reference. ")
+    out
+}
+
+priv fn presets_report(data: std.json.Value) -> str needs { std.sys.Stdio } {
+    let report = ""
+    if field(data, "problem").as_str() is .Some(problem) {
+        std.sys.Stdio.eprintln(problem)
+    }
+    let presets = field(data, "presets")
+    for i in 0..presets.len() {
+        let preset = item(presets, i)
+        let active = padded(if flag(preset, "matches") { "*" } else { "" }, 2)
+        let category = padded(if flag(preset, "built_in") { "Built-in" } else { "Saved" }, 9)
+        let name = padded(string(preset, "name"), 32)
+        let description = string(preset, "description")
+        report.push("$active $category $name  $description\n")
+    }
+    optional_line(mut report, data, "alternate", "Swap A/B   ")
+    report
+}
+
+priv fn equalizer_preview(mut report: str, points: std.json.Value) {
+    let frequencies = "         EQ · Hz"
+    let gains = "         Gain dB"
+    for i in 0..points.len() {
+        let point = item(points, i)
+        if field(point, "gain_db").as_f64() is .Some(db) {
+            let hz = number(field(point, "hz"))
+            let width = std.num.max(7, hz.len() + 1)
+            let shown = if db > -0.05 && db < 0.05 { 0.0 } else { db }
+            let db_text = std.text.fmt_f64_fixed_ties_even(shown, 1)
+            let signed = if shown >= 0.0 { "+$db_text" } else { db_text.clone() }
+            frequencies.push(right(hz, width))
+            gains.push(right(signed, width))
+        }
+        if i % 6 == 5 || i + 1 == points.len() {
+            report.push("$frequencies\n$gains\n")
+            frequencies = "         EQ · Hz"
+            gains = "         Gain dB"
+        }
+    }
+}
+
+priv fn chain_report(data: std.json.Value) -> str {
+    let report = ""
+    optional_line(mut report, data, "preset", "Preset   ")
+    let stages = field(data, "stages")
+    for i in 0..stages.len() {
+        let stage = item(stages, i)
+        let index = padded(std.text.show(i + 1), 2)
+        let state = padded(if flag(stage, "enabled") { "on" } else { "off" }, 4)
+        let effect = padded(string(stage, "effect"), 12)
+        let parameters = field(stage, "parameters")
+        let params: Vec<str> = []
+        for j in 0..parameters.len() {
+            let parameter = item(parameters, j)
+            let name = string(parameter, "name")
+            let value = number(field(parameter, "value"))
+            let unit = string(parameter, "unit")
+            params.push("$name=$value$unit")
+        }
+        report.push("$index  $state $effect ${std.text.join(params, "  ")}\n")
+        equalizer_preview(mut report, field(stage, "response_preview"))
+    }
+    let plugin = field(data, "plugin")
+    if !plugin.is_null() {
+        report.push("VST3  ${plugin.encode()}  ${field(data, "controls").encode()}\n")
+    }
+    report
+}
+
+priv fn is_status(name: str) -> bool {
+    match name {
+        "get_status" | "check_signal" | "set_input" | "set_mix" | "set_output" | "set_send" | "set_sends" |
+        "add_input" | "remove_input" | "add_output" | "remove_output" | "set_echo_reference" | "connect_microphone" => true,
+        _ => false
+    }
+}
+
+priv fn report(name: str, data: std.json.Value, compact: bool) needs { std.sys.Stdio } fails { Error } {
+    if compact {
+        print_json(data, true)?
+        return
+    }
+    let output = if is_status(name) {
+        status_report(name, data)
+    } else if field(data, "presets").is_array() {
+        presets_report(data)
+    } else if field(data, "stages").is_array() {
+        chain_report(data)
+    } else {
+        print_json(data, false)?
+        return
+    }
+    std.sys.Stdio.write_out(output) catch {
+        std.sys.IoError { .. } => fail problem("Could not write to stdout")
+    }
+}

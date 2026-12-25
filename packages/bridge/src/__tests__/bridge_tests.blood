@@ -1,0 +1,373 @@
+namespace bridge
+
+test "catalog announces every tool and preserves the routing review schema" {
+    let tools = std.json.Value.parse(catalog_json())?
+    assert tools.len() == 36
+    let .Some(tool) = catalog_tool("set_sends") else { assert false
+        return
+    }
+    assert !flag(field(tool, "annotations"), "readOnlyHint")
+    let patch = field(field(field(field(tool, "inputSchema"), "properties"), "patches"), "items")
+    assert field(patch, "additionalProperties").as_bool() == .Some(false)
+    assert field(patch, "required").encode() == r#"["input","output","expected_enabled","enabled"]"#
+}
+
+priv fn parsed_reply(json: str) -> std.json.Value {
+    if parse_rpc(json) is .Reply(answer) {
+        return std.json.Value.parse(answer) ?? .Null
+    }
+    .Null
+}
+
+test "JSON-RPC validates IDs, preserves notifications and negotiates versions" {
+    let invalid = parsed_reply(r#"{"jsonrpc":"2.0","method":"ping","id":null}"#)
+    assert field(field(invalid, "error"), "code").as_i64() == .Some(-32600)
+    let named = parsed_reply(r#"{"jsonrpc":"2.0","method":"ping","id":"req-1","params":[]}"#)
+    assert string(named, "id") == "req-1"
+    assert field(field(named, "error"), "code").as_i64() == .Some(-32602)
+    assert parse_rpc(r#"{"jsonrpc":"2.0","method":"tools/call","params":[]}"#) is .Notification
+    let legacy = parsed_reply(r#"{"jsonrpc":"2.0","method":"initialize","id":3,"params":{"protocolVersion":"2025-06-18"}}"#)
+    assert string(field(legacy, "result"), "protocolVersion") == "2025-06-18"
+    let latest = parsed_reply(r#"{"jsonrpc":"2.0","method":"initialize","id":3,"params":{"protocolVersion":"future"}}"#)
+    assert string(field(latest, "result"), "protocolVersion") == PROTOCOL_VERSION
+}
+
+test "tool admission rejects positional patches and null modes before dispatch" {
+    let patches = parsed_reply(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_sends","arguments":{"patches":[["a","voxarc:mic",false,true]]}}}"#)
+    assert string(field(patches, "error"), "message") == "Provide an array of send patch objects."
+    let mode = parsed_reply(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"set_output","arguments":{"output":"voxarc:mic","mode":null}}}"#)
+    assert field(field(mode, "error"), "code").as_i64() == .Some(-32602)
+    let extra = parsed_reply(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_status","arguments":{"unexpected":true}}}"#)
+    assert string(field(extra, "error"), "message").contains("unexpected")
+    let .Call(call) = parse_rpc(r#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"set_output","arguments":{"output":"voxarc:mic","mode":"mono","gain_db":-6}}}"#) else {
+        assert false
+        return
+    }
+    assert call.name == "set_output"
+    assert call.id == r#""a""#
+    assert string(std.json.Value.parse(call.args)?, "output") == "voxarc:mic"
+}
+
+test "CLI flags preserve reviewed destination IDs and parse map values" {
+    let .Some(replace) = catalog_tool("replace_input") else {
+        assert false
+        return
+    }
+    let args = cli_flags(field(replace, "inputSchema"), ["--restore-sends=true", "--expected-send", "voxarc:mic", "--expected-send=output second"])?
+    assert flag(args, "restore_sends")
+    assert field(args, "expected_sends").encode() == r#"["voxarc:mic","output second"]"#
+    let .Some(effect) = catalog_tool("set_effect") else {
+        assert false
+        return
+    }
+    let params = cli_flags(field(effect, "inputSchema"), ["--effect", "eq", "--param", "Low gain=-1.5"])?
+    assert string(params, "effect") == "Eq"
+    assert field(field(params, "parameters"), "Low gain").as_f64() == .Some(-1.5)
+    let duplicate = try cli_flags(field(effect, "inputSchema"), ["--param", "Gain=1", "--param", "gain=2"])
+    assert duplicate.is_err()
+}
+
+test "tool admission passes only the last occurrence of each JSON member" {
+    let line = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"set_sends","arguments":{"patches":[{"input":false,"input":"mic:desk","output":"voxarc:mic","enabled":false,"enabled":true,"expected_enabled":false}]}}}"#
+    let .Call(call) = parse_rpc(line) else {
+        assert false
+        return
+    }
+    let args = std.json.Value.parse(call.args)?
+    let patch = item(field(args, "patches"), 0)
+    assert patch.len() == 4
+    assert string(patch, "input") == "mic:desk"
+    assert flag(patch, "enabled")
+}
+
+test "CLI does not treat quoted desktop input as an option" {
+    let args = shell_words(r#"ui set name:Port "--json" --json"#)?
+    assert args.len() == 5
+    assert args[2] == "name:Port"
+    assert args[3] == "--json"
+    assert args[4] == "--json"
+}
+
+priv layer TestDesktop: Desktop {
+    fn run(args: Vec<str>) -> u8 {
+        assert args.len() == 4
+        assert args[0] == "set"
+        assert args[1] == "name:Port"
+        assert args[2] == "--json"
+        assert args[3] == "--json"
+        7
+    }
+}
+
+test "CLI delegates the desktop operation and propagates its exit status" {
+    provide { std.sys.Host, ProtectData, std.Unsafe, TestDesktop } {
+        assert cli_at(["ui", "set", "name:Port", "--json", "--json"], "") == 7
+    }
+}
+
+test "CLI help documents native desktop prerequisites without connecting" {
+    provide { std.sys.Host, ProtectData, std.Unsafe, TestDesktop } {
+        provide { std.sys.Stdio.Capture } {
+            assert cli_at(["ui", "--help"], "") == 0
+            let help = std.sys.Stdio.Capture.stdout_text()?
+            assert help.contains("libatspi.so.0 and at-spi2-core")
+            assert help.contains("Accessibility permission")
+            assert !help.contains("Python")
+        }
+    }
+}
+
+test "CLI search preserves catalog order for ties and handles a whitespace query" {
+    provide { std.sys.Host, ProtectData, std.Unsafe, TestDesktop } {
+        provide { std.sys.Stdio.Capture } {
+            assert cli_at(["search", "openworldhint", "--json"], "") == 0
+            let result = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert result.len() == 5
+            assert string(item(result, 0), "tool") == "list_profiles"
+            assert string(item(result, 1), "tool") == "save_profile"
+            std.sys.Stdio.Capture.clear_stdout()
+            assert cli_at(["search", " ", "--json"], "") == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.trim() == "[]"
+        }
+    }
+}
+
+test "CLI reports an offline server the same way as the stdio proxy" {
+    provide { std.sys.Host, ProtectData, std.Unsafe, TestDesktop } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-offline")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("missing.json")?
+        provide { std.sys.Stdio.Capture } {
+            assert cli_at(["status", "--json"], path) == 1
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains(OFFLINE)
+            std.sys.Stdio.Capture.clear_stderr()
+            assert cli_at(["input", "replace", "--input", "mic:old", "--replacement", "mic:new", "--restore-sends", "true"], path) == 1
+            assert std.sys.Stdio.Capture.stderr_text()?.contains(OFFLINE)
+        }
+    }
+}
+
+test "tool success contains structured data and errors remain tool results" {
+    let success = std.json.Value.parse(tool_success("4", r#"{"running":true}"#))?
+    let result = field(success, "result")
+    assert flag(field(result, "structuredContent"), "running")
+    assert string(item(field(result, "content"), 0), "text") == r#"{"running":true}"#
+    let failure = std.json.Value.parse(tool_failure("4", "Review the route again."))?
+    assert flag(field(failure, "result"), "isError")
+    assert !has(field(failure, "result"), "structuredContent")
+}
+
+test "stdio ignores notifications, drains long lines, and continues local discovery" {
+    provide { std.sys.Host, ProtectData, std.Unsafe } {
+        provide { std.sys.Stdio.Capture } {
+            let input = std.bytes.Bytes.with_capacity(LIMIT + 200)
+            input.push_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            input.push_byte(10)
+            for _ in 0..LIMIT + 1 {
+                input.push_byte(120)
+            }
+            input.push_byte(10)
+            input.push_str(r#"{"jsonrpc":"2.0","method":"tools/list","id":"local"}"#)
+            input.push_byte(10)
+            let ping = r#"{"jsonrpc":"2.0","method":"ping","id":"boundary"}"#
+            input.push_str(ping)
+            for _ in ping.len()..LIMIT {
+                input.push_byte(32)
+            }
+            input.push_str("\r\n")
+            std.sys.Stdio.Capture.feed(input.view_of())
+            assert stdio("") == 0
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            let lines = output.lines()
+            assert lines.len() == 3
+            let error = std.json.Value.parse(lines[0])?
+            assert field(field(error, "error"), "code").as_i64() == .Some(-32700)
+            let list = std.json.Value.parse(lines[1])?
+            assert string(list, "id") == "local"
+            assert field(field(list, "result"), "tools").len() == 36
+            let boundary = std.json.Value.parse(lines[2])?
+            assert string(boundary, "id") == "boundary"
+        }
+    }
+}
+
+priv fn available_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn loopback_request(mut server: Server, port: u16, header: str, body: str, host: str = "") -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let length = body.len()
+    let host_value = if host.is_empty() { "127.0.0.1:${port.to_u64()}" } else { host.clone() }
+    let wire = "POST /mcp HTTP/1.1\r\nHost: $host_value\r\nContent-Type: application/json\r\nContent-Length: $length\r\nConnection: close\r\n$header\r\n$body"
+    loopback_wire(mut server, port, wire)?
+}
+
+priv fn loopback_wire(mut server: Server, port: u16, wire: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.sys.poll_timespec(.Some(2000000000)))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, wire)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let reply = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2000000000
+    while std.sys.Clock.now() < deadline {
+        if server.poll() is .Some(request) {
+            assert request.name == "get_status"
+            assert request.args == "{}"
+            assert server.respond(request.ticket, .Ok(r#"{"running":true}"#))
+        }
+        let count = std.sys.Net.recv_upto(fd, mut reply, READ_CHUNK) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => std.u64.MAX,
+            e => fail e
+        }
+        if count == 0 {
+            return reply.to_str() ?? ""
+        }
+    }
+    assert false
+    ""
+}
+
+test "native HTTP admits authorized calls and rejects guests, origins and invalid versions" {
+    provide { std.sys.Host, ProtectData, std.Unsafe } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-bridge")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("mcp.json")?
+        let server = Server.new()
+        defer server.close()
+        let port = available_port()?
+        checked_test_error(try server.configure(path, ConfigureOptions { port, enabled: true }), "configure")?
+        let first = checked_test_error(try server.key(), "token")?
+        assert first.len() == 64
+        let saved = checked_test_error(try Config.load(path), "load")?
+        assert checked_test_error(try saved.token(), "saved token")? == first
+        let rpc = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status"}}"#
+        let guest = loopback_request(mut server, port, "", rpc)?
+        assert guest.starts_with("HTTP/1.1 401")
+        assert guest.contains("WWW-Authenticate: Bearer")
+        let origin = loopback_request(mut server, port, "Authorization: Bearer $first\r\nOrigin: https://example.org\r\n", rpc)?
+        assert origin.starts_with("HTTP/1.1 403")
+        let bad_host = loopback_request(mut server, port, "Authorization: Bearer $first\r\n", rpc, "localhost")?
+        assert bad_host.starts_with("HTTP/1.1 403")
+        let invalid = loopback_request(mut server, port, "Authorization: Bearer $first\r\nMCP-Protocol-Version: old\r\n", rpc)?
+        assert invalid.starts_with("HTTP/1.1 400")
+        let ok = loopback_request(mut server, port, "Authorization: Bearer $first\r\n", rpc)?
+        assert ok.starts_with("HTTP/1.1 200")
+        assert ok.contains(r#""structuredContent":{"running":true}"#)
+        let head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${port.to_u64()}\r\nAuthorization: Bearer $first\r\n"
+        let oversized = loopback_wire(mut server, port, "${head}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n20001\r\n")?
+        assert oversized.starts_with("HTTP/1.1 413")
+        assert oversized.contains(r#""code":-32700"#)
+        let wrong_media = loopback_wire(mut server, port, "${head}Connection: close\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\n{}")?
+        assert wrong_media.starts_with("HTTP/1.1 415")
+        assert wrong_media.contains(r#""code":-32700"#)
+        checked_test_error(try server.configure(path, ConfigureOptions { port, enabled: true, rotate_key: true }), "rotate")?
+        assert server.key()? != first
+        let old = loopback_request(mut server, port, "Authorization: Bearer $first\r\n", rpc)?
+        assert old.starts_with("HTTP/1.1 401")
+        checked_test_error(try server.configure(path, ConfigureOptions { port, enabled: false }), "stop")?
+        assert !server.running()
+        assert !Config.load(path)?.enabled
+    }
+}
+
+test "native HTTP preserves the live listener through failed rebinds and stops before saving" {
+    provide { std.sys.Host, ProtectData, std.Unsafe } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-rebind")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("mcp.json")?
+        let blocked = temp.join("blocked.json")?
+        std.sys.Fs.create_dir(blocked)?
+        let server = Server.new()
+        defer server.close()
+        let original = available_port()?
+        server.configure(path, ConfigureOptions { port: original, enabled: true })?
+        let url = server.url()
+        let token = server.key()?
+        let occupied = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })?
+        defer std.sys.Net.close_quiet(move occupied)
+        let busy = std.sys.Net.local_port(occupied)?
+        assert (try server.configure(path, ConfigureOptions { port: busy, enabled: true })).is_err()
+        let next = available_port()?
+        assert (try server.configure(blocked, ConfigureOptions { port: next, enabled: true })).is_err()
+        assert server.url() == url
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+        let auth = "Authorization: Bearer $token\r\n"
+        assert loopback_request(mut server, original, auth, ping)?.starts_with("HTTP/1.1 200")
+        server.configure(path, ConfigureOptions { port: next, enabled: true })?
+        assert server.url() != url
+        assert loopback_request(mut server, next, auth, ping)?.starts_with("HTTP/1.1 200")
+        assert (try server.configure(blocked, ConfigureOptions { port: next, enabled: false })).is_err()
+        assert server.stop_pending
+        assert !server.running()
+        assert Config.load(path)?.enabled
+        server.configure(path, ConfigureOptions { port: next, enabled: false })?
+        assert !server.stop_pending
+        assert !Config.load(path)?.enabled
+    }
+}
+
+test "native client discovers the active port and authenticates forwarded calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ProtectData, std.Unsafe } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-forward")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("mcp.json")?
+        let port = available_port()?
+        let server = Server.new()
+        server.configure(path, ConfigureOptions { port, enabled: true }) catch {
+            err => {
+                server.close()
+                fail err
+            }
+        }
+        let stopped = std.sync.Atomic.new(false)
+        let complete = std.sync.WaitFlag.new()
+        defer complete.close()
+        let transfer = std.sync.Channel.new<Server>(1)
+        defer std.sync.Channel.close_drain(move transfer) { move active => active.close() }
+        match move transfer.try_send(move server) {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                item.close()
+                assert false
+                return
+            }
+        }
+        scope {
+            let worker = fork {
+                let active = transfer.recv()?
+                defer active.close()
+                let deadline = std.sys.Clock.now() + 3000000000
+                while !stopped.load(.Acquire) && std.sys.Clock.now() < deadline {
+                    if active.poll() is .Some(request) {
+                        let _ = active.respond(request.ticket, .Ok(r#"{"running":true}"#))
+                    }
+                    let _ = complete.wait_timeout(1000000)
+                }
+            }
+            let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status"}}"#
+            let reply = try forward(path, request, "1")
+            stopped.store(true, .Release)
+            complete.notify_all()
+            assert std.tasks.Task.join(move worker).is_ok()
+            let json = checked_test_error(move reply, "forward")?
+            let value = std.json.Value.parse(json)?
+            assert flag(field(field(value, "result"), "structuredContent"), "running")
+        }
+    }
+}
+
+priv fn checked_test_error<T>(move result: Result<T, Error>, stage: str) -> T
+    needs { std.sys.Stdio } fails { Error } {
+    match move result {
+        .Ok(value) => move value,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("$stage: ${err.message}")
+            fail err
+        }
+    }
+}

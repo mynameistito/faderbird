@@ -1,0 +1,497 @@
+namespace bridge
+
+priv const CONNECTIONS: u64 = 32
+priv const READ_CHUNK: u64 = 8192
+priv const READ_NS: u64 = 5000000000
+priv const CALL_NS: u64 = 22000000000
+priv const REJECT_DRAIN_NS: u64 = 250000000
+priv const MAX_RESPONSE: u64 = 16777216
+
+pub struct Request {
+    pub ticket: u64,
+    pub name: str,
+    pub args: str
+}
+
+@derive(Copy)
+pub struct ConfigureOptions {
+    pub port: u16,
+    pub enabled: bool,
+    pub rotate_key: bool = false
+}
+
+@derive(Copy)
+priv struct Head {
+    wire: http.RequestHead,
+    rejection: u16
+}
+
+priv struct Peer {
+    fd: Option<i32>,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx_offset: u64 = 0,
+    scan: u64 = 0,
+    head: Option<Head> = .None,
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    expires: u64 = 0,
+    ticket: u64 = 0,
+    rpc_id: str = "",
+    close_after: bool = false
+}
+
+pub linear struct Server {
+    priv listener: Option<i32>,
+    priv peers: Vec<Peer>,
+    priv config: Config,
+    priv token: str,
+    priv serial: u64,
+    pub stop_pending: bool
+}
+
+pub fn Server.new() -> Server {
+    Server {
+        listener: .None,
+        peers: [],
+        config: new_config(),
+        token: "",
+        serial: 0,
+        stop_pending: false
+    }
+}
+
+pub fn Server.running(server: Server) -> bool {
+    server.listener.is_some()
+}
+
+pub fn Server.port(server: Server) -> u16 {
+    server.config.port
+}
+
+pub fn Server.url(server: Server) -> str {
+    config_url(server.config)
+}
+
+pub fn Server.key(server: Server) -> str needs { ProtectData, std.Unsafe } fails { Error } {
+    server.config.token()?
+}
+
+priv fn close_socket(socket: Option<i32>) needs { std.sys.Net } {
+    if socket is .Some(fd) {
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    }
+}
+
+priv fn Peer.disconnect(mut peer: Peer) needs { std.sys.Net } {
+    close_socket(peer.fd)
+    peer.fd = .None
+    peer.ticket = 0
+    peer.rx.clear()
+    peer.tx.clear()
+    peer.body.clear()
+}
+
+priv fn Server.stop_listener(mut server: Server) needs { std.sys.Net } {
+    close_socket(server.listener)
+    server.listener = .None
+    for peer in mut server.peers {
+        peer.disconnect()
+    }
+    server.token.clear()
+}
+
+pub fn Server.close(move server: Server) needs { std.sys.Net } {
+    let Server { listener, peers, .. } = move server
+    close_socket(listener)
+    for peer in peers {
+        close_socket(peer.fd)
+    }
+}
+
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: !std.os.windows() })?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        move fd
+    } catch {
+        std.sys.IoError { .. } => fail problem("Cannot listen on port ${port.to_u64()}")
+    }
+}
+
+pub fn Server.init(mut server: Server, path: str) needs { std.sys.Net, std.sys.Fs, std.sys.Random, ProtectData, std.Unsafe } fails { Error } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail problem("Could not read MCP settings. Apply to reset them.")
+    }
+    if exists {
+        server.config = Config.load(path)?
+    }
+    let port = server.config.port
+    let enabled = server.config.enabled
+    server.configure(path, ConfigureOptions { port, enabled })?
+}
+
+pub fn Server.configure(mut server: Server, path: str, options: ConfigureOptions)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Random, ProtectData, std.Unsafe } fails { Error } {
+    let ConfigureOptions { port, enabled, rotate_key } = options
+    if !enabled {
+        server.stop_listener()
+        server.stop_pending = server.config.enabled
+    }
+    let next = server.config.clone()
+    next.enabled = enabled
+    if enabled && !rotate_key {
+        if port < 1024 {
+            fail problem("Port must be between 1024 and 65535")
+        }
+        next.port = port
+    }
+    let generate = next.protected_key.is_empty() || rotate_key
+    if generate {
+        generate_key(mut next)?
+    }
+    let token = if enabled { next.token()? } else { "" }
+    let bind = enabled && (!server.running() || next.port != server.config.port)
+    let socket: Option<i32> = if bind { .Some(std.os.into_raw(move listen(next.port)?)) } else { .None }
+    errdefer close_socket(socket)
+    if generate || next.port != server.config.port || enabled != server.config.enabled {
+        save_settings(next, path) catch {
+            Error { message } => {
+                if !enabled && server.stop_pending {
+                    fail problem("MCP server stopped. Could not save the disabled setting. The server may restart when Faderbird reopens.")
+                }
+                fail problem(message)
+            }
+        }
+    }
+    if bind {
+        server.stop_listener()
+        server.listener = socket
+    }
+    server.config = next
+    server.token = token
+    server.stop_pending = false
+}
+
+priv fn reason(code: u16) -> str {
+    match code {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        505 => "HTTP Version Not Supported",
+        _ => "Bad Request"
+    }
+}
+
+priv fn Peer.reply(mut peer: Peer, code: u16, body: str, now: u64) {
+    let message = reason(code)
+    let status = code.to_u64()
+    let size = body.len()
+    let connection = if peer.close_after { "close" } else { "keep-alive" }
+    peer.tx.clear()
+    peer.tx_offset = 0
+    peer.tx.push_str("HTTP/1.1 $status $message\r\nContent-Length: $size\r\nConnection: $connection\r\n")
+    if code == 401 {
+        peer.tx.push_str("WWW-Authenticate: Bearer\r\n")
+    }
+    if code == 405 {
+        peer.tx.push_str("Allow: POST\r\n")
+    }
+    if !body.is_empty() {
+        peer.tx.push_str("Content-Type: application/json\r\n")
+    }
+    peer.tx.push_str("\r\n")
+    peer.tx.push_str(body)
+    peer.expires = now + READ_NS
+}
+
+priv fn has_header(rx: [u8], head: http.RequestHead, key: str) -> bool {
+    try {
+        let _ = http.header(rx, head, key)?
+        true
+    } catch { std.NotFound { .. } => false }
+}
+
+priv fn header(rx: [u8], head: http.RequestHead, key: str) -> str {
+    let span = http.header(rx, head, key) catch { std.NotFound { .. } => return "" }
+    let from = span.off.to_u64()
+    http.text(rx, from, from + span.len.to_u64()) ?? ""
+}
+
+priv fn authorize(rx: [u8], head: http.RequestHead, port: u16, token: str) -> u16 {
+    if http.path(rx, head) != "/mcp" {
+        return 404
+    }
+    if header(rx, head, "host") != "127.0.0.1:${port.to_u64()}" || has_header(rx, head, "origin") {
+        return 403
+    }
+    let auth = header(rx, head, "authorization")
+    if !auth.starts_with("Bearer ") || !std.crypto.ct_eq(auth[7..], token) {
+        return 401
+    }
+    if has_header(rx, head, "mcp-protocol-version") &&
+        !supported_version(header(rx, head, "mcp-protocol-version")) {
+        return 400
+    }
+    if head.method is http.Method.Post {
+        return 0
+    }
+    405
+}
+
+priv fn json_media_type(value: str) -> bool {
+    let end = value.find(";") ?? value.len()
+    let essence = std.text.ascii_lower_str(value[0..end].trim())
+    essence == "application/json" || (essence.starts_with("application/") && essence.ends_with("+json"))
+}
+
+priv fn Peer.reset_head(mut peer: Peer) {
+    peer.scan = 0
+    peer.head = .None
+    peer.decoder = http.ChunkedDecoder.new()
+    peer.body.clear()
+}
+
+priv fn Peer.reject(mut peer: Peer, status: u16, now: u64, close: bool) {
+    peer.close_after = peer.close_after || close
+    peer.reset_head()
+    let body = if status == 413 || status == 415 {
+        rpc_error("null", -32700, "Invalid JSON request")
+    } else {
+        ""
+    }
+    peer.reply(status, body, now)
+}
+
+priv fn Peer.finish(mut peer: Peer, now: u64, serial: u64) -> Option<Request> {
+    let data = std.json.Value.parse_bytes(peer.body.view_of()) catch {
+        std.json.Bad { .. } => {
+            peer.reset_head()
+            peer.reply(400, rpc_error("null", -32700, "Invalid JSON request"), now)
+            return .None
+        }
+    }
+    peer.reset_head()
+    match parse_message(data) {
+        .Notification => peer.reply(202, "", now),
+        .Reply(json) => peer.reply(200, json, now),
+        .Call(call) => {
+            peer.ticket = serial
+            peer.rpc_id = call.id.clone()
+            peer.expires = now + CALL_NS
+            return .Some(Request { ticket: serial, name: call.name.clone(), args: call.args.clone() })
+        }
+    }
+    .None
+}
+
+priv fn Peer.advance(mut peer: Peer, now: u64, port: u16, token: str, serial: u64) -> Option<Request> {
+    if peer.head.is_none() {
+        let scan = peer.scan
+        let step = http.next_head(peer.rx.view_of(), mut scan)
+        peer.scan = scan
+        match step {
+            .More => return .None,
+            .Refused { status, .. } => {
+                peer.reject(status, now, true)
+                return .None
+            },
+            .Whole { head, end } => {
+                let rx = peer.rx.view_of()
+                let denied = authorize(rx, head, port, token)
+                let media = json_media_type(header(rx, head, "content-type"))
+                let rejection: u16 = if denied != 0 { denied } else if !media { 415 } else { 0 }
+                peer.close_after = !head.keep_alive
+                peer.rx.consume(end)
+                if rejection != 0 && (head.expect_continue || head.chunked || head.content_length > LIMIT) {
+                    peer.reject(rejection, now, true)
+                    return .None
+                }
+                if head.content_length > LIMIT {
+                    peer.reject(413, now, true)
+                    return .None
+                }
+                if rejection != 0 {
+                    peer.expires = now + REJECT_DRAIN_NS
+                }
+                peer.head = .Some(Head { wire: head, rejection })
+                if head.expect_continue && peer.rx.is_empty() {
+                    peer.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                    return .None
+                }
+            }
+        }
+    }
+    let .Some(head) = peer.head else { return .None }
+    if head.wire.chunked {
+        let read = try {
+            let decoder = peer.decoder
+            let consumed = decoder.feed_bounded(peer.rx.view_of(), mut peer.body, LIMIT)?
+            peer.decoder = decoder
+            consumed
+        } catch {
+            http.BadReply { .. } => {
+                peer.reject(400, now, true)
+                return .None
+            },
+            http.BodyTooLarge { .. } => {
+                peer.reject(413, now, true)
+                return .None
+            }
+        }
+        peer.rx.consume(read)
+        if !peer.decoder.is_done() {
+            return .None
+        }
+    } else {
+        let size = head.wire.content_length
+        if peer.rx.len() < size {
+            return .None
+        }
+        if head.rejection == 0 {
+            peer.body.push_bytes(peer.rx.view_of()[0..size])
+        }
+        peer.rx.consume(size)
+    }
+    if head.rejection != 0 {
+        peer.reject(head.rejection, now, false)
+        return .None
+    }
+    peer.finish(now, serial)
+}
+
+priv fn Peer.flush(mut peer: Peer, now: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(raw) = peer.fd else { return }
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let written = std.sys.Net.send_from(fd, peer.tx, peer.tx_offset)?
+    peer.tx_offset += written
+    if peer.tx_offset == peer.tx.len() {
+        peer.tx.clear()
+        peer.tx_offset = 0
+        if peer.close_after && peer.head.is_none() {
+            peer.disconnect()
+        } else {
+            peer.expires = now + READ_NS
+        }
+    }
+}
+
+priv fn Peer.step(mut peer: Peer, now: u64, port: u16, token: str, serial: u64)
+    -> Option<Request> needs { std.sys.Net } fails { std.sys.IoError } {
+    if peer.ticket != 0 {
+        if now >= peer.expires {
+            peer.ticket = 0
+            peer.reply(200, tool_failure(peer.rpc_id, BUSY), now)
+        }
+        return .None
+    }
+    if now >= peer.expires {
+        if peer.head is .Some(head) && head.rejection != 0 {
+            peer.reject(head.rejection, now, true)
+        } else {
+            peer.disconnect()
+            return .None
+        }
+    }
+    if !peer.tx.is_empty() {
+        peer.flush(now)?
+        return .None
+    }
+    let .Some(raw) = peer.fd else { return .None }
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let available = LIMIT + http.MAX_HEAD - peer.rx.len()
+    if available > 0 {
+        let received = std.sys.Net.recv_upto(fd, mut peer.rx, std.num.min(available, READ_CHUNK)) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => std.u64.MAX,
+            e => fail e
+        }
+        if received == 0 {
+            peer.disconnect()
+            return .None
+        }
+    }
+    peer.advance(now, port, token, serial)
+}
+
+priv fn Server.accept_one(mut server: Server, now: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(raw) = server.listener else { return }
+    let listener = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move listener) }
+    for peer in mut server.peers {
+        if peer.fd.is_none() {
+            let fd = std.sys.Net.accept_nonblocking(listener)?
+            peer = Peer { fd: .Some(std.os.into_raw(move fd)), expires: now + READ_NS }
+            return
+        }
+    }
+    if server.peers.len() < CONNECTIONS {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        server.peers.push(Peer { fd: .Some(std.os.into_raw(move fd)), expires: now + READ_NS })
+    }
+}
+
+pub fn Server.poll(mut server: Server) -> Option<Request> needs { std.sys.Net, std.sys.Clock } {
+    if !server.running() {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    server.accept_one(now) ?? ()
+    let serial = server.serial + 1
+    let port = server.config.port
+    let token = server.token.clone()
+    for peer in mut server.peers {
+        if peer.fd.is_some() {
+            let request = peer.step(now, port, token, serial) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => .None,
+                std.sys.IoError { .. } => {
+                    peer.disconnect()
+                    .None
+                }
+            }
+            if request.is_some() {
+                server.serial = serial
+                return request
+            }
+        }
+    }
+    .None
+}
+
+pub fn Server.respond(mut server: Server, ticket: u64, response: Result<str, Error>)
+    -> bool needs { std.sys.Clock } {
+    if ticket == 0 {
+        return false
+    }
+    let now = std.sys.Clock.now()
+    for peer in mut server.peers {
+        if peer.ticket == ticket && now < peer.expires {
+            let too_large = "Faderbird tool response is too large."
+            let reply = match response {
+                .Ok(data) if data.len() <= MAX_RESPONSE => tool_success(peer.rpc_id, data),
+                .Err(err) if err.message.len() <= MAX_RESPONSE => tool_failure(peer.rpc_id, err.message),
+                _ => tool_failure(peer.rpc_id, too_large)
+            }
+            peer.ticket = 0
+            if reply.len() <= MAX_RESPONSE {
+                peer.reply(200, reply, now)
+            } else {
+                peer.reply(200, tool_failure(peer.rpc_id, too_large), now)
+            }
+            return true
+        }
+    }
+    false
+}
