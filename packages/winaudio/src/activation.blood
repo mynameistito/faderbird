@@ -22,6 +22,7 @@ priv fn activation_ref(handler: u64, delta: i32) -> u32 needs { Win, std.Unsafe 
     next.to_u32()
 }
 
+@target(os: "windows")
 @c_fn("faderbird_activation_query")
 priv fn activation_query(handler: u64, iid: u64, output: u64) -> i32 {
     if output == 0 { return E_POINTER }
@@ -40,11 +41,13 @@ priv fn activation_query(handler: u64, iid: u64, output: u64) -> i32 {
     }
 }
 
+@target(os: "windows")
 @c_fn("faderbird_activation_add")
 priv fn activation_add(handler: u64) -> u32 {
     provide { Win, std.Unsafe } { activation_ref(handler, 1) }
 }
 
+@target(os: "windows")
 @c_fn("faderbird_activation_release")
 priv fn activation_release(handler: u64) -> u32 {
     provide { Win, std.Unsafe } {
@@ -58,6 +61,7 @@ priv fn activation_release(handler: u64) -> u32 {
     }
 }
 
+@target(os: "windows")
 @c_fn("faderbird_activation_signal")
 priv fn activation_signal(handler: u64, _operation: u64) -> i32 {
     provide { Win, std.Unsafe } {
