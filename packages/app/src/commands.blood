@@ -26,7 +26,17 @@ fn session_changed(mut app: App, now: u64, save: bool) {
     sync_save(mut app)
 }
 
-fn changed(mut app: App, now: u64, save: bool) {
+fn commit_session(mut app: App, move next: mixmodel.Session, now: u64, save: bool) {
+    // A fresh snapshot owns the control IDs after an insert is replaced or bypassed.
+    for ch in app.screen.session.inputs {
+        if !mixmodel.active(ch, .Plugin) { continue }
+        let id = ch.source.id
+        if (try mixmodel.input_index(next, id)) is .Ok(i) &&
+            next.inputs[i].plugin == ch.plugin && mixmodel.active(next.inputs[i], .Plugin) { continue }
+        let _ = app.meta.context.controls.remove(id)
+        let _ = app.meta.plugin_controls.remove(id)
+    }
+    app.screen.session = move next
     session_changed(mut app, now, save)
     session_submitted(mut app)
 }
@@ -86,8 +96,7 @@ priv fn sounds_command(mut app: App, commands: std.sync.Channel<engine.Command>,
                 fail err
             }
         }
-        app.screen.session = move next
-        changed(mut app, now, save)
+        commit_session(mut app, move next, now, save)
     } else if !name.starts_with("list_") { sync_sounds(mut app) }
     if name == "recall_profile" {
         app.nv_route = .None
@@ -208,8 +217,7 @@ fn run_command(mut app: App, commands: std.sync.Channel<engine.Command>, name: s
                     app.nv_route = .None
                     app.restore_nv = false
                 }
-                app.screen.session = move next
-                changed(mut app, now, true)
+                commit_session(mut app, move next, now, true)
             }
             if name == "set_plugin" || name == "set_effect" || name == "move_effect" {
                 let id = (mixmodel.arguments<std.json.Value>(args)?.get("input") ?? .Null).as_str() ?? ""

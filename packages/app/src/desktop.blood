@@ -191,12 +191,11 @@ fn recover(mut app: App, commands: std.sync.Channel<engine.Command>, name: str, 
                                 fail e
                             }
                         }
-                        app.screen.session = move session
                         app.sounds.reset()
                         app.autostart = false
                         app.nv_route = .None
                         app.restore_nv = false
-                        changed(mut app, now, false)
+                        commit_session(mut app, move session, now, false)
                     },
                     .Missing => (),
                     .Failed(message) => set_error(mut app, message),
