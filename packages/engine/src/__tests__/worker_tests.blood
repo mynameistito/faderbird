@@ -1,0 +1,18 @@
+namespace engine
+
+test "audio thread owns native handles and closes before joining" {
+    provide { std.Unsafe } {
+        provide { Audio, std.sys.Host, std.tasks.PoolTasks } {
+            scope {
+                let task = fork {
+                    let source: Option<Source> = .None
+                    close_input(move source)
+                    let dest: Option<Sink> = .None
+                    close_output(move dest)
+                    true
+                }
+                assert std.tasks.Task.join_ok(move task)
+            }
+        }
+    }
+}

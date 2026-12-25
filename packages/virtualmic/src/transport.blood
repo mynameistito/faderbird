@@ -1,0 +1,199 @@
+namespace virtualmic
+
+priv struct TransportBlock {
+    published: u64
+    samples: [f32; 960]
+}
+
+priv struct Mailbox {
+    closing: bool = false
+    running: bool = false
+    connection: u64 = 0
+    audio: u64 = 0
+    status: Status = .Stopped
+    pending: Option<TransportBlock> = .None
+}
+
+/// The mixer's borrowed handle. The transport task owns sockets and driver handles.
+pub linear struct Transport {
+    priv mailbox: std.sync.Mutex<Mailbox>
+    priv wake: std.sync.Channel<bool>
+}
+
+priv fn new_transport(state: Status = .Stopped) -> Transport {
+    Transport {
+        mailbox: std.sync.Mutex.new(Mailbox {
+            running: state is .Connecting | .Connected(_),
+            status: state.clone(),
+        }),
+        wake: std.sync.Channel.new<bool>(1),
+    }
+}
+
+priv fn release_transport(move transport: Transport) {
+    let Transport { mailbox, wake } = move transport
+    std.sync.Channel.release(move wake)
+    let _ = std.sync.Mutex.into_inner(move mailbox)
+}
+
+priv fn shutdown_transport(transport: Transport) {
+    transport.mailbox.with { mut state =>
+        state.closing = true
+        state.pending = .None
+    }
+    transport.wake.close()
+}
+
+pub fn Transport.status(transport: Transport) -> Status {
+    transport.mailbox.with { mut state => state.status.clone() }
+}
+
+/// Queue a connect request. Driver and link failures are reported through status.
+pub fn Transport.start(transport: Transport) fails { MicError } {
+    let notify = transport.mailbox.with { mut state =>
+        if state.closing { fail MicError { message: "Faderbird Mic transport is closed." } }
+        if state.status is .Connecting | .Connected(_) { return false }
+        if !(std.os.target() is .Windows) {
+            let message = "The USB/IP microphone is only available on Windows."
+            state.status = .Failed(message.clone())
+            fail MicError { message }
+        }
+        state.connection += 1
+        state.running = true
+        state.pending = .None
+        state.status = .Connecting
+        true
+    }
+    if notify { let _ = transport.wake.try_send(true) }
+}
+
+/// Detach the current connection. A later start opens a fresh connection.
+pub fn Transport.stop(transport: Transport) {
+    transport.mailbox.with { mut state =>
+        if state.status is .Stopped { return }
+        state.connection += 1
+        state.running = false
+        state.pending = .None
+        state.status = .Stopped
+    }
+    let _ = transport.wake.try_send(true)
+}
+
+/// Invalidate queued PCM while keeping the current endpoint attached.
+pub fn Transport.silence(transport: Transport) {
+    transport.mailbox.with { mut state =>
+        state.audio += 1
+        state.pending = .None
+    }
+}
+
+/// Publish one stereo block. If the worker is behind, only the newest block is kept.
+pub fn Transport.write(transport: Transport, samples: Vec<f32>) needs { std.sys.Clock } fails { MicError } {
+    if samples.len() != BLOCK_SAMPLES {
+        fail MicError { message: "Expected $BLOCK_SAMPLES interleaved samples, received ${samples.len()}." }
+    }
+    let published = std.sys.Clock.now()
+    let pcm: [f32; 960] = [0.0; 960]
+    for i in 0..BLOCK_SAMPLES { pcm[i] = samples[i] }
+    transport.mailbox.with { mut state =>
+        if state.status is .Failed(message) { fail MicError { message: message.clone() } }
+        if state.closing || !state.running {
+            fail MicError { message: "Start Faderbird Mic before writing audio." }
+        }
+        state.pending = .Some(TransportBlock { published, samples: pcm })
+    }
+}
+
+priv struct Request {
+    closing: bool
+    running: bool
+    connection: u64
+    audio: u64
+    pending: Option<TransportBlock>
+}
+
+priv fn take_request(mailbox: std.sync.Mutex<Mailbox>) -> Request {
+    mailbox.with { mut state =>
+        let pending = std.mem.replace(mut state.pending, .None)
+        Request {
+            closing: state.closing, running: state.running, connection: state.connection,
+            audio: state.audio, pending: move pending,
+        }
+    }
+}
+
+priv fn report_status(mailbox: std.sync.Mutex<Mailbox>, status: Status, connection: u64) {
+    mailbox.with { mut state =>
+        if state.connection == connection && state.status != status {
+            state.status = status.clone()
+            if status is .Failed(_) {
+                state.running = false
+                state.pending = .None
+            }
+        }
+    }
+}
+
+priv fn run_transport(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<bool>, move mic: Mic)
+    needs { Windows, std.sys.Clock, std.sys.Net } {
+    defer Mic.close(move mic)
+    let connection: u64 = 0
+    let audio: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let request = take_request(mailbox)
+        if request.closing { return }
+        if request.connection != connection {
+            mic.stop()
+            connection = request.connection
+            if request.running {
+                mic.start() catch {
+                    MicError { message } => {
+                        report_status(mailbox, .Failed(message.clone()), connection)
+                        continue
+                    },
+                }
+            }
+        }
+        if request.audio != audio {
+            audio = request.audio
+            mic.silence()
+        }
+        if request.pending is .Some(block) && mic.state is .Connecting | .Connected(_) {
+            let now = std.sys.Clock.now()
+            if block.published >= mic.origin && now >= block.published {
+                write_recent(mut mic.feed, block.samples, block.published - mic.origin, now - mic.origin)
+            }
+        }
+        let current = mailbox.with { mut state =>
+            !state.closing && state.connection == connection && state.audio == audio
+        }
+        if !current { continue }
+        match try mic.tick() {
+            .Ok(()) => report_status(mailbox, mic.state, connection),
+            .Err(error) => report_status(mailbox, .Failed(error.message.clone()), connection),
+        }
+        if mic.state is .Connecting | .Connected(_) {
+            std.sys.Clock.sleep(std.time.millis(1))
+        } else { let _ = wake.recv() catch { std.sync.ChannelClosed { .. } => return } }
+    }
+}
+
+/// Run the USB/IP transport for the lifetime of the mixing scope.
+@inline
+pub fn with_transport<R: ?Discard>(body: |Transport| -> R from { body }) -> R from { body }
+    needs { Windows, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let transport = new_transport()
+    defer release_transport(move transport)
+    scope {
+        let mailbox: view std.sync.Mutex<Mailbox> = transport.mailbox
+        let wake: view std.sync.Channel<bool> = transport.wake
+        let worker = fork {
+            let mic = Mic.new()
+            run_transport(mailbox, wake, move mic)
+        }
+        let result = body(transport)
+        shutdown_transport(transport)
+        std.tasks.Task.join_ok(move worker)
+        result
+    }
+}

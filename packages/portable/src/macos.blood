@@ -14,7 +14,17 @@ priv const MAC_AGGREGATE: u32 = 0x67727570 // grup
 priv const MAC_CURRENT_DEVICE: u32 = 0x61716364 // aqcd
 priv const MAC_UTF8: u32 = 0x08000100
 priv const MAC_BYTES: u32 = 3840
-priv const MAC_RING: u64 = 7680
+priv const MAC_RING: u64 = PLAYBACK_SAMPLES
+priv const MAC_BUFFERS: u64 = 3
+
+@repr(C)
+@derive(Copy)
+priv struct MacPlayback {
+    buffers: [u64; 3] = [0, 0, 0]
+    samples: [u64; 3] = [0, 0, 0]
+    in_flight: u64 = 0
+    completed: u64 = 0
+}
 
 @repr(C)
 @derive(Copy)
@@ -60,6 +70,7 @@ priv struct MacState {
     head: u64
     count: u64
     status: i32
+    playback: u64 = 0
 }
 
 @target(os: "macos")
@@ -160,7 +171,9 @@ priv fn mac_open(d: mixmodel.Device, input: bool) -> u64 needs { CoreAudio, std.
         let uid = std.ffi.CStr.from_str(d.id[10..d.id.len()]) catch {
             std.Malformed { .. } => fail Error { message: "Invalid Core Audio device ID" }
         }
-        let memory = CoreAudio.alloc_zero(1, std.mem.size_of<MacState>())
+        let state_size = std.mem.size_of<MacState>()
+        let playback_size = if input { 0 } else { std.mem.size_of<MacPlayback>() }
+        let memory = CoreAudio.alloc_zero(1, state_size + playback_size)
         if memory == 0 { fail Error { message: "Allocate Core Audio queue state" } }
         errdefer { CoreAudio.free(memory) }
         let ring = CoreAudio.alloc_zero(MAC_RING, 4)
@@ -183,13 +196,15 @@ priv fn mac_open(d: mixmodel.Device, input: bool) -> u64 needs { CoreAudio, std.
         mac_check(status, "Open ${d.name}")?
         errdefer { let _ = CoreAudio.dispose(queue, 1) }
         let state = std.ffi.MutPtr.from_raw<MacState>(memory)
-        state.write(MacState { queue: queue, run_loop: run_loop, mode: mode, data: ring, head: 0, count: 0, status: 0 })
+        let playback_address = if input { 0 } else { memory + state_size }
         mac_check(CoreAudio.set_device(queue, MAC_CURRENT_DEVICE, MacRef { value: reference }, 8),
             "Select Core Audio device")?
-        for _ in 0..3 {
+        let playback = MacPlayback {}
+        for slot in 0..MAC_BUFFERS {
             let buffer: u64 = 0
             mac_check(CoreAudio.allocate(queue, MAC_BYTES, mut buffer), "Allocate Core Audio queue buffer")?
             if !input {
+                playback.buffers[slot] = buffer
                 let native = std.ffi.Ptr.from_raw<MacBuffer>(buffer).read()
                 let data = std.ffi.MutPtr.from_raw<f32>(native.data)
                 for i in 0..SAMPLES { data.write_at(i, 0.0) }
@@ -197,6 +212,9 @@ priv fn mac_open(d: mixmodel.Device, input: bool) -> u64 needs { CoreAudio, std.
             }
             mac_check(CoreAudio.enqueue(queue, buffer, 0, 0), "Queue Core Audio buffer")?
         }
+        if !input { std.ffi.MutPtr.from_raw<MacPlayback>(playback_address).write(playback) }
+        state.write(MacState { queue: queue, run_loop: run_loop, mode: mode, data: ring, head: 0, count: 0,
+            status: 0, playback: playback_address })
         mac_check(CoreAudio.start(queue, 0), "Start ${d.name}")?
         memory
     }
@@ -236,6 +254,16 @@ pub fn mac_play_callback(context: u64, queue: u64, buffer: u64) {
     provide { CoreAudio, std.Unsafe } {
         let ptr = std.ffi.MutPtr.from_raw<MacState>(context)
         let state = ptr.read()
+        let playback_ptr = std.ffi.MutPtr.from_raw<MacPlayback>(state.playback)
+        let playback = playback_ptr.read()
+        let slot = for i in 0..MAC_BUFFERS {
+            if playback.buffers[i] == buffer { break i }
+        } else { MAC_BUFFERS }
+        if slot == MAC_BUFFERS {
+            state.status = -50
+            ptr.write(state)
+            return
+        }
         let native = std.ffi.Ptr.from_raw<MacBuffer>(buffer).read()
         let output = std.ffi.MutPtr.from_raw<f32>(native.data)
         let ring = std.ffi.Ptr.from_raw<f32>(state.data)
@@ -244,11 +272,20 @@ pub fn mac_play_callback(context: u64, queue: u64, buffer: u64) {
         for i in 0..count { output.write_at(i, ring.read_at((state.head + i) % MAC_RING)) }
         for i in count..capacity { output.write_at(i, 0.0) }
         mac_consume(mut state, count)
+        mac_refill(mut playback, slot, count)
+        playback_ptr.write(playback)
         mac_buffer_size(buffer, (capacity * 4).to_u32())
         let status = CoreAudio.enqueue(queue, buffer, 0, 0)
         if status != 0 { state.status = status }
         ptr.write(state)
     }
+}
+
+priv fn mac_refill(mut playback: MacPlayback, slot: u64, samples: u64) {
+    let finished = playback.samples[slot]
+    playback.completed += finished
+    playback.in_flight = playback.in_flight - finished + samples
+    playback.samples[slot] = samples
 }
 
 priv fn mac_reserve(mut state: MacState, count: u64) -> u64 {
@@ -288,12 +325,38 @@ priv fn mac_read(handle: u64, mut samples: Vec<f32>) -> bool needs { CoreAudio, 
     }
 }
 
+priv fn mac_capture_pending(handle: u64) -> u64 needs { CoreAudio, std.Unsafe } fails { Error } {
+    provide { CoreAudio } {
+        let ptr = std.ffi.MutPtr.from_raw<MacState>(handle)
+        let state = mac_pump(ptr)?
+        // A queue buffer may contain captured frames before its callback is delivered.
+        // Count all registered buffers conservatively so those frames stay blocked.
+        state.count / 2 + MAC_BUFFERS * FRAMES
+    }
+}
+
+priv fn mac_output_status(count: u64, playback: MacPlayback) -> PlaybackPoll {
+    PlaybackPoll {
+        ready: count < MAC_BUFFERS * SAMPLES,
+        drained: count == 0 && playback.in_flight == 0,
+        progress: playback.completed / 2
+    }
+}
+
+priv fn mac_playback_poll(handle: u64) -> PlaybackPoll needs { CoreAudio, std.Unsafe } fails { Error } {
+    provide { CoreAudio } {
+        let state = mac_pump(std.ffi.MutPtr.from_raw<MacState>(handle))?
+        let playback = std.ffi.Ptr.from_raw<MacPlayback>(state.playback).read()
+        mac_output_status(state.count, playback)
+    }
+}
+
 priv fn mac_write(handle: u64, samples: Vec<f32>) needs { CoreAudio, std.Unsafe } fails { Error } {
     provide { CoreAudio } {
         let ptr = std.ffi.MutPtr.from_raw<MacState>(handle)
         let state = mac_pump(ptr)?
         let ring = std.ffi.MutPtr.from_raw<f32>(state.data)
-        let _ = mac_reserve(mut state, SAMPLES)
+        if state.count + SAMPLES > MAC_RING { fail Error { message: "Playback queue is full" } }
         for i in 0..SAMPLES { ring.write_at((state.head + state.count + i) % MAC_RING, samples[i]) }
         state.count += SAMPLES
         ptr.write(state)

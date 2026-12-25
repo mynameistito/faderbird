@@ -44,11 +44,23 @@ pub fn Feed.write(mut feed: Feed, samples: [f32], now: u64) fails { MicError } {
     if index >= current + FEED_SLOTS {
         fail MicError { message: "Virtual microphone feed is full. Write one block per 10 ms." }
     }
+    store_block(mut feed, samples, index)
+}
+
+priv fn write_recent(mut feed: Feed, samples: [f32], published: u64, now: u64) {
+    let source = published / BLOCK_NS
+    if now / BLOCK_NS >= source + FEED_LEAD { return }
+    let next = std.num.max(source, feed.next ?? source)
+    if next > source + 1 { return }
+    store_block(mut feed, samples, next + FEED_LEAD)
+}
+
+priv fn store_block(mut feed: Feed, samples: [f32], index: u64) {
     let at = index % FEED_SLOTS
     feed.slots[at].data.clear()
     for sample in samples { feed.slots[at].data.push(pcm24(sample)) }
     feed.slots[at].stamp = .Some(index)
-    feed.next = .Some(next + 1)
+    feed.next = .Some(index - FEED_LEAD + 1)
 }
 
 pub fn Feed.sample(feed: Feed, sample: u64) -> u32 {

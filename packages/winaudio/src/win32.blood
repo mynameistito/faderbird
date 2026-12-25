@@ -176,5 +176,6 @@ priv fn com_string(object: u64, index: u64) -> str needs { Win, Com, std.Unsafe 
 
 /// The high bit reports the current state of a Windows virtual-key code.
 pub fn pressed(key: u8) -> bool needs { Win } {
-    key != 0 && Win.key_state(key.to_i32()) < 0
+    if std.os.target() is .Windows { return key != 0 && Win.key_state(key.to_i32()) < 0 }
+    false
 }

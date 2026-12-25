@@ -107,6 +107,7 @@ priv fn read_volume(device: u64) -> mixmodel.Volume needs { Com, std.Unsafe } fa
 
 /// Update a render endpoint. Two absent changes perform a read-only query.
 pub fn set_volume(id: str, percent: Option<f64>, mute: Option<bool>) -> mixmodel.Volume needs { Win, Com, std.Unsafe } fails { Error } {
+    if !(std.os.target() is .Windows) { fail Error { message: "WASAPI endpoint volume requires Windows" } }
     if percent is .Some(level) {
         if !(level >= 0.0 && level <= 100.0) {
             fail Error { message: "Endpoint volume must be between 0 and 100" }

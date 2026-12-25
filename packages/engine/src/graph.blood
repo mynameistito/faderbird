@@ -1,0 +1,237 @@
+namespace engine
+
+priv struct Insert {
+    plugin: Option<inserts.Plugin> = .None
+    error: Option<str> = .None
+}
+
+priv fn Insert.close(mut slot: Insert) needs { std.Unsafe, inserts.Native } {
+    let plugin = std.mem.replace(mut slot.plugin, .None)
+    match move plugin {
+        .Some(p) => inserts.close(mut p),
+        .None => (),
+    }
+    slot.error = .None
+}
+
+priv fn Insert.open(mut slot: Insert, ch: mixmodel.Channel) needs { std.Unsafe, inserts.Native, std.sys.Fs } {
+    slot.close()
+    if !mixmodel.active(ch, .Plugin) { return }
+    let .Some(path) = ch.plugin else {
+        slot.error = .Some("Select a VST3 effect before enabling it.")
+        return
+    }
+    slot.plugin = .Some(inserts.open(path) catch {
+        e => {
+            slot.error = .Some(inserts.diagnostic(e))
+            return
+        }
+    })
+}
+
+priv fn Insert.run(mut slot: Insert, ch: mixmodel.Channel, mut samples: Vec<f32>) -> bool
+    needs { std.Unsafe, inserts.Native } {
+    let plugin = std.mem.replace(mut slot.plugin, .None)
+    match move plugin {
+        .Some(p) => {
+            let ok = inserts.process(mut p, mut samples, ch.controls)
+            if !ok {
+                if inserts.last_error(p) is .Some(e) { slot.error = .Some(inserts.diagnostic(e)) }
+                inserts.close(mut p)
+            } else { slot.plugin = .Some(move p) }
+            ok
+        },
+        .None => false,
+    }
+}
+
+@derive(Eq)
+pub struct Audition {
+    input: str
+    preset: str
+}
+
+priv linear struct Graph {
+    audition: Option<Audition>
+    session: mixmodel.Session
+    mixer: dsp.Engine
+    sources: Vec<Capture>
+    destinations: Vec<Destination>
+    reference: Slot
+    loopback: Option<mixmodel.Device>
+    plugins: Vec<Insert>
+    inputs: Vec<Vec<f32>>
+    outputs: Vec<Vec<f32>>
+    far: Vec<f32>
+    paths: Vec<dsp.CapturePath>
+    pressed: Vec<bool>
+    blocked: Vec<u64>
+    solo: bool
+}
+
+priv fn any_solo(s: mixmodel.Session) -> bool {
+    for ch in s.inputs { if ch.solo { return true } }
+    false
+}
+
+priv fn new_graph(move session: mixmodel.Session) -> Graph needs { inserts.Native, std.Unsafe, std.sys.Fs } {
+    let sources = Vec.new_linear<Capture>()
+    let destinations = Vec.new_linear<Destination>()
+    let n = session.inputs.len()
+    let inputs = Vec.with_capacity<Vec<f32>>(n)
+    let outputs = Vec.with_capacity<Vec<f32>>(session.outputs.len())
+    let plugins = Vec.with_capacity<Insert>(n)
+    for ch in session.inputs {
+        let slot = Insert {}
+        slot.open(ch)
+        plugins.push(move slot)
+        sources.push_linear(new_capture())
+        inputs.push(dsp.silence())
+    }
+    for _ in session.outputs {
+        destinations.push_linear(new_destination())
+        outputs.push(dsp.silence())
+    }
+    let loopback: Option<mixmodel.Device> = .None
+    if session.reference is .Some(d) { loopback = .Some(mixmodel.loopback(d)) }
+    let mixer = dsp.new_engine(session)
+    let solo = any_solo(session)
+    Graph {
+        audition: .None, session, mixer, sources, destinations, reference: idle_slot(), loopback, plugins,
+        inputs, outputs, far: dsp.silence(), paths: Vec.filled(n, .Offline),
+        pressed: Vec.filled(n, false), blocked: Vec.filled(n, 0), solo
+    }
+}
+
+priv fn close_graph(move graph: Graph) needs { Audio, std.Unsafe, inserts.Native } {
+    let Graph { sources, destinations, reference, plugins, .. } = move graph
+    for slot in mut plugins { slot.close() }
+    for src in move sources { close_capture(move src) }
+    for sink in move destinations { close_destination(move sink) }
+    close_slot(move reference)
+}
+
+priv fn can_extend(a: mixmodel.Session, b: mixmodel.Session) -> bool {
+    if a.inputs.len() > b.inputs.len() || a.outputs.len() > b.outputs.len() || a.reference != b.reference {
+        return false
+    }
+    for i in 0..a.inputs.len() {
+        if a.inputs[i].source != b.inputs[i].source || a.inputs[i].fallback != b.inputs[i].fallback { return false }
+    }
+    for i in 0..a.outputs.len() {
+        if a.outputs[i].device != b.outputs[i].device { return false }
+    }
+    true
+}
+
+priv fn audition_changed(before: Option<Audition>, after: Option<Audition>, ch: mixmodel.Channel, next: mixmodel.Channel) -> bool {
+    if before == after { return false }
+    let leaving = if before is .Some(a) { a.input == ch.source.id } else { false }
+    let entering = if after is .Some(a) { a.input == ch.source.id } else { false }
+    (leaving || entering) && dsp.stage_changed(ch.stages, next.stages)
+}
+
+priv fn observe_gates(mut g: Graph) needs { winaudio.Win } {
+    let ready = g.loopback.is_none() || g.reference.health.ready
+    for i in 0..g.session.inputs.len() {
+        let ch = g.session.inputs[i]
+        let pressed = std.os.windows() && ch.key != 0 && winaudio.pressed(ch.key)
+        g.pressed[i] = pressed
+        let on = mixmodel.audible(ch, mixmodel.Switches { any_solo: g.solo, pressed }) &&
+            (ready || !mixmodel.active(ch, .Echo))
+        if observe_capture(mut g.sources[i], on) { g.mixer.close_input(i) }
+    }
+}
+
+priv fn configure_graph(mut g: Graph, move session: mixmodel.Session, move audition: Option<Audition>)
+    needs { Audio, std.Unsafe, inserts.Native, std.sys.Fs } {
+    if !can_extend(g.session, session) {
+        close_graph(std.mem.replace(mut g, new_graph(move session)))
+        g.audition = move audition
+        observe_gates(mut g)
+        return
+    }
+    for i in 0..g.session.inputs.len() {
+        let old = g.session.inputs[i]
+        let next = session.inputs[i]
+        let reset = audition_changed(g.audition, audition, old, next)
+        if reset { g.mixer.reset_audition(i, next) }
+        if reset || old.plugin != next.plugin || mixmodel.active(old, .Plugin) != mixmodel.active(next, .Plugin) {
+            g.plugins[i].open(next)
+        }
+    }
+    for i in g.session.inputs.len()..session.inputs.len() {
+        let slot = Insert {}
+        slot.open(session.inputs[i])
+        g.plugins.push(move slot)
+        g.sources.push_linear(new_capture())
+        g.inputs.push(dsp.silence())
+        g.paths.push(.Offline)
+        g.pressed.push(false)
+        g.blocked.push(0)
+    }
+    for _ in g.session.outputs.len()..session.outputs.len() {
+        g.destinations.push_linear(new_destination())
+        g.outputs.push(dsp.silence())
+    }
+    dsp.configure_engine(mut g.mixer, g.session, session)
+    g.solo = any_solo(session)
+    g.session = move session
+    g.audition = move audition
+    observe_gates(mut g)
+}
+
+priv fn capture_inputs(mut g: Graph, now: u64) needs { Audio, std.Unsafe } {
+    if g.loopback is .Some(device) {
+        let _ = capture_block(mut g.reference, device, now, mut g.far, true)
+    }
+    observe_gates(mut g)
+    for i in 0..g.session.inputs.len() {
+        g.paths[i] = read_capture(mut g.sources[i], g.session.inputs[i], now, mut g.inputs[i])
+        g.blocked[i] = blocked_capture(g.sources[i])
+    }
+}
+
+priv fn master_ready(mut g: Graph, now: u64) -> bool needs { Audio, std.Unsafe, std.sys.Clock } {
+    let .Some(j) = mixmodel.main_output(g.session) else { return true }
+    if mixmodel.is_mixer(g.session.outputs[j].device) || g.destinations[j].stream is .None { return true }
+    poll_output(mut g.destinations[j].stream, .Capacity) catch {
+        Error { message } => {
+            close_output(std.mem.replace(mut g.destinations[j].stream, .None))
+            fail_endpoint(mut g.destinations[j].health, now, move message)
+            false
+        }
+    }
+}
+
+priv fn process_inputs(mut g: Graph) needs { std.Unsafe, inserts.Native } {
+    let plugins = std.mem.replace(mut g.plugins, [])
+    let empty: Vec<f32> = []
+    if g.loopback.is_some() && !g.reference.health.ready {
+        dsp.process_with_capture(mut g.mixer, g.session, mut g.inputs, g.pressed, mut g.outputs,
+            g.paths, g.blocked, empty, { i, ch, mut block => plugins[i].run(ch, mut block) })
+    } else {
+        dsp.process_with_capture(mut g.mixer, g.session, mut g.inputs, g.pressed, mut g.outputs,
+            g.paths, g.blocked, g.far, { i, ch, mut block => plugins[i].run(ch, mut block) })
+    }
+    g.plugins = move plugins
+}
+
+priv fn render_outputs(mut g: Graph, now: u64, mic: virtualmic.Transport)
+    needs { Audio, std.Unsafe, std.sys.Clock } {
+    for j in 0..g.session.outputs.len() {
+        let d = g.session.outputs[j].device
+        if mixmodel.is_mixer(d) {
+            mic.write(g.outputs[j]) catch {
+                virtualmic.MicError { message } => {
+                    g.destinations[j].health.error = .Some(move message)
+                    g.mixer.reset_output(j)
+                    continue
+                }
+            }
+            g.destinations[j].health.error = .None
+        } else if !send_block(mut g.destinations[j], d, now, g.outputs[j]) {
+            if g.destinations[j].health.retry == now + SECOND { g.mixer.reset_output(j) }
+        }
+    }
+}

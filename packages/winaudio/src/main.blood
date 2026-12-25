@@ -50,15 +50,24 @@ priv fn probe(devices: mixmodel.Devices) needs { Win, Com, std.Unsafe, std.sys.C
     defer { close_input(move app) }
     let silence = Vec.filled(BLOCK_SAMPLES, 0.0f32)
     let samples = Vec.filled(BLOCK_SAMPLES, 0.0f32)
+    let submitted: u32 = 0
     let mixed_blocks: u32 = 0
     let app_blocks: u32 = 0
     for _ in 0..16 {
-        write(mut sink, silence)?
+        if ready(mut sink)? {
+            write(mut sink, silence)?
+            submitted += 1
+        }
         std.sys.Clock.sleep(std.time.millis(10))
         if read(mut loopback, mut samples)? { mixed_blocks += 1 }
         if read(mut app, mut samples)? { app_blocks += 1 }
     }
-    std.sys.Stdio.eprintln("Submitted 16 silent render blocks. Endpoint loopback returned $mixed_blocks blocks and process loopback returned $app_blocks blocks.")
+    let drained = for _ in 0..60 {
+        if pump(mut sink)? { break true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    } else { false }
+    if !drained { fail Error { message: "WASAPI did not finish draining diagnostic playback" } }
+    std.sys.Stdio.eprintln("Submitted $submitted silent render blocks. Endpoint loopback returned $mixed_blocks blocks and process loopback returned $app_blocks blocks.")
     if devices.inputs.get_view(0) is .Some(input) {
         let source = open_input(input)?
         defer { close_input(move source) }

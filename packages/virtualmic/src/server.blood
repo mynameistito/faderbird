@@ -8,6 +8,7 @@ pub linear struct Server {
     priv rx: std.bytes.Bytes
     priv tx: std.bytes.Bytes
     priv sent: u64
+    priv audio_end: u64 = 0
 }
 
 pub fn Server.idle() -> Server {
@@ -39,6 +40,13 @@ pub fn Server.close(move server: Server) needs { std.sys.Net } {
 }
 
 pub fn Server.imported(server: Server) -> bool { server.protocol.imported }
+
+priv fn silence_server(mut server: Server) {
+    let start = std.num.max(server.sent, 48)
+    if start >= server.audio_end { return }
+    let audio = server.tx.slice_mut(start, server.audio_end)
+    for byte in mut audio { byte = 0 }
+}
 
 priv fn Server.accept(mut server: Server) needs { std.sys.Net } fails { std.sys.IoError } {
     let .Some(listener) = server.socket else { return }
@@ -72,7 +80,11 @@ pub fn Server.tick(mut server: Server, feed: Feed, now: u64) needs { std.sys.Net
         if server.protocol.rejected { fail MicError { message: "USB/IP peer requested an unknown device." } }
         server.tx = server.protocol.complete_due(feed, now)
         server.sent = 0
-        if !server.tx.is_empty() { continue }
+        server.audio_end = 0
+        if !server.tx.is_empty() {
+            server.audio_end = 48 + word(server.tx.view_of(), 24).to_u64()
+            continue
+        }
 
         let size = server.protocol.message_size(server.rx.view_of())?
         if server.rx.len() == size {

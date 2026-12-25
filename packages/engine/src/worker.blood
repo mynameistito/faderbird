@@ -1,0 +1,238 @@
+namespace engine
+
+pub enum Command {
+    Apply { revision: u64, session: mixmodel.Session, audition: Option<Audition> }
+    Stop { revision: u64 }
+    Connect
+    Disconnect
+    Compare { op: Take, session: mixmodel.Session, devices: mixmodel.Devices }
+}
+
+pub struct Snapshot {
+    comparison: Comparison = Comparison {}
+    revision: u64 = 0
+    meters: Option<dsp.Meters> = .None
+    capture_errors: Vec<Option<str>> = []
+    output_errors: Vec<Option<str>> = []
+    controls: Vec<Vec<inserts.Control>> = []
+    reference_error: Option<str> = .None
+    mic: virtualmic.Status = .Stopped
+    error: Option<str> = .None
+}
+
+pub fn submit(commands: std.sync.Channel<Command>, move cmd: Command) -> bool {
+    commands.try_send(move cmd).is_ok()
+}
+
+pub fn drain(reports: std.sync.Channel<Snapshot>) -> Option<Snapshot> {
+    let last: Option<Snapshot> = .None
+    loop {
+        match move reports.try_recv() {
+            .Ok(next) => last = .Some(move next),
+            .Err(_) => break,
+        }
+    }
+    last
+}
+
+/// Start the audio worker for the duration of the UI. Explicitly close the
+/// command queue before joining, even if the window fails to open.
+@inline
+pub fn with_worker(body: |std.sync.Channel<Command>, std.sync.Channel<Snapshot>| -> u8) -> u8
+    needs { Runtime, std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    let commands = std.sync.Channel.new<Command>(0)
+    let reports = std.sync.Channel.new<Snapshot>(2)
+    defer { std.sync.Channel.release(move commands) }
+    defer { std.sync.Channel.release(move reports) }
+    scope {
+        let worker = fork { run_with_transport(commands, reports) }
+        let code = body(commands, reports)
+        commands.close()
+        std.tasks.Task.join_ok(move worker)
+        code
+    }
+}
+
+priv fn run_with_transport(commands: std.sync.Channel<Command>, reports: std.sync.Channel<Snapshot>)
+    needs { Runtime, std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    virtualmic.with_transport { mic => run(commands, reports, mic) }
+}
+
+priv fn snapshot(graph: Graph, revision: u64, mic: virtualmic.Status, error: Option<str>) -> Snapshot {
+    let report = Snapshot { revision, mic: mic.clone(), error: error.clone() }
+    if graph.session.inputs.is_empty() { return report }
+    report.meters = .Some(graph.mixer.meters.clone())
+    report.reference_error = graph.reference.health.error.clone()
+    for i in 0..graph.session.inputs.len() {
+        report.capture_errors.push(capture_error(graph.sources[i]))
+        if graph.plugins[i].plugin is .Some(p) {
+            report.controls.push(inserts.controls(p))
+        } else { report.controls.push([]) }
+    }
+    for i in 0..graph.session.outputs.len() {
+        report.output_errors.push(graph.destinations[i].health.error.clone())
+    }
+    report
+}
+
+priv fn primary_error(graph: Graph) -> Option<str> {
+    let .Some(j) = mixmodel.main_output(graph.session) else { return .None }
+    if graph.destinations[j].health.error is .Some(message) {
+        return .Some("${graph.session.outputs[j].device.name}: $message")
+    }
+    for i in 0..graph.session.inputs.len() {
+        if graph.plugins[i].error is .Some(message) {
+            return .Some("${graph.session.inputs[i].source.name}: $message")
+        }
+    }
+    .None
+}
+
+priv struct PendingMix {
+    session: mixmodel.Session
+    audition: Option<Audition>
+}
+
+priv fn needs_silence(g: Graph, session: mixmodel.Session, audition: Option<Audition>) -> bool {
+    if !can_extend(g.session, session) || g.session.inputs.len() != session.inputs.len() ||
+        g.audition != audition { return true }
+    for i in 0..g.session.inputs.len() {
+        let before = g.session.inputs[i]
+        let after = session.inputs[i]
+        if before.plugin != after.plugin || mixmodel.active(before, .Plugin) != mixmodel.active(after, .Plugin) ||
+            before.mute != after.mute || before.solo != after.solo { return true }
+    }
+    for j in 0..g.session.outputs.len() {
+        if mixmodel.is_mixer(session.outputs[j].device) && session.outputs[j].mute != g.session.outputs[j].mute {
+            return true
+        }
+    }
+    false
+}
+
+// Close the old graph immediately. A pending edit may have removed a route
+// or muted a source, so it cannot safely continue through a headphone drain.
+priv fn apply_mix(mut graph: Graph, mut studio: Studio, mic: virtualmic.Transport,
+    move session: mixmodel.Session, move audition: Option<Audition>) -> Option<PendingMix>
+    needs { Runtime, std.Unsafe, std.sys.Fs } {
+    tune_studio(mut studio, session, true)
+    if studio_blocks_capture(studio, session) {
+        mic.silence()
+        configure_graph(mut graph, mixmodel.Session {}, .None)
+        return .Some(PendingMix { session, audition })
+    }
+    if needs_silence(graph, session, audition) { mic.silence() }
+    configure_graph(mut graph, move session, move audition)
+    .None
+}
+
+priv fn activate_pending(mut graph: Graph, studio: Studio, mut pending: Option<PendingMix>) -> bool
+    needs { Runtime, std.Unsafe, std.sys.Fs } {
+    if pending is .Some(edit) && studio_blocks_capture(studio, edit.session) { return false }
+    let .Some(edit) = std.mem.replace(mut pending, .None) else { return false }
+    let PendingMix { session, audition } = move edit
+    configure_graph(mut graph, move session, move audition)
+    true
+}
+
+/// Own capture, render and insert handles on one native thread. USB/IP has
+/// an independent service loop so a slow endpoint open cannot block it.
+priv fn run(commands: std.sync.Channel<Command>, reports: std.sync.Channel<Snapshot>, mic: virtualmic.Transport)
+    needs { Runtime, std.Unsafe, std.sys.Clock, std.sys.Fs } {
+    let graph = new_graph(mixmodel.Session {})
+    defer { close_graph(move graph) }
+    let studio = new_studio()
+    defer { close_studio(move studio) }
+    let revision: u64 = 0
+    let next_block: u64 = 0
+    let next_studio: u64 = 0
+    let next_report: u64 = 0
+    let error: Option<str> = .None
+    let pending: Option<PendingMix> = .None
+    let last_mic: virtualmic.Status = .Stopped
+    let was_busy = false
+    let awaiting_block = false
+    while !commands.is_closed() {
+        let now = std.sys.Clock.now()
+        loop {
+            let result = commands.try_recv()
+            match move result {
+                .Err(_) => break,
+                .Ok(cmd) => {
+                    next_report = 0
+                    match move cmd {
+                        .Apply { revision: rev, session, audition } => {
+                            error = .None
+                            revision = rev
+                            pending = apply_mix(mut graph, mut studio, mic, move session, move audition)
+                            awaiting_block = pending.is_none()
+                        },
+                        .Stop { revision: rev } => {
+                            revision = rev
+                            error = .None
+                            pending = .None
+                            awaiting_block = false
+                            if studio.lab.recording() { stop_studio(mut studio) }
+                            mic.silence()
+                            configure_graph(mut graph, mixmodel.Session {}, .None)
+                        },
+                        .Connect => {
+                            mic.start() catch { virtualmic.MicError { message } => error = .Some(move message) }
+                        },
+                        .Disconnect => mic.stop(),
+                        .Compare { op, session, devices } => request_take(mut studio, op, session, devices,
+                            !graph.session.inputs.is_empty() || pending.is_some(), now / 1000000),
+                    }
+                },
+            }
+        }
+        let live = !graph.session.inputs.is_empty()
+        let due = live && now >= next_block
+        let render = due && master_ready(mut graph, now)
+        if render {
+            awaiting_block = false
+            // Do not burst stale blocks after slow device activation.
+            next_block = if now > next_block + PERIOD { now + PERIOD } else { next_block + PERIOD }
+            capture_inputs(mut graph, now)
+        } else if due {
+            observe_gates(mut graph)
+        }
+        let recording_live = live && studio.lab.recording()
+        if (recording_live && render) || (!recording_live && now >= next_studio) {
+            next_studio = if now > next_studio + PERIOD { now + PERIOD } else { next_studio + PERIOD }
+            tick_studio(mut studio, graph, now / 1000000)
+        }
+        if render {
+            process_inputs(mut graph)
+            render_outputs(mut graph, now, mic)
+        }
+        if due {
+            if primary_error(graph) is .Some(message) {
+                error = .Some(message.clone())
+                mic.silence()
+                configure_graph(mut graph, mixmodel.Session {}, .None)
+                awaiting_block = false
+                next_report = 0
+            }
+        }
+        if pending.is_some() && activate_pending(mut graph, studio, mut pending) {
+            awaiting_block = true
+            next_block = 0
+            next_report = 0
+        }
+        let busy = studio_busy(studio)
+        if !awaiting_block && now >= next_report && reports.len() < 2 {
+            let status = mic.status()
+            if live || busy || was_busy || next_report == 0 || status != last_mic {
+                let report = snapshot(graph, revision, status, error)
+                report.comparison = comparison(studio)
+                if reports.try_send(move report).is_ok() {
+                    was_busy = busy
+                    last_mic = move status
+                    next_report = now + PERIOD * 4
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(if live || busy || awaiting_block { 1 } else { 10 }))
+    }
+}

@@ -8,6 +8,7 @@ test "player IDs include both the PID and Windows creation time" {
     assert (try parse_app("pid:1234:0")).is_err()
 }
 
+@target(os: "windows")
 test "a live PID with a mismatched creation time cannot be captured" {
     provide { Win } {
         let pid = Win.current_process()
@@ -16,12 +17,9 @@ test "a live PID with a mismatched creation time cannot be captured" {
         defer { let _ = Win.close(handle) }
         let created = player_created(handle)
         assert created > 0
-        let matched = open_player("pid:$pid:$created")?
-        defer { let _ = Win.close(matched) }
+        check_app("pid:$pid:$created")?
         let stale = created - 1
-        let invalid = try open_player("pid:$pid:$stale")
-        if invalid is .Ok(unexpected) { let _ = Win.close(unexpected) }
-        assert invalid.is_err()
+        assert (try check_app("pid:$pid:$stale")).is_err()
     }
 }
 
@@ -64,19 +62,105 @@ test "capture returns complete stereo blocks and preserves the caller buffer whe
     assert !copy_capture(mut queue, mut phase, mut primed, mut samples)
 }
 
-test "a backed-up render queue retains the newest writes in channel order" {
+test "render backpressure reports a dropped block and preserves queued audio" {
     let queue = sample_queue(PLAYBACK_LIMIT)
-    for block in 1..=6 {
+    for block in 1..=5 {
         let samples = Vec.filled(BLOCK_SAMPLES, block.to_f32())
         samples[BLOCK_SAMPLES - 1] = -block.to_f32()
-        enqueue_playback(mut queue, samples)
+        enqueue_playback(mut queue, samples)?
     }
+    let replacement = Vec.filled(BLOCK_SAMPLES, 6.0f32)
+    let dropped = try enqueue_playback(mut queue, replacement)
+    assert dropped is .Err(error) && error.message.contains("Dropped 480 frames")
     assert queue.length == PLAYBACK_LIMIT
+    assert queue_sample(queue, 0) == 1.0
+    assert queue_sample(queue, PLAYBACK_LIMIT * 2 - 2) == 5.0
+    assert queue_sample(queue, PLAYBACK_LIMIT * 2 - 1) == -5.0
+    queue_discard(mut queue, BLOCK_FRAMES)
+    enqueue_playback(mut queue, replacement)?
     assert queue_sample(queue, 0) == 2.0
-    assert queue_sample(queue, PLAYBACK_LIMIT * 2 - 2) == 6.0
-    assert queue_sample(queue, PLAYBACK_LIMIT * 2 - 1) == -6.0
 }
 
+test "master readiness requires room for a block and an empty local queue" {
+    assert playback_ready(0, 1920, 959)
+    assert !playback_ready(0, 1920, 960)
+    assert !playback_ready(1, 1920, 0)
+    assert playback_ready(0, 480, 0)
+    assert !playback_ready(0, 480, 1)
+    assert playback_ready(0, 240, 0)
+}
+
+test "an idle render device can resume and a stalled one must report no progress" {
+    let progress = PlaybackProgress { padding: 960, consumed_at: 1000 }
+    observe_padding(mut progress, 1920, 960, 1499)?
+    let stalled = try observe_padding(mut progress, 1920, 960, 1500)
+    assert stalled is .Err(error) && error.message.contains("stalled for 500 ms")
+
+    observe_padding(mut progress, 1920, 480, 1501)?
+    progress.padding += 480
+    observe_padding(mut progress, 1920, 960, 2000)?
+    assert (try observe_padding(mut progress, 1920, 960, 2001)).is_err()
+    observe_padding(mut progress, 1920, 0, 2002)?
+    observe_padding(mut progress, 1920, 0, 8000)?
+    assert progress.consumed_at == 8000
+    assert (try observe_padding(mut progress, 1920, 1921, 8001)).is_err()
+}
+
+test "the gate masks the entire old capture prefix through fractional interpolation" {
+    let queue = sample_queue(9600)
+    let phase: f32 = 0.0
+    let primed = true
+    let samples = Vec.filled(BLOCK_SAMPLES, 0.0f32)
+    for _ in 0..617 {
+        queue_push(mut queue, 1.0, -1.0)
+    }
+    let blocked = blocked_frames(queue.length)
+    assert blocked_frames(0) == 0
+    for _ in 0..100 {
+        queue_push(mut queue, 0.0, 0.0)
+    }
+    assert copy_capture(mut queue, mut phase, mut primed, mut samples)
+    assert samples[0] == 1.0 && samples[1] == -1.0
+    assert !copy_capture(mut queue, mut phase, mut primed, mut samples)
+    for _ in 0..724 {
+        queue_push(mut queue, 0.0, 0.0)
+    }
+    assert copy_capture(mut queue, mut phase, mut primed, mut samples)
+    assert samples[0] == 1.0 && samples[1] == -1.0
+    for frame in blocked - BLOCK_FRAMES..BLOCK_FRAMES {
+        assert samples[frame * 2] == 0.0 && samples[frame * 2 + 1] == 0.0
+    }
+}
+
+@target(os: "windows")
+test "endpoint and process loopbacks restart capture at gate reopen without rendering" {
+    provide { std.Unsafe } {
+        provide { Win, Com } {
+            let devices = scan()?
+            if devices.outputs.get_view(0) is .Some(output) {
+                let endpoint = open_input(mixmodel.loopback(output))?
+                defer { close_input(move endpoint) }
+                let blocked = blocked_on_reopen(mut endpoint)?
+                assert blocked <= blocked_frames(CAPTURE_LIMIT)
+                let samples = Vec.filled(BLOCK_SAMPLES, 0.0f32)
+                let _ = read(mut endpoint, mut samples)?
+            }
+            let pid = Win.current_process()
+            let handle = player_handle(pid)
+            assert handle != 0
+            defer { let _ = Win.close(handle) }
+            let created = player_created(handle)
+            let app = open_input(mixmodel.Device { id: "pid:$pid:$created", name: "Test" })?
+            defer { close_input(move app) }
+            let blocked = blocked_on_reopen(mut app)?
+            assert blocked <= blocked_frames(CAPTURE_LIMIT)
+            let samples = Vec.filled(BLOCK_SAMPLES, 0.0f32)
+            let _ = read(mut app, mut samples)?
+        }
+    }
+}
+
+@target(os: "windows")
 test "Windows enumeration returns valid and resolvable playback endpoints" {
     provide { std.Unsafe } {
         provide { Win, Com } {

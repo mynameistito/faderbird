@@ -11,6 +11,9 @@ pub struct PipeWireStatus {
     message: str
 }
 
+@derive(Copy)
+pub struct InvalidVolume {}
+
 @derive(std.Json)
 priv struct PulseChannel {
     value_percent: str
@@ -64,15 +67,13 @@ priv fn pipewire_status_checked() -> PipeWireStatus needs { std.sys.Process, std
 }
 
 pub fn pipewire_list() -> Vec<PlaybackStream> needs { std.sys.Process, std.sys.Env } fails { Error } {
-    pulse_check_server()?
     pulse_streams()?
 }
 
-pub fn pipewire_volume(index: u32, percent: u32) needs { std.sys.Process, std.sys.Env } fails { Error } {
-    if percent > 100 { fail Error { message: "Choose a volume from 0 to 100" } }
-    pulse_check_server()?
+pub fn pipewire_volume(index: u32, percent: u32) needs { std.sys.Process, std.sys.Env } fails { Error, InvalidVolume } {
+    if percent > 100 { fail InvalidVolume {} }
     if pulse_stream(pulse_streams()?, index).is_none() {
-        fail Error { message: "Choose an active playback stream ID" }
+        fail InvalidVolume {}
     }
     let _ = pactl(["set-sink-input-volume", "$index", "$percent%"])?
 }

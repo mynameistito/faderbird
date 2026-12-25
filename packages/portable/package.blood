@@ -4,6 +4,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "snd_pcm_*", "snd_device_name_*", "snd_config_*", "snd_strerror",
+            "snd_card_next", "snd_ctl_*",
             "AudioObjectGetPropertyData*", "AudioQueue*", "CFString*", "CFRelease",
             "CFRunLoop*", "calloc", "free",
             "faderbird_queue_input", "faderbird_queue_output"

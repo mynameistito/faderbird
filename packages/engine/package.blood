@@ -1,0 +1,13 @@
+Package {
+    name: "engine"
+    deps: [
+        Dep { name: "mixmodel" }
+        Dep { name: "dsp" }
+        Dep { name: "compare" }
+        Dep { name: "inserts", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "winaudio", allow_ffi: true, caps: [.Env, .Clock, .Stdio] }
+        Dep { name: "portable", allow_ffi: true, caps: [.Env, .Process, .Stdio, .Clock, .Fs] }
+        Dep { name: "virtualmic", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Net, .Process, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["@indirect"] }
+}

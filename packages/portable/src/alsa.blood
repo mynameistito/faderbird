@@ -5,6 +5,8 @@ priv const MIX_PCM: str = "faderbird_mix"
 priv const BRIDGE_ENV: str = "FADERBIRD_PIPEWIRE"
 priv const ALSA_NONBLOCK: i32 = 1
 priv const ALSA_INTERLEAVED: i32 = 3
+priv const ALSA_PREPARED: i32 = 2
+priv const ALSA_INTERRUPTED: i64 = -4
 priv const ALSA_AGAIN: i64 = -11
 priv const ALSA_XRUN: i64 = -32
 priv const ALSA_SUSPENDED: i64 = -86
@@ -14,6 +16,20 @@ pub shareable extern service Alsa {
     fn hints(card: i32, iface: std.ffi.CStr, mut list: u64) -> i32 = "snd_device_name_hint"
     fn hint_value(hint: u64, key: std.ffi.CStr) -> Option<std.ffi.CStr> = "snd_device_name_get_hint"
     fn free_hints(list: u64) -> i32 = "snd_device_name_free_hint"
+    fn next_card(mut card: i32) -> i32 = "snd_card_next"
+    fn control_open(mut control: u64, name: std.ffi.CStr, mode: i32) -> i32 = "snd_ctl_open"
+    fn control_close(control: u64) -> i32 = "snd_ctl_close"
+    fn card_info_alloc(mut info: u64) -> i32 = "snd_ctl_card_info_malloc"
+    fn card_info_free(info: u64) = "snd_ctl_card_info_free"
+    fn card_info(control: u64, info: u64) -> i32 = "snd_ctl_card_info"
+    fn card_name(info: u64) -> Option<std.ffi.CStr> = "snd_ctl_card_info_get_name"
+    fn next_pcm(control: u64, mut device: i32) -> i32 = "snd_ctl_pcm_next_device"
+    fn pcm_info_alloc(mut info: u64) -> i32 = "snd_pcm_info_malloc"
+    fn pcm_info_free(info: u64) = "snd_pcm_info_free"
+    fn pcm_info_device(info: u64, device: u32) = "snd_pcm_info_set_device"
+    fn pcm_info_stream(info: u64, stream: i32) = "snd_pcm_info_set_stream"
+    fn pcm_info(control: u64, info: u64) -> i32 = "snd_ctl_pcm_info"
+    fn pcm_name(info: u64) -> Option<std.ffi.CStr> = "snd_pcm_info_get_name"
     fn free_value(value: u64) = "free"
     fn error_text(code: i32) -> std.ffi.CStr = "snd_strerror"
     fn pcm_open(mut handle: u64, name: std.ffi.CStr, stream: i32, mode: i32) -> i32 = "snd_pcm_open"
@@ -22,6 +38,9 @@ pub shareable extern service Alsa {
     fn config_free(config: u64) -> i32 = "snd_config_delete"
     fn pcm_configure(handle: u64, format: i32, access: i32, channels: u32, rate: u32, resample: i32, latency_us: u32) -> i32 = "snd_pcm_set_params"
     fn pcm_start(handle: u64) -> i32 = "snd_pcm_start"
+    fn pcm_state(handle: u64) -> i32 = "snd_pcm_state"
+    fn pcm_available(handle: u64) -> i64 = "snd_pcm_avail"
+    fn pcm_available_delay(handle: u64, mut available: i64, mut delay: i64) -> i32 = "snd_pcm_avail_delay"
     fn pcm_prepare(handle: u64) -> i32 = "snd_pcm_prepare"
     fn pcm_resume(handle: u64) -> i32 = "snd_pcm_resume"
     fn pcm_drop(handle: u64) -> i32 = "snd_pcm_drop"
@@ -44,21 +63,18 @@ priv fn alsa_hint(hint: u64, key: std.ffi.CStr) -> str needs { Alsa } {
     value.to_str() ?? ""
 }
 
-priv fn alsa_scan() -> mixmodel.Devices needs { Alsa, std.Unsafe, std.sys.Env } fails { Error } {
-    provide { Alsa } {
+priv fn alsa_scan() -> mixmodel.Devices needs { Alsa, std.Unsafe, std.sys.Env } {
+    provide { Alsa, std.mem.Arena } {
         let devices = mixmodel.Devices {}
         let list: u64 = 0
-        alsa_check(Alsa.hints(-1, c"pcm", mut list), "List ALSA PCM devices")?
-        if list != 0 {
+        if Alsa.hints(-1, c"pcm", mut list) >= 0 && list != 0 {
             defer { let _ = Alsa.free_hints(list) }
             let entries = std.ffi.Ptr.from_raw<u64>(list)
-            let seen = Set.new<str>()
             loop (i: u64 = 0) {
                 let hint = entries.read_at(i)
                 if hint == 0 { break }
                 let name = alsa_hint(hint, c"NAME")
-                if !name.is_empty() && name != "null" && name != APPS_PCM && name != MIX_PCM &&
-                    seen.insert(name.clone()) {
+                if !name.is_empty() && name != "null" && name != APPS_PCM && name != MIX_PCM {
                     let description = alsa_hint(hint, c"DESC")
                     let direction = alsa_hint(hint, c"IOID")
                     let label = alsa_label(description, name)
@@ -68,12 +84,62 @@ priv fn alsa_scan() -> mixmodel.Devices needs { Alsa, std.Unsafe, std.sys.Env } 
                 continue(i + 1)
             }
         }
+        let card: i32 = -1
+        while Alsa.next_card(mut card) >= 0 && card >= 0 { alsa_scan_card(mut devices, card) }
         if std.sys.Env.var(BRIDGE_ENV) is .Some("1") {
             add_device(mut devices, mixmodel.Device { id: "alsa:$APPS_PCM", name: "Faderbird Apps" }, true, false)
             add_device(mut devices, mixmodel.Device { id: "alsa:$MIX_PCM", name: "Faderbird Mix" }, false, true)
         }
         devices
     }
+}
+
+priv fn alsa_scan_card(mut devices: mixmodel.Devices, card: i32) needs { Alsa, std.mem.Arena } {
+    let .Ok(name) = try std.ffi.CStr.from_str("hw:$card") else { return }
+    let control: u64 = 0
+    if Alsa.control_open(mut control, name, ALSA_NONBLOCK) < 0 { return }
+    defer { let _ = Alsa.control_close(control) }
+    let info: u64 = 0
+    if Alsa.pcm_info_alloc(mut info) < 0 { return }
+    defer { Alsa.pcm_info_free(info) }
+    let card_name = alsa_card_name(control)
+    let device: i32 = -1
+    while Alsa.next_pcm(control, mut device) >= 0 && device >= 0 {
+        Alsa.pcm_info_device(info, device.to_u32())
+        Alsa.pcm_info_stream(info, 0)
+        let output = Alsa.pcm_info(control, info) >= 0
+        let playback_name = if output { alsa_pcm_name(info) } else { "" }
+        Alsa.pcm_info_stream(info, 1)
+        let input = Alsa.pcm_info(control, info) >= 0
+        if !input && !output { continue }
+        let name = if output { playback_name } else { alsa_pcm_name(info) }
+        alsa_add_numeric(mut devices, card, device, card_name, name, input, output)
+    }
+}
+
+priv fn alsa_card_name(control: u64) -> str needs { Alsa } {
+    let info: u64 = 0
+    if Alsa.card_info_alloc(mut info) < 0 { return "" }
+    defer { Alsa.card_info_free(info) }
+    if Alsa.card_info(control, info) < 0 { return "" }
+    let .Some(name) = Alsa.card_name(info) else { return "" }
+    name.to_str() ?? ""
+}
+
+priv fn alsa_pcm_name(info: u64) -> str needs { Alsa } {
+    let .Some(name) = Alsa.pcm_name(info) else { return "" }
+    name.to_str() ?? ""
+}
+
+priv fn alsa_add_numeric(mut devices: mixmodel.Devices, card: i32, device: i32, card_name: str, pcm_name: str,
+    input: bool, output: bool) {
+    let name = if card_name.is_empty() && pcm_name.is_empty() { "Card $card, device $device" }
+        else if card_name.is_empty() { pcm_name.clone() }
+        else if pcm_name.is_empty() || pcm_name == card_name { card_name.clone() }
+        else { "$card_name, $pcm_name" }
+    let address = "CARD=$card,DEV=$device"
+    add_device(mut devices, mixmodel.Device { id: "alsa:hw:$address", name: "$name · Direct hardware" }, input, output)
+    add_device(mut devices, mixmodel.Device { id: "alsa:plughw:$address", name: "$name · Hardware with conversions" }, input, output)
 }
 
 priv fn alsa_label(description: str, fallback: str) -> str {
@@ -86,7 +152,7 @@ priv fn alsa_open(d: mixmodel.Device, input: bool) -> u64 needs { Alsa } fails {
     if !d.id.starts_with("alsa:") || d.id.len() <= 5 {
         fail Error { message: "Invalid ALSA device ID" }
     }
-    let name = d.id[5..d.id.len()]
+    let name = d.id[5..d.id.len()].clone()
     let stream: i32 = if input { 1 } else { 0 }
     provide { Alsa, std.mem.Arena } {
         let handle: u64 = 0
@@ -96,7 +162,8 @@ priv fn alsa_open(d: mixmodel.Device, input: bool) -> u64 needs { Alsa } fails {
             }
             alsa_open_bridge(mut handle, name, stream)?
         } else {
-            let pcm = std.ffi.CStr.from_str("plug:$name") catch {
+            let open_name = alsa_open_name(name)
+            let pcm = std.ffi.CStr.from_str(open_name) catch {
                 std.Malformed { .. } => fail Error { message: "Invalid ALSA device ID" }
             }
             Alsa.pcm_open(mut handle, pcm, stream, ALSA_NONBLOCK)
@@ -109,6 +176,13 @@ priv fn alsa_open(d: mixmodel.Device, input: bool) -> u64 needs { Alsa } fails {
         if input { alsa_check(Alsa.pcm_start(handle), "Start capture")? }
         handle
     }
+}
+
+priv fn alsa_open_name(name: str) -> str {
+    if name.starts_with("plughw:") { return name.clone() }
+    // Keep compound aliases together as the plug plugin's single SLAVE argument.
+    let escaped = name.replace("\\", "\\\\").replace("\"", "\\\"")
+    "plug:\"$escaped\""
 }
 
 priv fn alsa_open_bridge(mut handle: u64, name: str, stream: i32) -> i32 needs { Alsa } fails { Error } {
@@ -145,32 +219,76 @@ priv fn capture_complete(mut src: Source, mut samples: Vec<f32>, frames: u64) ->
 
 priv fn alsa_write(mut sink: Sink, samples: Vec<f32>) needs { Alsa } fails { Error } {
     provide { Alsa } {
-        if sink.pending > 0 {
-            let start = SAMPLES - sink.pending
-            let remaining = sink.block.view_of()
-            let sent = Alsa.pcm_write(sink.handle, remaining[start..SAMPLES], sink.pending / 2)
-            if sent > 0 { sink.pending -= sent.to_u64() * 2 }
-            if alsa_recover(sink.handle, sent, false)? { sink.pending = 0 }
+        if queued_samples(sink.queue) + SAMPLES > PLAYBACK_SAMPLES { alsa_flush(mut sink)? }
+        enqueue_samples(mut sink.queue, samples)?
+        alsa_flush(mut sink)?
+    }
+}
+
+priv fn alsa_flush(mut sink: Sink) needs { Alsa } fails { Error } {
+    let frames = queued_samples(sink.queue) / 2
+    if frames == 0 { return }
+    let queued = sink.queue.samples.view_of()
+    let sent = Alsa.pcm_write(sink.handle, queued[sink.queue.head..sink.queue.end], frames)
+    let _ = alsa_recover(sink.handle, sent, false)?
+    sink.submitted += alsa_commit(mut sink.queue, sent)?
+}
+
+priv fn alsa_commit(mut queue: PlaybackQueue, sent: i64) -> u64 fails { Error } {
+    if sent <= 0 { return 0 }
+    let frames = sent.to_u64()
+    if frames > queued_samples(queue) / 2 { fail Error { message: "ALSA returned an invalid playback frame count" } }
+    consume_samples(mut queue, frames * 2)
+    frames
+}
+
+priv fn alsa_playback_poll(mut sink: Sink, drain: bool) -> PlaybackPoll needs { Alsa } fails { Error } {
+    provide { Alsa } {
+        alsa_flush(mut sink)?
+        let ready: i64 = 0
+        let delay: i64 = 0
+        let status = Alsa.pcm_available_delay(sink.handle, mut ready, mut delay)
+        if status < 0 {
+            let _ = alsa_recover(sink.handle, status.to_i64(), false)?
+            return PlaybackPoll {}
         }
-        let start = if sink.pending > 0 {
-            // Keep the newest caller block when ALSA cannot accept both blocks.
-            0
-        } else {
-            let sent = Alsa.pcm_write(sink.handle, samples, FRAMES)
-            let _ = alsa_recover(sink.handle, sent, false)?
-            if sent > 0 { sent.to_u64() * 2 } else { 0 }
+        let native_pending = std.num.max(delay, 0).to_u64()
+        let queued = queued_samples(sink.queue)
+        if drain && queued == 0 && native_pending > 0 && Alsa.pcm_state(sink.handle) == ALSA_PREPARED {
+            // A final short comparison may never hit ALSA's automatic start threshold.
+            let _ = alsa_recover(sink.handle, Alsa.pcm_start(sink.handle).to_i64(), false)?
         }
-        for i in start..SAMPLES { sink.block[i] = samples[i] }
-        sink.pending = SAMPLES - start
+        PlaybackPoll {
+            ready: queued == 0 && ready >= FRAMES.to_i64(), drained: queued == 0 && native_pending == 0,
+            progress: sink.submitted - std.num.min(native_pending, sink.submitted)
+        }
+    }
+}
+
+priv fn alsa_capture_pending(mut src: Source) -> u64 needs { Alsa } fails { Error } {
+    provide { Alsa } {
+        let available = Alsa.pcm_available(src.handle)
+        if available >= 0 { return src.filled / 2 + available.to_u64() }
+        if available != ALSA_XRUN && available != ALSA_AGAIN && available != ALSA_INTERRUPTED &&
+            available != ALSA_SUSPENDED {
+            alsa_check(available.to_i32(), "Snapshot queued ALSA capture")?
+        }
+        // With no reliable snapshot, restart capture before admitting new audio.
+        if available != ALSA_XRUN { alsa_check(Alsa.pcm_drop(src.handle), "Discard queued ALSA capture")? }
+        alsa_check(Alsa.pcm_prepare(src.handle), "Recover ALSA capture")?
+        alsa_check(Alsa.pcm_start(src.handle), "Restart ALSA capture")?
+        src.filled = 0
+        0
     }
 }
 
 // Return true after a discontinuity so capture won't mix samples from before and after restart.
 priv fn alsa_recover(handle: u64, result: i64, input: bool) -> bool needs { Alsa } fails { Error } {
-    if result >= 0 || result == ALSA_AGAIN { return false }
+    if result >= 0 || result == ALSA_AGAIN || result == ALSA_INTERRUPTED { return false }
     if result == ALSA_SUSPENDED {
         let resumed = Alsa.pcm_resume(handle)
-        if resumed == 0 || resumed == ALSA_AGAIN.to_i32() { return true }
+        if resumed == 0 { return true }
+        if resumed == ALSA_AGAIN.to_i32() { return false }
     } else if result != ALSA_XRUN {
         alsa_check(result.to_i32(), "Transfer ALSA audio")?
     }

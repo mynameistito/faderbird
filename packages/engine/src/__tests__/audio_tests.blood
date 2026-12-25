@@ -1,0 +1,44 @@
+namespace engine
+
+test "silent packets do not fail over and a stalled mic retries after one second" {
+    let mic = mixmodel.Device { id: "mic", name: "Mic" }
+    let health = Health {}
+    assert !received(mut health, 1, false, mic)
+    assert received(mut health, 2, true, mic)
+    assert received(mut health, SECOND, false, mic)
+    assert !received(mut health, SECOND * 2 + 2, false, mic)
+    assert health.error.is_some() && health.retry == SECOND * 3 + 2
+    assert received(mut health, SECOND * 4, true, mic) && health.error.is_none()
+    assert received(mut health, SECOND * 12, false, mixmodel.loopback(mic))
+}
+
+test "worker rejects a missing main endpoint and acknowledges stop without opening default devices" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host, std.tasks.PoolTasks } {
+            let code = with_worker { commands, reports =>
+                let d = mixmodel.Device { id: "faderbird-invalid:test", name: "Missing" }
+                let session = mixmodel.Session {
+                    inputs: [mixmodel.channel(d, 1)],
+                    outputs: [mixmodel.Bus { device: d.clone() }]
+                }
+                let submitted = submit(commands, .Apply { revision: 1, session, audition: .None })
+                let failed = false
+                let stopped = false
+                for _ in 0..8 {
+                    if reports.recv_timeout(2000000000) is .Ok(report) {
+                        if report.revision == 1 && report.error.is_some() && report.meters.is_none() {
+                            failed = true
+                            let _ = submit(commands, .Stop { revision: 2 })
+                        }
+                        if report.revision == 2 && report.meters.is_none() && report.error.is_none() {
+                            stopped = true
+                            break
+                        }
+                    } else { break }
+                }
+                if submitted && failed && stopped { 0 } else { 1 }
+            }
+            assert code == 0
+        }
+    }
+}

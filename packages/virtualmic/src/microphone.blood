@@ -72,7 +72,10 @@ pub fn Mic.write(mut mic: Mic, samples: Vec<f32>) needs { std.sys.Clock } fails 
 }
 
 /// Discard already queued audio while keeping the endpoint attached.
-pub fn Mic.silence(mut mic: Mic) { mic.feed.clear() }
+pub fn Mic.silence(mut mic: Mic) {
+    mic.feed.clear()
+    silence_server(mut mic.server)
+}
 
 priv fn close_attachment(move attachment: Option<Attachment>) needs { Windows } {
     match move attachment {
@@ -158,7 +161,6 @@ priv fn Mic.connect(mut mic: Mic, now: u64) needs { Windows } fails { MicError }
 }
 
 pub fn Mic.tick(mut mic: Mic) needs { Windows, std.sys.Net, std.sys.Clock } fails { MicError } {
-    if !(std.os.target() is .Windows) { return }
     if !(mic.state is .Connecting | .Connected(_)) { return }
     let now = std.sys.Clock.now() - mic.origin
     try {
@@ -168,7 +170,7 @@ pub fn Mic.tick(mut mic: Mic) needs { Windows, std.sys.Net, std.sys.Clock } fail
                 e => fail e,
             }
         }
-        if mic.state is .Connecting { mic.connect(now)? }
+        if std.os.target() is .Windows && mic.state is .Connecting { mic.connect(now)? }
     } catch {
         e => {
             mic.reset()

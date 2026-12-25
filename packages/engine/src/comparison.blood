@@ -1,0 +1,250 @@
+namespace engine
+
+pub enum Take {
+    Record { input: str, stage: Option<mixmodel.Fx> }
+    Render { input: str, stage: Option<mixmodel.Fx> }
+    Play { input: str, output: str, after: bool, stage: Option<mixmodel.Fx> }
+    Stop
+    Clear
+    Sync
+}
+
+pub struct Comparison {
+    input: str = ""
+    duration: f64 = 0.0
+    position: f64 = 0.0
+    playing_after: Option<bool> = .None
+    phase: compare.Phase = .Empty
+    dry: Vec<f64> = []
+    wet: Vec<f64> = []
+    detail: str = ""
+}
+
+priv struct Monitor {
+    output: str = ""
+    after: bool = false
+    position: f32 = 0.0
+    drain_started: Option<u64> = .None
+}
+
+priv linear struct Studio {
+    lab: compare.Lab
+    session: mixmodel.Session
+    input: Option<Source>
+    output: Option<Sink>
+    monitor: Monitor
+    block: Vec<f32>
+    stage: Option<mixmodel.Fx>
+    detail: str
+}
+
+priv fn new_studio() -> Studio {
+    Studio {
+        lab: compare.Lab.new(), session: mixmodel.Session {}, input: .None, output: .None,
+        monitor: Monitor {}, block: dsp.silence(), stage: .None, detail: ""
+    }
+}
+
+priv fn close_studio(move st: Studio) needs { Audio, std.Unsafe } {
+    let Studio { input, output, .. } = move st
+    close_input(move input)
+    close_output(move output)
+}
+
+priv fn release_monitor(mut st: Studio) needs { Audio, std.Unsafe } {
+    close_output(std.mem.replace(mut st.output, .None))
+    st.monitor = Monitor {}
+}
+
+priv fn stop_studio(mut st: Studio) needs { Audio, std.Unsafe } {
+    close_input(std.mem.replace(mut st.input, .None))
+    release_monitor(mut st)
+    st.lab.clear()
+    st.detail = ""
+}
+
+priv fn studio_busy(st: Studio) -> bool {
+    !st.monitor.output.is_empty() || st.lab.busy()
+}
+
+/// The graph must not activate capture of a reserved output before its sink closes.
+priv fn studio_blocks_capture(st: Studio, session: mixmodel.Session) -> bool {
+    !st.monitor.output.is_empty() && compare.output_captured(session, st.monitor.output)
+}
+
+priv fn render_take(mut st: Studio, now: u64) fails { compare.Error } {
+    let id = st.lab.input_id()
+    let i = mixmodel.input_index(st.session, id) catch {
+        mixmodel.Error { .. } => fail .MicrophoneUnavailable
+    }
+    if st.stage is .Some(kind) && !compare.stage_available(st.session.inputs[i], kind) { st.stage = .None }
+    st.lab.render(st.session.inputs[i], st.stage, now)?
+}
+
+priv fn tune_studio(mut st: Studio, session: mixmodel.Session, live: bool)
+    needs { Audio, std.Unsafe } {
+    if st.lab.status().phase == .Empty && st.monitor.output.is_empty() { return }
+    st.session = session.clone()
+    st.lab.sync(session, live) catch {
+        compare.Error.Stale => st.detail = "",
+        e => {
+            close_input(std.mem.replace(mut st.input, .None))
+            st.detail = e.message()
+        }
+    }
+    if live && studio_blocks_capture(st, session) {
+        st.lab.stop()
+        st.detail = compare.Error.message(.OutputCaptured)
+    }
+}
+
+priv fn operate(mut st: Studio, op: Take, s: mixmodel.Session, devices: mixmodel.Devices, live: bool, now: u64)
+    needs { Audio, std.Unsafe } fails { Error, compare.Error } {
+    st.detail = ""
+    if !st.monitor.output.is_empty() && op is .Record | .Render | .Play { fail compare.Error.Busy }
+    match op {
+        .Clear => {
+            st.lab.clear()
+            close_input(std.mem.replace(mut st.input, .None))
+        },
+        .Stop => {
+            st.lab.stop()
+            close_input(std.mem.replace(mut st.input, .None))
+        },
+        .Sync => tune_studio(mut st, s, live),
+        .Record { input, stage } => {
+            st.lab.start_record(input, s, devices, now)?
+            st.stage = stage
+            st.session = s.clone()
+            if !live {
+                let d = mixmodel.microphone(devices, input) catch {
+                    mixmodel.Error { .. } => fail compare.Error.MicrophoneUnavailable
+                }
+                close_input(std.mem.replace(mut st.input, .Some(open_input(d)?)))
+            }
+        },
+        .Render { input, stage } => {
+            if input != st.lab.input_id() { fail compare.Error.NoAudio }
+            st.stage = stage
+            st.session = s.clone()
+            render_take(mut st, now)?
+        },
+        .Play { input, output, after, stage } => {
+            if input != st.lab.input_id() { fail compare.Error.NoAudio }
+            let d = mixmodel.playback_device(devices, output) catch {
+                mixmodel.Error { .. } => fail compare.Error.HeadphonesRequired
+            }
+            st.session = s.clone()
+            st.lab.play(output, compare.Playback { after, stage, live }, s, devices, now)?
+            close_output(std.mem.replace(mut st.output, .Some(open_output(d)?)))
+            st.monitor = Monitor { output: output.clone(), after }
+        },
+    }
+}
+
+priv fn request_take(mut st: Studio, op: Take, session: mixmodel.Session, devices: mixmodel.Devices, live: bool, now: u64)
+    needs { Audio, std.Unsafe } {
+    operate(mut st, op, session, devices, live, now) catch {
+        Error { message } => {
+            stop_studio(mut st)
+            st.detail = move message
+        },
+        e => st.detail = e.message(),
+    }
+}
+
+priv fn offer_live(mut st: Studio, graph: Graph) fails { compare.Error } {
+    let input = st.lab.input_id()
+    let i = mixmodel.input_index(graph.session, input) catch {
+        mixmodel.Error { .. } => fail .CaptureInterrupted
+    }
+    if graph.paths[i] != .Primary { fail .CaptureInterrupted }
+    if graph.sources[i].primary.health.ready { st.lab.offer(graph.inputs[i])? }
+}
+
+priv const DRAIN_TIMEOUT_MS: u64 = 3000
+
+priv fn advance_playback(mut st: Studio, now: u64, can_send: bool,
+    send: (mut Option<Sink>, Vec<f32>) -> () fails E,
+    pump: (mut Option<Sink>) -> bool fails E) needs { Audio, std.Unsafe } fails E {
+    if st.lab.playing().is_some() {
+        if can_send && st.lab.next_block(mut st.block) {
+            send(mut st.output, st.block)?
+            st.monitor.position = if st.lab.playing().is_some() { st.lab.position() } else { st.lab.duration() }
+        }
+        return
+    }
+    if pump(mut st.output)? {
+        release_monitor(mut st)
+        return
+    }
+    let started = st.monitor.drain_started ?? now
+    st.monitor.drain_started = .Some(started)
+    if now - started >= DRAIN_TIMEOUT_MS {
+        release_monitor(mut st)
+        st.detail = "Headphone playback did not finish draining."
+    }
+}
+
+priv fn advance(mut st: Studio, graph: Graph, now: u64)
+    needs { Audio, std.Unsafe, std.sys.Clock } fails { Error, compare.Error } {
+    if !st.monitor.output.is_empty() {
+        st.lab.tick(now) catch { e => st.detail = e.message() }
+        let can_send = st.lab.playing().is_some() && poll_output(mut st.output, .Capacity)?
+        advance_playback(mut st, now, can_send,
+            { mut sink, block => write(mut sink, block)? },
+            { mut sink => pump_output(mut sink)? })?
+        return
+    }
+    st.lab.tick(now)?
+    if st.lab.recording() {
+        if st.input is .Some {
+            if read(mut st.input, mut st.block)? { st.lab.offer(st.block)? }
+        } else { offer_live(mut st, graph)? }
+    }
+    if st.lab.status().phase == .Captured {
+        close_input(std.mem.replace(mut st.input, .None))
+        render_take(mut st, now)?
+    }
+}
+
+priv fn tick_studio(mut st: Studio, graph: Graph, now: u64) needs { Audio, std.Unsafe, std.sys.Clock } {
+    if st.lab.status().phase == .Empty && st.monitor.output.is_empty() { return }
+    advance(mut st, graph, now) catch {
+        Error { message } => {
+            stop_studio(mut st)
+            st.detail = move message
+        },
+        e => {
+            stop_studio(mut st)
+            st.detail = e.message()
+        }
+    }
+}
+
+priv fn comparison(st: Studio) -> Comparison {
+    let monitoring = !st.monitor.output.is_empty()
+    let phase = if monitoring { compare.Phase.Playing } else { st.lab.status().phase }
+    let info = Comparison {
+        input: st.lab.input_id(), phase, detail: st.detail.clone(), duration: st.lab.duration().to_f64(),
+        position: if monitoring { st.monitor.position.min(st.lab.duration()).to_f64() } else { 0.0 },
+        playing_after: if monitoring { .Some(st.monitor.after) } else { .None }
+    }
+    for value in st.lab.recording_peaks() { info.dry.push(value.to_f64()) }
+    for peak in st.lab.peaks() {
+        info.dry.push(peak.before.to_f64())
+        info.wet.push(peak.after.to_f64())
+    }
+    if info.detail.is_empty() {
+        let seconds = (st.lab.duration() * 10.0).round().to_u64()
+        let length = "${seconds / 10}.${seconds % 10} s"
+        info.detail = match phase {
+            .Empty => "Record up to 10 seconds in memory.",
+            .Recording => "Recording · $length",
+            .Captured | .Rendering => "Rendering · $length",
+            .Ready => "Ready · $length",
+            .Playing => "Playing · $length",
+        }
+    }
+    info
+}
