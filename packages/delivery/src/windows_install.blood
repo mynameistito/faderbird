@@ -1,0 +1,90 @@
+namespace delivery
+
+pub fn windows_path(parent: str, child: str) -> str {
+    std.path.join_in(.Windows, parent, child)
+}
+
+pub fn brand_windows(version: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    if !std.os.windows() { fail problem("Windows branding requires Windows") }
+    if !std.sys.Fs.exists("$BUILD_DIR/faderbird.exe")? {
+        fail problem("Build faderbird.main into $BUILD_DIR/faderbird.exe before branding it")
+    }
+    run_logged("./$BUILD_DIR/faderbird-brand.exe",
+        ["$BUILD_DIR/faderbird.exe", "assets/brand/faderbird.ico", version.clone()], 30)?
+}
+
+@derive(Copy)
+pub enum WindowsBuildTool { Brand, Installer, Uninstall }
+
+pub fn build_windows_tool(tool: WindowsBuildTool)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(BUILD_DIR)?
+    // Keep the commands literal so cmd can also start a local Blood .cmd wrapper.
+    let raw = match tool {
+        .Brand => "blood build brand.main -o target/release/faderbird-brand.exe",
+        .Installer => "blood build delivery.setup.main -o target/release/faderbird-installer-helper.exe",
+        .Uninstall => "blood build platform.uninstall.main --release -o target/release/faderbird-uninstall.exe",
+    }
+    let shell = std.sys.Command.win_shell(required_env("ComSpec")?, raw)
+    shell.timeout_ns = 180_000_000_000
+    let result = captured(shell)?
+    std.sys.Stdio.write_out(result.stdout)?
+    std.sys.Stdio.write_err_bytes(result.stderr)?
+    let _ = output(shell, result)?
+}
+
+@derive(Copy)
+pub struct LocalInstall {
+    install_cli: bool
+    resume_mix: bool
+}
+
+pub fn install_local(options: LocalInstall)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Unsafe, brand.Windows, ImageMove }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    if !std.os.windows() { fail problem("Local Faderbird setup requires Windows") }
+    let local = required_env("LOCALAPPDATA")?
+    let folder = windows_path(local, r"Programs\Faderbird")
+    let executable = windows_path(folder, "Faderbird.exe")
+    for binary in ["faderbird.exe", "faderbird-cli.exe"] {
+        if !std.sys.Fs.exists("$BUILD_DIR/$binary")? {
+            fail problem("Build faderbird.main and faderbird.cli.main into $BUILD_DIR first")
+        }
+    }
+    let version = read_version("")?
+    build_windows_tool(.Brand)?
+    brand_windows(version)?
+    let scratch = std.test.TempDir.with_prefix("faderbird-local-check")?
+    defer std.test.TempDir.close_quiet(move scratch)
+    verify_executables(BUILD_DIR, scratch.path(), .Windows, version)?
+    std.sys.Fs.make_dir_all(folder)?
+    install_local_images(folder, BUILD_DIR)?
+    if options.install_cli { let _ = run(executable, ["--install-cli"])? }
+    copy_documents(folder)?
+    let settings = windows_path(local, "VoxArc")
+    std.sys.Fs.make_dir_all(settings)?
+    for name in ["session.json", "mcp.json"] {
+        let legacy = windows_path(windows_path(local, "Blood"), name)
+        let current = windows_path(settings, name)
+        if std.sys.Fs.exists(legacy)? && !std.sys.Fs.exists(current)? {
+            let _ = std.sys.Fs.copy_file(legacy, current)?
+        }
+    }
+    brand.install_shortcut(executable, folder) catch { brand.Error { message } => fail problem(message) }
+    let args: Vec<str> = ["--setup", "--migrate-mic"]
+    if options.resume_mix { args.push("--start-mix") }
+    let command = command_at(executable, move args, folder, 0)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    })?
+    let spawned = std.sys.IoChild.detach(move child)
+    match move spawned {
+        .Ok(pid) => line("Faderbird started (PID $pid)")?,
+        .Err(error) => {
+            let std.sys.IoDetachError { child, error: cause } = move error
+            std.sys.IoChild.abort(move child)
+            fail cause
+        },
+    }
+}

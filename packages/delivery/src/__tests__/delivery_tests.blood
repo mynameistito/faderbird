@@ -1,0 +1,215 @@
+namespace delivery
+
+priv const MANIFEST: str = """
+Package {
+    name: "faderbird"
+    version: "0.9.2"
+}
+"""
+priv const VERSION_SOURCE: str = "pub const VERSION: str = \"0.9.2\"\n"
+priv const APP_PLIST: str = "<key>CFBundleVersion</key><string>0.9.2</string>\n<key>CFBundleShortVersionString</key><string>0.9.2</string>"
+
+test "Versions agree across both programs, notes, macOS metadata and the release tag" {
+    let files = VersionFiles {
+        manifest: MANIFEST.clone(), source: VERSION_SOURCE.clone(), bridge: VERSION_SOURCE.clone(),
+        plist: APP_PLIST.clone(), notes: "# Faderbird 0.9.2\n",
+    }
+    assert verify_versions(files, "v0.9.2")? == "0.9.2"
+    assert (try verify_versions(files, "v0.9.1")).is_err()
+    files.notes = "# Faderbird 0.9.1"
+    assert (try verify_versions(files, "")).is_err()
+    files.notes = "# Faderbird 0.9.2"
+    files.source = VERSION_SOURCE.replace("0.9.2", "0.9.3")
+    assert (try verify_versions(files, "")).is_err()
+    files.source = VERSION_SOURCE.clone()
+    files.bridge = VERSION_SOURCE.replace("0.9.2", "0.9.3")
+    assert (try verify_versions(files, "")).is_err()
+    files.bridge = VERSION_SOURCE.clone()
+    files.plist = APP_PLIST.replace("0.9.2", "0.9.3")
+    assert (try verify_versions(files, "")).is_err()
+}
+
+test "Version bumps keep native installer constraints and reject downgrades" {
+    assert bump("0.9.2", "patch")? == "0.9.3"
+    assert bump("0.9.2", "minor")? == "0.10.0"
+    assert bump("0.9.2", "major")? == "1.0.0"
+    assert bump("0.9.2", "0.9.10")? == "0.9.10"
+    for invalid in ["00.9.3", "1.2", "v1.2.3", "1.2.3-rc1", "0.9.2", "0.9.1", "-1.2.3", "65536.0.0"] {
+        assert (try bump("0.9.2", invalid)).is_err()
+    }
+    assert (try bump("0.9.65535", "patch")).is_err()
+}
+
+test "Generated version edits are scoped to the Faderbird metadata" {
+    let original = "$MANIFEST\n// Kept release metadata 0.9.2\n"
+    let edit = VersionEdit { previous: "0.9.2", next: "0.10.0" }
+    let next = version_replacement(APP_MANIFEST, original, edit)?
+    assert next.contains("    version: \"0.10.0\"")
+    assert next.contains("// Kept release metadata 0.9.2")
+    assert (try version_replacement(APP_MANIFEST, "$original\nversion: \"0.9.2\"", edit)).is_err()
+    let template = "Faderbird {version}, previous {previous}, {changes}: Faderbird-{version}-linux-amd64.deb"
+    assert render_notes(template, edit, "Fix {version}") ==
+        "Faderbird 0.10.0, previous 0.9.2, Fix {version}: Faderbird-0.10.0-linux-amd64.deb"
+}
+
+priv fn pr(number: u64, title: str, branch: str, label: str) -> PullRequest {
+    let repo = Repository { full_name: "owner/repo" }
+    PullRequest {
+        number, title: title.clone(), state: "closed", html_url: "https://example.test/pr",
+        merged_at: .Some("today"), merge_commit_sha: .Some("merged"),
+        head: Ref { r#ref: branch.clone(), sha: "head", repo: .Some(repo) },
+        base: Ref { r#ref: "main", sha: "base" },
+        user: Author { login: BOT.clone() }, labels: [Label { name: label.clone() }],
+    }
+}
+
+test "Release levels honor labels, skip changelog and keep first-parent order" {
+    let docs = pr(1, "docs: Update notes", "docs/readme", "")
+    let breaking = pr(2, "feat(api)!: `Change` routing", "fix/routing", "")
+    let skip = pr(3, "feat: New feature", "feat/new", "skip-changelog")
+    let fix = pr(4, "Fix  *startup*\n\t", "fix/startup", "")
+    let urgent = pr(5, "Fix again", "fix/another", "")
+    let none = pr(6, "feat!: Migrate", "feat/migrate", "release:none")
+    let forced_patch = pr(7, "feat!: Migrate again", "feat/again", "release:patch")
+    assert classify(none) == 0
+    assert classify(forced_patch) == 1
+    let .Some(release) = plan("0.9.2", [docs.clone(), breaking, skip, fix, urgent], "auto")? else { assert false; return }
+    assert release.version == "1.0.0"
+    assert release.changes == "### Breaking changes\n\n- feat(api)!: \\`Change\\` routing (#2)\n\n### Fixes and improvements\n\n- Fix \\*startup\\* (#4)\n- Fix again (#5)"
+    assert plan("0.9.2", [docs.clone()], "auto")?.is_none()
+    let .Some(manual) = plan("0.9.2", [docs], "minor")? else { assert false; return }
+    assert manual.version == "0.10.0"
+    assert manual.changes == "Maintenance release."
+}
+
+test "Only the exact same-repository bot merge is eligible for publication" {
+    let release = pr(1, "Prepare Faderbird 0.10.0", BRANCH, "")
+    assert matches_release(release, "owner/repo", "merged")
+    assert !matches_release(release, "fork/repo", "merged")
+    assert !matches_release(release, "owner/repo", "other")
+    release.user.login = "contributor"
+    assert !matches_release(release, "owner/repo", "merged")
+    release.user.login = BOT.clone()
+    release.merged_at = .None
+    assert !matches_release(release, "owner/repo", "merged")
+}
+
+test "A previous bot override survives a refresh of the same base" {
+    let commit = "Prepare Faderbird 0.10.0\n\nBase: 0.9.2\nBump: minor"
+    assert previous_override(commit, "0.9.2", "", true)? == "minor"
+    assert previous_override(commit, "0.9.2", "auto", true)? == "auto"
+    assert previous_override(commit, "0.9.1", "", true)? == "auto"
+    assert previous_override(commit, "0.9.2", "", false)? == "auto"
+    assert (try previous_override("$commit\nmanual edit", "0.9.2", "", true)).is_err()
+}
+
+priv fn zeros(count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0..count { bytes.push(0) }
+    bytes
+}
+
+test "Windows installer headers require a bounded PE offset and real PE signature" {
+    let header = zeros(72)
+    header[0] = 77
+    header[1] = 90
+    header[60] = 64
+    let signature: Vec<u8> = [80, 69, 0, 0]
+    assert is_installer_header(.Windows, header, MIN_INSTALLER, signature)
+    assert !is_installer_header(.Windows, header, MIN_INSTALLER, [80, 70, 0, 0])
+    header[63] = 1
+    assert !is_installer_header(.Windows, header, MIN_INSTALLER, signature)
+}
+
+test "macOS and Debian installer headers reject malformed lengths and member markers" {
+    let header = zeros(72)
+    header[0] = 120
+    header[1] = 97
+    header[2] = 114
+    header[3] = 33
+    header[5] = 28
+    header[7] = 1
+    header[15] = 16
+    header[23] = 32
+    assert is_installer_header(.Mac, header, MAX_INSTALLER, [])
+    assert !is_installer_header(.Mac, header, MAX_INSTALLER + 1, [])
+    header[5] = 27
+    assert !is_installer_header(.Mac, header, MIN_INSTALLER, [])
+    let debian = std.bytes.of_str("!<arch>\ndebian-binary   000000000000000000000000000000004         `\n2.0\n")
+    assert is_installer_header(.Linux, debian, MIN_INSTALLER, [])
+    assert !is_installer_header(.Linux, debian, 72, [])
+    debian[71] = 0
+    assert !is_installer_header(.Linux, debian, MIN_INSTALLER, [])
+}
+
+test "Notices must account for each locked dependency" {
+    let lock = """
+Lock {
+  deps: [
+    LockedDep {
+      name: "ui"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      path: "pkg/ui"
+    }
+  ]
+}
+"""
+    let row = "ui\t0.1.0\tMIT\thttps://github.com/anomalyco/blood/tree/0d07ddcf89721ce27cff19f8a346029fc0f28937/pkg/ui"
+    let notices = "Faderbird dependency inventory\n\n$row\n\nMIT text"
+    check_notices(row, notices, lock)?
+    let stale_row = row.replace("0.1.0", "0.2.0")
+    let stale: Option<()> = try { check_notices(stale_row, notices.replace(row, stale_row), lock)? }
+    assert stale.is_none()
+    let duplicate: Option<()> = try { check_notices("$row\n$row", notices, lock)? }
+    assert duplicate.is_none()
+    let missing: Option<()> = try { check_notices(row, "MIT text", lock)? }
+    assert missing.is_none()
+    let wrong_revision = lock.replace("0d07ddcf89721ce27cff19f8a346029fc0f28937", "f2189452575967f00d754e8a9c67dc6a915f9d8e81")
+    let stale_source: Option<()> = try { check_notices(row, notices, wrong_revision)? }
+    assert stale_source.is_none()
+}
+
+priv fn release_response() -> str {
+    let assets: Vec<str> = []
+    let digest = "sha256:7F010ABC7F010ABC7F010ABC7F010ABC7F010ABC7F010ABC7F010ABC7F010ABC"
+    for installer in asset_names("0.9.2") {
+        assets.push("{\"name\":\"$installer\",\"state\":\"uploaded\",\"id\":18446744073709551615,\"size\":1024,\"digest\":\"$digest\"}")
+    }
+    assets.push(r#"{"name":"SHA256SUMS","state":"uploaded"}"#)
+    assets.push(r#"{"name":"THIRD-PARTY-NOTICES.txt","state":"uploaded"}"#)
+    let list = std.text.join(assets, ",")
+    "{\"tag_name\":\"v0.9.2\",\"draft\":false,\"prerelease\":false,\"published_at\":\"today\",\"assets\":[$list]}"
+}
+
+test "Release recovery requires complete stable uploads with updater-compatible metadata" {
+    let stable = release_response()
+    assert release_problem("0.9.2", stable)? == ""
+    assert release_problem("0.9.2", stable.replace("\"today\"", "null"))?.contains("awaiting publication")
+    assert release_problem("0.9.2", stable.replace("\"draft\":false", "\"draft\":true"))?.contains("is a draft")
+    assert release_problem("0.9.2", stable.replace("\"prerelease\":false", "\"prerelease\":true"))?.contains("is a prerelease")
+    assert release_problem("0.9.2", stable.replace("1024", "1023"))?.contains("invalid size")
+    assert release_problem("0.9.2", stable.replace("1024", "1024.0"))?.contains("invalid size")
+    assert release_problem("0.9.2", stable.replace("18446744073709551615", "18446744073709551616"))?.contains("invalid asset ID")
+    assert release_problem("0.9.2", stable.replace("sha256:", "SHA256:"))?.contains("invalid SHA-256 digest")
+    assert release_problem("0.9.2", stable.replace("SHA256SUMS", "other"))?.contains("SHA256SUMS (missing)")
+    assert release_problem("0.9.2", stable.replace("uploaded", "starter"))?.contains("upload pending")
+    let duplicate = stable.replace("]}", ",{\"name\":\"Faderbird-0.9.2-macos-arm64.pkg\",\"state\":\"starter\"}]}")
+    assert release_problem("0.9.2", duplicate)?.contains("duplicate installer")
+}
+
+test "Release recovery accepts only an explicit 404 and the exact requested tag" {
+    assert explicit_404(r#"{"status":"404"}"#)
+    assert explicit_404(r#"{"status":404}"#)
+    assert !explicit_404(r#"{"status":404.0}"#)
+    assert !explicit_404(r#"{"status":403,"message":"404"}"#)
+    assert !explicit_404(r#"{"status":404} []"#)
+    assert !explicit_404("error 404")
+    let response = release_response()
+    let (found, count) = listed_release("v0.9.2", "[{\"tag_name\":\"v0.9.2-rc1\"},$response]")?
+    assert found == .Some(response)
+    assert count == 2
+    let malformed: Option<(Option<str>, u64)> = try listed_release("v0.9.2", "[{}]")
+    assert malformed.is_none()
+}

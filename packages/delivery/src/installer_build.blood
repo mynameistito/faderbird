@@ -1,0 +1,209 @@
+namespace delivery
+
+pub const BUILD_DIR: str = "target/release"
+priv const REPORT: str = "Faderbird native audio self-test: PASS"
+
+pub fn host_platform() -> Platform fails { Error } {
+    let arch = std.os.host_arch_raw()
+    if std.os.windows() && arch is .Some(.X86_64) { return .Windows }
+    if std.os.target() is .MacOs && arch is .Some(.Aarch64) { return .Mac }
+    if std.os.target() is .Linux && arch is .Some(.X86_64) { return .Linux }
+    fail problem("Packaging requires Windows x64, macOS arm64 or Linux x64")
+}
+
+priv fn check_report(report: str, version: str) fails { Error } {
+    let lines = report.trim().lines()
+    let passed = for row in lines {
+        if row == REPORT || (row.starts_with("$REPORT (") && row.ends_with(" checks passed)")) {
+            break true
+        }
+    } else { false }
+    if !lines.contains("Desktop version: $version") || !passed {
+        fail problem("Desktop version or audio self-test failed\n$report")
+    }
+}
+
+pub fn verify_executables(bin: str, home: str, platform: Platform, version: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let cli = if platform == .Windows { "faderbird-cli.exe" } else { "faderbird-cli" }
+    let desktop = if platform == .Windows { "faderbird.exe" } else { "faderbird" }
+    let bin_dir = std.sys.Fs.resolve(bin)?
+    let env = environment([("HOME", home.clone()), ("USERPROFILE", home.clone()),
+        ("LOCALAPPDATA", "$home/AppData/Local"), ("APPDATA", "$home/AppData/Roaming"), ("XDG_CONFIG_HOME", "$home/.config")])
+    let executable = command_at("$bin_dir/$desktop", ["--self-test"], "", 30)
+    executable.env = .Some(env.clone())
+    check_report(invoke(executable)?, version)?
+    let bundled = command_at("$bin_dir/$cli", ["--version"], "", 30)
+    bundled.env = .Some(env.clone())
+    if invoke(bundled)?.trim() != "faderbird $version" { fail problem("CLI version mismatch") }
+    if platform != .Windows {
+        executable.args = ["--version"]
+        if invoke(executable)?.trim() != "faderbird $version" { fail problem("Public CLI version mismatch") }
+        executable.args = ["ui", "--help"]
+        let help = invoke(executable)?
+        if !help.contains("press SELECTOR") || !help.contains("scroll SELECTOR") { fail problem("Missing UI CLI commands") }
+        executable.args = ["self-test"]
+        check_report(invoke(executable)?, version)?
+        return
+    }
+    bundled.args = ["self-test"]
+    check_report(invoke(bundled)?, version)?
+}
+
+priv fn copy_doc(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.copy_file(from, to)?
+}
+
+priv fn install_doc(from: str, to: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    if std.os.windows() { copy_doc(from, to)? }
+    else { install_file(from, to, "644")? }
+}
+
+pub fn copy_documents(docs: str) needs { std.sys.Process, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("$docs/assets/brand")?
+    install_doc("assets/mixer.png", "$docs/assets/mixer.png")?
+    for file in ["README.md", "LICENSE", "THIRD_PARTY.md", "THIRD-PARTY-NOTICES.txt"] {
+        install_doc(file, "$docs/$file")?
+    }
+    for file in ["faderbird.png", "faderbird.svg", "faderbird-mark.rgba"] {
+        install_doc("assets/brand/$file", "$docs/assets/brand/$file")?
+    }
+    std.sys.Fs.make_dir_all("$docs/assets/fonts")?
+    for file in ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf", "IBMPlexMono-Regular.ttf"] {
+        install_doc("assets/fonts/$file", "$docs/assets/fonts/$file")?
+    }
+}
+
+priv fn install_file(source: str, target: str, mode: str)
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    let _ = run("install", ["-m", mode.clone(), source.clone(), target.clone()])?
+}
+
+priv fn mac_package(work: str, output_file: str, version: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError, std.Malformed } {
+    let stage = "$work/root"
+    let app = "$stage/Faderbird.app"
+    let bin = "$app/Contents/MacOS"
+    let resources = "$app/Contents/Resources"
+    let icons = "$work/Faderbird.iconset"
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(icons)?
+    copy_documents(resources)?
+    install_file("$BUILD_DIR/faderbird", "$bin/faderbird", "755")?
+    install_file("$BUILD_DIR/faderbird-cli", "$bin/faderbird-cli", "755")?
+    install_file(PLIST, "$app/Contents/Info.plist", "644")?
+    let _ = run("plutil", ["-lint", "$app/Contents/Info.plist"])?
+    for size in [16u64, 32, 128, 256, 512] {
+        let scaled = size * 2
+        let name = "icon_${size}x$size"
+        let _ = run("sips", ["-z", "$size", "$size", "assets/brand/faderbird-1024.png", "--out", "$icons/$name.png"])?
+        let _ = run("sips", ["-z", "$scaled", "$scaled", "assets/brand/faderbird-1024.png", "--out", "$icons/$name@2x.png"])?
+    }
+    let _ = run("iconutil", ["--convert", "icns", icons, "-o", "$resources/Faderbird.icns"])?
+    let _ = run("codesign", ["--force", "--sign", "-", "$bin/faderbird-cli"])?
+    let _ = run("codesign", ["--force", "--sign", "-", app.clone()])?
+    let _ = run("codesign", ["--verify", "--strict", "--deep", app])?
+    verify_executables(bin, "$work/home", .Mac, version)?
+    let _ = run("pkgbuild", ["--root", stage, "--install-location", "/Applications", "--identifier",
+        "io.github.mynameistito.voxarc", "--version", version.clone(), "--ownership", "recommended", output_file.clone()])?
+    let payload = run("pkgutil", ["--payload-files", output_file.clone()])?.lines()
+    for item in ["MacOS/faderbird", "MacOS/faderbird-cli", "Resources/THIRD-PARTY-NOTICES.txt", "Resources/Faderbird.icns"] {
+        let path = "Faderbird.app/Contents/$item"
+        if !payload.contains(path) && !payload.contains("./$path") {
+            fail problem("Missing $item in macOS installer")
+        }
+    }
+}
+
+priv fn linux_package(work: str, output_file: str, version: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError, std.Malformed } {
+    if run("dpkg", ["--print-architecture"])?.trim() != "amd64" { fail problem("Expected dpkg amd64") }
+    let stage = "$work/root"
+    let bin = "$stage/usr/bin"
+    let docs = "$stage/usr/share/doc/faderbird"
+    let icons = "$stage/usr/share/icons/hicolor/512x512/apps"
+    let desktop = "$stage/usr/share/applications"
+    for folder in [bin.clone(), icons.clone(), desktop.clone(), "$stage/DEBIAN", "$work/debian"] {
+        std.sys.Fs.make_dir_all(folder)?
+    }
+    copy_documents(docs)?
+    for name in ["faderbird", "faderbird-cli", "faderbird-pipewire"] {
+        install_file("$BUILD_DIR/$name", "$bin/$name", "755")?
+    }
+    install_file("assets/brand/faderbird.png", "$icons/faderbird.png", "644")?
+    install_file("packaging/faderbird.desktop", "$desktop/faderbird.desktop", "644")?
+    std.sys.write_text("$work/debian/control", std.sys.Fs.read_text("packaging/debian-source.control")?)?
+    let deps = invoke(command_at("dpkg-shlibdeps", ["-O", "root/usr/bin/faderbird", "root/usr/bin/faderbird-cli",
+        "root/usr/bin/faderbird-pipewire"], work, 60))?.trim()
+    let prefix = "shlibs:Depends="
+    if !deps.starts_with(prefix) || deps.len() <= prefix.len() || deps.contains("\n") {
+        fail problem("dpkg-shlibdeps did not report dependencies")
+    }
+    let control = std.sys.Fs.read_text("packaging/debian.control")?
+    std.sys.write_text("$stage/DEBIAN/control", control.replace("{version}", version).replace("{dependencies}", deps[prefix.len()..deps.len()]))?
+    let notices = std.sys.Fs.read_text("THIRD-PARTY-NOTICES.txt")?
+    let license = std.sys.Fs.read_text("LICENSE")?
+    std.sys.write_text("$docs/copyright", "$license\n$notices")?
+    let _ = run("chmod", ["644", "$docs/copyright", "$stage/DEBIAN/control"])?
+    let flags: Vec<str> = []
+    if (std.sys.Env.var("GITHUB_EVENT_NAME") ?? "") == "pull_request" {
+        flags.push("-Zzstd")
+        flags.push("-z3")
+    }
+    for arg in ["--root-owner-group", "--build", stage, output_file.clone()] { flags.push(arg.clone()) }
+    let _ = run("dpkg-deb", move flags)?
+    let _ = run("dpkg-deb", ["--info", output_file.clone()])?
+    let check = "$work/check"
+    let _ = run("dpkg-deb", ["--extract", output_file.clone(), check.clone()])?
+    let _ = run("$check/usr/bin/faderbird-pipewire", ["--help"])?
+    let packed = std.sys.Fs.read_text("$check/usr/share/doc/faderbird/THIRD-PARTY-NOTICES.txt")?
+    if packed != notices { fail problem("Linux installer notices do not match") }
+    verify_executables("$check/usr/bin", "$work/home", .Linux, version)?
+}
+
+priv fn find_inno() -> str needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let configured = std.sys.Env.var("ISCC") ?? ""
+    if !configured.is_empty() && std.sys.Fs.exists(configured)? { return configured }
+    for var_name in ["LOCALAPPDATA", "ProgramFiles(x86)", "ProgramFiles"] {
+        let root = std.sys.Env.var(var_name) ?? ""
+        if root.is_empty() { continue }
+        let path = if var_name == "LOCALAPPDATA" { "$root/Programs/Inno Setup 6/ISCC.exe" }
+            else { "$root/Inno Setup 6/ISCC.exe" }
+        if std.sys.Fs.exists(path)? { return path }
+    }
+    fail problem("Install Inno Setup 6 or set ISCC to its compiler path")
+}
+
+pub fn build_package(version: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.Unsafe, brand.Windows }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let platform = host_platform()?
+    std.sys.Fs.make_dir_all("target")?
+    std.sys.Fs.make_dir_all("dist")?
+    let target = std.sys.Fs.resolve("target")?
+    let stage = std.test.TempDir.new_in(target, "faderbird-package")?
+    defer std.test.TempDir.close_quiet(move stage)
+    let work = std.sys.Fs.resolve(stage.path())?
+    std.sys.Fs.make_dir_all("$work/home")?
+    let file = installer_name(version, platform)
+    let path = "dist/$file"
+    let output_file = "$work/$file"
+    if platform == .Windows {
+        let product_version = brand.product_version("$BUILD_DIR/faderbird.exe") catch {
+            brand.Error { message } => fail problem(message)
+        }
+        if product_version != version { fail problem("Windows desktop product version mismatch") }
+        verify_executables(BUILD_DIR, "$work/home", .Windows, version)?
+        build_windows_tool(.Installer)?
+        build_windows_tool(.Uninstall)?
+        run_logged(find_inno()?, ["/Q", "/DVersion=$version", "/O$work", "packaging/windows.iss"], 480)?
+    } else {
+        if platform == .Mac { mac_package(work, output_file, version)? }
+        else { linux_package(work, output_file, version)? }
+    }
+    verified_installer(output_file, platform)?
+    std.sys.Fs.rename(output_file, path)?
+    line(path)?
+}

@@ -1,0 +1,263 @@
+namespace delivery
+
+priv const TEMPLATE: str = "packaging/release-template.md"
+
+@derive(std.Json)
+priv struct CommitRef {
+    sha: str
+}
+
+@derive(std.Json)
+priv struct Commit {
+    parents: Vec<CommitRef>
+}
+
+@derive(std.Json)
+priv struct GitRef {
+    object: CommitRef
+}
+
+priv fn main_sha() -> str needs { std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tip: GitRef = std.json.decode(api("git/ref/heads/main", [])?)?
+    tip.object.sha
+}
+
+priv fn first_parent(sha: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let commit: Commit = std.json.decode(api("commits/$sha", [])?)?
+    let .Some(parent) = commit.parents.get_view(0) else { fail problem("Could not read the first parent of $sha") }
+    parent.sha.clone()
+}
+
+priv fn fresh(head: str, base: str) needs { std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if first_parent(head)? != base {
+        fail problem("Release notes are stale. Regenerate the PR against current main.")
+    }
+}
+
+pub fn check_freshness() needs { std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let head = required_env("RELEASE_HEAD")?
+    fresh(head, main_sha()?)?
+}
+
+pub fn required_env(key: str) -> str needs { std.sys.Env } fails { Error } {
+    let value = std.sys.Env.var(key) ?? ""
+    if value.is_empty() { fail problem("Missing $key") }
+    value
+}
+
+priv fn require_main() needs { std.sys.Env } fails { Error } {
+    if required_env("GITHUB_REF")? != "refs/heads/main" { fail problem("Run Prepare release on main") }
+}
+
+priv fn pull_requests(path: str) -> Vec<PullRequest> needs { std.sys.Env, std.sys.Process }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode(api(path, [])?)?
+}
+
+priv fn merged_prs(previous: str) -> Vec<PullRequest> needs { std.sys.Env, std.sys.Process }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let prs: Vec<PullRequest> = []
+    let seen: Set<u64> = Set.new()
+    let commits = git(["rev-list", "--first-parent", "v$previous..HEAD"])?
+    for sha in commits.lines() {
+        let page = pull_requests("commits/$sha/pulls")?
+        for pr in page {
+            if matches_merge(pr, sha) && seen.insert(pr.number) { prs.push(pr.clone()) }
+        }
+    }
+    prs
+}
+
+priv fn base_file(path: str) -> str needs { std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    run("git", ["show", "HEAD^1:$path"])?
+}
+
+pub fn version_only_preview(next: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    let paths = release_files()
+    let changed = git(["diff", "--no-renames", "--name-only", "HEAD^1", "HEAD"])?.lines()
+    if paths.len() != changed.len() { return false }
+    for path in paths {
+        if !changed.contains(path) { return false }
+    }
+    let previous = verify_versions(VersionFiles {
+        manifest: base_file(APP_MANIFEST)?,
+        source: base_file(APP_VERSION)?,
+        bridge: base_file(BRIDGE_VERSION)?,
+        plist: base_file(PLIST)?,
+        notes: base_file(NOTES)?,
+    }, "")?
+    let _ = bump(previous, next)?
+    let edit = VersionEdit { previous, next: next.clone() }
+    for path in paths {
+        if path == NOTES { continue }
+        let expected = version_replacement(path, base_file(path)?, edit)?
+        if expected != std.sys.Fs.read_text(path)? { return false }
+    }
+    true
+}
+
+priv fn render_release(previous: str, release: Plan) needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let edit = VersionEdit { previous: previous.clone(), next: release.version.clone() }
+    let files = VersionFiles {
+        manifest: version_replacement(APP_MANIFEST, std.sys.Fs.read_text(APP_MANIFEST)?, edit)?,
+        source: version_replacement(APP_VERSION, std.sys.Fs.read_text(APP_VERSION)?, edit)?,
+        bridge: version_replacement(BRIDGE_VERSION, std.sys.Fs.read_text(BRIDGE_VERSION)?, edit)?,
+        plist: version_replacement(PLIST, std.sys.Fs.read_text(PLIST)?, edit)?,
+        notes: render_notes(std.sys.Fs.read_text(TEMPLATE)?, edit, release.changes),
+    }
+    let _ = verify_versions(files, "v${release.version}")?
+    std.sys.write_text(APP_MANIFEST, files.manifest)?
+    std.sys.write_text(APP_VERSION, files.source)?
+    std.sys.write_text(BRIDGE_VERSION, files.bridge)?
+    std.sys.write_text(PLIST, files.plist)?
+    std.sys.write_text(NOTES, files.notes)?
+}
+
+priv fn require_open(pr: PullRequest) fails { Error } {
+    if pr.state != "open" {
+        fail problem("Release PR closed during preparation. Check the published version before requesting a new bump.")
+    }
+}
+
+priv fn existing_release(owner: str, old: str) -> Option<PullRequest> needs { std.sys.Env, std.sys.Process }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let open = pull_requests("pulls?state=open&base=main&head=$owner:$BRANCH")?
+    if open.len() > 1 { fail problem("Expected one open release PR") }
+    let .Some(pr) = open.get_cloned(0) else { return .None }
+    if pr.user.login != BOT || pr.head.sha != old { fail problem("Expected the current bot-managed release PR") }
+    require_open(pr)?
+    .Some(move pr)
+}
+
+priv fn update_release_pr(pr: Option<PullRequest>, title: str, body: str) -> str needs { std.sys.Env, std.sys.Process }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let update = if pr is .Some(existing) {
+        let path = "pulls/${existing.number}"
+        let live: PullRequest = std.json.decode(api(path, [])?)?
+        require_open(live)?
+        api(path, ["-X", "PATCH", "-f", "title=$title", "-f", "body=$body"])?
+    } else {
+        api("pulls", ["-f", "head=$BRANCH", "-f", "base=main", "-f", "title=$title", "-f", "body=$body"])?
+    }
+    let result: PullRequest = std.json.decode(update)?
+    require_open(result)?
+    result.html_url
+}
+
+priv fn prepare_once(final_attempt: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let manual = std.sys.Env.var("BUMP") ?? ""
+    let previous = read_version("")?
+    let issue = publication_issue(previous)?
+    if !issue.is_empty() {
+        let message = "$issue Then rerun Prepare release."
+        if !manual.is_empty() { fail problem(message) }
+        line("Waiting for v$previous. $message")?
+        return true
+    }
+    let repo = required_env("GITHUB_REPOSITORY")?
+    let ref = "refs/heads/$BRANCH"
+    let remote = git(["ls-remote", "--heads", "origin", ref.clone()])?
+    let old = std.text.split_whitespace(remote).get_cloned(0) ?? ""
+    let pr = existing_release(repo.split("/")[0], old)?
+    let override = if old.is_empty() {
+        if manual.is_empty() { "auto" } else { manual.clone() }
+    } else {
+        let _ = git(["fetch", "origin", BRANCH.clone()])?
+        let message = git(["log", "-1", "--format=%B", old.clone()])?
+        previous_override(message, previous, manual, pr.is_some())?
+    }
+    let result = plan(previous, merged_prs(previous)?, override)?
+    if git(["rev-parse", "HEAD"])? != main_sha()? {
+        if final_attempt { fail problem("main moved during all three attempts. Rerun Prepare release.") }
+        let _ = git(["fetch", "--tags", "origin", "main"])?
+        let _ = git(["switch", "--detach", "FETCH_HEAD"])?
+        return false
+    }
+    let .Some(release) = result else {
+        if pr is .Some(open) {
+            let closed: PullRequest = std.json.decode(api("pulls/${open.number}", ["-X", "PATCH", "-f", "state=closed"])?)?
+            if closed.merged_at.is_some() { fail problem("Release already merged. Cannot reset its bump.") }
+        }
+        line("No release needed")?
+        return true
+    }
+    let version = release.version.clone()
+    if !git(["tag", "--list", "v$version"])?.is_empty() { fail problem("v$version already exists") }
+    render_release(previous, release)?
+    run_logged("blood", ["check", "packages/app"], 300)?
+    let files: Vec<str> = ["add", "--"]
+    for name in release_files() { files.push(name.clone()) }
+    let _ = git(move files)?
+    let title = "Prepare Faderbird $version"
+    let message = "$title\n\nBase: $previous\nBump: $override"
+    let _ = git(["-c", "user.name=$BOT", "-c",
+        "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit", "-m", message])?
+    let _ = git(["push", "--force-with-lease=$ref:$old", "origin", "HEAD:$ref"])?
+    let body = "Merging publishes v$version after all desktop builds pass. Review RELEASE.md before merging. This branch is generated.\n\n${release.changes}"
+    line(update_release_pr(pr, title, body)?)?
+    let _ = run("gh", ["workflow", "run", "build.yml", "--ref", BRANCH.clone(), "-f", "generated_preview=true"])?
+    true
+}
+
+pub fn prepare() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    require_main()?
+    if !git(["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+        fail problem("Release preparation requires a clean checkout")
+    }
+    for attempt in 0..3 {
+        if prepare_once(attempt == 2)? { return }
+    }
+}
+
+pub fn push_plan(version: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if (std.sys.Env.var("GITHUB_REF_TYPE") ?? "") == "tag" {
+        let tag = required_env("GITHUB_REF_NAME")?
+        if tag != "v$version" { fail problem("Release tag $tag does not match v$version") }
+        line("tag=$tag")?
+        return
+    }
+    require_main()?
+    let sha = required_env("GITHUB_SHA")?
+    let repo = required_env("GITHUB_REPOSITORY")?
+    for pr in pull_requests("commits/$sha/pulls")? {
+        if matches_release(pr, repo, sha) {
+            fresh(pr.head.sha, first_parent(sha)?)?
+            line("tag=v$version")?
+            return
+        }
+    }
+}
+
+priv fn ensure_tag(tag: str) needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if (std.sys.Env.var("GITHUB_REF_TYPE") ?? "") != "branch" { return }
+    require_main()?
+    let sha = required_env("GITHUB_SHA")?
+    let create: Option<str> = try api("git/refs", ["-f", "ref=refs/tags/$tag", "-f", "sha=$sha"])
+    if create.is_some() { return }
+    let existing: GitRef = std.json.decode(api("git/ref/tags/$tag", [])?)?
+    if existing.object.sha != sha { fail problem("Existing tag $tag points to a different commit") }
+}
+
+pub fn publish(version: str, tag: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    for platform in platforms() {
+        let file = installer_name(version, platform)
+        verified_installer("dist/$file", platform)?
+    }
+    check_local_notices()?
+    let hash_args = asset_names(version)
+    let digest = invoke(command_at("sha256sum", move hash_args, "dist", 120))?
+    std.sys.write_text("dist/SHA256SUMS", digest)?
+    let _ = invoke(command_at("sha256sum", ["--check", "SHA256SUMS"], "dist", 120))?
+    ensure_tag(tag)?
+    let repo = required_env("GITHUB_REPOSITORY")?
+    let args: Vec<str> = ["release", "create", tag.clone(), "--repo", repo, "--verify-tag",
+        "--title", "Faderbird $version", "--notes-file", NOTES.clone()]
+    for file in asset_names(version) { args.push("dist/$file") }
+    args.push("dist/SHA256SUMS")
+    args.push("THIRD-PARTY-NOTICES.txt")
+    run_logged("gh", move args, 300)?
+}

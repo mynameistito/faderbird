@@ -1,3 +1,15 @@
 Workspace {
-    members: ["packages/mixmodel"]
+    toolchain: "0.0.22"
+    members: [
+        "packages/mixmodel", "packages/dsp", "packages/inserts", "packages/winaudio",
+        "packages/portable", "packages/virtualmic", "packages/engine", "packages/library",
+        "packages/reports", "packages/gainfixture", "packages/gateway", "packages/compare",
+        "packages/bridge", "packages/desk", "packages/platform", "packages/delivery",
+        "packages/app", "packages/cli", "packages/brand"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

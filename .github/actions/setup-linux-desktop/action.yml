@@ -1,0 +1,56 @@
+name: Set up Linux desktop toolchain
+description: Install the Linux desktop SDK and pin the WebGPU renderer
+runs:
+  using: composite
+  steps:
+    - name: Install native build and display dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          clang-19 dpkg-dev jq unzip \
+          libasound2-dev libdbus-1-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev \
+          libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+          dbus-daemon fonts-dejavu-core libvulkan1 mesa-vulkan-drivers xauth xvfb
+    - name: Verify and configure the pinned Linux renderer
+      shell: bash
+      run: |
+        sdk="$RUNNER_TEMP/wgpu-native-v29.0.1.1"
+        archive="$sdk/wgpu-linux-x86_64-release.zip"
+        mkdir -p "$sdk"
+        curl --fail --silent --show-error --location --retry 3 -o "$archive" \
+          https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+        printf '%s  %s\n' 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a "$archive" | sha256sum --check
+        unzip -q "$archive" 'include/webgpu/*' lib/libwgpu_native.a -d "$sdk"
+        sudo install -Dm644 "$sdk/include/webgpu/webgpu.h" /usr/local/include/webgpu/webgpu.h
+        sudo install -Dm644 "$sdk/include/webgpu/wgpu.h" /usr/local/include/webgpu/wgpu.h
+
+        compiler="$sdk/clang"
+        cat >"$compiler" <<'EOF'
+        #!/bin/sh
+        set -eu
+        sdk=$(dirname "$0")
+        link=false
+        compile=false
+        for arg do
+            case "$arg" in
+                */ba006ec0627757f1e1b53ea642fc2f28ef4b506ee068c5f06714096e9d806da4/linux/*.c)
+                    # Blood 0.0.22 forbids assembly in external packages. The pinned UI
+                    # uses __ELF__ only to emit .deplibs records, which we supply at link.
+                    exec /usr/bin/clang-19 -U__ELF__ -DUI_LINUX_HAS_WGPU=1 "$@"
+                    ;;
+                @*) link=true ;;
+                -c|-E|-S|-M|-MM|-fsyntax-only) compile=true ;;
+            esac
+        done
+        if "$link" && ! "$compile"; then
+            set -- "$@" -Wl,--push-state,--as-needed \
+                -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lharfbuzz -lfontconfig -lfreetype -ldbus-1 \
+                "$sdk/lib/libwgpu_native.a" -ldl -lpthread -lm \
+                -Wl,--exclude-libs,libwgpu_native.a -Wl,--pop-state
+        fi
+        exec /usr/bin/clang-19 "$@"
+        EOF
+        chmod +x "$compiler"
+        "$compiler" --version
+        printf 'BLOOD_CC=%s\nBLOOD_DIRECT_LD=0\n' "$compiler" >>"$GITHUB_ENV"

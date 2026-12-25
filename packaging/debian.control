@@ -1,0 +1,11 @@
+Package: faderbird
+Version: {version}
+Section: sound
+Priority: optional
+Architecture: amd64
+Maintainer: Faderbird contributors <mynameistito@users.noreply.github.com>
+Conflicts: voxarc
+Replaces: voxarc
+Depends: {dependencies}, libvulkan1, mesa-vulkan-drivers | vulkan-icd
+Suggests: at-spi2-core, pipewire-pulse, pulseaudio-utils, libasound2-plugins
+Description: Native desktop mixer with per-source processing and local automation

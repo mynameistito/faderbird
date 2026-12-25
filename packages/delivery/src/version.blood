@@ -1,0 +1,148 @@
+namespace delivery
+
+pub struct Error {
+    message: str
+}
+
+pub fn problem(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+pub const APP_MANIFEST: str = "packages/app/package.blood"
+pub const APP_VERSION: str = "packages/app/src/version.blood"
+pub const BRIDGE_VERSION: str = "packages/bridge/src/protocol.blood"
+pub const PLIST: str = "packaging/Info.plist"
+pub const NOTES: str = "RELEASE.md"
+
+pub fn release_files() -> Vec<str> {
+    [APP_MANIFEST.clone(), APP_VERSION.clone(), BRIDGE_VERSION.clone(), PLIST.clone(), NOTES.clone()]
+}
+
+@derive(Copy)
+pub struct Version {
+    major: u64
+    minor: u64
+    patch: u64
+}
+
+pub fn Version.text(version: Version) -> str {
+    "${version.major}.${version.minor}.${version.patch}"
+}
+
+priv fn version_part(part: str) -> u64 fails { Error } {
+    if part.is_empty() || part.len() > 5 || (part.len() > 1 && part.starts_with("0")) {
+        fail problem("Expected a numeric installer version component, got '$part'")
+    }
+    for i in 0..part.len() {
+        if part.byte(i) < 48 || part.byte(i) > 57 {
+            fail problem("Expected a numeric installer version component, got '$part'")
+        }
+    }
+    let number = std.num.parse_u64(part) ?? 65536
+    if number > 65535 { fail problem("Installer version component exceeds 65535") }
+    number
+}
+
+pub fn parse_version(value: str) -> Version fails { Error } {
+    let parts = value.split(".")
+    if parts.len() != 3 { fail problem("Expected an X.Y.Z installer version, got '$value'") }
+    Version {
+        major: version_part(parts[0])?,
+        minor: version_part(parts[1])?,
+        patch: version_part(parts[2])?,
+    }
+}
+
+pub fn bump(previous: str, choice: str) -> str fails { Error } {
+    let current = parse_version(previous)?
+    let proposed = match choice {
+        "major" => Version { major: current.major + 1, minor: 0, patch: 0 },
+        "minor" => Version { major: current.major, minor: current.minor + 1, patch: 0 },
+        "patch" => Version { major: current.major, minor: current.minor, patch: current.patch + 1 },
+        _ => parse_version(choice)?,
+    }
+    let result = proposed.text()
+    let _ = parse_version(result)?
+    let old_order = (current.major * 65536 + current.minor) * 65536 + current.patch
+    let new_order = (proposed.major * 65536 + proposed.minor) * 65536 + proposed.patch
+    if new_order <= old_order { fail problem("Version must be newer than $previous") }
+    result
+}
+
+pub fn quoted_value(text: str, prefix: str) -> str fails { Error } {
+    let value: Option<str> = .None
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.starts_with(prefix) { continue }
+        if value.is_some() { fail problem("Expected exactly one '$prefix' version field") }
+        let close = line.find_from("\"", prefix.len()) ?? 0
+        if close <= prefix.len() || !line[close+1..line.len()].trim().is_empty() {
+            fail problem("Invalid '$prefix' version field")
+        }
+        value = .Some(line[prefix.len()..close].clone())
+    }
+    value ?? fail problem("Missing '$prefix' version field")
+}
+
+pub struct VersionEdit {
+    previous: str
+    next: str
+}
+
+pub fn version_replacement(path: str, text: str, edit: VersionEdit) -> str fails { Error } {
+    let previous = edit.previous.clone()
+    let next = edit.next.clone()
+    let (old, replacement, expected) = match path {
+        p if p == APP_MANIFEST => ("version: \"$previous\"", "version: \"$next\"", 1u64),
+        p if p == APP_VERSION || p == BRIDGE_VERSION => ("pub const VERSION: str = \"$previous\"", "pub const VERSION: str = \"$next\"", 1u64),
+        p if p == PLIST => ("<string>$previous</string>", "<string>$next</string>", 2u64),
+        _ => fail problem("Unexpected version file '$path'"),
+    }
+    if text.split(old).len() != expected + 1 {
+        fail problem("Unexpected version fields in $path")
+    }
+    text.replace(old, replacement)
+}
+
+pub struct VersionFiles {
+    manifest: str
+    source: str
+    bridge: str
+    plist: str
+    notes: str
+}
+
+pub fn verify_versions(files: VersionFiles, tag: str) -> str fails { Error } {
+    let version = quoted_value(files.manifest, "version: \"")?
+    let _ = parse_version(version)?
+    if !tag.is_empty() && tag != "v$version" { fail problem("Release tag $tag does not match v$version") }
+    if quoted_value(files.source, "pub const VERSION: str = \"")? != version {
+        fail problem("Version in $APP_VERSION does not match $APP_MANIFEST")
+    }
+    if quoted_value(files.bridge, "pub const VERSION: str = \"")? != version {
+        fail problem("Version in $BRIDGE_VERSION does not match $APP_MANIFEST")
+    }
+    for key in ["CFBundleVersion", "CFBundleShortVersionString"] {
+        if !files.plist.contains("<key>$key</key><string>$version</string>") {
+            fail problem("$key in $PLIST does not match v$version")
+        }
+    }
+    if (files.notes.lines().get_cloned(0) ?? "").trim() != "# Faderbird $version" {
+        fail problem("Start $NOTES with '# Faderbird $version'")
+    }
+    version
+}
+
+pub fn read_version(tag: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    verify_versions(VersionFiles {
+        manifest: std.sys.Fs.read_text(APP_MANIFEST)?,
+        source: std.sys.Fs.read_text(APP_VERSION)?,
+        bridge: std.sys.Fs.read_text(BRIDGE_VERSION)?,
+        plist: std.sys.Fs.read_text(PLIST)?,
+        notes: std.sys.Fs.read_text(NOTES)?,
+    }, tag)?
+}
+
+pub fn render_notes(template: str, edit: VersionEdit, notes: str) -> str {
+    template.replace("{previous}", edit.previous).replace("{version}", edit.next).replace("{changes}", notes)
+}

@@ -1,0 +1,48 @@
+namespace delivery.setup
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, delivery.ImageMove }
+    fails { delivery.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if args.len() != 3 || !std.os.windows() {
+        fail delivery.problem("Expected a Windows installer lifecycle command")
+    }
+    let command = args[0]
+    let directory = std.sys.Fs.resolve(args[1])?
+    let record = args[2]
+    if command == "stage" {
+        if std.sys.Fs.exists(record)? { fail delivery.problem("An installer backup journal already exists") }
+        let journal = delivery.stage_images(directory, delivery.WINDOWS_IMAGES)?
+        errdefer { delivery.recover_images(journal) }
+        std.sys.write_text(record, std.json.encode(journal))?
+        return
+    }
+    if command != "commit" && command != "rollback" {
+        fail delivery.problem("Expected stage, commit, or rollback")
+    }
+    let journal: delivery.ImageJournal = std.json.decode(std.sys.Fs.read_text(record)?)?
+    delivery.validate_image_journal(journal, directory)?
+    if command == "commit" { delivery.clean_installed_images(directory) }
+    else { delivery.restore_images(journal, true)? }
+    std.sys.Fs.remove(record)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, delivery.ImageMove } {
+        try {
+            run(std.os.args())?
+            0u8
+        } catch {
+            delivery.Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                1u8
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Installer file operation failed ($kind at $path)")
+                1u8
+            },
+            std.Malformed { .. } | std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("The installer backup journal could not be read")
+                1u8
+            },
+        }
+    }
+}

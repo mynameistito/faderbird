@@ -1,0 +1,67 @@
+namespace delivery
+
+pub fn line(value: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$value\n"))?
+}
+
+pub fn command_at(program: str, move args: Vec<str>, cwd: str, seconds: u64) -> std.sys.Command {
+    let command = std.sys.command(program)
+    command.args = move args
+    command.cwd = cwd.clone()
+    command.timeout_ns = seconds * 1_000_000_000
+    command
+}
+
+pub fn captured(command: std.sys.Command) -> std.sys.BytesOutput needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let result = std.sys.run_bytes(command, 16 * 1024 * 1024)?
+    if result.timed_out { fail problem("${command.program} timed out") }
+    if result.truncated { fail problem("${command.program} exceeded the output limit") }
+    result
+}
+
+pub fn output(command: std.sys.Command, result: std.sys.BytesOutput) -> str fails { Error, std.Malformed } {
+    if !(result.status is .Code { code: 0 }) {
+        let stderr = std.text.from_utf8_slice(result.stderr.view_of()) ?? ""
+        let stdout = std.text.from_utf8_slice(result.stdout.view_of()) ?? ""
+        let details = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+        fail problem("${command.program} ${command.args.get_cloned(0) ?? ""} failed (${result.status})\n$details")
+    }
+    std.text.from_utf8_slice(result.stdout.view_of())?
+}
+
+pub fn invoke(command: std.sys.Command) -> str needs { std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    output(command, captured(command)?)?
+}
+
+pub fn run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    invoke(command_at(program, move args, "", 180))?
+}
+
+pub fn run_logged(program: str, move args: Vec<str>, seconds: u64)
+    needs { std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+    let command = command_at(program, move args, "", seconds)
+    std.sys.Stdio.eprintln("+ $program ${std.text.join(command.args, " ")}")
+    let result = captured(command)?
+    std.sys.Stdio.write_out(result.stdout)?
+    std.sys.Stdio.write_err_bytes(result.stderr)?
+    let _ = output(command, result)?
+}
+
+pub fn environment(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str() ?? ""
+        if key.is_empty() { continue }
+        let canonical = std.text.ascii_lower_str(key)
+        let replaced = false
+        for (name, _) in overrides {
+            if canonical == std.text.ascii_lower_str(name) { replaced = true }
+        }
+        if !replaced {
+            let value = try entry.value.to_str()
+            if value is .Ok(text) { entries.push("$key=$text") }
+        }
+    }
+    for (key, value) in overrides { entries.push("$key=$value") }
+    entries
+}

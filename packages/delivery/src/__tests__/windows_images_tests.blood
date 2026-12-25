@@ -1,0 +1,89 @@
+namespace delivery
+
+test "Windows upgrade keeps numbered backup collisions and restores both programs" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host, ImageMove } {
+            let temp = std.test.TempDir.with_prefix("Faderbird upgrade file proof")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let desktop = windows_path(temp.path(), WINDOWS_IMAGES[0])
+            let cli = windows_path(temp.path(), WINDOWS_IMAGES[1])
+            std.sys.write_text(desktop, "previous desktop")?
+            std.sys.write_text(cli, "previous command")?
+            let digest = image_hash(desktop)?
+            let collision = windows_path(temp.path(), "Faderbird.exe.faderbird-old-$digest-0")
+            std.sys.write_text(collision, "unrelated contents")?
+            let journal = stage_images(temp.path(), WINDOWS_IMAGES)?
+            assert journal.backups.len() == 2
+            assert journal.backups[0].slot == 1
+            assert !std.sys.Fs.exists(desktop)? && !std.sys.Fs.exists(cli)?
+            std.sys.write_text(desktop, "partially copied desktop")?
+            restore_images(journal, true)?
+            assert std.sys.Fs.read_text(desktop)? == "previous desktop"
+            assert std.sys.Fs.read_text(cli)? == "previous command"
+            clean_installed_images(temp.path())
+            assert std.sys.Fs.read_text(collision)? == "unrelated contents"
+        }
+    } else {
+        assert backup_checksum("Faderbird.exe", "unrelated.exe").is_none()
+    }
+}
+
+test "failed local deployment restores the previous pair and a successful retry cleans backups" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host, ImageMove } {
+            let temp = std.test.TempDir.with_prefix("Faderbird local file proof")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let artifacts = windows_path(temp.path(), "build")
+            let installation = windows_path(temp.path(), "installed")
+            std.sys.Fs.make_dir_all(artifacts)?
+            std.sys.Fs.make_dir_all(installation)?
+            let desktop = windows_path(installation, WINDOWS_IMAGES[0])
+            let cli = windows_path(installation, WINDOWS_IMAGES[1])
+            std.sys.write_text(desktop, "previous desktop")?
+            std.sys.write_text(cli, "previous command")?
+            std.sys.write_text(windows_path(artifacts, "faderbird.exe"), "new desktop")?
+            let failed = try {
+                install_local_images(installation, artifacts)?
+                false
+            } catch {
+                std.sys.IoError { .. } | Error { .. } => true,
+            }
+            assert failed
+            assert std.sys.Fs.read_text(desktop)? == "previous desktop"
+            assert std.sys.Fs.read_text(cli)? == "previous command"
+            std.sys.write_text(windows_path(artifacts, "faderbird-cli.exe"), "new command")?
+            install_local_images(installation, artifacts)?
+            assert std.sys.Fs.read_text(desktop)? == "new desktop"
+            assert std.sys.Fs.read_text(cli)? == "new command"
+            assert std.sys.Fs.list(installation)?.len() == 2
+        }
+    } else {
+        assert !hex_digest("not a checksum")
+    }
+}
+
+test "rollback refuses modified backups and mismatched installer journals" {
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let good = ImageBackup { name: "Faderbird.exe", slot: 0, sha256: digest.clone() }
+    let journal = ImageJournal { directory: "C:\\fixture", backups: [good] }
+    validate_image_journal(journal, "C:\\fixture")?
+    assert (try validate_image_journal(journal, "C:\\elsewhere")).is_err()
+    let illegal = ImageJournal { directory: "C:\\fixture", backups: [
+        ImageBackup { name: "..\\foreign.exe", slot: 0, sha256: digest },
+    ] }
+    assert (try validate_image_journal(illegal, "C:\\fixture")).is_err()
+    if std.os.target() is .Windows {
+        provide { std.sys.Host, ImageMove } {
+            let temp = std.test.TempDir.with_prefix("Faderbird modified backup proof")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let desktop = windows_path(temp.path(), "Faderbird.exe")
+            std.sys.write_text(desktop, "original")?
+            let staged = stage_images(temp.path(), WINDOWS_IMAGES)?
+            let backup = windows_path(temp.path(), backup_name(staged.backups[0]))
+            std.sys.write_text(backup, "foreign")?
+            assert (try restore_images(staged, true)).is_err()
+            assert !std.sys.Fs.exists(desktop)?
+            assert std.sys.Fs.read_text(backup)? == "foreign"
+        }
+    }
+}

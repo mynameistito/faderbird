@@ -14,63 +14,47 @@ on:
 permissions:
   contents: read
 
-# Supersede obsolete PR and generated preview runs. Never cancel publication.
 concurrency:
   group: desktop-${{ inputs.generated_preview && github.ref == 'refs/heads/automation/faderbird-release' && 'preview' || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (inputs.generated_preview == true && github.ref == 'refs/heads/automation/faderbird-release') }}
 
 jobs:
-  plan:
-    name: Plan push builds
-    if: github.event_name == 'push'
+  preflight:
+    name: Preflight
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: read
-      actions: read
-    outputs:
-      tag: ${{ steps.publish.outputs.tag }}
-      reuse: ${{ steps.publish.outputs.reuse }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-      - name: Identify releases and already verified merges
-        id: publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-          else
-            python3 -B tools/release.py publish >> "$GITHUB_OUTPUT"
-          fi
-  preflight:
-    needs: plan
-    # PRs and dispatches skip the push planner. A failed plan must stop the build.
-    if: ${{ !cancelled() && needs.plan.result != 'failure' && needs.plan.outputs.reuse != 'true' }}
-    name: Preflight
     outputs:
       metadata_only: ${{ steps.preview.outputs.metadata_only }}
-    permissions:
-      contents: read
-      pull-requests: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+      tag: ${{ steps.plan.outputs.tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Check versions, formatting and license inventory
-        run: python tools/preflight.py --quick
+      - &blood
+        name: Set up pinned Blood
+        shell: pwsh
+        run: ./packaging/setup-blood.ps1
+      - &delivery
+        name: Build delivery tooling
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          if ($IsWindows) { blood build delivery.main -o target/delivery.exe }
+          else { blood build delivery.main -o target/delivery }
+      - name: Check release metadata and notices
+        run: ./target/delivery preflight
+      - name: Identify eligible release tags
+        id: plan
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./target/delivery plan-push >> "$GITHUB_OUTPUT"
       - name: Verify generated notes cover the current main branch
         if: >-
           (github.event.pull_request.head.repo.full_name == github.repository &&
@@ -79,7 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python3 -B tools/release.py fresh
+        run: ./target/delivery fresh
       - name: Detect a version-only bot preview
         id: preview
         if: >-
@@ -88,7 +72,12 @@ jobs:
            github.event.pull_request.user.login == 'github-actions[bot]' &&
            github.head_ref == 'automation/faderbird-release') ||
           (inputs.generated_preview && github.ref == 'refs/heads/automation/faderbird-release')
-        run: python3 -B tools/release.py preview >> "$GITHUB_OUTPUT"
+        run: ./target/delivery preview >> "$GITHUB_OUTPUT"
+      - name: Verify the delivery package
+        run: |
+          blood check packages/delivery
+          blood lint packages/delivery
+          blood test packages/delivery --all-reaching
       - name: Lint workflows
         run: |
           archive="$RUNNER_TEMP/actionlint.tar.gz"
@@ -96,67 +85,67 @@ jobs:
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
           tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint"
+
   build:
     needs: preflight
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.metadata_only != 'true' }}
+    if: needs.preflight.outputs.metadata_only != 'true'
     name: Package ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &platforms
         os: [windows-2025, macos-26, ubuntu-24.04]
-    env: &cargo-env
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - &python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - &linux-deps
-        name: Linux audio and desktop dependencies
+      - *checkout
+      - *blood
+      - &linux_desktop
+        name: Set up Linux desktop toolchain
         if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-linux-desktop
+      - name: Build Faderbird desktop and CLI
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libfontconfig1-dev libdbus-1-dev libssl-dev pkg-config dpkg-dev
-      - &rust
-        name: Install the stable Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        id: rust-cache
-        with:
-          shared-key: package
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - &warm-cache
-        name: Warm cache for PR ${{ github.event.number }} on ${{ github.event.pull_request.base.sha }}
-        if: github.event_name == 'pull_request' && github.base_ref == 'main' && steps.rust-cache.outputs.cache-hit == 'true'
-        run: echo "No cache refresh needed on merge"
-      - run: cargo +stable build --release --locked
-      - name: Run release self-test
-        run: python -c "import pathlib, subprocess, sys; subprocess.run([pathlib.Path('target', 'release', 'faderbird' + ('.exe' if sys.platform == 'win32' else '')).resolve(strict=True), '--self-test'], check=True, timeout=30)"
-      - name: Compile Windows setup
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          New-Item -ItemType Directory -Force -Path target/release | Out-Null
+          $ext = if ($IsWindows) { '.exe' } else { '' }
+          blood build faderbird.main --release -o "target/release/faderbird$ext"
+          blood build faderbird.cli.main --release -o "target/release/faderbird-cli$ext"
+          if ($IsWindows) { blood build brand.main --release -o target/release/faderbird-brand.exe }
+          if ($IsLinux) { blood build faderbird.pipewire.main --release -o target/release/faderbird-pipewire }
+      - *delivery
+      - name: Set up Inno Setup
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (!(Test-Path (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'))) {
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!(Test-Path (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'))) {
             choco install innosetup --version=6.4.3 -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup is required' }
           }
-          ./packaging/windows.ps1
+      - name: Assemble and validate the native installer
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($IsWindows) { ./target/delivery brand-windows }
+          ./target/delivery package
+      - name: Extract the packaged Linux desktop
+        if: runner.os == 'Linux'
+        id: linux-package
+        run: |
+          root=$(mktemp -d "$RUNNER_TEMP/faderbird-package.XXXXXX")
+          dpkg-deb --extract dist/Faderbird-*-linux-amd64.deb "$root"
+          printf 'bin=%s\n' "$root/usr/bin" >>"$GITHUB_OUTPUT"
+      - name: Verify the packaged Linux desktop
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/smoke-linux-desktop
+        with:
+          bin: ${{ steps.linux-package.outputs.bin }}
       - name: Test Windows in-place upgrade with an open MCP client
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./packaging/test-upgrade.ps1
-      - name: Build and check native package
-        if: runner.os != 'Windows'
-        run: bash packaging/unix.sh
-      - name: Validate native installer
-        run: python tools/preflight.py --package "${{ runner.os }}"
+        run: ./target/delivery test-upgrade
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Faderbird-${{ runner.os }}
@@ -164,80 +153,72 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
   test:
     needs: preflight
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.metadata_only != 'true' }}
+    if: needs.preflight.outputs.metadata_only != 'true'
     name: Lint and test ${{ matrix.os }} (all)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      matrix:
-        os: [windows-2025, macos-26, ubuntu-24.04]
-    env: *cargo-env
+      matrix: *platforms
     steps:
       - *checkout
-      - *python
-      - *linux-deps
-      - *rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        id: rust-cache
-        with:
-          shared-key: test-default
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - *warm-cache
-      - name: Lint and test the default audio backend
-        id: default_backend
-        env: &test-env
-          RUSTUP_TOOLCHAIN: stable
-          CARGO_PROFILE_TEST_DEBUG: "0"
-        run: python tools/preflight.py --test default
-      - name: Test VST3 inserts with the gain example
+      - *blood
+      - *linux_desktop
+      - name: Verify package lock, compile and lint
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood check
+          blood lint
+      - name: Test VST3 inserts with the native Blood gain fixture
         if: runner.os == 'Windows'
-        env: *test-env
-        run: python -B tools/check_vst3.py
-      - name: Lint and test the portable audio backend
-        # Keep both backends independent while sharing the Windows build directory.
-        if: ${{ !cancelled() && runner.os == 'Windows' && (steps.default_backend.outcome == 'success' || steps.default_backend.outcome == 'failure') }}
-        env: *test-env
-        run: python tools/preflight.py --test portable
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path test-fixtures | Out-Null
+          blood build gainfixture --emit cdylib -o test-fixtures/gain.vst3
+          $env:FADERBIRD_TEST_GAIN = '1'
+          blood test inserts --engine native -k 'trusted gain fixture'
+      - name: Test the workspace
+        if: runner.os != 'Linux'
+        run: blood test --all-reaching
+      - name: Test the Linux workspace with the native gain fixture
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p test-fixtures
+          blood build gainfixture --emit cdylib -o test-fixtures/gain.vst3
+          FADERBIRD_TEST_GAIN=1 blood test --all-reaching --engine native
+
   release:
-    needs: [plan, preflight, build, test]
-    if: needs.plan.outputs.tag != ''
-    concurrency: publish-${{ needs.plan.outputs.tag }}
-    runs-on: ubuntu-latest
+    needs: [preflight, build, test]
+    if: needs.preflight.outputs.tag != ''
+    concurrency: publish-${{ needs.preflight.outputs.tag }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
+      - *blood
+      - *delivery
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: Faderbird-*
           path: dist
           merge-multiple: true
-      - name: Verify files and publish
+      - name: Verify and publish installers
         env:
-          TAG: ${{ needs.plan.outputs.tag }}
+          TAG: ${{ needs.preflight.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
-          python3 tools/preflight.py --tag "$TAG" --package all
-          cd dist
-          files=("Faderbird-$version-windows-x64-setup.exe" "Faderbird-$version-macos-arm64.pkg" "Faderbird-$version-linux-amd64.deb")
-          sha256sum "${files[@]}" > SHA256SUMS
-          sha256sum --check SHA256SUMS
-          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
-            if ! gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"; then
-              test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
-            fi
-          fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Faderbird $version" --notes-file ../RELEASE.md "${files[@]}" SHA256SUMS ../THIRD-PARTY-NOTICES.txt
+        run: ./target/delivery publish "$TAG"
+
   refresh:
     needs: release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: write
     steps:

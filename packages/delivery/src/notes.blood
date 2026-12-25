@@ -1,0 +1,159 @@
+namespace delivery
+
+pub const BRANCH: str = "automation/faderbird-release"
+pub const BOT: str = "github-actions[bot]"
+
+@derive(std.Json)
+pub struct Author {
+    login: str
+}
+
+@derive(std.Json)
+pub struct Repository {
+    full_name: str
+}
+
+@derive(std.Json)
+pub struct Ref {
+    r#ref: str
+    sha: str
+    repo: Option<Repository> = .None
+}
+
+@derive(std.Json)
+pub struct Label {
+    name: str
+}
+
+@derive(std.Json)
+pub struct PullRequest {
+    number: u64
+    title: str
+    state: str
+    html_url: str
+    merged_at: Option<str>
+    merge_commit_sha: Option<str>
+    head: Ref
+    base: Ref
+    user: Author
+    labels: Vec<Label>
+}
+
+pub fn matches_merge(pr: PullRequest, sha: str) -> bool {
+    !(pr.merged_at ?? "").is_empty() && (pr.merge_commit_sha ?? "") == sha && pr.base.r#ref == "main"
+}
+
+pub fn matches_release(pr: PullRequest, repo: str, sha: str) -> bool {
+    if !matches_merge(pr, sha) || pr.head.r#ref != BRANCH || pr.user.login != BOT { return false }
+    let .Some(head_repo) = pr.head.repo else { return false }
+    head_repo.full_name == repo
+}
+
+priv fn label_present(pr: PullRequest, name: str) -> bool {
+    for label in pr.labels {
+        if std.text.ascii_lower_str(label.name) == name { return true }
+    }
+    false
+}
+
+priv fn breaking_title(title: str) -> bool {
+    let marker = title.find("!:") ?? 0
+    if marker == 0 { return false }
+    let prefix = title[0..marker]
+    let scope = prefix.find("(") ?? marker
+    if scope == 0 || (scope < marker && !prefix.ends_with(")")) { return false }
+    if scope < marker && prefix[scope+1..marker-1].contains(")") { return false }
+    for i in 0..scope {
+        let byte = prefix.byte(i)
+        if !(byte >= 97 && byte <= 122) && !(byte >= 48 && byte <= 57) && byte != 95 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn classify(pr: PullRequest) -> u64 {
+    let title = std.text.ascii_lower_str(pr.title)
+    let branch = std.text.ascii_lower_str(pr.head.r#ref.split("/")[0])
+    if label_present(pr, "release:none") { return 0 }
+    if label_present(pr, "release:major") { return 3 }
+    if label_present(pr, "release:minor") { return 2 }
+    if label_present(pr, "release:patch") { return 1 }
+    if label_present(pr, "breaking") || breaking_title(title) { return 3 }
+    if label_present(pr, "enhancement") || branch == "feat" || branch == "feature" ||
+        title.starts_with("feat:") { return 2 }
+    if label_present(pr, "bug") || branch == "fix" { return 1 }
+    if label_present(pr, "documentation") || branch == "docs" || branch == "ci" ||
+        title.starts_with("docs:") || title.starts_with("ci:") { return 0 }
+    1
+}
+
+priv fn escaped_title(title: str) -> str fails { std.Malformed } {
+    let collapsed = std.text.join(std.text.split_whitespace(title), " ")
+    let escaped = std.bytes.Bytes.new()
+    let specials: Vec<u8> = [92, 96, 42, 95, 91, 93, 60, 62, 38]
+    for i in 0..collapsed.len() {
+        let byte = collapsed.byte(i)
+        if specials.contains(byte) {
+            if byte == 38 {
+                escaped.push_str("&amp;")
+                continue
+            }
+            escaped.push_byte(92)
+        }
+        escaped.push_byte(byte)
+    }
+    escaped.to_str()?
+}
+
+pub struct Plan {
+    version: str
+    changes: str
+}
+
+pub fn plan(previous: str, prs: Vec<PullRequest>, override: str) -> Option<Plan> fails { Error, std.Malformed } {
+    let levels = ["none", "patch", "minor", "major"]
+    let headings = ["", "Fixes and improvements", "New features", "Breaking changes"]
+    let groups: Vec<Vec<str>> = [[], [], [], []]
+    let highest: u64 = 0
+    for pr in prs {
+        let level = classify(pr)
+        highest = std.num.max(highest, level)
+        if level != 0 && !label_present(pr, "skip-changelog") {
+            let title = escaped_title(pr.title)?
+            groups[level].push("- $title (#${pr.number})")
+        }
+    }
+    if override == "auto" && highest == 0 { return .None }
+    let version = bump(previous, if override == "auto" { levels[highest] } else { override })?
+    let sections: Vec<str> = []
+    for level in [3u64, 2, 1] {
+        if !groups[level].is_empty() {
+            let bullets = std.text.join(groups[level], "\n")
+            sections.push("### ${headings[level]}\n\n$bullets")
+        }
+    }
+    let changes = if sections.is_empty() { "Maintenance release." } else { std.text.join(sections, "\n\n") }
+    .Some(Plan { version: move version, changes: move changes })
+}
+
+pub fn previous_override(message: str, current: str, manual: str, open: bool) -> str fails { Error } {
+    let lines = message.lines()
+    if lines.len() != 4 || !lines[0].starts_with("Prepare Faderbird ") || lines[1] != "" ||
+        !lines[2].starts_with("Base: ") || !lines[3].starts_with("Bump: ") {
+        fail problem("Refusing to overwrite manual edits on $BRANCH")
+    }
+    let version = lines[0][18..lines[0].len()].clone()
+    let base = lines[2][6..lines[2].len()].clone()
+    let choice = lines[3][6..lines[3].len()].clone()
+    if bump(base, choice_if_auto(choice, version))? != version {
+        fail problem("Refusing to overwrite invalid release metadata on $BRANCH")
+    }
+    if !manual.is_empty() { return manual.clone() }
+    if open && base == current { return choice.clone() }
+    "auto"
+}
+
+priv fn choice_if_auto(choice: str, version: str) -> str {
+    if choice == "auto" { version.clone() } else { choice.clone() }
+}
