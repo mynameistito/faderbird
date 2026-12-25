@@ -4,13 +4,37 @@ priv const GITHUB_RELEASES: str = "repos/mynameistito/faderbird/releases"
 priv const GITHUB_LOGIN: str = "For private releases, sign in to GitHub CLI with access to Faderbird and try again."
 priv const RELEASE_LIMIT: u64 = 2 * 1024 * 1024
 
-priv fn curl_request(route: str, accept: str, limit: u64, seconds: u64, version: str) -> std.sys.Command needs { std.sys.Env } {
-    let program = if std.os.target() is .Windows {
-        let windows = std.sys.Env.var("SystemRoot") ?? r"C:\Windows"
-        join_host(windows, "System32/curl.exe")
-    } else {
-        "/usr/bin/curl"
+priv struct UpdateTools {
+    curl: str,
+    cli_dirs: Vec<str>,
+    cli_name: str,
+    releases_handler: str,
+}
+
+// Windows environment lookup is not shareable in Blood 0.0.22. Collect paths at entry.
+priv fn update_tools() -> UpdateTools needs { std.sys.Env } {
+    let windows = std.os.target() is .Windows
+    let separator = if windows { ";" } else { ":" }
+    let dirs = (std.sys.Env.var("PATH") ?? "").split(separator)
+    if windows {
+        if std.sys.Env.var("ProgramFiles") is .Some(programs) {
+            dirs.push(join_host(programs, "GitHub CLI"))
+        }
+        let root = std.sys.Env.var("SystemRoot") ?? r"C:\Windows"
+        return UpdateTools { curl: join_host(root, "System32/curl.exe"), cli_dirs: move dirs, cli_name: "gh.exe", releases_handler: join_host(root, "explorer.exe") }
     }
+    dirs.push("/opt/homebrew/bin")
+    dirs.push("/usr/local/bin")
+    dirs.push("/usr/bin")
+    let handler = match std.os.target() {
+        .MacOs => "/usr/bin/open",
+        .Linux => "/usr/bin/xdg-open",
+        _ => "",
+    }
+    UpdateTools { curl: "/usr/bin/curl", cli_dirs: move dirs, cli_name: "gh", releases_handler: handler }
+}
+
+priv fn curl_request(program: str, route: str, accept: str, limit: u64, seconds: u64, version: str) -> std.sys.Command {
     let command = std.sys.command(program)
     command.args = [
         "--disable", "--silent", "--fail", "--location", "--max-redirs", "5",
@@ -28,30 +52,17 @@ priv fn join_host(parent: str, leaf: str) -> str {
     std.path.join_in(std.path.host_flavor(), parent, leaf)
 }
 
-priv fn gh_executable() -> str needs { std.sys.Env, std.sys.Fs } fails { UpdateError } {
-    let windows = std.os.target() is .Windows
-    let separator = if windows { ";" } else { ":" }
-    let name = if windows { "gh.exe" } else { "gh" }
-    let dirs = (std.sys.Env.var("PATH") ?? "").split(separator)
-    if windows {
-        if std.sys.Env.var("ProgramFiles") is .Some(programs) {
-            dirs.push(join_host(programs, "GitHub CLI"))
-        }
-    } else {
-        dirs.push("/opt/homebrew/bin")
-        dirs.push("/usr/local/bin")
-        dirs.push("/usr/bin")
-    }
-    for dir in dirs {
+priv fn gh_executable(tools: UpdateTools) -> str needs { std.sys.Fs } fails { UpdateError } {
+    for dir in tools.cli_dirs {
         if !std.path.OsPath.from_str(dir).is_absolute() { continue }
-        let path = join_host(dir, name)
+        let path = join_host(dir, tools.cli_name)
         if std.sys.Fs.exists(path) ?? false { return path }
     }
     fail UpdateError.FetchFailed { message: "Private releases require GitHub CLI. Install it and run gh auth login, or open Releases on GitHub." }
 }
 
-priv fn gh_request(route: str, accept: str, seconds: u64) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { UpdateError } {
-    let command = std.sys.command(gh_executable()?)
+priv fn gh_request(tools: UpdateTools, route: str, accept: str, seconds: u64) -> std.sys.Command needs { std.sys.Fs } fails { UpdateError } {
+    let command = std.sys.command(gh_executable(tools)?)
     command.args = ["api", "--hostname", "github.com", "--method", "GET", "-H", "Accept: $accept", route.clone()]
     command.stderr = .Null
     command.timeout_ns = seconds * 1_000_000_000
@@ -66,10 +77,10 @@ priv fn may_authenticate(status: str) -> bool {
     status == "401" || status == "403" || status == "404" || status == "429"
 }
 
-priv fn github_latest(version: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+priv fn github_latest(tools: UpdateTools, version: str) -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
     let route = "$GITHUB_RELEASES/latest"
     let accept = "application/vnd.github+json"
-    let command = curl_request(route, accept, RELEASE_LIMIT, 20, version)
+    let command = curl_request(tools.curl, route, accept, RELEASE_LIMIT, 20, version)
     let output = try { std.sys.run_bytes(command, RELEASE_LIMIT)? } catch {
         std.sys.IoError { .. } => fail UpdateError.FetchFailed { message: "Could not reach GitHub with system curl." },
     }
@@ -79,7 +90,7 @@ priv fn github_latest(version: str) -> str needs { std.sys.Env, std.sys.Fs, std.
         return github_text(output.stdout)?
     }
     if !may_authenticate(status) { fail UpdateError.FetchFailed { message: "Could not reach GitHub. Check your connection and try again." } }
-    let authenticated = gh_request(route, accept, 20)?
+    let authenticated = gh_request(tools, route, accept, 20)?
     let result = try { std.sys.run_bytes(authenticated, RELEASE_LIMIT)? } catch {
         std.sys.IoError { .. } => fail UpdateError.FetchFailed { message: "Could not read release details through GitHub CLI." },
     }
@@ -142,17 +153,17 @@ priv fn read_installer_stream(mut child: std.sys.IoChild, timeout_ns: u64, file:
     buffer.to_str() ?? ""
 }
 
-priv fn github_asset(offer: UpdateOffer, file: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
+priv fn github_asset(tools: UpdateTools, offer: UpdateOffer, file: std.os.Fd) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
     let route = "$GITHUB_RELEASES/assets/${offer.asset_id}"
     let accept = "application/octet-stream"
-    let command = curl_request(route, accept, offer.size, 180, offer.version_text)
+    let command = curl_request(tools.curl, route, accept, offer.size, 180, offer.version_text)
     let (exit, status) = download_stream(command, file, offer.size, true)?
     if exit_success(exit) && status == "200" { return }
     if !may_authenticate(status) { fail UpdateError.FetchFailed { message: "Could not download the installer from GitHub." } }
 
     // curl --fail suppresses HTTP error bodies. Never append authenticated data to a partial reply.
     if std.sys.Fs.size(file)? != 0 { fail UpdateError.FetchFailed { message: "GitHub returned an incomplete installer." } }
-    let cli = gh_request(route, accept, 180)?
+    let cli = gh_request(tools, route, accept, 180)?
     let (authenticated, _) = download_stream(cli, file, offer.size, false)?
     if !exit_success(authenticated) { fail UpdateError.FetchFailed { message: GITHUB_LOGIN } }
 }

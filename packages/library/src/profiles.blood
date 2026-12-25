@@ -5,6 +5,7 @@ pub const PROFILE_FORMAT_VERSION: u64 = 1
 pub struct Profile {
     name: str
     session: mixmodel.Session
+    revision: u64 = 0
 }
 
 @derive(std.Json)
@@ -100,6 +101,7 @@ pub struct Profiles {
     priv path: str
     priv saved: Vec<Profile> = []
     priv warning: Option<str> = .None
+    priv last_revision: u64 = 0
 }
 
 priv fn read_profiles(path: str) -> Vec<Profile> needs { std.sys.Fs } fails { Error } {
@@ -176,12 +178,14 @@ pub fn Profiles.save(mut library: Profiles, session: mixmodel.Session, name: str
         fail Error { message: "A profile named \"${profile.name}\" already exists. Confirm overwrite or choose another name." }
     }
     let (snapshot, excluded_apps, bypassed_plugins) = Profile.snapshot(session)?
-    let next: Vec<Profile> = [Profile { name: trimmed.clone(), session: snapshot }]
+    let revision = std.u64.wrapping_add(library.last_revision, 1)
+    let next: Vec<Profile> = [Profile { name: trimmed.clone(), session: snapshot, revision }]
     let key = name_key(trimmed)
     for profile in library.saved {
         if name_key(profile.name) != key { next.push(profile.clone()) }
     }
     commit_profiles(mut library, move next)?
+    library.last_revision = revision
     SaveSummary { name: trimmed, replaced: existing.is_some(), excluded_apps, bypassed_plugins }
 }
 

@@ -6,7 +6,7 @@ pub fn tuning(ch: mixmodel.Channel) -> Vec<mixmodel.Stage> {
     ch.stages.filter { stage => portable(stage.kind) }
 }
 
-priv fn same_stages(a: Vec<mixmodel.Stage>, b: Vec<mixmodel.Stage>) -> bool {
+pub fn same_stages(a: Vec<mixmodel.Stage>, b: Vec<mixmodel.Stage>) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
         if a[i].kind != b[i].kind || a[i].on != b[i].on || a[i].values != b[i].values {
@@ -44,6 +44,7 @@ priv struct PresetRecord {
 pub struct PresetPreview {
     source_id: str
     preset: str
+    priv revision: u64
     priv stages: Vec<mixmodel.Stage>
     priv baseline: Vec<mixmodel.Stage>
 }
@@ -263,14 +264,14 @@ pub fn Presets.preview(library: Presets, ch: mixmodel.Channel, name: str) -> Opt
     if preset.matches(ch) { return .None }
     .Some(PresetPreview {
         source_id: ch.source.id.clone(), preset: preset.name.clone(),
-        stages: preset.stages.clone(), baseline: ch.stages.clone(),
+        revision: preset.revision, stages: preset.stages.clone(), baseline: ch.stages.clone(),
     })
 }
 
 pub fn Presets.preview_valid(library: Presets, ch: mixmodel.Channel, preview: PresetPreview) -> bool {
     if ch.source.id != preview.source_id || !same_stages(ch.stages, preview.baseline) { return false }
     let .Some(preset) = library.find(preview.preset) else { return false }
-    same_stages(preset.stages, preview.stages) && !preset.matches(ch)
+    preset.revision == preview.revision && same_stages(preset.stages, preview.stages) && !preset.matches(ch)
 }
 
 /// Apply a valid preview to a live copy of the session.

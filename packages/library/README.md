@@ -61,6 +61,29 @@ Atomic publication stages an exclusive sibling file, writes and flushes it, clos
 
 Echo and plugin stages stay in their original slots when portable effects are applied, previewed, or swapped. Callers own temporary preview and A/B state.
 
+## Profile and preset tool dispatch
+
+`Sounds.open(paths: SettingsPaths) -> Sounds` opens both stores. It exposes `profiles: Profiles`, `presets: Presets`, `preview: Option<PresetPreview>`, and `alternates: Map<str, Vec<mixmodel.Stage>>`. Use `Sounds` when dispatching the profile and preset tools or when the two stores share transient state.
+
+```blood
+let sounds = library.Sounds.open(paths)
+let reply = sounds.dispatch(mut session, devices, context, tool_name, arguments_json)?
+let live_session = sounds.effective(session)
+```
+
+`dispatch(mut session: mixmodel.Session, devices: mixmodel.Devices, ctx: mixmodel.Context, name: str, args: str) -> Reply` needs `std.sys.Fs` and fails with `library.Error`. Each tool accepts its named JSON object schema. The returned `.Data(json)` contains the tool response. For `.Status`, supply a status report. For `.Chain(input_id)`, supply the input's effect-chain report.
+
+| Tools | Reply |
+| --- | --- |
+| `list_profiles`, `save_profile`, `delete_profile` | `.Data` |
+| `list_presets`, `save_preset`, `delete_preset` | `.Data` |
+| `recall_profile`, `preview_preset`, `finish_preset_preview` | `.Status` |
+| `apply_preset`, `swap_preset` | `.Chain` |
+
+Use the committed `session` for autosave and `sounds.effective(session)` for live audio. Call `sounds.revalidate(session) -> bool` after other session edits. It prunes alternates for removed inputs and returns whether it canceled an invalid preview. `sounds.cancel()` ends only the preview. `sounds.reset()` discards preview and A/B state when reloading a session. Successful profile recall also resets both.
+
+Desktop confirmations can check each profile or preset's `revision` before dispatch. A successful save assigns a fresh revision. Use `sounds.preview_generation` to distinguish auditions of the same preset on the same input. These values are local to the open library and stay out of saved files and MCP replies.
+
 ## Verification
 
 From the Blood workspace root, run `blood test packages/library`, `blood check packages/library`, and `blood lint packages/library`.

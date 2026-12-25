@@ -1,0 +1,116 @@
+namespace gateway
+
+/// Parse the Broadcast tool contract. The app separately checks attachment and audio feedback
+/// before submitting a microphone change.
+pub fn action(snapshot: Broadcast, name: str, args: str) -> BroadcastAction fails { BroadcastError } {
+    let input = try { std.json.Value.parse(args)? } catch {
+        std.json.Bad { .. } => fail BroadcastError { message: "Invalid Broadcast arguments." },
+    }
+    match name {
+        "get_broadcast" => {
+            expect_arguments(input, [])?
+            .Refresh
+        },
+        "route_broadcast_mix" => {
+            expect_arguments(input, [])?
+            let device = snapshot.mix_device() ?? .Null
+            let id = json_string(device, "id")
+            if id.trim().is_empty() { fail BroadcastError { message: "Refresh Broadcast to find Faderbird Mic." } }
+            .Device { kind: .Microphone, id }
+        },
+        "set_broadcast_device" => {
+            expect_arguments(input, ["kind", "device_id"])?
+            let kind = parse_kind(json_string(input, "kind"))?
+            let id = json_string(input, "device_id")
+            if id.trim().is_empty() || find_device(snapshot.devices, kind, id).is_none() {
+                fail BroadcastError { message: "Unknown device. Refresh get_broadcast." }
+            }
+            .Device { kind, id }
+        },
+        "set_broadcast_effect" => {
+            expect_arguments(input, ["effect", "enabled", "parameters"])?
+            let id = json_string(input, "effect")
+            let .Some(enabled) = field(input, "enabled").as_bool() else {
+                fail BroadcastError { message: "Expected a Boolean enabled value." }
+            }
+            let params = field(input, "parameters")
+            validate_broadcast_effect(snapshot.state, id, enabled, params)?
+            .Effect { id, enabled, params }
+        },
+        "set_broadcast_resolution" => {
+            expect_arguments(input, ["device_id", "width", "height", "frame_rate"])?
+            let id = json_string(input, "device_id")
+            let width = field(input, "width").as_u64() ?? 0
+            let height = field(input, "height").as_u64() ?? 0
+            if id.trim().is_empty() || width == 0 || width > std.u32.MAX.to_u64() || height == 0 || height > std.u32.MAX.to_u64() {
+                fail BroadcastError { message: "Expected valid camera dimensions and device ID." }
+            }
+            let requested = std.json.object()
+            requested.push("width", std.json.Value.from_u64(width))
+            requested.push("height", std.json.Value.from_u64(height))
+            requested.push("frameRate", field(input, "frame_rate"))
+            let size = available_resolution(snapshot.devices, id, std.json.ObjectBuilder.finish(move requested))?
+            .Resolution { id, size }
+        },
+        _ => fail BroadcastError { message: "Unknown Broadcast tool." },
+    }
+}
+
+priv fn expect_arguments(input: std.json.Value, allowed: [str]) fails { BroadcastError } {
+    let .Object { keys, values: _ } = input else {
+        fail BroadcastError { message: "Expected Broadcast arguments as an object." }
+    }
+    if keys.len() > allowed.len { fail BroadcastError { message: "Unexpected Broadcast arguments." } }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let recognized = false
+        for name in allowed {
+            if key == name { recognized = true }
+        }
+        if !recognized || !seen.insert(key.clone()) {
+            fail BroadcastError { message: "Unexpected or repeated Broadcast argument." }
+        }
+    }
+}
+
+priv fn parse_kind(name: str) -> BroadcastKind fails { BroadcastError } {
+    match name {
+        "microphone" => .Microphone,
+        "camera" => .Camera,
+        "speaker" => .Speaker,
+        _ => fail BroadcastError { message: "Unknown Broadcast device kind." },
+    }
+}
+
+pub fn broadcast_json(snapshot: Broadcast) -> str {
+    let data = std.json.object()
+    data.push("mix_input", .Bool { value: snapshot.through_mix() })
+    data.push("transport", json_text(snapshot.transport))
+    data.push("devices", snapshot.devices)
+    data.push("effects", snapshot.state)
+    std.json.ObjectBuilder.finish(move data).encode()
+}
+
+/// The active microphone's display name, or an empty string if selection is unconfirmed.
+pub fn mic_name(snapshot: Broadcast) -> str {
+    if snapshot.transport.is_empty() { return "" }
+    let microphones = device_group(snapshot.devices, .Microphone)
+    if microphones.is_array() {
+        for i in 0..microphones.len() {
+            let mic = item(microphones, i)
+            if json_bool(mic, "active") { return json_string(mic, "name") }
+        }
+    }
+    ""
+}
+
+/// The cached name of the microphone the action would select.
+pub fn pending_mic_name(snapshot: Broadcast, change: BroadcastAction) -> Option<str> {
+    if change is .Device { kind, id } && kind == .Microphone {
+        if find_device(snapshot.devices, kind, id) is .Some(device) {
+            return field(device, "name").as_str()
+        }
+    }
+    .None
+}

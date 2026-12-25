@@ -217,8 +217,12 @@ priv fn select_offer(release_json: str, current: str, platform: UpdatePlatform) 
 
 /// Read-only release check. Invoke only after the desktop user opens the update flow.
 pub fn check_update(current: str) -> Option<UpdateOffer> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { UpdateError } {
+    check_with_tools(current, update_tools())?
+}
+
+priv fn check_with_tools(current: str, tools: UpdateTools) -> Option<UpdateOffer> needs { std.sys.Process, std.sys.Fs } fails { UpdateError } {
     let platform = update_platform()?
     let _ = parse_version(current)?
-    let response = github_latest(current)?
+    let response = github_latest(tools, current)?
     select_offer(response, current, platform)?
 }

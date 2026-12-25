@@ -249,20 +249,24 @@ priv fn same_resolution(a: std.json.Value, b: std.json.Value) -> bool {
         fps.is_some() && fps == field(b, "frameRate").as_f64()
 }
 
-priv fn resolution_request(devices: std.json.Value, id: str, size: std.json.Value) -> std.json.Value fails { BroadcastError } {
+priv fn available_resolution(devices: std.json.Value, id: str, size: std.json.Value) -> std.json.Value fails { BroadcastError } {
     let camera = find_device(devices, .Camera, id) ?? .Null
     let available = field(camera, "availableResolutions")
     if json_bool(camera, "active") && available.is_array() {
         for i in 0..available.len() {
-            if same_resolution(item(available, i), size) {
-                let args = std.json.object()
-                args.push("deviceId", json_text(id))
-                for key in ["width", "height", "frameRate"] { args.push(key, field(size, key)) }
-                return std.json.ObjectBuilder.finish(move args)
-            }
+            let mode = item(available, i)
+            if same_resolution(mode, size) { return mode.clone() }
         }
     }
     fail BroadcastError { message: "Choose an available resolution on the active camera." }
+}
+
+priv fn resolution_request(devices: std.json.Value, id: str, size: std.json.Value) -> std.json.Value fails { BroadcastError } {
+    let mode = available_resolution(devices, id, size)?
+    let args = std.json.object()
+    args.push("deviceId", json_text(id))
+    for key in ["width", "height", "frameRate"] { args.push(key, field(mode, key)) }
+    std.json.ObjectBuilder.finish(move args)
 }
 
 priv fn with_resolution(devices: std.json.Value, id: str, size: std.json.Value) -> std.json.Value {

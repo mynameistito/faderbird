@@ -179,23 +179,27 @@ priv fn hash_verified(path: str, offer: UpdateOffer) -> std.sys.Stat needs { std
 
 /// Download into a new private staging directory and verify length, format and SHA-256.
 pub fn stage_update(offer: UpdateOffer, cache: str) -> StagedInstaller needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError } {
-    try { download_installer(offer, cache)? } catch { std.sys.IoError { .. } => fail staging_error(), _ => ? }
+    stage_with_tools(offer, cache, update_tools())?
 }
 
-priv fn download_installer(offer: UpdateOffer, cache: str) -> StagedInstaller needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
+priv fn stage_with_tools(offer: UpdateOffer, cache: str, tools: UpdateTools) -> StagedInstaller needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { UpdateError } {
+    try { download_installer(offer, cache, tools)? } catch { std.sys.IoError { .. } => fail staging_error(), _ => ? }
+}
+
+priv fn download_installer(offer: UpdateOffer, cache: str, tools: UpdateTools) -> StagedInstaller needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
     if offer.target != update_platform()? { fail UpdateError.UnsupportedPlatform }
     let (folder, folder_info) = new_staging(cache)?
     errdefer clean_staging(folder, folder_info, offer.name)
     let path = join_host(folder, offer.name)
-    write_installer(offer, path)?
+    write_installer(tools, offer, path)?
     let _ = hash_verified(path, offer)?
     StagedInstaller { offer: offer.clone(), folder: folder.clone(), folder_info }
 }
 
-priv fn write_installer(offer: UpdateOffer, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
+priv fn write_installer(tools: UpdateTools, offer: UpdateOffer, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UpdateError, std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
     defer close_file(move fd)
-    github_asset(offer, fd)?
+    github_asset(tools, offer, fd)?
     std.sys.Fs.sync(fd, .Stable)?
 }
 

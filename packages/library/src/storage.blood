@@ -228,6 +228,7 @@ priv fn name_valid(name: str) -> bool {
     len <= 32
 }
 
-priv fn name_key(name: str) -> str {
+/// Case-insensitive key used by both saved libraries and their UI.
+pub fn name_key(name: str) -> str {
     lower_name(trim_name(name))
 }
