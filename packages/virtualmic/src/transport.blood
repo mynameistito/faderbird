@@ -199,7 +199,11 @@ priv fn run_transport(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<b
             .Ok(()) => report_status(mailbox, mic.state, connection),
             .Err(error) => report_status(mailbox, .Failed(error.message.clone()), connection),
         }
-        if mic.state is .Connecting | .Connected(_) {
+        if mic.state is .Connecting && mic.attachment is .None && !mic.attached {
+            // Endpoint discovery runs every 100 ms. There is no USB traffic
+            // until attachment starts, but a stop or suspend must stay prompt.
+            let _ = wake.recv_timeout(10000000)
+        } else if mic.state is .Connecting | .Connected(_) {
             std.sys.Clock.sleep(std.time.millis(1))
         } else if power.request != 0 {
             let _ = wake.recv_timeout(10000000)
