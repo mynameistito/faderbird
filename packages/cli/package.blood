@@ -1,0 +1,9 @@
+Package {
+    name: "faderbird.cli"
+    entry: "faderbird.cli.main"
+    deps: [
+        Dep { name: "platform", allow_ffi: true, caps: [.Env, .Fs, .Stdio, .Process] }
+        Dep { name: "bridge", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Net, .Random, .Process, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["@indirect"] }
+}

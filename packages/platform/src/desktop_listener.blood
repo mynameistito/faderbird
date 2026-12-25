@@ -1,0 +1,110 @@
+namespace platform
+
+priv const UI_REQUEST_LIMIT: u64 = 16384
+priv const UI_REPLY_LIMIT: u64 = 524288
+priv const UI_CHUNK: u64 = 16384
+priv const UI_TIMEOUT_MS: u64 = 2000
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UiRequest {
+    pub operation: str,
+    pub selector: str,
+    pub key: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UiReply {
+    pub ok: bool,
+    pub text: str,
+}
+
+pub struct UiListener {
+    priv linux: Option<LinuxListener> = .None,
+    priv windows: Option<WindowsListener> = .None,
+    priv darwin: Option<DarwinListener> = .None,
+}
+
+pub fn open_ui_listener() -> Option<UiListener>
+    needs { LinuxUi, WindowsUi, DarwinUi, WinFiles, WinTray, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let .Some(listener) = open_darwin_ui() else { return .None }
+        return .Some(UiListener { darwin: .Some(move listener) })
+    }
+    if std.os.target() is .Linux {
+        let .Some(listener) = open_linux_listener() else { return .None }
+        return .Some(UiListener { linux: .Some(move listener) })
+    }
+    if std.os.target() is .Windows {
+        let .Some(listener) = open_windows_listener() else { return .None }
+        return .Some(UiListener { windows: .Some(move listener) })
+    }
+    .None
+}
+
+pub fn UiListener.close(mut listener: UiListener) needs { LinuxUi, WindowsUi, DarwinUi, WinFiles } {
+    if std.os.target() is .MacOs && std.mem.take(mut listener.darwin) is .Some(local) { close_darwin_listener(mut local) }
+    if std.os.target() is .Linux && std.mem.take(mut listener.linux) is .Some(local) { close_linux_listener(mut local) }
+    if std.os.target() is .Windows && std.mem.take(mut listener.windows) is .Some(local) { close_windows_listener(mut local) }
+}
+
+pub fn UiListener.poll(mut listener: UiListener) -> Option<UiRequest>
+    needs { LinuxUi, WindowsUi, DarwinUi, WinFiles, WinTray, std.Unsafe, std.sys.Fs } {
+    if std.os.target() is .MacOs && std.mem.take(mut listener.darwin) is .Some(local) {
+        let request = poll_darwin_listener(mut local)
+        listener.darwin = .Some(move local)
+        return move request
+    }
+    if std.os.target() is .Linux && std.mem.take(mut listener.linux) is .Some(local) {
+        let request = poll_linux_listener(mut local)
+        listener.linux = .Some(move local)
+        return move request
+    }
+    if std.os.target() is .Windows && std.mem.take(mut listener.windows) is .Some(local) {
+        let request = poll_windows_listener(mut local)
+        listener.windows = .Some(move local)
+        return move request
+    }
+    .None
+}
+
+pub fn UiListener.reply(mut listener: UiListener, reply: UiReply) needs { LinuxUi, WindowsUi, DarwinUi, WinFiles } {
+    if std.os.target() is .MacOs && std.mem.take(mut listener.darwin) is .Some(local) {
+        reply_darwin_listener(mut local, reply)
+        listener.darwin = .Some(move local)
+    }
+    if std.os.target() is .Linux && std.mem.take(mut listener.linux) is .Some(local) {
+        reply_linux_listener(mut local, reply)
+        listener.linux = .Some(move local)
+    }
+    if std.os.target() is .Windows && std.mem.take(mut listener.windows) is .Some(local) {
+        reply_windows_listener(mut local, reply)
+        listener.windows = .Some(move local)
+    }
+}
+
+priv fn decode_ui_request(packet: [u8]) -> Option<UiRequest> {
+    try {
+        .Some(std.json.decode<UiRequest>(std.text.from_utf8_slice(packet)?)?)
+    } catch {
+        std.Malformed { .. } | std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn encoded_ui_reply(reply: UiReply) -> Vec<u8> {
+    let data = std.json.encode(reply)
+    if data.len() <= UI_REPLY_LIMIT { return std.bytes.of_str(data) }
+    std.bytes.of_str("{\"ok\":false,\"text\":\"The desktop control list is too large.\"}")
+}
+
+priv fn decode_ui_reply(bytes: std.bytes.Bytes) -> str fails { Error } {
+    let response = try {
+        std.json.decode<UiReply>(bytes.to_str()?)?
+    } catch {
+        std.Malformed { .. } | std.json.Bad { .. } => fail Error { message: "Invalid local desktop response." },
+    }
+    if !response.ok { fail Error { message: response.text.clone() } }
+    response.text.clone()
+}

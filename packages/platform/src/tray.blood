@@ -1,0 +1,544 @@
+namespace platform
+
+priv const ICON_MESSAGE: u32 = 0x8560
+priv const RESTORE_MESSAGE: str = "Faderbird.RestoreWindow.0E0AC65C-3DB8-4C4B-83AE-6EF96CCD3E59"
+priv const WINDOW_MARKER: str = "Faderbird.MainWindow.0E0AC65C-3DB8-4C4B-83AE-6EF96CCD3E59"
+priv const QUEUE_CAPACITY: u64 = 256
+priv const QUEUE_START: u64 = 12
+priv const HEAD: u64 = 0
+priv const TAIL: u64 = 1
+priv const TASKBAR: u64 = 2
+priv const RESTORE: u64 = 3
+priv const REGISTERED: u64 = 4
+priv const LIVE: u64 = 5
+priv const ALIVE: u64 = 6
+priv const MENU_OPEN: u64 = 7
+priv const OVERFLOW: u64 = 8
+priv const MIC_SUSPEND: u64 = 9
+priv const MIC_DETACHED: u64 = 10
+priv const RESUME_PENDING: u64 = 11
+priv const DETACH_WAIT_MS: u32 = 100
+
+@derive(Copy, Eq)
+pub enum TrayEvent { Open, Quit, Suspend, Resume, SessionEnd, Unavailable }
+
+pub linear struct Tray {
+    priv window: u64,
+    priv state: u64,
+    priv owner: u32,
+}
+
+pub linear struct DesktopClaim {
+    priv handle: u64,
+}
+
+@target(os: "windows")
+pub shareable extern service WinTray {
+    fn current_thread() -> u32 = "GetCurrentThreadId";
+    fn current_pid() -> u32 = "GetCurrentProcessId";
+    fn current_process() -> u64 = "GetCurrentProcess";
+    fn window_thread(window: u64, pid: u64) -> u32 = "GetWindowThreadProcessId";
+    fn window_owner(window: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn register_message(@ptr text: [u16]) -> u32 = "RegisterWindowMessageW";
+    fn subclass(window: u64, callback: std.ffi.CFn<fn(u64, u32, u64, i64, u64, u64) -> i64>, id: u64, data: u64) -> i32 = "SetWindowSubclass";
+    fn remove_subclass(window: u64, callback: std.ffi.CFn<fn(u64, u32, u64, i64, u64, u64) -> i64>, id: u64) -> i32 = "RemoveWindowSubclass";
+    fn forward(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "DefSubclassProc";
+    @c_symbol("faderbird_tray_subclass") fn callback() -> std.ffi.CFn<fn(u64, u32, u64, i64, u64, u64) -> i64>;
+    fn set_prop(window: u64, @ptr key: [u16], value: u64) -> i32 = "SetPropW";
+    fn get_prop(window: u64, @ptr key: [u16]) -> u64 = "GetPropW";
+    fn remove_prop(window: u64, @ptr key: [u16]) -> u64 = "RemovePropW";
+    fn message_filter(window: u64, message: u32, action: u32, reserved: u64) -> i32 = "ChangeWindowMessageFilterEx";
+    fn notify(op: u32, @ptr data: [u64]) -> i32 = "Shell_NotifyIconW";
+    fn icon_rect(@ptr id: [u64], @ptr mut rect: [i32]) -> i32 = "Shell_NotifyIconGetRect";
+    fn module(@ptr name: Option<[u16]>) -> u64 = "GetModuleHandleW";
+    fn load_image(module: u64, name: u64, kind: u32, cx: i32, cy: i32, flags: u32) -> u64 = "LoadImageW";
+    fn load_icon(module: u64, name: u64) -> u64 = "LoadIconW";
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon";
+    fn metric(index: i32) -> i32 = "GetSystemMetrics";
+    fn cursor(@ptr mut point: [i32]) -> i32 = "GetCursorPos";
+    fn menu() -> u64 = "CreatePopupMenu";
+    fn append(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW";
+    fn default_menu(menu: u64, id: u32, by_position: u32) -> i32 = "SetMenuDefaultItem";
+    fn foreground(window: u64) -> i32 = "SetForegroundWindow";
+    fn track(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, window: u64, rect: u64) -> u32 = "TrackPopupMenu";
+    fn destroy_menu(menu: u64) -> i32 = "DestroyMenu";
+    fn end_menu() -> i32 = "EndMenu";
+    fn post(window: u64, message: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW";
+    fn heap() -> u64 = "GetProcessHeap";
+    fn alloc(heap: u64, flags: u32, size: u64) -> u64 = "HeapAlloc";
+    fn free(heap: u64, flags: u32, state: u64) -> i32 = "HeapFree";
+    fn claim(security: u64, @ptr name: [u16], flags: u32, access: u32) -> u64 = "CreateMutexExW";
+    fn next_window(parent: u64, after: u64, class: u64, name: u64) -> u64 = "FindWindowExW";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn process_image(process: u64, flags: u32, @ptr mut name: [u16], mut count: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn process_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    fn token_info(token: u64, kind: u32, @ptr mut info: [u64], bytes: u32, mut written: u32) -> i32 = "GetTokenInformation";
+    fn sid_length(sid: u64) -> u32 = "GetLengthSid";
+    fn wait(handle: u64, timeout: u32) -> u32 = "WaitForSingleObject";
+    fn signal(event: u64) -> i32 = "SetEvent";
+    fn reset_event(event: u64) -> i32 = "ResetEvent";
+    fn allow_foreground(pid: u32) -> i32 = "AllowSetForegroundWindow";
+    fn sleep(millis: u32) = "Sleep";
+    fn message_box(window: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW";
+}
+
+priv fn icon_action(notification: u32) -> u64 {
+    if notification >> 16 != 1 { return 0 }
+    match notification & 0xffff {
+        0x0202 | 0x0400 | 0x0401 => 1,
+        0x007b => 2,
+        _ => 0,
+    }
+}
+
+priv fn tray_tip(live: bool) -> Vec<u16> {
+    wide(if live { "Faderbird — Live" } else { "Faderbird — Standby" })
+}
+
+// Layout of NOTIFYICONDATAW on the supported Win64 targets.
+priv fn icon_data(window: u64, live: bool) -> [u64; 122] {
+    let data: [u64; 122] = [0; 122]
+    data[0] = 976
+    data[1] = window
+    data[2] = 1 | (0x84 << 32)
+    let tip = tray_tip(live)
+    for index in 0..tip.len() {
+        let word = 5 + index / 4
+        data[word] = data[word] | (tip[index].to_u64() << ((index % 4) * 16))
+    }
+    data
+}
+
+priv fn enqueue(address: u64, event: u64) needs { std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(address)
+    let tail = state.read_at(TAIL)
+    let next = (tail + 1) % QUEUE_CAPACITY
+    if next == state.read_at(HEAD) {
+        // A burst of icon clicks must not displace power or Explorer events.
+        if event >= 4 { state.write_at(OVERFLOW, state.read_at(OVERFLOW) | (1 << event)) }
+        return
+    }
+    state.write_at(QUEUE_START + tail, event)
+    state.write_at(TAIL, next)
+}
+
+priv fn dequeue(address: u64) -> u64 needs { std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(address)
+    let head = state.read_at(HEAD)
+    if head == state.read_at(TAIL) { return 0 }
+    let event = state.read_at(QUEUE_START + head)
+    state.write_at(HEAD, (head + 1) % QUEUE_CAPACITY)
+    event
+}
+
+priv fn attach_icon(window: u64, address: u64) -> bool needs { WinTray, std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(address)
+    state.write_at(REGISTERED, 0)
+    let owned = WinTray.load_image(WinTray.module(.None), 1, 1, WinTray.metric(49), WinTray.metric(50), 0)
+    let icon = if owned == 0 { WinTray.load_icon(0, 32512) } else { owned }
+    if icon == 0 { return false }
+    let data = icon_data(window, state.read_at(LIVE) != 0)
+    data[2] = data[2] | (3 << 32)
+    data[3] = ICON_MESSAGE.to_u64()
+    data[4] = icon
+    let added = WinTray.notify(0, data) != 0 || WinTray.notify(1, data) != 0
+    // uVersion is the low word at byte 816. NIM_SETVERSION requires version 4.
+    data[102] = 4
+    let ready = added && state.read_at(ALIVE) != 0 && WinTray.notify(4, data) != 0
+    if owned != 0 { let _ = WinTray.destroy_icon(owned) }
+    if ready { state.write_at(REGISTERED, 1) }
+    else { let _ = WinTray.notify(2, data) }
+    ready
+}
+
+priv fn detach_tray(window: u64, address: u64) needs { WinTray, std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(address)
+    if state.read_at(ALIVE) == 0 { return }
+    state.write_at(ALIVE, 0)
+    state.write_at(REGISTERED, 0)
+    let _ = WinTray.remove_subclass(window, WinTray.callback(), 0)
+    let _ = WinTray.remove_prop(window, wide(WINDOW_MARKER))
+    if state.read_at(MENU_OPEN) != 0 { let _ = WinTray.end_menu() }
+    let _ = WinTray.message_filter(window, ICON_MESSAGE, 0, 0)
+    let _ = WinTray.message_filter(window, state.read_at(TASKBAR).to_u32(), 0, 0)
+    let _ = WinTray.message_filter(window, state.read_at(RESTORE).to_u32(), 0, 0)
+    let _ = WinTray.notify(2, icon_data(window, false))
+}
+
+priv fn suspend_mic(state: std.ffi.MutPtr<u64>) needs { WinTray, std.Unsafe } {
+    state.write_at(RESUME_PENDING, 0)
+    let request = state.read_at(MIC_SUSPEND)
+    let detached = state.read_at(MIC_DETACHED)
+    if request == 0 || detached == 0 { return }
+    if WinTray.signal(request) == 0 { return }
+    // The request stays latched even if the native callback's wait times out.
+    let _ = WinTray.reset_event(detached)
+    let _ = WinTray.wait(detached, DETACH_WAIT_MS)
+}
+
+priv fn resume_ready(state: std.ffi.MutPtr<u64>) -> bool needs { WinTray, std.Unsafe } {
+    if state.read_at(RESUME_PENDING) == 0 { return false }
+    let request = state.read_at(MIC_SUSPEND)
+    let detached = state.read_at(MIC_DETACHED)
+    if request != 0 && detached != 0 && WinTray.wait(request, 0) == 0 {
+        if WinTray.wait(detached, 0) != 0 || WinTray.reset_event(request) == 0 { return false }
+    }
+    state.write_at(RESUME_PENDING, 0)
+    true
+}
+
+@target(os: "windows")
+priv extern service TrayTestEvents {
+    fn create(security: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW";
+}
+
+test "tray keeps the microphone suspended until socket teardown is acknowledged" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } {
+        provide { WinTray, WinFiles, TrayTestEvents } {
+            let request = TrayTestEvents.create(0, 1, 0, 0)
+            assert request != 0
+            defer { let _ = WinFiles.close(request) }
+            let detached = TrayTestEvents.create(0, 1, 0, 0)
+            assert detached != 0
+            defer { let _ = WinFiles.close(detached) }
+            let address = WinTray.alloc(WinTray.heap(), 8, QUEUE_START * 8)
+            assert address != 0
+            defer { let _ = WinTray.free(WinTray.heap(), 0, address) }
+            let state = std.ffi.MutPtr.from_raw<u64>(address)
+            state.write_at(MIC_SUSPEND, request)
+            state.write_at(MIC_DETACHED, detached)
+            suspend_mic(state)
+            assert WinTray.wait(request, 0) == 0
+            state.write_at(RESUME_PENDING, 1)
+            assert !resume_ready(state)
+            assert WinTray.wait(request, 0) == 0
+            assert WinTray.signal(detached) != 0
+            assert resume_ready(state)
+            assert WinTray.wait(request, 0) == 258
+            assert !resume_ready(state)
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("faderbird_tray_subclass")
+priv fn tray_subclass(window: u64, message: u32, wparam: u64, lparam: i64, _id: u64, address: u64) -> i64 {
+    provide { WinTray, std.Unsafe } {
+        let state = std.ffi.MutPtr.from_raw<u64>(address)
+        if message == 0x0218 {
+            if wparam == 4 {
+                suspend_mic(state)
+                enqueue(address, 4)
+                return 1
+            }
+            if wparam == 18 || wparam == 7 {
+                state.write_at(RESUME_PENDING, 1)
+                return 1
+            }
+        }
+        if message == 0x0016 && wparam != 0 {
+            suspend_mic(state)
+            enqueue(address, 6)
+        }
+        if message == 0x0082 { detach_tray(window, address) }
+        if message == ICON_MESSAGE {
+            if state.read_at(REGISTERED) != 0 {
+                let action = icon_action((lparam & 0xffffffff).to_u32())
+                if action != 0 { enqueue(address, action) }
+            }
+            return 0
+        }
+        if message.to_u64() == state.read_at(TASKBAR) {
+            state.write_at(REGISTERED, 0)
+            enqueue(address, 7)
+            return 0
+        }
+        if message.to_u64() == state.read_at(RESTORE) {
+            if wparam == WinTray.current_pid().to_u64() { enqueue(address, 1) }
+            return 0
+        }
+        WinTray.forward(window, message, wparam, lparam)
+    }
+}
+
+// LR_SHARED keeps the executable's two icon sizes alive for the whole window.
+priv fn set_window_icons(window: u64) needs { WinTray } {
+    let module = WinTray.module(.None)
+    for size in 0..2 {
+        let metric: i32 = if size == 0 { 49 } else { 11 }
+        let icon = WinTray.load_image(module, 1, 1, WinTray.metric(metric), WinTray.metric(metric + 1), 0x8000)
+        if icon != 0 { let _ = WinTray.post(window, 0x0080, size, icon.to_i64()) }
+    }
+}
+
+// The caller owns the window and closes this handle on its UI thread.
+pub fn open_tray(window: u64, mic_suspend: u64 = 0, mic_detached: u64 = 0) -> Tray
+    needs { std.Unsafe, WinTray, WinFiles } fails { Error } {
+    if std.os.target() is .Windows {
+        provide { WinTray, WinFiles } {
+            let owner = WinTray.current_thread()
+            if window == 0 || WinTray.window_thread(window, 0) != owner {
+                fail Error { message: "Faderbird’s tray must be installed on the window thread" }
+            }
+            set_window_icons(window)
+            if WinTray.get_prop(window, wide(WINDOW_MARKER)) != 0 {
+                fail Error { message: "The Faderbird notification icon is already attached" }
+            }
+            let taskbar = WinTray.register_message(wide("TaskbarCreated"))
+            let restore = WinTray.register_message(wide(RESTORE_MESSAGE))
+            if taskbar == 0 || restore == 0 { fail windows_error("Register Faderbird window messages") }
+            let address = WinTray.alloc(WinTray.heap(), 8, (QUEUE_START + QUEUE_CAPACITY) * 8)
+            if address == 0 { fail windows_error("Allocate Faderbird notification state") }
+            errdefer { let _ = WinTray.free(WinTray.heap(), 0, address) }
+            let state = std.ffi.MutPtr.from_raw<u64>(address)
+            state.write_at(TASKBAR, taskbar.to_u64())
+            state.write_at(RESTORE, restore.to_u64())
+            state.write_at(ALIVE, 1)
+            state.write_at(MIC_SUSPEND, mic_suspend)
+            state.write_at(MIC_DETACHED, mic_detached)
+            if WinTray.subclass(window, WinTray.callback(), 0, address) == 0 {
+                fail windows_error("Attach the Faderbird tray callback")
+            }
+            errdefer { detach_tray(window, address) }
+            if WinTray.set_prop(window, wide(WINDOW_MARKER), 1) == 0 {
+                fail windows_error("Mark the Faderbird window")
+            }
+            for message in [ICON_MESSAGE, taskbar, restore] {
+                if WinTray.message_filter(window, message, 1, 0) == 0 { fail windows_error("Allow Explorer tray messages") }
+            }
+            let _ = attach_icon(window, address)
+            return Tray { window: window, state: address, owner: owner }
+        }
+    }
+    fail Error { message: "The Windows notification area is unavailable on this platform" }
+}
+
+priv fn tray_menu(window: u64, address: u64) -> u32 needs { WinTray, std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(address)
+    if state.read_at(MENU_OPEN) != 0 { return 0 }
+    let id: [u64; 5] = [40, window, 1, 0, 0]
+    let rect: [i32; 4] = [0; 4]
+    let point: [i32; 2] = [0; 2]
+    if WinTray.icon_rect(id, mut rect) >= 0 {
+        point[0] = rect[0]
+        point[1] = rect[3]
+    } else if WinTray.cursor(mut point) == 0 { return 0 }
+    let menu = WinTray.menu()
+    if menu == 0 { return 0 }
+    defer { let _ = WinTray.destroy_menu(menu) }
+    if WinTray.append(menu, 0, 1, wide("Open Faderbird")) == 0 || WinTray.append(menu, 0, 2, wide("Quit")) == 0 { return 0 }
+    let _ = WinTray.default_menu(menu, 1, 0)
+    let _ = WinTray.foreground(window)
+    state.write_at(MENU_OPEN, 1)
+    let choice = WinTray.track(menu, 0x182, point[0], point[1], 0, window, 0)
+    state.write_at(MENU_OPEN, 0)
+    if state.read_at(ALIVE) == 0 { return 0 }
+    let _ = WinTray.post(window, 0, 0, 0)
+    if choice == 0 && state.read_at(REGISTERED) != 0 {
+        let _ = WinTray.notify(3, icon_data(window, state.read_at(LIVE) != 0))
+    }
+    choice
+}
+
+pub fn Tray.poll(tray: Tray) -> Vec<TrayEvent> needs { std.Unsafe, WinTray } {
+    let events: Vec<TrayEvent> = []
+    if std.os.target() is .Windows {
+        if tray.state == 0 || tray.owner != WinTray.current_thread() { return events }
+        provide { WinTray } {
+            let state = std.ffi.MutPtr.from_raw<u64>(tray.state)
+            if state.read_at(ALIVE) == 0 { return events }
+            loop {
+                match dequeue(tray.state) {
+                    0 => break,
+                    1 => events.push(.Open),
+                    2 => {
+                        if state.read_at(REGISTERED) != 0 {
+                            let command = tray_menu(tray.window, tray.state)
+                            if command == 1 { events.push(.Open) }
+                            if command == 2 { events.push(.Quit) }
+                        }
+                    },
+                    4 => events.push(.Suspend),
+                    6 => events.push(.SessionEnd),
+                    7 => if !attach_icon(tray.window, tray.state) { events.push(.Unavailable) },
+                    8 => events.push(.Unavailable),
+                    _ => {},
+                }
+                if state.read_at(ALIVE) == 0 { break }
+            }
+            if state.read_at(ALIVE) != 0 {
+                let overflow = state.read_at(OVERFLOW)
+                state.write_at(OVERFLOW, 0)
+                if (overflow & (1 << 4)) != 0 { events.push(.Suspend) }
+                if (overflow & (1 << 6)) != 0 { events.push(.SessionEnd) }
+                if ((overflow & (1 << 7)) != 0 && !attach_icon(tray.window, tray.state)) ||
+                    (overflow & (1 << 8)) != 0 { events.push(.Unavailable) }
+                if resume_ready(state) { events.push(.Resume) }
+            }
+        }
+    }
+    events
+}
+
+pub fn Tray.available(tray: Tray) -> bool needs { std.Unsafe, WinTray } {
+    if std.os.target() is .Windows {
+        if tray.state != 0 && tray.owner == WinTray.current_thread() {
+            return std.ffi.Ptr.from_raw<u64>(tray.state).read_at(REGISTERED) != 0
+        }
+    }
+    false
+}
+
+// Reconfirm immediately before hiding, in case Explorer disappeared before broadcasting.
+pub fn Tray.confirm(tray: Tray) -> bool needs { std.Unsafe, WinTray } {
+    if std.os.target() is .Windows && tray.available() {
+        provide { WinTray } {
+            let state = std.ffi.MutPtr.from_raw<u64>(tray.state)
+            if WinTray.notify(1, icon_data(tray.window, state.read_at(LIVE) != 0)) != 0 { return true }
+            state.write_at(REGISTERED, 0)
+            enqueue(tray.state, 8)
+        }
+    }
+    false
+}
+
+pub fn Tray.set_live(tray: Tray, live: bool) needs { std.Unsafe, WinTray } {
+    if std.os.target() is .Windows && tray.state != 0 {
+        if tray.owner != WinTray.current_thread() { return }
+        let state = std.ffi.MutPtr.from_raw<u64>(tray.state)
+        let flag: u64 = if live { 1 } else { 0 }
+        if state.read_at(LIVE) != flag {
+            state.write_at(LIVE, flag)
+            let _ = tray.confirm()
+        }
+    }
+}
+
+pub fn Tray.close(move tray: Tray) needs { std.Unsafe, WinTray } {
+    let Tray { window, state, owner } = move tray
+    if std.os.target() is .Windows && state != 0 {
+        if owner != WinTray.current_thread() { return }
+        provide { WinTray } {
+            detach_tray(window, state)
+            let _ = WinTray.free(WinTray.heap(), 0, state)
+        }
+    }
+}
+
+priv struct DesktopIdentity { image: Vec<u16>, user: Vec<u8> }
+
+priv fn desktop_identity(process: u64) -> Option<DesktopIdentity> needs { WinTray, WinFiles, std.Unsafe } {
+    let name: [u16; 32768] = [0; 32768]
+    let length: u32 = 32768
+    if WinTray.process_image(process, 1, mut name, mut length) == 0 { return .None }
+    let token: u64 = 0
+    if WinTray.process_token(process, 8, mut token) == 0 { return .None }
+    defer { let _ = WinFiles.close(token) }
+    // TOKEN_USER plus the largest valid SID fits in 128 bytes.
+    let info: [u64; 16] = [0; 16]
+    let written: u32 = 0
+    if WinTray.token_info(token, 1, mut info, 128, mut written) == 0 || info[0] == 0 { return .None }
+    let sid = info[0]
+    let size = WinTray.sid_length(sid).to_u64()
+    let bytes = std.ffi.Ptr.from_raw<u8>(sid)
+    let user: Vec<u8> = []
+    for index in 0..size { user.push(bytes.read_at(index)) }
+    let image: Vec<u16> = []
+    for unit in name[0..length.to_u64()] { image.push(unit) }
+    .Some(DesktopIdentity { image: image, user: user })
+}
+
+priv fn identity_matches(a: DesktopIdentity, b: DesktopIdentity) -> bool {
+    a.image == b.image && a.user == b.user
+}
+
+priv fn lock_name(identity: DesktopIdentity) -> Vec<u16> {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(identity.user)
+    for unit in identity.image { data.push_u16_le(unit) }
+    let digest = std.crypto.sha256(data.view_of())
+    let hex = "0123456789abcdef"
+    let label = std.bytes.Bytes.new()
+    label.push_str(r"Local\Faderbird.Desktop.")
+    for byte in digest {
+        label.push_byte(hex.byte((byte >> 4).to_u64()))
+        label.push_byte(hex.byte((byte & 15).to_u64()))
+    }
+    let text = label.to_str() ?? ""
+    wide(text)
+}
+
+priv fn claim_named(name: [u16]) -> u64 needs { WinTray, WinFiles } fails { Error } {
+    let handle = WinTray.claim(0, name, 0, 0x00100000)
+    if handle == 0 { fail windows_error("Claim Faderbird desktop") }
+    if WinFiles.last_error() == 183 {
+        let _ = WinFiles.close(handle)
+        return 0
+    }
+    handle
+}
+
+priv fn restore_window(window: u64, current: u32, identity: DesktopIdentity, message: u32) -> bool needs { WinTray, WinFiles, std.Unsafe } {
+    let marker = wide(WINDOW_MARKER)
+    if WinTray.get_prop(window, marker) == 0 { return false }
+    let pid: u32 = 0
+    if WinTray.window_owner(window, mut pid) == 0 || pid == current { return false }
+    let process = WinTray.open_process(0x00101000, 0, pid)
+    if process == 0 { return false }
+    defer { let _ = WinFiles.close(process) }
+    let .Some(owner) = desktop_identity(process) else { return false }
+    if !identity_matches(identity, owner) || WinTray.wait(process, 0) != 258 { return false }
+    let checked: u32 = 0
+    if WinTray.window_owner(window, mut checked) == 0 || checked != pid || WinTray.get_prop(window, marker) == 0 { return false }
+    let _ = WinTray.allow_foreground(pid)
+    WinTray.post(window, message, pid.to_u64(), 0) != 0
+}
+
+priv fn restore_existing(identity: DesktopIdentity) -> bool needs { WinTray, WinFiles, std.Unsafe } {
+    let message = WinTray.register_message(wide(RESTORE_MESSAGE))
+    if message == 0 { return false }
+    let pid = WinTray.current_pid()
+    let window: u64 = 0
+    loop {
+        window = WinTray.next_window(0, window, 0, 0)
+        if window == 0 { return false }
+        if restore_window(window, pid, identity, message) { return true }
+    }
+}
+
+// None means restoration was queued for the existing owner.
+pub fn claim_desktop() -> Option<DesktopClaim> needs { std.Unsafe, WinTray, WinFiles } fails { Error } {
+    if std.os.target() is .Windows {
+        provide { WinTray, WinFiles } {
+            let .Some(identity) = desktop_identity(WinTray.current_process()) else {
+                fail Error { message: "Identify Faderbird desktop" }
+            }
+            let name = lock_name(identity)
+            for _ in 0..50 {
+                let handle = claim_named(name)?
+                if handle != 0 { return .Some(DesktopClaim { handle: handle }) }
+                if restore_existing(identity) { return .None }
+                WinTray.sleep(100)
+            }
+            fail Error { message: "The running Faderbird window did not respond." }
+        }
+    }
+    .Some(DesktopClaim { handle: 0 })
+}
+
+pub fn DesktopClaim.close(move claim: DesktopClaim) needs { WinFiles } {
+    let DesktopClaim { handle } = move claim
+    if std.os.target() is .Windows && handle != 0 {
+        provide { WinFiles } { let _ = WinFiles.close(handle) }
+    }
+}
+
+pub fn show_launch_error(error: Error) needs { WinTray } {
+    if std.os.target() is .Windows {
+        provide { WinTray } {
+            let text = "Faderbird could not open its window. If Faderbird is already running, choose Open Faderbird from its system tray icon or retry at the same administrator level.\n\n${error.message}"
+            let _ = WinTray.message_box(0, wide(text), wide("Faderbird"), 0x10)
+        }
+    }
+}

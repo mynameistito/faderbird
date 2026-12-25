@@ -1,0 +1,239 @@
+namespace brand
+
+pub struct Error { message: str }
+
+@derive(Copy)
+priv struct PortableExecutable {
+    checksum: u64,
+    subsystem: u64,
+}
+
+@derive(Copy)
+priv struct IconImage {
+    directory: u64,
+    offset: u64,
+    length: u64,
+}
+
+priv struct ReleaseVersion {
+    text: str,
+    major: u32,
+    minor: u32,
+    patch: u32,
+}
+
+priv fn word(data: [u8], offset: u64) -> u16 {
+    data[offset].to_u16() | (data[offset + 1].to_u16() << 8)
+}
+
+priv fn dword(data: [u8], offset: u64) -> u32 {
+    word(data, offset).to_u32() | (word(data, offset + 2).to_u32() << 16)
+}
+
+priv fn write_word(mut data: [u8], offset: u64, value: u16) {
+    data[offset] = (value & 255).to_u8()
+    data[offset + 1] = (value >> 8).to_u8()
+}
+
+priv fn write_dword(mut data: [u8], offset: u64, value: u32) {
+    write_word(mut data, offset, (value & 0xffff).to_u16())
+    write_word(mut data, offset + 2, (value >> 16).to_u16())
+}
+
+priv fn pe_error() -> Error {
+    Error { message: "Expected a valid unsigned Windows GUI or console executable." }
+}
+
+priv fn pe_headers(data: [u8]) -> PortableExecutable fails { Error } {
+    if data.len() < 64 || data.len() > 0xffffffff || word(data, 0) != 0x5a4d { fail pe_error() }
+    let pe = dword(data, 60).to_u64()
+    if pe < 64 || pe % 4 != 0 || pe + 24 > data.len() || dword(data, pe) != 0x00004550 { fail pe_error() }
+    let machine = word(data, pe + 4)
+    let sections = word(data, pe + 6).to_u64()
+    let optional_size = word(data, pe + 20).to_u64()
+    let flags = word(data, pe + 22)
+    let optional = pe + 24
+    let table = optional + optional_size
+    if sections == 0 || sections > 96 || (flags & 0x2002) != 2 ||
+        optional_size < 96 || table + sections * 40 > data.len() {
+        fail pe_error()
+    }
+    let magic = word(data, optional)
+    let directories: u64 = if machine == 0x014c && magic == 0x010b {
+        96
+    } else if (machine == 0x8664 || machine == 0xaa64) && magic == 0x020b {
+        112
+    } else {
+        fail pe_error()
+    }
+    if optional_size < directories { fail pe_error() }
+    let directory_count = dword(data, optional + directories - 4).to_u64()
+    if directory_count > (optional_size - directories) / 8 { fail pe_error() }
+    // The certificate table is a file offset. Patching a signed image would invalidate it.
+    if directory_count >= 5 {
+        let certificate = optional + directories + 32
+        if dword(data, certificate) != 0 || dword(data, certificate + 4) != 0 {
+            fail Error { message: "Brand the executable before signing it." }
+        }
+    }
+    let subsystem = optional + 68
+    let current = word(data, subsystem)
+    if current != 2 && current != 3 { fail pe_error() }
+    let header_size = dword(data, optional + 60).to_u64()
+    if header_size < table + sections * 40 || header_size > data.len() { fail pe_error() }
+    let entry = dword(data, optional + 16).to_u64()
+    let executable_entry = false
+    for index in 0..sections {
+        let section = table + index * 40
+        let virtual_size = dword(data, section + 8).to_u64()
+        let virtual_address = dword(data, section + 12).to_u64()
+        let raw_size = dword(data, section + 16).to_u64()
+        let raw_offset = dword(data, section + 20).to_u64()
+        if raw_size != 0 && (raw_offset < header_size || raw_offset + raw_size > data.len()) { fail pe_error() }
+        if raw_size != 0 && entry != 0 && entry >= virtual_address &&
+            entry - virtual_address < std.num.max(raw_size, virtual_size) &&
+            (dword(data, section + 36) & 0x20000000) != 0 {
+            executable_entry = true
+        }
+    }
+    if !executable_entry { fail pe_error() }
+    PortableExecutable { checksum: optional + 64, subsystem: subsystem }
+}
+
+priv fn pe_checksum(data: [u8], checksum: u64) -> u32 {
+    let sum: u64 = 0
+    for index in 0..data.len() / 2 {
+        let offset = index * 2
+        if offset != checksum && offset != checksum + 2 {
+            sum += word(data, offset).to_u64()
+            sum = (sum & 0xffff) + (sum >> 16)
+        }
+    }
+    if data.len() % 2 != 0 { sum += data[data.len() - 1].to_u64() }
+    sum = (sum & 0xffff) + (sum >> 16)
+    ((sum + data.len()) & 0xffffffff).to_u32()
+}
+
+priv fn gui_subsystem(mut data: Vec<u8>) fails { Error } {
+    let headers = pe_headers(data)?
+    write_word(mut data, headers.subsystem, 2)
+    let checksum = pe_checksum(data, headers.checksum)
+    write_dword(mut data, headers.checksum, checksum)
+}
+
+priv fn ico_images(data: [u8]) -> Vec<IconImage> fails { Error } {
+    let message = "Expected a valid Windows .ico file."
+    if data.len() < 6 || word(data, 0) != 0 || word(data, 2) != 1 {
+        fail Error { message: message.clone() }
+    }
+    let count = word(data, 4).to_u64()
+    let end = 6 + count * 16
+    if count == 0 || end > data.len() { fail Error { message: message.clone() } }
+    let images: Vec<IconImage> = []
+    for index in 0..count {
+        let item = 6 + index * 16
+        let length = dword(data, item + 8).to_u64()
+        let offset = dword(data, item + 12).to_u64()
+        if data[item + 3] != 0 || length < 12 || offset < end || offset + length > data.len() {
+            fail Error { message: message.clone() }
+        }
+        let image_header = dword(data, offset)
+        if image_header == 0x474e5089 {
+            if length < 33 || dword(data, offset + 4) != 0x0a1a0a0d ||
+                dword(data, offset + 8) != 0x0d000000 || dword(data, offset + 12) != 0x52444849 {
+                fail Error { message: message.clone() }
+            }
+        } else if image_header < 12 || image_header.to_u64() > length {
+            fail Error { message: message.clone() }
+        }
+        images.push(IconImage { directory: item, offset: offset, length: length })
+    }
+    images
+}
+
+priv fn icon_group(data: [u8], images: Vec<IconImage>, ids: Vec<u16>) -> Vec<u8> {
+    let group = std.bytes.Bytes.with_capacity(6 + images.len() * 14)
+    group.push_bytes(data[0..6])
+    for index in 0..images.len() {
+        let item = images[index].directory
+        group.push_bytes(data[item..item + 12])
+        group.push_u16_le(ids[index])
+    }
+    std.bytes.Bytes.into_vec(move group)
+}
+
+priv fn version_component(value: str) -> u32 fails { Error } {
+    let message = "Expected a version in MAJOR.MINOR.PATCH format with 16-bit components."
+    if value.is_empty() || value.len() > 5 { fail Error { message: message.clone() } }
+    for index in 0..value.len() {
+        if value.byte(index) < 48 || value.byte(index) > 57 { fail Error { message: message.clone() } }
+    }
+    let number = std.num.parse_u64(value) catch { _ => fail Error { message: message.clone() } }
+    if number > 65535 { fail Error { message: message.clone() } }
+    number.to_u32()
+}
+
+priv fn release_version(text: str) -> ReleaseVersion fails { Error } {
+    let fields = text.split(".")
+    if fields.len() != 3 {
+        fail Error { message: "Expected a version in MAJOR.MINOR.PATCH format with 16-bit components." }
+    }
+    ReleaseVersion {
+        text: text.clone(), major: version_component(fields[0])?,
+        minor: version_component(fields[1])?, patch: version_component(fields[2])?,
+    }
+}
+
+priv fn pad_version(mut out: std.bytes.Bytes) {
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+priv fn version_start(mut out: std.bytes.Bytes, key: str, length: u16, kind: u16) -> u64 {
+    pad_version(mut out)
+    let offset = out.len()
+    out.push_u16_le(0)
+    out.push_u16_le(length)
+    out.push_u16_le(kind)
+    for unit in wide(key) { out.push_u16_le(unit) }
+    offset
+}
+
+priv fn version_finish(mut out: std.bytes.Bytes, offset: u64) {
+    let length = (out.len() - offset).to_u16()
+    write_word(mut out.slice_mut(offset, offset + 2), 0, length)
+}
+
+priv fn version_string(mut out: std.bytes.Bytes, key: str, value: str) {
+    let units = wide(value)
+    let start = version_start(mut out, key, units.len().to_u16(), 1)
+    pad_version(mut out)
+    for unit in units { out.push_u16_le(unit) }
+    version_finish(mut out, start)
+}
+
+priv fn version_info(version: ReleaseVersion) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    let start = version_start(mut bytes, "VS_VERSION_INFO", 52, 0)
+    pad_version(mut bytes)
+    let first = (version.major << 16) | version.minor
+    let second = version.patch << 16
+    let fixed: [u32; 13] = [0xfeef04bd, 0x00010000, first, second, first, second, 0x3f, 0, 0x40004, 1, 0, 0, 0]
+    for field in fixed { bytes.push_u32_le(field) }
+    let strings = version_start(mut bytes, "StringFileInfo", 0, 1)
+    let table = version_start(mut bytes, "040904B0", 0, 1)
+    version_string(mut bytes, "FileDescription", "Faderbird")
+    version_string(mut bytes, "FileVersion", version.text)
+    version_string(mut bytes, "ProductName", "Faderbird")
+    version_string(mut bytes, "ProductVersion", version.text)
+    version_finish(mut bytes, table)
+    version_finish(mut bytes, strings)
+    let vars = version_start(mut bytes, "VarFileInfo", 0, 1)
+    let translation = version_start(mut bytes, "Translation", 4, 0)
+    pad_version(mut bytes)
+    bytes.push_u16_le(0x0409)
+    bytes.push_u16_le(1200)
+    version_finish(mut bytes, translation)
+    version_finish(mut bytes, vars)
+    version_finish(mut bytes, start)
+    std.bytes.Bytes.into_vec(move bytes)
+}

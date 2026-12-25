@@ -1,0 +1,478 @@
+namespace platform
+
+priv const DARWIN_READY: u8 = 1
+
+priv const DARWIN_IFMT: u16 = 0xf000
+priv const DARWIN_IFDIR: u16 = 0x4000
+priv const DARWIN_IFREG: u16 = 0x8000
+priv const DARWIN_IFSOCK: u16 = 0xc000
+priv const DARWIN_DIR_MODE: u16 = 0x1c0 // 0700
+priv const DARWIN_FILE_MODE: u16 = 0x180 // 0600
+priv const DARWIN_LOCK_FLAGS: i32 = 0x1000306 // O_CLOEXEC | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_RDWR
+
+// macOS uses the 64-bit inode layout. The remaining fields follow st_rdev.
+@repr(C)
+priv struct DarwinStat {
+    device: i32 = 0,
+    mode: u16 = 0,
+    links: u16 = 0,
+    inode: u64 = 0,
+    owner: u32 = 0,
+    group: u32 = 0,
+    rest: [u64; 15] = [0; 15],
+}
+
+@repr(C)
+@derive(Copy)
+priv struct DarwinPoll {
+    fd: i32,
+    events: i16,
+    returned: i16 = 0,
+}
+
+@target(os: "macos")
+pub shareable extern service DarwinUi {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn configure(fd: i32, command: i32, ...value: i32) -> i32 = "fcntl"
+    fn set_option(fd: i32, level: i32, option: i32, @ptr value: [i32], size: u32) -> i32 = "setsockopt"
+    fn get_option(fd: i32, level: i32, option: i32, mut value: i32, mut size: u32) -> i32 = "getsockopt"
+    fn bind(fd: i32, @ptr address: [u8], size: u32) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, address: u64, size: u64) -> i32 = "accept"
+    fn connect(fd: i32, @ptr address: [u8], size: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn recv(fd: i32, @ptr mut bytes: [u8], size: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn send(fd: i32, @ptr bytes: [u8], size: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn wait(mut descriptor: DarwinPoll, count: u32, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn close(fd: i32) -> i32 = "close"
+    fn uid() -> u32 = "geteuid"
+    fn pid() -> i32 = "getpid"
+    fn peer_user(fd: i32, mut uid: u32, mut gid: u32) -> i32 = "getpeereid"
+    fn executable(pid: i32, @ptr mut path: [u8], capacity: u32) -> i32 = "proc_pidpath"
+    fn confstr(key: i32, @ptr mut path: [u8], capacity: u64) -> u64 = "confstr"
+    fn mkdir(@ptr path: [u8], mode: u16) -> i32 = "mkdir"
+    fn lstat(@ptr path: [u8], mut info: DarwinStat) -> i32 fails { std.os.Errno } = "lstat"
+    fn fstat(fd: i32, mut info: DarwinStat) -> i32 = "fstat"
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 = "open"
+    fn flock(fd: i32, operation: i32) -> i32 = "flock"
+    fn chmod_at(directory: i32, @ptr path: [u8], mode: u16, flags: i32) -> i32 = "fchmodat"
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink"
+    fn time(clock: i32, @ptr mut fields: [i64]) -> i32 = "clock_gettime"
+}
+
+priv struct DarwinImage {
+    path: str,
+    device: i32,
+    inode: u64,
+}
+
+priv struct DarwinFrame {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    size: u64 = 0,
+}
+
+@derive(Copy, Eq)
+priv enum DarwinRead { Pending, Complete, Invalid, Closed }
+
+priv struct DarwinPeer {
+    fd: i32,
+    expires: u64,
+    ready: bool = false,
+    dispatched: bool = false,
+    request: DarwinFrame = DarwinFrame {},
+    reply: Vec<u8> = [],
+    sent: u64 = 0,
+}
+
+priv struct DarwinListener {
+    descriptor: i32,
+    lock: i32,
+    path: Vec<u8>,
+    socket_file: DarwinStat,
+    client: DarwinImage,
+    peer: Option<DarwinPeer> = .None,
+}
+
+priv fn darwin_c_path(path: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(path)
+    bytes.push(0)
+    bytes
+}
+
+priv fn darwin_stat(path: [u8]) -> DarwinStat needs { DarwinUi } fails { std.os.Errno } {
+    let info = DarwinStat {}
+    let _ = DarwinUi.lstat(path, mut info)?
+    move info
+}
+
+priv fn darwin_process_path(pid: i32) -> str needs { DarwinUi } fails { Error } {
+    let path: [u8; 4096] = [0; 4096]
+    let size = DarwinUi.executable(pid, mut path, 4096)
+    if size <= 0 || size >= 4096 || path[0] != 47 {
+        fail Error { message: "Cannot identify the Faderbird executable." }
+    }
+    let length: u64 = 0
+    while length < size.to_u64() && path[length] != 0 { length += 1 }
+    std.text.from_utf8_slice(path[0..length]) catch {
+        std.Malformed { .. } => fail Error { message: "Invalid Faderbird executable path." }
+    }
+}
+
+priv fn darwin_image(path: str) -> DarwinImage needs { DarwinUi } fails { Error } {
+    if !path.starts_with("/") || path.contains("\0") {
+        fail Error { message: "Invalid Faderbird executable path." }
+    }
+    let info = darwin_stat(darwin_c_path(path)) catch {
+        std.os.Errno { .. } => fail Error { message: "Missing Faderbird executable at $path" }
+    }
+    if (info.mode & DARWIN_IFMT) != DARWIN_IFREG {
+        fail Error { message: "Expected a regular Faderbird executable at $path" }
+    }
+    DarwinImage { path: path.clone(), device: info.device, inode: info.inode }
+}
+
+priv fn darwin_peer_matches(fd: i32, expected: DarwinImage) -> bool needs { DarwinUi } {
+    let uid: u32 = 0
+    let gid: u32 = 0
+    if DarwinUi.peer_user(fd, mut uid, mut gid) != 0 || uid != DarwinUi.uid() { return false }
+    let pid: i32 = 0
+    let size: u32 = 4
+    // SOL_LOCAL, LOCAL_PEERPID
+    if DarwinUi.get_option(fd, 0, 2, mut pid, mut size) != 0 || size != 4 || pid <= 0 { return false }
+    let path = darwin_process_path(pid) catch { Error { .. } => return false }
+    if path != expected.path { return false }
+    let actual = darwin_image(path) catch { Error { .. } => return false }
+    actual.device == expected.device && actual.inode == expected.inode
+}
+
+priv fn darwin_private_directory(path: str) -> bool needs { DarwinUi } {
+    let info = darwin_stat(darwin_c_path(path)) catch { std.os.Errno { .. } => return false }
+    info.owner == DarwinUi.uid() && info.mode == (DARWIN_IFDIR | DARWIN_DIR_MODE)
+}
+
+priv fn darwin_directory(install: str) -> str needs { DarwinUi } fails { Error } {
+    let buffer: [u8; 1024] = [0; 1024]
+    let size = DarwinUi.confstr(65537, mut buffer, 1024) // _CS_DARWIN_USER_TEMP_DIR
+    if size <= 1 || size > 1024 || buffer[0] != 47 || buffer[size - 1] != 0 {
+        fail Error { message: "Cannot find the macOS user temporary directory." }
+    }
+    let length = if buffer[size - 2] == 47 { size - 2 } else { size - 1 }
+    let root = std.text.from_utf8_slice(buffer[0..length]) catch {
+        std.Malformed { .. } => fail Error { message: "Invalid macOS user temporary directory." }
+    }
+    if root.contains("\0") || !darwin_private_directory(root) {
+        fail Error { message: "The macOS user temporary directory is not private." }
+    }
+    // Keep the address short and stable across executable upgrades.
+    let digest = std.crypto.sha256(std.bytes.of_str(install))
+    let hex = "0123456789abcdef"
+    let key = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16 {
+        key.push_byte(hex.byte((digest[i] >> 4).to_u64()))
+        key.push_byte(hex.byte((digest[i] & 15).to_u64()))
+    }
+    let suffix = key.to_str() ?? ""
+    "$root/fdb-$suffix"
+}
+
+priv fn darwin_address(path: str) -> Vec<u8> fails { Error } {
+    // sockaddr_un starts with sun_len and sun_family, followed by a 104-byte path.
+    if !path.starts_with("/") || path.contains("\0") || path.len() >= 104 {
+        fail Error { message: "Invalid local desktop socket path." }
+    }
+    let address = std.bytes.Bytes.with_capacity(path.len() + 3)
+    address.push_byte((path.len() + 3).to_u8())
+    address.push_byte(1) // AF_UNIX
+    address.push_str(path)
+    address.push_byte(0)
+    std.bytes.Bytes.into_vec(move address)
+}
+
+priv fn darwin_socket_options(fd: i32) -> bool needs { DarwinUi } {
+    // F_SETFD, FD_CLOEXEC; F_SETFL, O_NONBLOCK; SOL_SOCKET, SO_NOSIGPIPE
+    DarwinUi.configure(fd, 2, 1) == 0 && DarwinUi.configure(fd, 4, 4) == 0 &&
+        DarwinUi.set_option(fd, 0xffff, 0x1022, [1], 4) == 0
+}
+
+priv fn darwin_socket() -> i32 needs { DarwinUi } {
+    let fd = DarwinUi.socket(1, 1, 0) // AF_UNIX, SOCK_STREAM
+    if fd < 0 || darwin_socket_options(fd) { return fd }
+    let _ = DarwinUi.close(fd)
+    -1
+}
+
+priv fn darwin_remove_socket(path: [u8], expected: DarwinStat) needs { DarwinUi } {
+    let info = darwin_stat(path) catch { std.os.Errno { .. } => return }
+    if info.device == expected.device && info.inode == expected.inode &&
+        info.owner == DarwinUi.uid() && (info.mode & DARWIN_IFMT) == DARWIN_IFSOCK {
+        let _ = DarwinUi.unlink(path)
+    }
+}
+
+priv fn darwin_clear_stale(path: [u8], address: [u8]) -> bool needs { DarwinUi } {
+    let info = darwin_stat(path) catch { std.os.Errno { code } => return code == std.os.ENOENT }
+    if info.owner != DarwinUi.uid() || (info.mode & DARWIN_IFMT) != DARWIN_IFSOCK { return false }
+    let probe = darwin_socket()
+    if probe < 0 { return false }
+    defer { let _ = DarwinUi.close(probe) }
+    // The installation lock rules out another listener during this probe.
+    // Refusal alone could also indicate a full backlog on Darwin.
+    let refused = try {
+        let _ = DarwinUi.connect(probe, address, address.len().to_u32())?
+        false
+    } catch { std.os.Errno { code } => code == std.os.ECONNREFUSED }
+    if !refused { return false }
+    darwin_remove_socket(path, info)
+    true
+}
+
+priv fn darwin_open() -> DarwinListener needs { DarwinUi } fails { Error } {
+    let current = darwin_process_path(DarwinUi.pid())?
+    let folder = path_parent(current)?
+    let desktop = darwin_image("${folder}faderbird")?
+    if current != desktop.path { fail Error { message: "Expected the bundled Faderbird desktop." } }
+    let client = darwin_image("${folder}faderbird-cli")?
+    let directory = darwin_directory(desktop.path)?
+    let socket = "$directory/ui"
+    let address = darwin_address(socket)?
+    let path = darwin_c_path(socket)
+    let _ = DarwinUi.mkdir(darwin_c_path(directory), DARWIN_DIR_MODE)
+    if !darwin_private_directory(directory) { fail Error { message: "Cannot open a private desktop socket directory." } }
+    let lock = DarwinUi.open(darwin_c_path("$directory/lock"), DARWIN_LOCK_FLAGS, DARWIN_FILE_MODE.to_u32())
+    if lock < 0 { fail Error { message: "Cannot open the local desktop lock." } }
+    errdefer { let _ = DarwinUi.close(lock) }
+    let lock_info = DarwinStat {}
+    if DarwinUi.fstat(lock, mut lock_info) != 0 || lock_info.owner != DarwinUi.uid() ||
+        lock_info.mode != (DARWIN_IFREG | DARWIN_FILE_MODE) || lock_info.links != 1 ||
+        DarwinUi.flock(lock, 6) != 0 { // LOCK_EX | LOCK_NB
+        fail Error { message: "Cannot claim the local desktop socket." }
+    }
+    if !darwin_clear_stale(path, address) { fail Error { message: "The local desktop socket is occupied." } }
+    let fd = darwin_socket()
+    if fd < 0 { fail Error { message: "Cannot open a local desktop socket." } }
+    errdefer { let _ = DarwinUi.close(fd) }
+    if DarwinUi.bind(fd, address, address.len().to_u32()) != 0 {
+        fail Error { message: "Cannot bind the local desktop socket." }
+    }
+    let info = darwin_stat(path) catch {
+        std.os.Errno { .. } => fail Error { message: "Cannot identify the local desktop socket." }
+    }
+    errdefer { darwin_remove_socket(path, info) }
+    if info.owner != DarwinUi.uid() || (info.mode & DARWIN_IFMT) != DARWIN_IFSOCK ||
+        DarwinUi.chmod_at(-2, path, DARWIN_FILE_MODE, 0x20) != 0 || DarwinUi.listen(fd, 8) != 0 {
+        fail Error { message: "Cannot activate the local desktop socket." }
+    }
+    DarwinListener { descriptor: fd, lock: lock, path: move path, socket_file: move info, client: move client }
+}
+
+priv fn open_darwin_ui() -> Option<DarwinListener> needs { DarwinUi } {
+    if std.os.target() is .MacOs { return (try darwin_open()).ok() }
+    .None
+}
+
+priv fn close_darwin_peer(mut listener: DarwinListener) needs { DarwinUi } {
+    if listener.peer is .Some(peer) { let _ = DarwinUi.close(peer.fd) }
+    listener.peer = .None
+}
+
+priv fn close_darwin_listener(mut listener: DarwinListener) needs { DarwinUi } {
+    if listener.descriptor < 0 { return }
+    close_darwin_peer(mut listener)
+    darwin_remove_socket(listener.path, listener.socket_file)
+    let _ = DarwinUi.close(listener.descriptor)
+    let _ = DarwinUi.close(listener.lock)
+    listener.descriptor = -1
+}
+
+priv fn darwin_now() -> u64 needs { DarwinUi } {
+    let fields: [i64; 2] = [0; 2]
+    let _ = DarwinUi.time(6, mut fields) // CLOCK_MONOTONIC
+    fields[0].to_u64() * 1000 + fields[1].to_u64() / 1000000
+}
+
+priv fn darwin_encode_frame(payload: [u8], limit: u64) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > limit { return .None }
+    let data = std.bytes.Bytes.with_capacity(payload.len() + 4)
+    data.push_u32_be(payload.len().to_u32())
+    data.push_bytes(payload)
+    .Some(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn darwin_frame_size(header: [u8], limit: u64) -> Option<u64> {
+    if header.len() != 4 { return .None }
+    let size = (header[0].to_u64() << 24) | (header[1].to_u64() << 16) |
+        (header[2].to_u64() << 8) | header[3].to_u64()
+    if size == 0 || size > limit { return .None }
+    .Some(size)
+}
+
+priv fn darwin_retry(code: i32) -> bool {
+    code == std.os.EAGAIN || code == std.os.EINTR
+}
+
+priv fn darwin_read_frame(fd: i32, mut frame: DarwinFrame, limit: u64) -> DarwinRead needs { DarwinUi } {
+    let chunk: [u8; 16384] = [0; 16384]
+    let expected = if frame.size == 0 { 4 } else { frame.size }
+    let size = std.num.min(expected - frame.bytes.len(), UI_CHUNK)
+    let count = DarwinUi.recv(fd, mut chunk, size, 0) catch {
+        std.os.Errno { code } => return if darwin_retry(code) { .Pending } else { .Closed }
+    }
+    if count == 0 { return .Closed }
+    frame.bytes.push_bytes(chunk[0..count.to_u64()])
+    if frame.size == 0 && frame.bytes.len() == 4 {
+        let .Some(length) = darwin_frame_size(frame.bytes.view_of(), limit) else { return .Invalid }
+        frame.size = length
+        frame.bytes.clear()
+    }
+    if frame.size > 0 && frame.bytes.len() == frame.size { .Complete } else { .Pending }
+}
+
+priv fn darwin_send(fd: i32, bytes: [u8]) -> i64 needs { DarwinUi } {
+    DarwinUi.send(fd, bytes, bytes.len(), 0) catch {
+        std.os.Errno { code } => if darwin_retry(code) { 0 } else { -1 },
+    }
+}
+
+priv fn darwin_flush_reply(mut listener: DarwinListener) needs { DarwinUi } {
+    let .Some(peer) = std.mem.take(mut listener.peer) else { return }
+    let end = std.num.min(peer.sent + UI_CHUNK, peer.reply.len())
+    let count = darwin_send(peer.fd, peer.reply[peer.sent..end])
+    if count >= 0 { peer.sent += count.to_u64() }
+    if count < 0 || peer.sent == peer.reply.len() {
+        let _ = DarwinUi.close(peer.fd)
+    } else {
+        listener.peer = .Some(move peer)
+    }
+}
+
+priv fn reply_darwin_listener(mut listener: DarwinListener, reply: UiReply) needs { DarwinUi } {
+    let .Some(peer) = std.mem.take(mut listener.peer) else { return }
+    if !peer.dispatched || !peer.reply.is_empty() {
+        listener.peer = .Some(move peer)
+        return
+    }
+    peer.reply = darwin_encode_frame(encoded_ui_reply(reply), UI_REPLY_LIMIT) ?? []
+    listener.peer = .Some(move peer)
+    darwin_flush_reply(mut listener)
+}
+
+priv fn poll_darwin_listener(mut listener: DarwinListener) -> Option<UiRequest> needs { DarwinUi } {
+    if listener.descriptor < 0 { return .None }
+    let now = darwin_now()
+    if listener.peer is .Some(active) && now >= active.expires { close_darwin_peer(mut listener) }
+    if listener.peer.is_none() {
+        let fd = DarwinUi.accept(listener.descriptor, 0, 0)
+        if fd < 0 { return .None }
+        if !darwin_socket_options(fd) || !darwin_peer_matches(fd, listener.client) {
+            let _ = DarwinUi.close(fd)
+            return .None
+        }
+        listener.peer = .Some(DarwinPeer { fd: fd, expires: now + UI_TIMEOUT_MS })
+    }
+    let .Some(peer) = std.mem.take(mut listener.peer) else { return .None }
+    if !peer.ready {
+        let count = darwin_send(peer.fd, [DARWIN_READY])
+        if count < 0 { let _ = DarwinUi.close(peer.fd); return .None }
+        peer.ready = count == 1
+        listener.peer = .Some(move peer)
+        return .None
+    }
+    if peer.dispatched {
+        let pending = !peer.reply.is_empty()
+        listener.peer = .Some(move peer)
+        if pending { darwin_flush_reply(mut listener) }
+        return .None
+    }
+    let status = darwin_read_frame(peer.fd, mut peer.request, UI_REQUEST_LIMIT)
+    if status == .Closed { let _ = DarwinUi.close(peer.fd); return .None }
+    if status == .Pending { listener.peer = .Some(move peer); return .None }
+    let request = if status == .Complete { decode_ui_request(peer.request.bytes.view_of()) } else { .None }
+    peer.dispatched = true
+    listener.peer = .Some(move peer)
+    if request.is_none() {
+        reply_darwin_listener(mut listener, UiReply { ok: false, text: "Invalid desktop request." })
+    }
+    request
+}
+
+priv fn darwin_wait(fd: i32, events: i16, deadline: u64) -> bool needs { DarwinUi } {
+    loop {
+        let now = darwin_now()
+        if now >= deadline { return false }
+        let descriptor = DarwinPoll { fd: fd, events: events }
+        let count = DarwinUi.wait(mut descriptor, 1, (deadline - now).to_i32()) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { return false }
+        }
+        // POLLERR, POLLHUP or POLLNVAL also wake the I/O call to report failure.
+        return count > 0
+    }
+}
+
+priv fn darwin_connect(fd: i32, address: [u8], deadline: u64) -> bool needs { DarwinUi } {
+    let connected = try {
+        let _ = DarwinUi.connect(fd, address, address.len().to_u32())?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EINPROGRESS || !darwin_wait(fd, 4, deadline) { return false }
+            let error: i32 = 0
+            let size: u32 = 4
+            DarwinUi.get_option(fd, 0xffff, 0x1007, mut error, mut size) == 0 && size == 4 && error == 0 // SO_ERROR
+        },
+    }
+    connected
+}
+
+priv fn send_darwin_ui(request: UiRequest, executable: str) -> str
+    needs { DarwinUi, MacDesktop, std.sys.Fs } fails { Error } {
+    if MacDesktop.trusted() == 0 { fail Error { message: NO_WINDOW_MAC.clone() } }
+    let current = darwin_process_path(DarwinUi.pid())?
+    let folder = path_parent(current)?
+    let bundled = darwin_image("${folder}faderbird-cli")?
+    let desktop = darwin_image("${folder}faderbird")?
+    let requested = std.sys.Fs.resolve(executable) catch { error => fail cli_io(error) }
+    if current != bundled.path || requested != desktop.path {
+        fail Error { message: "Run the bundled Faderbird command for this installation." }
+    }
+    let .Some(packet) = darwin_encode_frame(std.bytes.of_str(std.json.encode(request)), UI_REQUEST_LIMIT) else {
+        fail Error { message: "The desktop request is too large." }
+    }
+    let directory = darwin_directory(desktop.path)?
+    let path = "$directory/ui"
+    let address = darwin_address(path)?
+    if !darwin_private_directory(directory) { fail Error { message: NO_WINDOW_MAC.clone() } }
+    let info = darwin_stat(darwin_c_path(path)) catch { std.os.Errno { .. } => fail Error { message: NO_WINDOW_MAC.clone() } }
+    if info.owner != DarwinUi.uid() || info.mode != (DARWIN_IFSOCK | DARWIN_FILE_MODE) {
+        fail Error { message: "The local desktop socket is not private." }
+    }
+    let fd = darwin_socket()
+    if fd < 0 { fail Error { message: "Could not open a local desktop socket." } }
+    defer { let _ = DarwinUi.close(fd) }
+    let deadline = darwin_now() + UI_TIMEOUT_MS
+    if !darwin_connect(fd, address, deadline) || !darwin_wait(fd, 1, deadline) {
+        fail Error { message: NO_WINDOW_MAC.clone() }
+    }
+    // Wait for the server to accept before identifying its connected socket.
+    if !darwin_peer_matches(fd, desktop) {
+        fail Error { message: "The desktop socket does not belong to this Faderbird installation." }
+    }
+    let ready: [u8; 1] = [0]
+    let read = DarwinUi.recv(fd, mut ready, 1, 0) catch { std.os.Errno { .. } => 0 }
+    if read != 1 || ready[0] != DARWIN_READY { fail Error { message: "Invalid local desktop handshake." } }
+    let sent: u64 = 0
+    while sent < packet.len() {
+        if !darwin_wait(fd, 4, deadline) { fail Error { message: "The local desktop did not accept the request in time." } }
+        let count = darwin_send(fd, packet[sent..packet.len()])
+        if count < 0 { fail Error { message: "The local desktop socket could not accept the request." } }
+        sent += count.to_u64()
+    }
+    let frame = DarwinFrame {}
+    loop {
+        if !darwin_wait(fd, 1, deadline) { fail Error { message: "The local desktop did not answer in time." } }
+        match darwin_read_frame(fd, mut frame, UI_REPLY_LIMIT) {
+            .Complete => break,
+            .Pending => (),
+            .Closed | .Invalid => fail Error { message: "Invalid local desktop response." },
+        }
+    }
+    decode_ui_reply(frame.bytes)?
+}

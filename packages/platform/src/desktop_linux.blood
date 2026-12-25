@@ -1,0 +1,215 @@
+namespace platform
+
+priv const SOCKET_TYPE: i32 = 0x80805 // SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC
+
+@target(os: "linux")
+pub shareable extern service LinuxUi {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, @ptr address: [u8], size: u32) -> i32 = "bind"
+    fn connect(fd: i32, @ptr address: [u8], size: u32) -> i32 = "connect"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, address: u64, size: u64, flags: i32) -> i32 = "accept4"
+    fn credentials(fd: i32, level: i32, opt: i32, @ptr mut values: [u32], mut size: u32) -> i32 = "getsockopt"
+    fn uid() -> u32 = "geteuid"
+    fn recv(fd: i32, @ptr mut bytes: [u8], size: u64, flags: i32) -> i64 = "recv"
+    fn send(fd: i32, @ptr bytes: [u8], size: u64, flags: i32) -> i64 = "send"
+    fn poll(@ptr mut fd: [i32], count: u64, timeout: i32) -> i32 = "poll"
+    fn time(clock: i32, @ptr mut fields: [i64]) -> i32 = "clock_gettime"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+priv struct UiPeer {
+    descriptor: i32,
+    expires: u64,
+    sent: u64 = 0,
+    reply: Vec<u8> = [],
+}
+
+priv struct LinuxListener {
+    priv descriptor: i32,
+    priv client: std.sys.FileId,
+    priv peer: Option<UiPeer> = .None,
+}
+
+priv fn peer_now() -> u64 needs { LinuxUi } {
+    let fields: [i64; 2] = [0; 2]
+    let _ = LinuxUi.time(1, mut fields)
+    fields[0].to_u64() * 1000 + fields[1].to_u64() / 1000000
+}
+
+priv fn ui_image(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { Error } {
+    let info = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "Missing Faderbird executable at $path" }
+    }
+    let .Some(file) = info.file_id() else { fail Error { message: "Cannot identify Faderbird executable at $path" } }
+    if info.kind != .File { fail Error { message: "Expected a regular Faderbird executable at $path" } }
+    file
+}
+
+priv fn ui_peer_matches(fd: i32, file: std.sys.FileId) -> bool needs { LinuxUi, std.sys.Fs } {
+    let values: [u32; 3] = [0; 3]
+    let size: u32 = 12
+    if LinuxUi.credentials(fd, 1, 17, mut values, mut size) != 0 || size != 12 ||
+        values[0] == 0 || values[1] != LinuxUi.uid() { return false }
+    let path = std.path.OsPath.from_str("/proc/${values[0]}/exe")
+    let image = std.sys.Fs.stat_follow_os(path) catch { std.sys.IoError { .. } => return false }
+    image.file_id() == .Some(file)
+}
+
+priv fn session_name() -> str needs { std.sys.Env } {
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let session = std.sys.Env.var("XDG_SESSION_ID") ?? ""
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let display = std.sys.Env.var("DISPLAY") ?? ""
+    // A native Wayland process and an XWayland client share the same desktop session.
+    let surface = if !wayland.is_empty() { wayland.clone() } else { display.clone() }
+    "${runtime.len()}:$runtime${session.len()}:$session${surface.len()}:$surface"
+}
+
+priv fn ui_address(desktop: std.sys.FileId) -> Vec<u8> needs { LinuxUi, std.sys.Env } {
+    let endpoint = "${LinuxUi.uid()}:${desktop.dev}:${desktop.low}:${desktop.high}:${session_name()}"
+    let hash = std.crypto.sha256(std.bytes.of_str(endpoint))
+    let hex = "0123456789abcdef"
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(1) // AF_UNIX
+    address.push_byte(0) // Linux abstract socket, no path to create or unlink
+    address.push_str("faderbird-ui-")
+    for byte in hash {
+        address.push_byte(hex.byte((byte >> 4).to_u64()))
+        address.push_byte(hex.byte((byte & 15).to_u64()))
+    }
+    std.bytes.Bytes.into_vec(move address)
+}
+
+priv fn open_linux_listener() -> Option<LinuxListener> needs { LinuxUi, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Linux {
+        let executable = own_executable() catch { Error { .. } => return .None }
+        let folder = path_parent(executable) catch { Error { .. } => return .None }
+        let desktop = ui_image("${folder}faderbird") catch { Error { .. } => return .None }
+        let current = ui_image(executable) catch { Error { .. } => return .None }
+        if desktop != current { return .None }
+        let client = ui_image("${folder}faderbird-cli") catch { Error { .. } => return .None }
+        let address = ui_address(desktop)
+        let fd = LinuxUi.socket(1, SOCKET_TYPE, 0)
+        if fd < 0 { return .None }
+        if LinuxUi.bind(fd, address, address.len().to_u32()) != 0 || LinuxUi.listen(fd, 8) != 0 {
+            let _ = LinuxUi.close(fd)
+            return .None
+        }
+        return .Some(LinuxListener { descriptor: fd, client: client })
+    }
+    .None
+}
+
+priv fn close_ui_peer(mut listener: LinuxListener) needs { LinuxUi } {
+    if listener.peer is .Some(peer) { let _ = LinuxUi.close(peer.descriptor) }
+    listener.peer = .None
+}
+
+priv fn close_linux_listener(mut listener: LinuxListener) needs { LinuxUi } {
+    if std.os.target() is .Linux && listener.descriptor >= 0 {
+        close_ui_peer(mut listener)
+        let _ = LinuxUi.close(listener.descriptor)
+        listener.descriptor = -1
+    }
+}
+
+priv fn queue_reply(mut listener: LinuxListener, reply: UiReply) {
+    let .Some(peer) = std.mem.take(mut listener.peer) else { return }
+    peer.reply = encoded_ui_reply(reply)
+    listener.peer = .Some(move peer)
+}
+
+priv fn write_ui_peer(mut listener: LinuxListener) needs { LinuxUi } {
+    let .Some(peer) = std.mem.take(mut listener.peer) else { return }
+    let end = std.num.min(peer.sent + UI_CHUNK, peer.reply.len())
+    let sent = LinuxUi.send(peer.descriptor, peer.reply[peer.sent..end], end - peer.sent, 0x4000)
+    if sent > 0 { peer.sent += sent.to_u64() }
+    if peer.sent == peer.reply.len() {
+        let _ = LinuxUi.close(peer.descriptor)
+    } else {
+        listener.peer = .Some(move peer)
+    }
+}
+
+priv fn reply_linux_listener(mut listener: LinuxListener, reply: UiReply) needs { LinuxUi } {
+    if std.os.target() is .Linux {
+        queue_reply(mut listener, reply)
+        write_ui_peer(mut listener)
+    }
+}
+
+priv fn poll_linux_listener(mut listener: LinuxListener) -> Option<UiRequest> needs { LinuxUi, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        let now = peer_now()
+        if listener.peer is .Some(active) && now >= active.expires { close_ui_peer(mut listener) }
+        if listener.peer.is_none() {
+            let fd = LinuxUi.accept(listener.descriptor, 0, 0, 0x80800)
+            if fd < 0 { return .None }
+            // Never read a packet supplied by a process other than the bundled command.
+            if !ui_peer_matches(fd, listener.client) {
+                let _ = LinuxUi.close(fd)
+                return .None
+            }
+            listener.peer = .Some(UiPeer { descriptor: fd, expires: now + UI_TIMEOUT_MS })
+        }
+        let .Some(peer) = listener.peer else { return .None }
+        if !peer.reply.is_empty() {
+            write_ui_peer(mut listener)
+            return .None
+        }
+        let packet: [u8; 16384] = [0; 16384]
+        let size = LinuxUi.recv(peer.descriptor, mut packet, UI_REQUEST_LIMIT, 0x20) // MSG_TRUNC reports oversize packets
+        if size < 0 { return .None }
+        if size == 0 { close_ui_peer(mut listener); return .None }
+        if size.to_u64() <= UI_REQUEST_LIMIT {
+            let parsed = decode_ui_request(packet[0..size.to_u64()])
+            if parsed is .Some(request) { return .Some(request.clone()) }
+        }
+        reply_linux_listener(mut listener, UiReply { ok: false, text: "Invalid desktop request." })
+    }
+    .None
+}
+
+priv fn send_linux_ui(request: UiRequest, executable: str) -> str
+    needs { LinuxUi, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let desktop = ui_image(executable)?
+    let current = own_executable()?
+    let folder = path_parent(executable)?
+    let bundled = ui_image("${folder}faderbird-cli")?
+    if ui_image(current)? != bundled {
+        fail Error { message: "Run the bundled Faderbird command for this installation." }
+    }
+    let address = ui_address(desktop)
+    let fd = LinuxUi.socket(1, SOCKET_TYPE, 0)
+    if fd < 0 { fail Error { message: "Could not open a local desktop socket." } }
+    defer { let _ = LinuxUi.close(fd) }
+    if LinuxUi.connect(fd, address, address.len().to_u32()) != 0 {
+        fail Error { message: "Open Faderbird from this installation in your desktop session." }
+    }
+    if !ui_peer_matches(fd, desktop) { fail Error { message: "The desktop socket does not belong to this Faderbird installation." } }
+    let request_bytes = std.bytes.of_str(std.json.encode(request))
+    if request_bytes.len() > UI_REQUEST_LIMIT {
+        fail Error { message: "The desktop request is too large." }
+    }
+    if LinuxUi.send(fd, request_bytes, request_bytes.len(), 0x4000) != request_bytes.len().to_i64() {
+        fail Error { message: "The local desktop socket could not accept the request." }
+    }
+    let deadline = peer_now() + UI_TIMEOUT_MS
+    let output = std.bytes.Bytes.new()
+    let chunk: [u8; 16384] = [0; 16384]
+    loop {
+        let now = peer_now()
+        let readable: [i32; 2] = [fd, 1]
+        if now >= deadline || LinuxUi.poll(mut readable, 1, (deadline - now).to_i32()) <= 0 {
+            fail Error { message: "The local desktop did not answer in time." }
+        }
+        let count = LinuxUi.recv(fd, mut chunk, UI_CHUNK, 0x20)
+        if count == 0 { break }
+        if count < 0 || count.to_u64() > UI_CHUNK || output.len() + count.to_u64() > UI_REPLY_LIMIT {
+            fail Error { message: "Invalid local desktop response." }
+        }
+        output.push_bytes(chunk[0..count.to_u64()])
+    }
+    decode_ui_reply(output)?
+}

@@ -1,0 +1,298 @@
+namespace platform
+
+test "sign-in commands use ordinary drive and UNC paths and retain raw UTF-16" {
+    let drive = wide(r"C:\Program Files\Faderbird.exe")
+    let extended_drive = wide(r"\\?\C:\Program Files\Faderbird.exe")
+    assert run_command(drive[0..drive.len() - 1]) == run_command(extended_drive[0..extended_drive.len() - 1])
+    let unc = wide(r"\\host\share\Faderbird.exe")
+    let extended_unc = wide(r"\\?\UNC\host\share\Faderbird.exe")
+    assert run_command(unc[0..unc.len() - 1]) == run_command(extended_unc[0..extended_unc.len() - 1])
+    let unicode = std.utf16.utf8_to_utf16(r"C:\Users\Māia\Vox Arc (test)\Faderbird.exe")
+    assert run_command(unicode) == wide("\"C:\\Users\\Māia\\Vox Arc (test)\\Faderbird.exe\" --login")
+    let native = std.utf16.utf8_to_utf16(r"C:\Faderbird ")
+    native.push(0xd800)
+    for unit in std.utf16.utf8_to_utf16(r"\Faderbird.exe") { native.push(unit) }
+    let command = run_command(native)
+    assert command[1..1 + native.len()] == native.view_of()
+    assert command[command.len() - 1] == 0
+}
+
+test "the uninstaller targets only the adjacent desktop, even after the desktop was removed" {
+    let helper = std.utf16.utf8_to_utf16(r"\\?\C:\Māia's audio\Faderbird\faderbird-uninstall.exe")
+    assert sibling_login(helper)? == wide("\"C:\\Māia's audio\\Faderbird\\Faderbird.exe\" --login")
+    let unc = std.utf16.utf8_to_utf16(r"\\?\UNC\host\share\app\faderbird-uninstall.exe")
+    assert sibling_login(unc)? == wide("\"\\\\host\\share\\app\\Faderbird.exe\" --login")
+    assert (try sibling_login(wide("helper.exe"))).is_err()
+    assert (try sibling_login([])).is_err()
+}
+
+test "sign-in only writes a missing entry or deletes the exact owned string" {
+    let path = std.utf16.utf8_to_utf16(r"C:\Apps\Faderbird.exe")
+    let command = run_command(path)
+    let size = (command.len() * 2).to_u32()
+    let owned = run_entry(0, REG_SZ, size, command, command)?
+    assert run_change(owned, true)? == .Keep
+    assert run_change(owned, false)? == .Delete
+    let missing = run_entry(NOT_FOUND, 0, 0, [], command)?
+    assert run_change(missing, true)? == .Write
+    assert run_change(missing, false)? == .Keep
+    let foreign = wide("\"C:\\Apps\\Faderbird.exe\" --login --extra")
+    assert run_entry(0, REG_SZ, (foreign.len() * 2).to_u32(), foreign, command)? == .Foreign
+    assert run_entry(0, REG_SZ, size - 2, command, command)? == .Foreign
+    assert run_entry(0, REG_DWORD, size, command, command)? == .Foreign
+    assert run_entry(MORE_DATA, REG_SZ, 0, [], command)? == .Foreign
+    assert run_change(.Foreign, false)? == .Keep
+    assert (try run_change(.Foreign, true)).is_err()
+    assert (try run_entry(5, REG_SZ, size, command, command)).is_err()
+}
+
+test "Windows preferences default when missing and respect a stored false" {
+    assert setting_value(NOT_FOUND, 0, true)?
+    assert !setting_value(NOT_FOUND, 0, false)?
+    assert setting_value(0, 1, false)?
+    assert !setting_value(0, 0, true)?
+    assert (try setting_value(5, 0, false)).is_err()
+}
+
+test "the notification icon rejects unrelated ids and accepts keyboard selection" {
+    assert icon_action(0x10400) == 1
+    assert icon_action(0x10401) == 1
+    assert icon_action(0x10202) == 1
+    assert icon_action(0x1007b) == 2
+    assert icon_action(0x2007b) == 0
+    assert icon_action(0x1007c) == 0
+    assert tray_tip(true) == wide("Faderbird — Live")
+    assert tray_tip(false) == wide("Faderbird — Standby")
+    let data = icon_data(12, true)
+    assert data[0] == 976 && data[1] == 12
+    assert data[5] == 0x0065006400610046
+}
+
+test "desktop restore identity binds executable and Windows user" {
+    let owner = DesktopIdentity { image: [1, 2, 3], user: [4, 5, 6] }
+    let other_user = DesktopIdentity { image: [1, 2, 3], user: [7, 8, 9] }
+    let other_image = DesktopIdentity { image: [1, 2, 4], user: [4, 5, 6] }
+    assert identity_matches(owner, owner)
+    assert !identity_matches(owner, other_user)
+    assert !identity_matches(owner, other_image)
+    assert lock_name(owner) != lock_name(other_user)
+    assert lock_name(owner) != lock_name(other_image)
+}
+
+test "a uniquely named Windows desktop claim remains owned until its handle closes" {
+    if std.os.target() is .Windows {
+        provide { WinFiles, WinTray, std.sys.Host } {
+            let (pid, nonce) = std.sys.Fs.temp_seed("platform-mutex-test")
+            let name = wide("Local\\Faderbird.Platform.Test.$pid.$nonce")
+            let owner = claim_named(name)?
+            assert owner != 0
+            assert claim_named(name)? == 0
+            assert WinFiles.close(owner) != 0
+            let replacement = claim_named(name)?
+            assert replacement != 0
+            assert WinFiles.close(replacement) != 0
+        }
+    } else {
+        provide { WinFiles, WinTray, std.Unsafe } {
+            let claim = claim_desktop()?
+            assert claim.is_some()
+            if move claim is .Some(owner) { DesktopClaim.close(move owner) }
+        }
+    }
+}
+
+test "command folders accept Windows path spellings and preserve Unix case" {
+    let folder = r"C:\Users\A Name\.local/bin"
+    for path in [r"C:\Users\A Name\.local\bin", "c:/users/A Name/.LOCAL/bin/", r"C:\Users\A Name\.local\bin\"] {
+        assert same_command_folder(path, folder, true)
+    }
+    for path in [r"C:\Users\A Name\.local", r"D:\Users\A Name\.local\bin", r"C:\Users\A Name\.local\bin\subfolder", r"C:\Users\A Name\.local\binary"] {
+        assert !same_command_folder(path, folder, true)
+    }
+    assert same_command_folder("/home/User/.local/bin/", "/home/User/.local/bin", false)
+    assert !same_command_folder("/home/user/.local/bin", "/home/User/.local/bin", false)
+    assert path_included("D:\\bin;\"C:/Users/A Name/.local/bin/\";D:\\tools", folder, true)
+}
+
+test "the legacy CLI marker recognizes a legacy command but does not establish ownership" {
+    let old = std.bytes.of_str("header $LEGACY_MARK footer")
+    let marker = std.bytes.of_str(LEGACY_MARK)
+    assert has_marker(old, marker)
+    assert has_marker(marker, marker)
+    assert !has_marker(std.bytes.of_str("another program"), marker)
+    assert !proof_matches(marker, old)
+    assert proof_matches(std.crypto.sha256(old), old)
+}
+
+test "Unix command forwarding keeps desktop flags in the desktop process" {
+    assert forwards_cli(["ui", "list"])
+    assert forwards_cli(["shell"])
+    for option in ["--help", "-h", "--version", "--json"] { assert forwards_cli([option.clone()]) }
+    assert !forwards_cli([])
+    assert !forwards_cli(["--install-cli"])
+    assert !forwards_cli(["--mcp-stdio"])
+    assert !forwards_cli(["--self-test"])
+}
+
+test "CLI installation never claims an existing command from another program" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host, WinFiles } {
+            let dir = std.r#test.TempDir.with_prefix("faderbird-cli-install")?
+            let folder = dir.path()
+            defer std.r#test.TempDir.close(move dir)?
+            let paths = CliPaths {
+                desktop: "", source: "$folder\\faderbird-cli.exe",
+                destination: "$folder\\faderbird.exe", receipt: "$folder\\cli.sha256",
+            }
+            let first = std.bytes.of_str("first")
+            let update = std.bytes.of_str("update")
+            let other = std.bytes.of_str("another program")
+            install_windows(paths, first, false)?
+            assert std.sys.Fs.read(paths.destination)? == first
+            assert proof_matches(std.sys.Fs.read(paths.receipt)?, first)
+            install_windows(paths, update, false)?
+            assert std.sys.Fs.read(paths.destination)? == update
+            assert proof_matches(std.sys.Fs.read(paths.receipt)?, update)
+            std.sys.Fs.write(paths.destination, other)?
+            assert (try install_windows(paths, first, false)).is_err()
+            assert std.sys.Fs.read(paths.destination)? == other
+            assert proof_matches(std.sys.Fs.read(paths.receipt)?, update)
+        }
+    } else {
+        provide { std.sys.MemFs } {
+            let paths = CliPaths { desktop: "/Faderbird", source: "/faderbird-cli", destination: "/faderbird", receipt: "" }
+            std.sys.write_text(paths.desktop, "desktop")?
+            std.sys.write_text("/another-app", "other")?
+            std.sys.Fs.symlink("/another-app", paths.destination)?
+            assert (try install_unix(paths)).is_err()
+            assert std.sys.Fs.read_link(paths.destination)? == "/another-app"
+            assert std.sys.Fs.read_text(paths.destination)? == "other"
+        }
+    }
+}
+
+test "Windows CLI refresh protects foreign files, absent opt-ins and concurrent upgrades" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host, WinFiles } {
+            let dir = std.r#test.TempDir.with_prefix("faderbird-cli-proof")?
+            let folder = dir.path()
+            defer std.r#test.TempDir.close(move dir)?
+            let paths = CliPaths {
+                desktop: "$folder\\Faderbird.exe", source: "$folder\\faderbird-cli.exe",
+                destination: "$folder\\faderbird.exe", receipt: "$folder\\cli.sha256",
+            }
+            let first = std.bytes.of_str("first command")
+            let second = std.bytes.of_str("second command")
+            let foreign = std.bytes.of_str("an unrelated command")
+            std.sys.Fs.write(paths.source, second)?
+            assert !std.sys.Fs.exists(paths.destination)?
+            refresh_windows(paths)?
+            assert !std.sys.Fs.exists(paths.destination)?
+            std.sys.Fs.write(paths.destination, foreign)?
+            assert (try install_windows(paths, first, false)).is_err()
+            assert std.sys.Fs.read(paths.destination)? == foreign
+            std.sys.Fs.write(paths.destination, first)?
+            install_windows(paths, first, false)?
+            assert proof_matches(std.sys.Fs.read(paths.receipt)?, first)
+            refresh_windows(paths)?
+            assert std.sys.Fs.read(paths.destination)? == second
+            assert proof_matches(std.sys.Fs.read(paths.receipt)?, second)
+            std.sys.Fs.write(paths.destination, foreign)?
+            assert (try retire_cli(paths.destination, paths.receipt, first, true)).is_err()
+            assert std.sys.Fs.read(paths.destination)? == foreign
+            std.sys.Fs.remove(paths.destination)?
+            assert retire_cli(paths.destination, paths.receipt, first, true)?.is_none()
+            assert proof_matches(std.sys.Fs.read(paths.receipt)?, second)
+        }
+    } else {
+        provide { std.sys.MemFs } {
+            let paths = CliPaths { desktop: "/Faderbird", source: "/faderbird-cli", destination: "/faderbird", receipt: "" }
+            std.sys.write_text(paths.desktop, "native fixture")?
+            install_unix(paths)?
+            assert std.sys.Fs.read_link(paths.destination)? == paths.desktop
+            assert unix_available(paths)?
+            install_unix(paths)?
+            assert std.sys.Fs.read_link(paths.destination)? == paths.desktop
+        }
+    }
+}
+
+test "failed Windows CLI publication keeps a competing file and saves the previous command" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host, WinFiles } {
+            let dir = std.r#test.TempDir.with_prefix("faderbird-cli-race")?
+            let folder = dir.path()
+            defer std.r#test.TempDir.close(move dir)?
+            let paths = CliPaths {
+                desktop: "", source: "$folder\\bundle.exe",
+                destination: "$folder\\faderbird.exe", receipt: "$folder\\cli.sha256",
+            }
+            let old = std.bytes.of_str("old")
+            let next = std.bytes.of_str("new")
+            let competing = std.bytes.of_str("another program")
+            install_windows(paths, old, false)?
+            let staged = stage_cli(paths.destination, next)?
+            let backup = retire_cli(paths.destination, paths.receipt, next, false)?
+            assert backup.is_some()
+            let saved = backup ?? ""
+            std.sys.Fs.write(paths.destination, competing)?
+            assert (try publish_upgrade(paths.destination, staged, saved)).is_err()
+            assert std.sys.Fs.read(paths.destination)? == competing
+            assert std.sys.Fs.read(saved)? == old
+            assert proof_matches(std.sys.Fs.read(paths.receipt)?, old)
+        }
+    } else {
+        provide { std.sys.MemFs } {
+            let paths = CliPaths { desktop: "/Faderbird", source: "/faderbird-cli", destination: "/faderbird", receipt: "" }
+            std.sys.write_text(paths.desktop, "native fixture")?
+            std.sys.write_text(paths.destination, "unrelated command")?
+            assert (try install_unix(paths)).is_err()
+            assert std.sys.Fs.read_text(paths.destination)? == "unrelated command"
+        }
+    }
+}
+
+test "desktop parser preserves literal selectors, empty values, and option-like values" {
+    let literal = "--json ' $(literal)"
+    let by_name = request(["set", "name:Room: Mic", literal.clone(), "--json"])?
+    assert by_name.by == .Name && by_name.key == "Room: Mic" && by_name.value == literal
+    let by_node = request(["focus", "node:42./object/edit", "--json"])?
+    assert by_node.by == .Node && by_node.key == "42./object/edit"
+    let by_id = request(["set", "--json", "--json"])?
+    assert by_id.by == .Id && by_id.key == "--json" && by_id.value == "--json"
+    assert request(["set", "edit", ""])?.value == ""
+    assert request(["open", "--json"])?.operation == .Open
+    assert request(["list"])?.operation == .List
+    assert request([])?.operation == .Help
+}
+
+test "invalid desktop commands fail before touching the operating system" {
+    let cases: Vec<Vec<str>> = [
+        ["unknown"], ["list", "extra"], ["open", "extra"], ["press"], ["focus", "name:"],
+        ["scroll", "node:"], ["press", ""], ["set", "edit"], ["set", "edit", "text", "extra"],
+    ]
+    for invalid in cases {
+        assert (try request(invalid)).is_err()
+    }
+}
+
+test "desktop requests preserve exact control keys and shell-quoted terminal paths" {
+    let edit = wire_request(request(["set", "name:Input \"one\"", " -3.5 "])?)?
+    assert edit.selector == "name" && edit.key == "Input \"one\"" && edit.value == " -3.5 "
+    let track = wire_request(request(["focus", "deskGainmicTrack"])?)?
+    assert track.selector == "id" && track.key == "deskGainmicTrack"
+    let temporary = wire_request(request(["press", "node:42"])?)?
+    assert temporary.selector == "node" && temporary.key == "42"
+    assert terminal_command("/App/Māia's Faderbird") == "'/App/Māia'\\''s Faderbird' shell"
+}
+
+test "Local desktop requests round trip exact selectors and reject extra fields" {
+    let original = UiRequest { operation: "set", selector: "name", key: "A field", value: "Māia\n" }
+    let decoded = std.json.decode<UiRequest>(std.json.encode(original))?
+    assert decoded.operation == original.operation
+    assert decoded.selector == original.selector
+    assert decoded.key == original.key
+    assert decoded.value == original.value
+    let extra = "{\"operation\":\"list\",\"selector\":\"\",\"key\":\"\",\"value\":\"\",\"command\":\"ignored\"}"
+    assert (try std.json.decode<UiRequest>(extra)).is_err()
+}

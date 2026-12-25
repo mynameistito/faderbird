@@ -1,0 +1,46 @@
+namespace platform
+
+pub struct Error {
+    message: str
+}
+
+priv fn wide(text: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    units
+}
+
+priv fn win_path(path: str) -> str {
+    let normalized = path.replace("/", "\\")
+    if normalized.starts_with(r"\\?\UNC\") || normalized.starts_with(r"\\?\unc\") {
+        return "\\\\${normalized[8..normalized.len()]}"
+    }
+    if normalized.len() >= 7 && normalized.starts_with(r"\\?\") && normalized.byte(5) == 58 {
+        return normalized[4..normalized.len()].clone()
+    }
+    normalized
+}
+
+priv fn path_parent(path: str) -> str fails { Error } {
+    let boundary: u64 = 0
+    for index in 0..path.len() {
+        let byte = path.byte(index)
+        if byte == 47 || (std.os.target() is .Windows && byte == 92) {
+            boundary = index + 1
+        }
+    }
+    if boundary == 0 { fail Error { message: "Expected an absolute installation path" } }
+    path[0..boundary].clone()
+}
+
+priv fn env_path(name: str) -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var(name) is .Some(value) && !value.is_empty() {
+        return value.clone()
+    }
+    fail Error { message: "Missing $name" }
+}
+
+priv fn file_name(path: str) -> str fails { Error } {
+    let parent = path_parent(path)?
+    path[parent.len()..path.len()].clone()
+}

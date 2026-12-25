@@ -1,0 +1,297 @@
+namespace platform
+
+priv const PIPE_MODE: u32 = 3 // PIPE_READMODE_MESSAGE | PIPE_NOWAIT
+priv const PIPE_CONNECTED: u32 = 535
+priv const PIPE_NO_DATA: u32 = 232
+priv const PIPE_MORE_DATA: u32 = 234
+priv const PIPE_BUSY: u32 = 231
+
+@target(os: "windows")
+pub shareable extern service WindowsUi {
+    fn create(@ptr name: [u16], access: u32, mode: u32, instances: u32, output: u32, input: u32,
+        timeout: u32, @ptr security: [u64]) -> u64 = "CreateNamedPipeW"
+    fn connect(pipe: u64, overlapped: u64) -> i32 = "ConnectNamedPipe"
+    fn disconnect(pipe: u64) -> i32 = "DisconnectNamedPipe"
+    fn set_mode(pipe: u64, @ptr modes: [u32], max_count: u64, timeout: u64) -> i32 = "SetNamedPipeHandleState"
+    fn peek(pipe: u64, buffer: u64, size: u32, read: u64, available: u64, remaining: u64) -> i32 = "PeekNamedPipe"
+    fn client_pid(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeClientProcessId"
+    fn server_pid(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId"
+    fn client_session(pipe: u64, mut session: u32) -> i32 = "GetNamedPipeClientSessionId"
+    fn server_session(pipe: u64, mut session: u32) -> i32 = "GetNamedPipeServerSessionId"
+    fn process_session(pid: u32, mut session: u32) -> i32 = "ProcessIdToSessionId"
+    fn file_id(file: u64, class: u32, @ptr mut info: [u64], size: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn sid_text(sid: u64, mut text: u64) -> i32 = "ConvertSidToStringSidW"
+    fn descriptor(@ptr text: [u16], revision: u32, mut data: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    fn free(data: u64) -> u64 = "LocalFree"
+    fn now() -> u64 = "GetTickCount64"
+}
+
+priv struct PipeUser {
+    session: u32,
+    account: str,
+    logon: str,
+    integrity: str,
+}
+
+priv struct PipeImage {
+    native: Vec<u16>,
+    file_id: [u64; 3],
+}
+
+priv struct WindowsListener {
+    pipe: u64,
+    owner: PipeUser,
+    bundled: PipeImage,
+    process: u64 = 0,
+    expires: u64 = 0,
+    answered: bool = false,
+    output: Vec<u8> = [],
+}
+
+priv fn pipe_sid(sid: u64) -> Option<str> needs { WindowsUi, std.Unsafe } {
+    let result: u64 = 0
+    if sid == 0 || WindowsUi.sid_text(sid, mut result) == 0 { return .None }
+    defer { let _ = WindowsUi.free(result) }
+    let pointer = std.ffi.Ptr.from_raw<u16>(result)
+    let units: Vec<u16> = []
+    for i in 0..192 {
+        let unit = pointer.read_at(i)
+        if unit == 0 { return (try win_text(units)).ok() }
+        units.push(unit)
+    }
+    .None
+}
+
+priv fn pipe_token_sid(token: u64, kind: u32) -> Option<str> needs { WindowsUi, WinTray, std.Unsafe } {
+    let buffer: [u64; 16] = [0; 16]
+    let written: u32 = 0
+    if WinTray.token_info(token, kind, mut buffer, 128, mut written) == 0 { return .None }
+    // TokenLogonSid returns one TOKEN_GROUPS entry. The others begin with SID_AND_ATTRIBUTES.
+    if kind == 28 {
+        if buffer[0].to_u32() != 1 { return .None }
+        return pipe_sid(buffer[1])
+    }
+    pipe_sid(buffer[0])
+}
+
+priv fn pipe_user(process: u64, pid: u32) -> Option<PipeUser> needs { WindowsUi, WinTray, WinFiles, std.Unsafe } {
+    let session: u32 = 0
+    let token: u64 = 0
+    if WindowsUi.process_session(pid, mut session) == 0 || WinTray.process_token(process, 8, mut token) == 0 { return .None }
+    defer { let _ = WinFiles.close(token) }
+    let account = pipe_token_sid(token, 1)?
+    let logon = pipe_token_sid(token, 28)?
+    let integrity = pipe_token_sid(token, 25)?
+    .Some(PipeUser { session, account: move account, logon: move logon, integrity: move integrity })
+}
+
+priv fn pipe_image(path: [u16]) -> Option<PipeImage> needs { WindowsUi, WinFiles } {
+    let handle = WinFiles.create_file(path, 0x80, SHARE_ALL, 0, OPEN_EXISTING, REPARSE_AND_BACKUP, 0)
+    if handle == BAD_HANDLE { return .None }
+    defer { let _ = WinFiles.close(handle) }
+    pipe_file(handle)
+}
+
+priv fn pipe_file(handle: u64) -> Option<PipeImage> needs { WindowsUi, WinFiles } {
+    if (try win_regular(handle, false)).ok() != .Some(true) { return .None }
+    let id: [u64; 3] = [0; 3]
+    if WindowsUi.file_id(handle, 18, mut id, 24) == 0 { return .None }
+    let path_buffer: [u16; 32768] = [0; 32768]
+    let length = WinFiles.final_path(handle, mut path_buffer, 32768, 2).to_u64() // VOLUME_NAME_NT
+    if length == 0 || length >= 32768 { return .None }
+    let native: Vec<u16> = []
+    for unit in path_buffer[0..length] { native.push(unit) }
+    .Some(PipeImage { native: move native, file_id: id })
+}
+
+priv fn pipe_process_image(process: u64, flags: u32) -> Option<Vec<u16>> needs { WinTray } {
+    let path: [u16; 32768] = [0; 32768]
+    let length: u32 = 32768
+    if WinTray.process_image(process, flags, mut path, mut length) == 0 || length >= 32768 { return .None }
+    let result: Vec<u16> = []
+    for unit in path[0..length.to_u64()] { result.push(unit) }
+    .Some(move result)
+}
+
+priv fn pipe_matches(process: u64, expected: PipeImage) -> bool needs { WindowsUi, WinTray, WinFiles } {
+    let .Some(native) = pipe_process_image(process, 1) else { return false }
+    if !win_same_path(native, expected.native) { return false }
+    let .Some(path) = pipe_process_image(process, 0) else { return false }
+    path.push(0)
+    let .Some(actual) = pipe_image(path) else { return false }
+    actual.file_id == expected.file_id
+}
+
+priv fn pipe_peer(pipe: u64, server: bool, owner: PipeUser, expected: PipeImage)
+    -> Option<u64> needs { WindowsUi, WinTray, WinFiles, std.Unsafe } {
+    let pid: u32 = 0
+    let session: u32 = 0
+    if server {
+        if WindowsUi.server_pid(pipe, mut pid) == 0 || WindowsUi.server_session(pipe, mut session) == 0 { return .None }
+    } else if WindowsUi.client_pid(pipe, mut pid) == 0 || WindowsUi.client_session(pipe, mut session) == 0 {
+        return .None
+    }
+    if pid == 0 || session != owner.session { return .None }
+    let process = WinTray.open_process(0x00101000, 0, pid)
+    if process == 0 { return .None }
+    let accepted = false
+    defer { if !accepted { let _ = WinFiles.close(process) } }
+    let .Some(user) = pipe_user(process, pid) else { return .None }
+    if user.session != owner.session || user.account != owner.account || user.logon != owner.logon ||
+        user.integrity != owner.integrity { return .None }
+    if !pipe_matches(process, expected) { return .None }
+    if WinTray.wait(process, 0) != 258 { return .None }
+    accepted = true
+    .Some(process)
+}
+
+priv fn pipe_name(owner: PipeUser, desktop: PipeImage) -> Vec<u16> {
+    let id = desktop.file_id
+    let prefix = r"\\.\pipe\Faderbird.Desktop.v1."
+    wide("$prefix${owner.logon}.${owner.session}.${id[0]}.${id[1]}.${id[2]}")
+}
+
+priv fn open_windows_listener() -> Option<WindowsListener>
+    needs { WindowsUi, WinFiles, WinTray, std.Unsafe } {
+    let owner = pipe_user(WinTray.current_process(), WinTray.current_pid())?
+    let .Some(path) = (try win_current_path()).ok() else { return .None }
+    let desktop = pipe_image(path)?
+    let .Some(canonical) = (try win_current_canonical()).ok() else { return .None }
+    let .Some(install) = (try win_text(canonical)).ok() else { return .None }
+    let .Some(folder) = (try path_parent(win_path(install))).ok() else { return .None }
+    let bundled = pipe_image(wide("${folder}faderbird-cli.exe"))?
+    let name = pipe_name(owner, desktop)
+    let acl = wide("D:P(A;;GA;;;${owner.logon})")
+    let descriptor: u64 = 0
+    if WindowsUi.descriptor(acl, 1, mut descriptor, 0) == 0 { return .None }
+    defer { let _ = WindowsUi.free(descriptor) }
+    // SECURITY_ATTRIBUTES, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+    // PIPE_TYPE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS.
+    let attrs: [u64; 3] = [24, descriptor, 0]
+    let pipe = WindowsUi.create(name, 0x80003, PIPE_MODE | 12, 1, UI_REPLY_LIMIT.to_u32(), UI_REQUEST_LIMIT.to_u32(), 0, attrs)
+    if pipe == BAD_HANDLE { return .None }
+    .Some(WindowsListener { pipe, owner: move owner, bundled: move bundled })
+}
+
+priv fn reset_pipe(mut listener: WindowsListener) needs { WindowsUi, WinFiles } {
+    let _ = WindowsUi.disconnect(listener.pipe)
+    if listener.process != 0 { let _ = WinFiles.close(listener.process) }
+    listener.process = 0
+    listener.answered = false
+    listener.output.clear()
+}
+
+priv fn close_windows_listener(mut listener: WindowsListener) needs { WindowsUi, WinFiles } {
+    reset_pipe(mut listener)
+    let _ = WinFiles.close(listener.pipe)
+}
+
+priv fn write_pipe_reply(mut listener: WindowsListener) needs { WindowsUi, WinFiles } {
+    let sent: u32 = 0
+    if WinFiles.write_file(listener.pipe, listener.output, listener.output.len().to_u32(), mut sent, 0) == 0 {
+        reset_pipe(mut listener)
+    } else if sent != 0 {
+        listener.output.clear()
+        listener.answered = true
+    }
+}
+
+priv fn reply_windows_listener(mut listener: WindowsListener, reply: UiReply) needs { WindowsUi, WinFiles } {
+    listener.output = encoded_ui_reply(reply)
+    write_pipe_reply(mut listener)
+}
+
+priv fn poll_windows_listener(mut listener: WindowsListener) -> Option<UiRequest> needs { WindowsUi, WinFiles, WinTray, std.Unsafe } {
+    let now = WindowsUi.now()
+    if listener.process != 0 && (now >= listener.expires || WinTray.wait(listener.process, 0) != 258) {
+        reset_pipe(mut listener)
+    }
+    if listener.process == 0 {
+        // In nonblocking mode a successful call starts listening. Only
+        // ERROR_PIPE_CONNECTED means the pipe has a client to authenticate.
+        if WindowsUi.connect(listener.pipe, 0) != 0 { return .None }
+        let code = WinFiles.last_error()
+        if code == PIPE_NO_DATA { reset_pipe(mut listener) }
+        if code != PIPE_CONNECTED { return .None }
+        let peer = pipe_peer(listener.pipe, false, listener.owner, listener.bundled)
+        let .Some(process) = peer else { reset_pipe(mut listener); return .None }
+        listener.process = process
+        listener.expires = now + UI_TIMEOUT_MS
+    }
+    if !listener.output.is_empty() {
+        write_pipe_reply(mut listener)
+        return .None
+    }
+    if listener.answered {
+        // Disconnect only after the client has had a chance to read the response.
+        if WindowsUi.peek(listener.pipe, 0, 0, 0, 0, 0) == 0 { reset_pipe(mut listener) }
+        return .None
+    }
+    let packet: [u8; 16384] = [0; 16384]
+    let count: u32 = 0
+    if WinFiles.read_file(listener.pipe, mut packet, UI_REQUEST_LIMIT.to_u32(), mut count, 0) == 0 {
+        let code = WinFiles.last_error()
+        if code == PIPE_MORE_DATA {
+            reply_windows_listener(mut listener, UiReply { ok: false, text: "Invalid desktop request." })
+        } else if code != PIPE_NO_DATA {
+            reset_pipe(mut listener)
+        }
+        return .None
+    }
+    let parsed = decode_ui_request(packet[0..count.to_u64()])
+    if parsed.is_none() { reply_windows_listener(mut listener, UiReply { ok: false, text: "Invalid desktop request." }) }
+    move parsed
+}
+
+priv fn connect_windows_pipe(name: [u16], deadline: u64) -> u64 needs { WinFiles, WinTray, WindowsUi } fails { Error } {
+    loop {
+        // Individual data/attribute rights; identification-only SQOS gives a server
+        // no authority to impersonate this CLI, even before the server is verified.
+        let pipe = WinFiles.create_file(name, 0x183, 0, 0, OPEN_EXISTING, 0x110000, 0)
+        if pipe != BAD_HANDLE { return pipe }
+        if WinFiles.last_error() != PIPE_BUSY || WindowsUi.now() >= deadline {
+            fail Error { message: NO_WINDOW_WIN.clone() }
+        }
+        WinTray.sleep(5)
+    }
+}
+
+priv fn send_windows_ui(request: UiRequest, executable: str)
+    -> str needs { WindowsUi, WinFiles, WinTray, std.Unsafe } fails { Error } {
+    let .Some(desktop) = pipe_image(wide(executable)) else { fail Error { message: NO_WINDOW_WIN.clone() } }
+    let .Some(owner) = pipe_user(WinTray.current_process(), WinTray.current_pid()) else {
+        fail Error { message: "Cannot verify the Faderbird desktop session." }
+    }
+    let bytes = std.bytes.of_str(std.json.encode(request))
+    if bytes.len() > UI_REQUEST_LIMIT { fail Error { message: "The desktop request is too large." } }
+    let deadline = WindowsUi.now() + UI_TIMEOUT_MS
+    let pipe = connect_windows_pipe(pipe_name(owner, desktop), deadline)?
+    defer { let _ = WinFiles.close(pipe) }
+    let .Some(peer) = pipe_peer(pipe, true, owner, desktop) else {
+        fail Error { message: "The desktop pipe does not belong to this Faderbird installation." }
+    }
+    defer { let _ = WinFiles.close(peer) }
+    if WindowsUi.set_mode(pipe, [PIPE_MODE], 0, 0) == 0 { fail windows_error("Set desktop pipe mode") }
+    let written: u32 = 0
+    if WinFiles.write_file(pipe, bytes, bytes.len().to_u32(), mut written, 0) == 0 || written.to_u64() != bytes.len() {
+        fail Error { message: "The local desktop could not accept the request." }
+    }
+    let response = std.bytes.Bytes.new()
+    let packet: [u8; 16384] = [0; 16384]
+    while WindowsUi.now() < deadline && WinTray.wait(peer, 0) == 258 {
+        let count: u32 = 0
+        let status = WinFiles.read_file(pipe, mut packet, UI_CHUNK.to_u32(), mut count, 0)
+        if status == 0 {
+            let code = WinFiles.last_error()
+            if code == PIPE_NO_DATA {
+                WinTray.sleep(5)
+                continue
+            }
+            if code != PIPE_MORE_DATA { fail Error { message: "The local desktop closed its connection." } }
+        }
+        if response.len() + count.to_u64() > UI_REPLY_LIMIT { fail Error { message: "Invalid local desktop response." } }
+        response.push_bytes(packet[0..count.to_u64()])
+        if status != 0 { return decode_ui_reply(response)? }
+    }
+    fail Error { message: "The local desktop did not answer in time." }
+}

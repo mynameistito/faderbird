@@ -1,0 +1,15 @@
+namespace faderbird.cli
+
+priv layer NativeDesktop: bridge.Desktop needs { std.sys.Env, std.sys.Fs, std.sys.Process,
+    std.sys.Stdio, std.Unsafe, platform.WinFiles, platform.WinTray, platform.WindowsUi, platform.LinuxUi, platform.DarwinUi, platform.MacDesktop } {
+    fn run(args: Vec<str>) -> u8 { platform.desktop(args) }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, bridge.ProtectData, platform.WinFiles, platform.WinTray,
+            platform.WindowsUi, platform.LinuxUi, platform.DarwinUi, platform.MacDesktop, NativeDesktop } {
+            bridge.cli(std.os.args())
+        }
+    }
+}

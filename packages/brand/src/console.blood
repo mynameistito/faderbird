@@ -1,0 +1,31 @@
+namespace brand
+
+@target(os: "windows")
+pub shareable extern service Console {
+    fn attach(process: u32) -> i32 = "AttachConsole"
+    fn get(stream: u32) -> u64 = "GetStdHandle"
+    fn set(stream: u32, handle: u64) -> i32 = "SetStdHandle"
+    fn file_type(handle: u64) -> u32 = "GetFileType"
+}
+
+// Call before using stdio on the desktop's CLI paths. Windows can replace
+// standard handles on attach, so restore any valid inherited streams.
+pub fn attach_console() needs { Console } {
+    if std.os.target() is .Windows {
+        let streams: [u32; 3] = [0xfffffff6, 0xfffffff5, 0xfffffff4]
+        let inherited: [u64; 3] = [0; 3]
+        for index in 0..3 {
+            let handle = Console.get(streams[index])
+            if handle != 0 && handle != 0xffffffffffffffff && Console.file_type(handle) != 0 {
+                inherited[index] = handle
+            }
+        }
+        if Console.attach(0xffffffff) == 0 { return }
+        for index in 0..3 {
+            let handle = inherited[index]
+            if handle != 0 && Console.get(streams[index]) != handle {
+                let _ = Console.set(streams[index], handle)
+            }
+        }
+    }
+}

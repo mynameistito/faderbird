@@ -1,0 +1,37 @@
+Package {
+    name: "platform"
+    entry: "platform.uninstall.main"
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "faderbird_tray_subclass", "RegOpenKeyExW", "RegCreateKeyExW", "RegCloseKey",
+            "RegQueryValueExW", "RegGetValueW", "RegSetValueExW", "RegDeleteValueW",
+            "GetModuleFileNameW", "GetFinalPathNameByHandleW", "GetPropW", "GetModuleHandleW", "GetLastError",
+            "CreateFileW", "CreateProcessW", "CloseHandle", "MoveFileExW", "DeleteFileW",
+            "GetFileInformationByHandle", "SetFileInformationByHandle", "ReadFile", "WriteFile",
+            "FlushFileBuffers", "CompareStringOrdinal", "GetCurrentProcess", "GetCurrentProcessId",
+            "GetCurrentThreadId", "GetWindowThreadProcessId", "OpenProcess", "OpenProcessToken",
+            "GetTokenInformation", "GetLengthSid", "CreateMutexExW", "WaitForSingleObject",
+            "CreateEventW", "SetEvent", "ResetEvent", "Sleep",
+            "QueryFullProcessImageNameW", "AllowSetForegroundWindow", "PostMessageW", "MessageBoxW",
+            "FindWindowExW", "IsWindowVisible", "SetPropW", "RemovePropW", "RegisterWindowMessageW",
+            "SetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc", "ChangeWindowMessageFilterEx",
+            "Shell_NotifyIconW", "Shell_NotifyIconGetRect", "LoadImageW", "LoadIconW", "DestroyIcon",
+            "GetCursorPos", "GetSystemMetrics", "CreatePopupMenu", "AppendMenuW", "SetMenuDefaultItem",
+            "SetForegroundWindow", "TrackPopupMenu", "DestroyMenu", "EndMenu", "HeapAlloc", "HeapFree",
+            "GetProcessHeap",
+            "CreateNamedPipeW", "ConnectNamedPipe", "DisconnectNamedPipe", "SetNamedPipeHandleState", "PeekNamedPipe",
+            "GetNamedPipeClientProcessId", "GetNamedPipeServerProcessId", "GetNamedPipeClientSessionId",
+            "GetNamedPipeServerSessionId", "ProcessIdToSessionId", "GetFileInformationByHandleEx",
+            "ConvertSidToStringSidW", "ConvertStringSecurityDescriptorToSecurityDescriptorW", "LocalFree", "GetTickCount64",
+            "execv",
+            "_NSGetExecutablePath", "proc_pidpath", "AXIsProcessTrusted",
+            "fcntl", "setsockopt", "accept", "getpid", "getpeereid", "confstr",
+            "mkdir", "lstat", "fstat", "open", "flock", "fchmodat", "unlink",
+            "AECreateDesc", "AECreateAppleEvent", "AEPutParamPtr", "AEGetParamPtr", "AESendMessage", "AEDisposeDesc",
+            "socket", "bind", "connect", "listen", "accept4", "getsockopt", "geteuid",
+            "recv", "send", "poll", "clock_gettime", "close",
+        ]
+        windows: Link { libs: ["advapi32", "kernel32", "user32", "shell32", "comctl32"] }
+        macos: Link { frameworks: ["ApplicationServices", "CoreFoundation", "CoreServices"] }
+    }
+}

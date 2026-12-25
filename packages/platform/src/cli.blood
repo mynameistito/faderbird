@@ -1,0 +1,379 @@
+namespace platform
+
+priv const LEGACY_MARK: str = "VoxArc CLI   •   voxarcctl <command> [options] [--json]"
+
+pub shareable extern service PosixCli {
+    fn exec(path: std.ffi.CStr, @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execv";
+}
+
+priv struct CliPaths {
+    desktop: str,
+    source: str,
+    destination: str,
+    receipt: str,
+}
+
+priv fn cli_io(error: std.sys.IoError) -> Error {
+    Error { message: "CLI filesystem or process operation failed at ${error.path} (${std.text.show(error.kind)})" }
+}
+
+priv fn own_executable() -> str needs { std.sys.Process } fails { Error } {
+    std.sys.Process.self_path() catch { error => fail cli_io(error) }
+}
+
+priv fn bundled_path() -> str needs { std.sys.Fs, std.sys.Process, WinFiles } fails { Error } {
+    if std.os.target() is .Windows {
+        provide { WinFiles } {
+            let base = win_path(win_text(win_current_canonical()?)?)
+            let folder = path_parent(base)?
+            return "${folder}faderbird-cli.exe"
+        }
+    }
+    let executable = own_executable()?
+    let current = std.sys.Fs.resolve(executable) catch { error => fail cli_io(error) }
+    let folder = path_parent(current)?
+    "${folder}faderbird-cli"
+}
+
+priv fn require_bundle(source: str) needs { std.sys.Fs } fails { Error } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(source)) catch {
+        _ => fail Error { message: "Reinstall Faderbird with the bundled CLI" }
+    }
+    if info.kind != .File { fail Error { message: "Reinstall Faderbird with the bundled CLI" } }
+}
+
+priv fn cli_paths() -> CliPaths needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinFiles } fails { Error } {
+    let source = bundled_path()?
+    if std.os.target() is .Windows {
+        let local = env_path("LOCALAPPDATA")?
+        let standard = "$local\\Programs\\Faderbird\\Faderbird.exe"
+        provide { WinFiles } {
+            let actual = win_current_canonical()?
+            let expected = win_canonical(wide(standard)) catch { Error { .. } => [] }
+            if !win_same_path(actual, expected) {
+                fail Error { message: "Install the public command from the standard Windows installation. Use Open CLI in this copy." }
+            }
+        }
+        let home = env_path("USERPROFILE")?
+        return CliPaths {
+            desktop: standard,
+            source: source,
+            destination: "$home\\.local\\bin\\faderbird.exe",
+            receipt: "$local\\VoxArc\\cli.sha256",
+        }
+    }
+    let home = env_path("HOME")?
+    let executable = own_executable()?
+    let desktop = std.sys.Fs.resolve(executable) catch { error => fail cli_io(error) }
+    CliPaths { desktop: desktop, source: source, destination: "$home/.local/bin/faderbird", receipt: "" }
+}
+
+priv fn folder_components(path: str, windows: bool) -> Vec<str> {
+    let normalized = if windows { path.replace("\\", "/") } else { path.clone() }
+    let components: Vec<str> = []
+    if normalized.starts_with("//") && windows { components.push("//") }
+    else if normalized.starts_with("/") { components.push("/") }
+    for entry in normalized.split("/") {
+        if !entry.is_empty() && entry != "." { components.push(entry.clone()) }
+    }
+    components
+}
+
+priv fn same_command_folder(entry: str, folder: str, windows: bool) -> bool {
+    let a = folder_components(entry, windows)
+    let b = folder_components(folder, windows)
+    if a.len() != b.len() { return false }
+    for index in 0..a.len() {
+        if windows {
+            if !std.text.eq_ignore_ascii_case(a[index], b[index]) { return false }
+        } else if a[index] != b[index] { return false }
+    }
+    true
+}
+
+priv fn path_included(path: str, folder: str, windows: bool) -> bool {
+    for entry in path.split(if windows { ";" } else { ":" }) {
+        let quoted = windows && entry.len() >= 2 && entry.starts_with("\"") && entry.ends_with("\"")
+        let clean = if quoted { entry[1..entry.len() - 1].clone() } else { entry.clone() }
+        if same_command_folder(clean, folder, windows) { return true }
+    }
+    false
+}
+
+priv fn has_marker(data: [u8], marker: [u8]) -> bool {
+    if data.len() < marker.len() { return false }
+    for offset in 0..=data.len() - marker.len() {
+        if data[offset..offset + marker.len()] == marker { return true }
+    }
+    false
+}
+
+priv fn win_regular(handle: u64, single: bool) -> bool needs { WinFiles } fails { Error } {
+    let info: [u32; 13] = [0; 13]
+    if WinFiles.file_information(handle, mut info) == 0 { fail windows_error("Inspect the command file") }
+    (info[0] & 0x410) == 0 && (!single || info[10] == 1)
+}
+
+priv fn win_read(handle: u64) -> Vec<u8> needs { WinFiles } fails { Error } {
+    let scratch: [u8; 65536] = [0; 65536]
+    let contents = std.bytes.Bytes.new()
+    loop {
+        let read: u32 = 0
+        if WinFiles.read_file(handle, mut scratch, 65536, mut read, 0) == 0 {
+            fail windows_error("Read command file")
+        }
+        if read == 0 { break }
+        contents.push_bytes(scratch[0..read.to_u64()])
+    }
+    std.bytes.Bytes.into_vec(move contents)
+}
+
+priv fn win_read_regular(path: str, single: bool) -> Option<Vec<u8>> needs { WinFiles } fails { Error } {
+    let handle = WinFiles.create_file(wide(path), GENERIC_READ, SHARE_ALL, 0, OPEN_EXISTING, REPARSE_AND_BACKUP, 0)
+    if handle == BAD_HANDLE {
+        let code = WinFiles.last_error()
+        if code == 2 || code == 3 { return .None }
+        fail Error { message: "Read $path failed (Windows error $code)" }
+    }
+    defer { let _ = WinFiles.close(handle) }
+    if !win_regular(handle, single)? { return .None }
+    .Some(win_read(handle)?)
+}
+
+priv fn proof_matches(proof: [u8], contents: [u8]) -> bool {
+    proof.len() == 32 && proof == std.crypto.sha256(contents)[0..32]
+}
+
+priv fn unix_available(paths: CliPaths) -> bool needs { std.sys.Fs } fails { Error } {
+    let resolved = std.sys.Fs.resolve(paths.destination) catch { error => fail cli_io(error) }
+    resolved == paths.desktop
+}
+
+priv fn cli_owned(paths: CliPaths) -> bool needs { std.sys.Fs, WinFiles } fails { Error } {
+    require_bundle(paths.source)?
+    if std.os.target() is .Windows {
+        provide { WinFiles } {
+            let .Some(installed) = win_read_regular(paths.destination, false)? else { return false }
+            let receipt = win_read_regular(paths.receipt, false) catch { Error { .. } => .None }
+            if receipt is .Some(proof) {
+                if proof_matches(proof, installed) { return true }
+            }
+            let source = std.sys.Fs.read(paths.source) catch { error => fail cli_io(error) }
+            return installed == source
+        }
+    }
+    unix_available(paths)?
+}
+
+pub fn cli_available() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinFiles } {
+    try { cli_owned(cli_paths()?)? } catch { Error { .. } => false }
+}
+
+pub fn should_update_cli() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinFiles } {
+    if cli_available() { return true }
+    if std.os.target() is .Windows {
+        return try {
+            let paths = cli_paths()?
+            let folder = path_parent(paths.destination)?
+            provide { WinFiles } {
+                if win_read_regular("${folder}voxarcctl.exe", false)? is .Some(data) {
+                    has_marker(data, std.bytes.of_str(LEGACY_MARK))
+                } else { false }
+            }
+        } catch { Error { .. } => false }
+    }
+    false
+}
+
+priv fn stage_cli(path: str, contents: [u8]) -> str needs { WinFiles, std.sys.Fs } fails { Error } {
+    let folder = path_parent(path)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    for attempt in 0..64 {
+        let temporary = "${folder}.faderbird-$pid-$nonce-$attempt.tmp"
+        let name = wide(temporary)
+        let handle = WinFiles.create_file(name, 0x40000000, 0, 0, 1, 0x80, 0)
+        if handle == BAD_HANDLE {
+            let code = WinFiles.last_error()
+            if code == 80 || code == 183 { continue }
+            fail Error { message: "Stage $path failed (Windows error $code)" }
+        }
+        let written = try write_stage(handle, contents)
+        let _ = WinFiles.close(handle)
+        if written is .Err(error) {
+            let _ = WinFiles.delete_file(name)
+            fail error
+        }
+        return temporary
+    }
+    fail Error { message: "Could not reserve a temporary file beside $path" }
+}
+
+priv fn write_stage(handle: u64, contents: [u8]) needs { WinFiles } fails { Error } {
+    let offset: u64 = 0
+    while offset < contents.len() {
+        let count = std.num.min(contents.len() - offset, 65536)
+        let written: u32 = 0
+        if WinFiles.write_file(handle, contents[offset..offset + count], count.to_u32(), mut written, 0) == 0 || written == 0 {
+            fail windows_error("Write the staged CLI")
+        }
+        offset += written.to_u64()
+    }
+    if WinFiles.flush(handle) == 0 { fail windows_error("Flush the staged CLI") }
+}
+
+priv fn retire_cli(destination: str, proof_path: str, contents: [u8], replace_only: bool) -> Option<str> needs { WinFiles, std.sys.Fs } fails { Error } {
+    let handle = WinFiles.create_file(wide(destination), GENERIC_READ | 0x10000, 0, 0, OPEN_EXISTING, REPARSE_AND_BACKUP, 0)
+    if handle == BAD_HANDLE {
+        let code = WinFiles.last_error()
+        if replace_only && (code == 2 || code == 3) { return .None }
+        fail Error { message: "Close other Faderbird CLI sessions before updating (Windows error $code)" }
+    }
+    defer { let _ = WinFiles.close(handle) }
+    if !win_regular(handle, replace_only)? { fail Error { message: "Expected a regular file at $destination" } }
+    let old = win_read(handle)?
+    if old.view_of() == contents && replace_only { return .None }
+    let proof = win_read_regular(proof_path, replace_only)?
+    if proof is .Some(digest) && proof_matches(digest, old) {
+        let backup = stage_cli(destination, old)?
+        let delete: [u8; 1] = [1]
+        if WinFiles.disposition(handle, 4, delete, 1) == 0 {
+            let error = windows_error("Retire the previous command")
+            let _ = WinFiles.delete_file(wide(backup))
+            fail error
+        }
+        return .Some(backup)
+    }
+    fail Error { message: "Another faderbird.exe exists at $destination" }
+}
+
+priv fn publish_upgrade(destination: str, stage: str, backup: str) needs { WinFiles } fails { Error } {
+    if WinFiles.move_file(wide(stage), wide(destination), 0) != 0 {
+        let _ = WinFiles.delete_file(wide(backup))
+        return
+    }
+    let error = windows_error("Publish the CLI update")
+    if WinFiles.move_file(wide(backup), wide(destination), 0) == 0 {
+        fail Error { message: "${error.message}. Previous command saved at $backup" }
+    }
+    fail error
+}
+
+priv fn install_windows(paths: CliPaths, bytes: [u8], replace_only: bool) needs { WinFiles, std.sys.Fs } fails { Error } {
+    if !replace_only {
+        let folder = path_parent(paths.receipt)?
+        std.sys.Fs.make_dir_all(folder) catch { error => fail cli_io(error) }
+    }
+    let proof = stage_cli(paths.receipt, std.crypto.sha256(bytes))?
+    defer { let _ = WinFiles.delete_file(wide(proof)) }
+    let stage = stage_cli(paths.destination, bytes)?
+    defer { let _ = WinFiles.delete_file(wide(stage)) }
+    if replace_only || WinFiles.move_file(wide(stage), wide(paths.destination), 0) == 0 {
+        let existing: Option<Vec<u8>> = if replace_only { .None } else { win_read_regular(paths.destination, false)? }
+        if existing is .Some(old) && old.view_of() == bytes {
+            // An identical bundle can be adopted without replacing the file.
+        } else {
+            let .Some(backup) = retire_cli(paths.destination, paths.receipt, bytes, replace_only)? else { return }
+            publish_upgrade(paths.destination, stage, backup)?
+        }
+    }
+    if WinFiles.move_file(wide(proof), wide(paths.receipt), 1) == 0 {
+        fail windows_error("Publish the CLI receipt")
+    }
+}
+
+priv fn refresh_windows(paths: CliPaths) needs { WinFiles, std.sys.Fs } fails { Error } {
+    let .Some(proof) = win_read_regular(paths.receipt, true)? else { return }
+    if proof.len() != 32 { return }
+    let .Some(old) = win_read_regular(paths.destination, true)? else { return }
+    if !proof_matches(proof, old) { return }
+    let bytes = std.sys.Fs.read(paths.source) catch { error => fail cli_io(error) }
+    if bytes != old { install_windows(paths, bytes, true)? }
+}
+
+pub fn refresh_cli() needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinFiles } fails { Error } {
+    if std.os.target() is .Windows {
+        let paths = cli_paths() catch { Error { .. } => return }
+        provide { WinFiles } { refresh_windows(paths)? }
+    }
+}
+
+priv fn install_unix(paths: CliPaths) needs { std.sys.Fs } fails { Error } {
+    let exists = std.sys.Fs.exists(paths.destination) catch { error => fail cli_io(error) }
+    if !exists {
+        std.sys.Fs.symlink(paths.desktop, paths.destination) catch {
+            error => {
+                let available = unix_available(paths) catch { Error { .. } => false }
+                if !available { fail cli_io(error) }
+            }
+        }
+    } else if !unix_available(paths)? {
+        fail Error { message: "Another faderbird command is installed" }
+    }
+}
+
+pub fn install_cli() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinFiles } fails { Error } {
+    let paths = cli_paths()?
+    require_bundle(paths.source)?
+    let folder = path_parent(paths.destination)?
+    std.sys.Fs.make_dir_all(folder) catch { error => fail cli_io(error) }
+    if std.os.target() is .Windows {
+        let bytes = std.sys.Fs.read(paths.source) catch { error => fail cli_io(error) }
+        provide { WinFiles } { install_windows(paths, bytes, false)? }
+    } else {
+        install_unix(paths)?
+    }
+    let search = std.sys.Env.var("PATH") ?? ""
+    if path_included(search, folder, std.os.target() is .Windows) {
+        return "Installed faderbird for your account."
+    }
+    "Installed at ${paths.destination}. Add its folder to your user PATH for other terminals."
+}
+
+pub fn open_cli() needs { std.sys.Fs, std.sys.Process, WinFiles, MacDesktop } fails { Error } {
+    let source = bundled_path()?
+    require_bundle(source)?
+    if std.os.target() is .Windows {
+        provide { WinFiles } { launch_win(source, ["shell"], 0x10)? }
+        return
+    }
+    if std.os.target() is .MacOs {
+        open_terminal(source)?
+        return
+    }
+    let command = std.sys.argv_command(["x-terminal-emulator", "-e", source.clone(), "shell"])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }) catch { error => fail cli_io(error) }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: orphan, error }) => {
+            std.sys.IoChild.abort(move orphan)
+            fail cli_io(error)
+        },
+    }
+}
+
+priv fn forwards_cli(args: Vec<str>) -> bool {
+    let .Some(first) = args.get_view(0) else { return false }
+    !first.starts_with("-") || first == "--help" || first == "-h" || first == "--version" || first == "--json"
+}
+
+// The public Unix symlink enters through the desktop binary. Preserve the
+// caller's terminal and signals by replacing it with the bundled command.
+pub fn dispatch_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, WinFiles, PosixCli } fails { Error } {
+    if std.os.target() is .Linux || std.os.target() is .MacOs {
+        if !forwards_cli(args) { return }
+        let source = bundled_path()?
+        require_bundle(source)?
+        provide { PosixCli, std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(source) catch { _ => fail Error { message: "The CLI path contains a NUL character." } }
+            let argv: Vec<u64> = [path.as_ptr()]
+            for arg in args {
+                let value = std.ffi.CStr.from_str(arg) catch { _ => fail Error { message: "A CLI argument contains a NUL character." } }
+                argv.push(value.as_ptr())
+            }
+            argv.push(0)
+            let _ = PosixCli.exec(path, argv) catch { std.os.Errno { .. } => fail Error { message: "Could not start the bundled Faderbird CLI." } }
+        }
+    }
+}

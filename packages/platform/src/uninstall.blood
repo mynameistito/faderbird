@@ -1,0 +1,17 @@
+namespace platform.uninstall
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, platform.Registry, platform.WinFiles } {
+            let args = std.os.args()
+            if !std.os.windows() || args.len() != 1 || args[0] != "--remove-sign-in" { return 2u8 }
+            platform.uninstall_sign_in() catch {
+                platform.Error { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1u8
+                }
+            }
+        }
+    }
+    0u8
+}

@@ -1,0 +1,80 @@
+namespace platform
+
+priv const BAD_HANDLE: u64 = 0xffffffffffffffff
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_EXISTING: u32 = 3
+priv const REPARSE_AND_BACKUP: u32 = 0x02200000
+priv const GENERIC_READ: u32 = 0x80000000
+
+@target(os: "windows")
+pub shareable extern service WinFiles {
+    fn last_error() -> u32 = "GetLastError";
+    fn module_name(module: u64, @ptr mut path: [u16], capacity: u32) -> u32 = "GetModuleFileNameW";
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn final_path(handle: u64, @ptr mut path: [u16], capacity: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    fn file_information(handle: u64, @ptr mut words: [u32]) -> i32 = "GetFileInformationByHandle";
+    fn read_file(handle: u64, @ptr mut data: [u8], length: u32, mut read: u32, overlapped: u64) -> i32 = "ReadFile";
+    fn write_file(handle: u64, @ptr data: [u8], length: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile";
+    fn flush(handle: u64) -> i32 = "FlushFileBuffers";
+    fn disposition(handle: u64, class: i32, @ptr info: [u8], size: u32) -> i32 = "SetFileInformationByHandle";
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn compare(@ptr first: [u16], first_len: i32, @ptr second: [u16], second_len: i32, fold: i32) -> i32 = "CompareStringOrdinal";
+    fn create_process(@ptr executable: [u16], @ptr mut command: [u16], process_attrs: u64, thread_attrs: u64, inherit: i32, flags: u32, env: u64, cwd: u64, @ptr startup: [u64], @ptr mut process: [u64]) -> i32 = "CreateProcessW";
+}
+
+priv fn windows_error(operation: str) -> Error needs { WinFiles } {
+    let status = WinFiles.last_error()
+    Error { message: "$operation failed (Windows error $status)" }
+}
+
+priv fn win_current_path() -> Vec<u16> needs { WinFiles } fails { Error } {
+    let buffer: [u16; 32768] = [0; 32768]
+    let size = WinFiles.module_name(0, mut buffer, 32768).to_u64()
+    if size == 0 || size >= 32768 { fail windows_error("Find the Faderbird executable") }
+    let path = Vec.new<u16>()
+    for unit in buffer[0..size] { path.push(unit) }
+    path.push(0)
+    path
+}
+
+priv fn win_canonical(path: [u16]) -> Vec<u16> needs { WinFiles } fails { Error } {
+    let handle = WinFiles.create_file(path, 0, SHARE_ALL, 0, OPEN_EXISTING, 0x02000000, 0)
+    if handle == BAD_HANDLE { fail windows_error("Open the Faderbird executable") }
+    defer { let _ = WinFiles.close(handle) }
+    let buffer: [u16; 32768] = [0; 32768]
+    let size = WinFiles.final_path(handle, mut buffer, 32768, 0).to_u64()
+    if size == 0 || size >= 32768 { fail windows_error("Resolve Faderbird installation") }
+    let canonical = Vec.new<u16>()
+    for unit in buffer[0..size] { canonical.push(unit) }
+    canonical
+}
+
+priv fn win_current_canonical() -> Vec<u16> needs { WinFiles } fails { Error } {
+    win_canonical(win_current_path()?)?
+}
+
+priv fn win_text(units: [u16]) -> str fails { Error } {
+    std.utf16.utf16_to_utf8_strict(units) catch {
+        std.Malformed { .. } => fail Error { message: "The installation path is not valid Unicode" }
+    }
+}
+
+priv fn win_same_path(a: [u16], b: [u16]) -> bool needs { WinFiles } {
+    WinFiles.compare(a, a.len().to_i32(), b, b.len().to_i32(), 1) == 2
+}
+
+priv fn launch_win(executable: str, arguments: Vec<str>, flags: u32) needs { WinFiles } fails { Error } {
+    let line = std.sys.win_build_command_line(executable, arguments)
+    let command = wide(line)
+    // STARTUPINFOW (104 bytes) and PROCESS_INFORMATION (24 bytes) on Win64.
+    let startup: [u64; 13] = [0; 13]
+    startup[0] = 104
+    let process: [u64; 3] = [0; 3]
+    if WinFiles.create_process(wide(executable), mut command, 0, 0, 0, flags, 0, 0, startup, mut process) == 0 {
+        fail windows_error("Launch $executable")
+    }
+    let _ = WinFiles.close(process[1])
+    let _ = WinFiles.close(process[0])
+}

@@ -1,0 +1,212 @@
+namespace brand
+
+priv const USAGE: str = "Usage: faderbird-brand <desktop.exe> <faderbird.ico> [MAJOR.MINOR.PATCH]"
+priv const ICON: u64 = 3
+priv const GROUP_ICON: u64 = 14
+priv const VERSION: u64 = 16
+priv const ENGLISH_US: u16 = 0x0409
+
+@target(os: "windows")
+priv shareable extern service Resource {
+    fn error() -> u32 = "GetLastError"
+    fn binary_type(@ptr path: [u16], mut binary: u32) -> i32 = "GetBinaryTypeW"
+    fn begin(@ptr path: [u16], discard_existing: i32) -> u64 = "BeginUpdateResourceW"
+    fn update(handle: u64, kind: u64, name: u64, language: u16, @ptr data: [u8], size: u32) -> i32 = "UpdateResourceW"
+    fn end(handle: u64, discard_changes: i32) -> i32 = "EndUpdateResourceW"
+    fn replace(@ptr target: [u16], @ptr staged: [u16], @ptr backup: [u16], flags: u32, exclude: u64, reserved: u64) -> i32 = "ReplaceFileW"
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn load(@ptr path: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn unload(image: u64) -> i32 = "FreeLibrary"
+    fn find(image: u64, name: u64, kind: u64) -> u64 = "FindResourceW"
+    fn size(image: u64, entry: u64) -> u32 = "SizeofResource"
+    fn data(image: u64, entry: u64) -> u64 = "LoadResource"
+    fn lock(data: u64) -> u64 = "LockResource"
+    fn compare(address: u64, @ptr bytes: [u8], length: u64) -> i32 = "memcmp"
+}
+
+priv fn wide(text: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    units
+}
+
+priv fn native_path(path: str) -> Vec<u16> {
+    let absolute = path.replace("/", "\\")
+    if absolute.starts_with(r"\\?\") { return wide(absolute) }
+    if absolute.starts_with(r"\\") {
+        let unc = r"\\?\UNC\"
+        unc.push(absolute[2..absolute.len()])
+        return wide(unc)
+    }
+    wide("\\\\?\\$absolute")
+}
+
+priv fn windows_error(operation: str) -> Error needs { Resource } {
+    let code = Resource.error()
+    Error { message: "$operation failed (Windows error $code)." }
+}
+
+priv fn io_error(error: std.sys.IoError) -> Error {
+    Error { message: "Could not access ${error.path} (${std.text.show(error.kind)})." }
+}
+
+priv fn validate_image(path: [u16]) needs { Resource } fails { Error } {
+    let binary: u32 = 0
+    if Resource.binary_type(path, mut binary) == 0 {
+        fail windows_error("Validate the Windows executable")
+    }
+    if binary != 0 && binary != 6 { fail pe_error() }
+}
+
+priv fn same_icon(module: u64, resource: u64, bytes: [u8]) -> bool needs { Resource } {
+    if Resource.size(module, resource).to_u64() != bytes.len() { return false }
+    let data = Resource.data(module, resource)
+    if data == 0 { return false }
+    let address = Resource.lock(data)
+    address != 0 && Resource.compare(address, bytes, bytes.len()) == 0
+}
+
+priv fn choose_icon_ids(path: [u16], ico: [u8], images: Vec<IconImage>) -> Vec<u16> needs { Resource } fails { Error } {
+    // Loading as a resource does not execute the image or load its dependencies.
+    let module = Resource.load(path, 0, 0x22)
+    if module == 0 { fail windows_error("Read existing executable resources") }
+    defer { let _ = Resource.unload(module) }
+    let ids: Vec<u16> = []
+    let candidate: u64 = 1
+    for image in images {
+        let payload = ico[image.offset..image.offset + image.length]
+        while candidate <= 65535 {
+            let existing = Resource.find(module, candidate, ICON)
+            if existing == 0 || same_icon(module, existing, payload) { break }
+            candidate += 1
+        }
+        if candidate > 65535 { fail Error { message: "The executable has no free Windows icon resource IDs." } }
+        ids.push(candidate.to_u16())
+        candidate += 1
+    }
+    ids
+}
+
+priv fn update_resource(handle: u64, kind: u64, name: u64, data: [u8]) needs { Resource } fails { Error } {
+    if Resource.update(handle, kind, name, ENGLISH_US, data, data.len().to_u32()) == 0 {
+        fail windows_error("Write Windows resource $kind/$name")
+    }
+}
+
+priv fn write_resources(path: [u16], ico: [u8], images: Vec<IconImage>, version: Option<ReleaseVersion>) needs { Resource } fails { Error } {
+    let ids = choose_icon_ids(path, ico, images)?
+    let handle = Resource.begin(path, 0)
+    if handle == 0 { fail windows_error("Open the staged executable resources") }
+    let active = true
+    defer { if active { let _ = Resource.end(handle, 1) } }
+    for index in 0..images.len() {
+        let image = images[index]
+        update_resource(handle, ICON, ids[index].to_u64(), ico[image.offset..image.offset + image.length])?
+    }
+    update_resource(handle, GROUP_ICON, 1, icon_group(ico, images, ids))?
+    if version is .Some(value) { update_resource(handle, VERSION, 1, version_info(value))? }
+    active = false
+    if Resource.end(handle, 0) == 0 { fail windows_error("Commit Windows resources") }
+}
+
+priv fn stage_folder(target: str) -> str needs { std.sys.Fs } fails { Error } {
+    let folder = std.path.parent(target.replace("\\", "/")) catch {
+        std.NotFound { .. } => fail Error { message: "The executable has no parent folder." }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(target)
+    for suffix in 0..32 {
+        let path = std.path.join(folder, ".faderbird-brand-$pid-$nonce-$suffix")
+        let reserved = try {
+            std.sys.Fs.create_dir_mode(path, 448)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            error => fail io_error(error),
+        }
+        if reserved { return path }
+    }
+    fail Error { message: "Could not reserve a staging folder beside the executable." }
+}
+
+priv fn cleanup(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let removed = try std.sys.Fs.remove(path)
+    if removed is .Err(error) && error.kind != .NotFound {
+        std.sys.Stdio.eprintln("Branding cleanup: ${io_error(error).message}")
+    }
+}
+
+priv fn publish_image(target: str, staged: str, backup: str) needs { Resource, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let destination = native_path(target)
+    let previous = native_path(backup)
+    if Resource.replace(destination, native_path(staged), previous, 0, 0, 0) != 0 {
+        cleanup(backup)
+        return
+    }
+    let code = Resource.error()
+    if code == 1177 && Resource.move_file(previous, destination, 0) == 0 {
+        fail Error { message: "Replace the desktop executable failed (Windows error $code). The original is saved at $backup." }
+    }
+    fail Error { message: "Replace the desktop executable failed (Windows error $code)." }
+}
+
+priv fn brand_executable(executable: str, icon: str, version: Option<ReleaseVersion>) needs { Resource, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if executable.contains("\0") || icon.contains("\0") {
+        fail Error { message: "Executable and icon paths must not contain NUL characters." }
+    }
+    let info = std.sys.Fs.stat(executable) catch { error => fail io_error(error) }
+    if info.kind != .File { fail Error { message: "Expected a regular desktop executable." } }
+    let original = std.sys.Fs.read(executable) catch { error => fail io_error(error) }
+    let _ = pe_headers(original)?
+    let ico = std.sys.Fs.read(icon) catch { error => fail io_error(error) }
+    let images = ico_images(ico)?
+    let target = std.sys.Fs.resolve(executable) catch { error => fail io_error(error) }
+    let stage = stage_folder(target)?
+    let staged = std.path.join(stage, "desktop.exe")
+    let backup = std.path.join(stage, "previous.exe")
+    defer {
+        cleanup(staged)
+        cleanup(stage)
+    }
+    std.sys.Fs.write(staged, original) catch { error => fail io_error(error) }
+    let staged_path = native_path(staged)
+    validate_image(staged_path)?
+    write_resources(staged_path, ico, images, version)?
+    let branded = std.sys.Fs.read(staged) catch { error => fail io_error(error) }
+    gui_subsystem(mut branded)?
+    std.sys.Fs.write(staged, branded) catch { error => fail io_error(error) }
+    validate_image(staged_path)?
+    let current = std.sys.Fs.stat(target) catch { error => fail io_error(error) }
+    let before_publish = std.sys.Fs.read(target) catch { error => fail io_error(error) }
+    if info.file_id().is_none() || current.file_id() != info.file_id() || current.kind != .File ||
+        before_publish != original {
+        fail Error { message: "The desktop executable changed while it was being branded." }
+    }
+    publish_image(target, staged, backup)?
+}
+
+priv fn run(args: Vec<str>) needs { Resource, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if args.len() != 2 && args.len() != 3 { fail Error { message: USAGE.clone() } }
+    let version: Option<ReleaseVersion> = if args.len() == 3 { .Some(release_version(args[2])?) } else { .None }
+    if std.os.target() is .Windows {
+        brand_executable(args[0], args[1], version)?
+        return
+    }
+    fail Error { message: "Branding requires Windows resource APIs." }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out(std.bytes.of_str("$USAGE\n")) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    provide { Resource } {
+        run(args) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+    }
+    0
+}
