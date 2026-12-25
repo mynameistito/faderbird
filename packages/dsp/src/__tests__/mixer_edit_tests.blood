@@ -1,0 +1,170 @@
+namespace dsp;
+
+test "appending preserves capture, dynamics, output analysis and duck media coordinates" {
+    let mic = probe_channel("mic", 2)
+    mic.sends[1] = false
+    mic.delay = 10.0
+    let comp = mixmodel.stage(.Compress)
+    comp.on = true
+    mic.stages.push(move comp)
+    let s = mixmodel.Session {
+        inputs: [move mic, probe_channel("loopback:player", 2)],
+        outputs: [probe_bus("conversation"), probe_bus("monitor")]
+    }
+    s.outputs[0].gain = 10.0
+    s.outputs[0].duck_db = 9.0
+    s.outputs[1].duck_db = 24.0
+    let e = new_engine(s)
+    let control = new_engine(s)
+    let input: Vec<Vec<f32>> = [silence(), silence()]
+    let out: Vec<Vec<f32>> = [silence(), silence()]
+    let reference: Vec<Vec<f32>> = [silence(), silence()]
+    let mic_signal = constant_block(0.4, 0.20)
+    let player = constant_block(0.72, 0.36)
+    for _ in 0..44 {
+        copy_block(mut input[0], mic_signal)
+        copy_block(mut input[1], player)
+        process(mut e, s, mut input, [], mut out)
+        copy_block(mut input[0], mic_signal)
+        copy_block(mut input[1], player)
+        process(mut control, s, mut input, [], mut reference)
+    }
+
+    let main_peak = e.meters.send_peak(s, 1, 0)
+    let monitor_peak = e.meters.send_peak(s, 1, 1)
+    let held = e.meters.inputs[0].stereo.held[0]
+    let last_change = e.meters.inputs[0].capture_changes
+    let frames = e.meters.frames
+    let measured = e.meters.loudness[0].momentary_lufs
+    assert main_peak > 0.15 && main_peak < monitor_peak && monitor_peak == 0.72
+    assert e.meters.loudness[0].protection_db > 0.0
+    assert measured.is_some()
+
+    let next = s.clone()
+    next.outputs.push(probe_bus("appended"))
+    next.inputs.push(probe_channel("appended input", 3))
+    next.inputs[2].sends[0] = false
+    next.inputs[2].sends[1] = false
+    configure_engine(mut e, s, next)
+    assert e.meters.frames == frames
+    assert e.meters.inputs.len() == 3 && e.meters.outputs.len() == 3
+    assert e.meters.inputs[0].stereo.held[0] == held
+    assert e.meters.inputs[0].capture_changes == last_change
+    assert e.meters.inputs[2].offline
+    assert e.meters.loudness[0].momentary_lufs == measured
+    assert e.meters.loudness[2].momentary_lufs.is_none()
+    assert e.meters.send_peak(next, 1, 0) == main_peak
+    assert e.meters.send_peak(next, 1, 1) == monitor_peak
+    assert e.meters.media_peak(1, 2).is_none() && e.meters.media_peak(2, 1).is_none()
+
+    clear_block(mut input[0])
+    copy_block(mut input[1], player)
+    process(mut control, s, mut input, [], mut reference)
+    clear_block(mut input[0])
+    copy_block(mut input[1], player)
+    input.push(constant_block(0.15, 0.10))
+    out.push(silence())
+    process(mut e, next, mut input, [], mut out)
+    assert out[0] == reference[0]
+    assert out[1] == reference[1]
+    assert out[2][0] == 0.15 && out[2][1] == 0.10
+    assert e.meters.loudness[0].protection_db == control.meters.loudness[0].protection_db
+    assert e.meters.loudness[0].duck_reduction_db == control.meters.loudness[0].duck_reduction_db
+    assert e.meters.loudness[0].momentary_lufs == control.meters.loudness[0].momentary_lufs
+}
+
+test "audition transitions discard the edited chain while preserving other inputs and capture identity" {
+    let a = probe_channel("a", 2)
+    a.sends[1] = false
+    a.delay = 10.0
+    let b = probe_channel("b", 2)
+    b.sends[0] = false
+    b.delay = 10.0
+    let s = mixmodel.Session { inputs: [move a, move b], outputs: [probe_bus("a"), probe_bus("b")] }
+    let input: Vec<Vec<f32>> = [constant_block(0.6, 0.2), constant_block(0.3, 0.4)]
+    let out: Vec<Vec<f32>> = [silence(), silence()]
+    let e = new_engine(s)
+    for _ in 0..2 {
+        copy_block(mut input[0], constant_block(0.6, 0.2))
+        copy_block(mut input[1], constant_block(0.3, 0.4))
+        process_with_io(mut e, s, mut input, [], mut out, [.Backup, .Primary], [], no_insert)
+    }
+    assert out[0][0] == 0.6 && out[1][0] == 0.3
+    let generation = e.meters.inputs[0].capture_changes
+    let other = e.meters.inputs[1].stereo.held[1]
+
+    let preview = s.clone()
+    let drive = mixmodel.stage(.Drive)
+    drive.on = true
+    preview.inputs[0].stages.push(move drive)
+    configure_engine(mut e, s, preview)
+    e.reset_audition(0, preview.inputs[0])
+    assert e.meters.inputs[0].backup && !e.meters.inputs[0].offline
+    assert e.meters.inputs[0].capture_changes == generation
+    assert e.meters.inputs[0].stereo.held[0] == 0.0
+    assert e.meters.inputs[1].stereo.held[1] == other
+    copy_block(mut input[0], constant_block(0.18, 0.12))
+    clear_block(mut input[1])
+    process_with_io(mut e, preview, mut input, [], mut out, [.Backup, .Primary], [], no_insert)
+    assert peak(out[0]) == 0.0
+    assert out[1][0] == 0.3
+
+    configure_engine(mut e, preview, s)
+    e.reset_audition(0, s.inputs[0])
+    clear_block(mut input[0])
+    process_with_io(mut e, s, mut input, [], mut out, [.Backup, .Primary], [], no_insert)
+    assert peak(out[0]) == 0.0
+    assert e.meters.inputs[0].capture_changes == generation
+}
+
+@derive(Copy, Eq)
+priv enum GateEdit { Mute, Solo, PushMode, HostPush }
+
+test "queued mute, solo and push closures discard live speech overlap before fresh capture" {
+    let gates: [GateEdit; 4] = [.Mute, .Solo, .PushMode, .HostPush]
+    for mode in gates {
+        let voice = effect_channel(.Suppression)
+        voice.delay = 1.0
+        if mode == .PushMode || mode == .HostPush { voice.key = 0x76 }
+        let s = mixmodel.Session { inputs: [move voice, probe_channel("other", 1)], outputs: [probe_bus("main")] }
+        let queued = new_engine(s)
+        let rendered = new_engine(s)
+        let input: Vec<Vec<f32>> = [silence(), silence()]
+        let held: Vec<Vec<f32>> = [silence(), silence()]
+        let out: Vec<Vec<f32>> = [silence()]
+        let baseline: Vec<Vec<f32>> = [silence()]
+        let old = test_tone(800.0, 0.25)
+        for _ in 0..3 {
+            copy_block(mut input[0], old)
+            copy_block(mut held[0], old)
+            process(mut queued, s, mut input, [true, false], mut out)
+            process(mut rendered, s, mut held, [true, false], mut baseline)
+        }
+        assert peak(out[0]) > 0.1
+        let blocked = s.clone()
+        if mode == .Mute { blocked.inputs[0].mute = true }
+        if mode == .Solo { blocked.inputs[1].solo = true }
+        if mode == .PushMode { blocked.inputs[0].talk = false }
+        if mode == .HostPush {
+            queued.close_input(0)
+        } else {
+            configure_engine(mut queued, s, blocked)
+            configure_engine(mut queued, blocked, s)
+        }
+        assert !queued.meters.inputs[0].audible
+        assert queued.meters.inputs[0].peak == 0.0
+
+        // Running a real muted block is the reference for what may reach the live chain.
+        let key = mode != .HostPush
+        clear_block(mut held[0])
+        process(mut rendered, blocked, mut held, [key, false], mut baseline)
+        assert peak(baseline[0]) == 0.0
+        let fresh = test_tone(1600.0, 0.12)
+        copy_block(mut input[0], fresh)
+        copy_block(mut held[0], fresh)
+        process(mut queued, s, mut input, [true, false], mut out)
+        process(mut rendered, s, mut held, [true, false], mut baseline)
+        assert out[0] == baseline[0]
+        assert queued.meters.inputs[0].audible
+    }
+}

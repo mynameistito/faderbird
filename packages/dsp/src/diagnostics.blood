@@ -1,4 +1,4 @@
-namespace dsp;
+namespace dsp
 
 pub const SELF_TEST_LIMITATION: str = "In-memory synthetic signal only. Does not verify physical microphones, speakers, virtual mic drivers, VST3 plugins, network, or OS audio endpoints."
 priv const SILENCE_CEILING: f32 = 1e-6

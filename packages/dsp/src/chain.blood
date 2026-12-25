@@ -1,5 +1,8 @@
 namespace dsp;
 
+@derive(Copy, Eq)
+priv enum ChainOutput { Live, MeterOnly, AwaitingInput }
+
 @derive(Copy)
 pub struct StageLevel {
     pub before: f32 = 0.0
@@ -79,20 +82,21 @@ pub fn Chain.reset_capture(mut s: Chain, c: mixmodel.Channel) {
     s.early = 0.0
     s.tail = 0.0
     s.output = .Live
-    s.noise = SpeechNoise {}
+    reset_suppression(mut s.noise)
     reset_echo(mut s.echo)
     s.configure(c)
 }
 
 pub fn Chain.configure(mut s: Chain, c: mixmodel.Channel) {
     prepare_echo(mut s.echo, mixmodel.active(c, .Echo))
+    prepare_suppression(mut s.noise, mixmodel.active(c, .Suppression))
     for fx in c.stages {
         let _ = s.update_bypass(fx)
     }
 }
 
 priv fn Chain.update_bypass(mut s: Chain, fx: mixmodel.Stage) -> bool {
-    let neutral = (fx.kind == .Pitch || fx.kind == .Reverb) && !fx.values.is_empty() && fx.values[0] == 0.0
+    let neutral = (fx.kind == .Pitch || fx.kind == .Reverb) && !fx.values.is_empty() && fx.values[0].to_f32() == 0.0
     let bypassed = !fx.on || neutral
     let idx = stage_index(fx.kind)
     if s.bypassed[idx] == bypassed { return bypassed }
@@ -102,7 +106,6 @@ priv fn Chain.update_bypass(mut s: Chain, fx: mixmodel.Stage) -> bool {
             .HighPass => { s.hp = Biquad {} },
             .LowPass => { s.lp = Biquad {} },
             .Eq => { s.eq = [Biquad {}; 3] },
-            .Suppression => { s.noise = SpeechNoise {} },
             .DeEss => {
                 s.sibilance = Biquad {}
                 s.split = [0.0; 2]
@@ -133,15 +136,25 @@ priv fn Chain.update_bypass(mut s: Chain, fx: mixmodel.Stage) -> bool {
     bypassed
 }
 
+priv fn close_chain(mut s: Chain) -> bool {
+    if s.output == .MeterOnly { return false }
+    // A close and reopen can arrive in the same edit queue without a drain block.
+    close_suppression(mut s.noise)
+    s.output = .MeterOnly
+    true
+}
+
 priv fn Chain.update_output(mut s: Chain, audible: bool, input_peak: f32) {
-    if s.output == .MeterOnly && audible {
+    if !audible {
+        let _ = close_chain(mut s)
+        return
+    }
+    if s.output == .MeterOnly {
         // Blocked input may be metered through the filters but its tails cannot be routed.
         s.clear_delays()
         s.clear_filters()
     }
-    s.output = if !audible { .MeterOnly }
-        else if s.output != .Live && input_peak == 0.0 { .AwaitingInput }
-        else { .Live }
+    s.output = if s.output != .Live && input_peak == 0.0 { .AwaitingInput } else { .Live }
 }
 
 priv fn Chain.run_gate(mut s: Chain, mut b: [f32], p: [f64]) {
@@ -149,7 +162,7 @@ priv fn Chain.run_gate(mut s: Chain, mut b: [f32], p: [f64]) {
     let low = amp(p[0].to_f32() - p[1].to_f32())
     let attack = coeff(p[2].to_f32())
     let release = coeff(p[4].to_f32())
-    let hold = (48.0 * p[3]).to_u64()
+    let hold = (48.0 * p[3].to_f32()).to_u64()
     for i in 0..BLOCK_FRAMES {
         let j = i * 2
         let threshold = if s.open { low } else { high }

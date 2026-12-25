@@ -1,0 +1,126 @@
+namespace dsp;
+
+priv const NOISE_WINDOW: u64 = 20
+priv const NOISE_WINDOWS: u64 = 8
+
+priv struct Noise {
+    input_tail: [[f32; 240]; 2] = [[0.0; 240]; 2]
+    output_tail: [[f32; 240]; 2] = [[0.0; 240]; 2]
+    power: [f32; 257] = [0.0; 257]
+    running_min: [f32; 257] = [std.f32.MAX; 257]
+    minima: [[f32; 257]; 8] = [[std.f32.MAX; 257]; 8]
+    gain: [f32; 257] = [1.0; 257]
+    count: u64 = 0
+}
+
+priv fn Noise.clear_overlap(mut n: Noise) {
+    n.input_tail = [[0.0; 240]; 2]
+    n.output_tail = [[0.0; 240]; 2]
+}
+
+// Stereo-linked, decision-directed Wiener gain with a 13 dB attenuation floor.
+// A rolling minimum follows stationary noise across levels independently in each bin.
+priv fn Noise.update_gain(mut n: Noise, left: [Complex], right: [Complex]) {
+    let completed = n.count % NOISE_WINDOW == NOISE_WINDOW - 1
+    let current_window = n.count / NOISE_WINDOW % NOISE_WINDOWS
+    for k in 0..SPEECH_BINS {
+        let observed = (power(left[k]) + power(right[k])) * 0.5
+        let smoothed = if n.count == 0 { observed } else { smooth(n.power[k], observed, 0.15) }
+        n.power[k] = smoothed
+        let minimum = n.running_min[k].min(smoothed)
+        n.running_min[k] = minimum
+        if completed {
+            n.minima[current_window][k] = minimum
+            n.running_min[k] = std.f32.MAX
+        }
+        let background = minimum
+        for w in 0..NOISE_WINDOWS { background = background.min(n.minima[w][k]) }
+        let noise = (3.10 * background).max(5e-7)
+        if n.count < NOISE_WINDOW && k >= 4 && k < SPEECH_BINS - 4 {
+            // Early voiced harmonics should get through before a room estimate is available.
+            let neighbor = (power(left[k - 4]) + power(left[k + 4]) + power(right[k - 4]) + power(right[k + 4])) * 0.25
+            if observed > 0.02 && observed > neighbor * 20.0 { noise = noise.min(observed * 0.08) }
+        }
+        // Averaging the posterior estimate keeps random noise peaks from reopening bins.
+        let posterior = ((0.30 * observed + 0.70 * smoothed) / noise - 1.0).max(0.0)
+        let prior = 0.35 * n.gain[k] * n.gain[k] * (smoothed / noise) + 0.65 * posterior
+        let target = (prior / (1.0 + prior)).max(0.22)
+        let speed: f32 = if target > n.gain[k] { 0.85 } else { 0.30 }
+        n.gain[k] = smooth(n.gain[k], target, speed)
+    }
+    n.count += 1
+}
+
+priv fn Noise.hop(mut n: Noise, plan: SpeechFft, window: [f32], mut b: [f32], offset: u64) {
+    let bins: [[Complex; 512]; 2] = [[Complex {}; 512]; 2]
+    for ch in 0..2 {
+        for i in 0..SPEECH_HOP {
+            let index = (offset + i) * 2 + ch
+            let fresh = finite(b[index]).clamp(-8.0, 8.0)
+            bins[ch][i].real = n.input_tail[ch][i] * window[i]
+            bins[ch][i + SPEECH_HOP].real = fresh * window[i + SPEECH_HOP]
+            n.input_tail[ch][i] = fresh
+        }
+        transform(plan, mut bins[ch], false)
+    }
+    n.update_gain(bins[0], bins[1])
+    for ch in 0..2 {
+        for k in 0..SPEECH_BINS {
+            bins[ch][k].real *= n.gain[k]
+            bins[ch][k].imag *= n.gain[k]
+        }
+        mirror_bins(mut bins[ch])
+        transform(plan, mut bins[ch], true)
+        for i in 0..SPEECH_HOP {
+            b[(offset + i) * 2 + ch] = finite(bins[ch][i].real * window[i] + n.output_tail[ch][i])
+            n.output_tail[ch][i] = flush_tiny(bins[ch][i + SPEECH_HOP].real * window[i + SPEECH_HOP])
+        }
+    }
+}
+
+priv struct SpeechNoise {
+    plan: Vec<SpeechFft> = []
+    window: [f32; 480] = [0.0; 480]
+    live: Noise = Noise {}
+    meter: Noise = Noise {}
+    meter_active: bool = false
+}
+
+priv fn prepare_suppression(mut n: SpeechNoise, enabled: bool) {
+    if enabled == !n.plan.is_empty() { return }
+    n.live = Noise {}
+    n.meter = Noise {}
+    n.meter_active = false
+    if enabled {
+        n.plan.push(speech_fft())
+        // A sine window with 50% overlap sums to unity after analysis and synthesis.
+        for i in 0..480 { n.window[i] = (std.f32.PI * (i.to_f32() + 0.5) / 480.0).sin() }
+    } else {
+        n.plan.clear()
+    }
+}
+
+priv fn reset_suppression(mut n: SpeechNoise) {
+    n.live = Noise {}
+    n.meter = Noise {}
+    n.meter_active = false
+}
+
+priv fn close_suppression(mut n: SpeechNoise) {
+    n.live.clear_overlap()
+}
+
+priv fn speech_noise(mut n: SpeechNoise, mut b: [f32], output: ChainOutput) {
+    if output == .Live {
+        n.live.hop(n.plan[0], n.window, mut b, 0)
+        n.live.hop(n.plan[0], n.window, mut b, SPEECH_HOP)
+    }
+    if output == .MeterOnly {
+        n.meter.hop(n.plan[0], n.window, mut b, 0)
+        n.meter.hop(n.plan[0], n.window, mut b, SPEECH_HOP)
+        n.meter_active = true
+    } else if n.meter_active {
+        n.meter.clear_overlap()
+        n.meter_active = false
+    }
+}

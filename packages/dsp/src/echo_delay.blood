@@ -1,0 +1,125 @@
+namespace dsp;
+
+priv const TRACK_DECIMATION: u64 = 8
+priv const TRACK_RING_MASK: u64 = 8191
+priv const TRACK_MAX_LAG: u64 = 3750
+priv const TRACK_WINDOW: u64 = 96
+priv const TRACK_BUDGET: u64 = 288
+
+priv struct DelayTracker {
+    render: Vec<f32> = []
+    capture: Vec<[f32; 2]> = []
+    scores: Vec<f32> = []
+    window: [f32; 96] = [0.0; 96]
+    previous_render: f32 = 0.0
+    previous_capture: [f32; 2] = [0.0; 2]
+    samples: u64 = 0
+    snapshot: u64 = 0
+    cursor: u64 = 0
+    limit: u64 = 0
+    window_power: f32 = 0.0
+    best: f32 = 0.0
+    best_lag: u64 = 0
+    candidate: Option<u64> = .None
+}
+
+priv fn delay_tracker() -> DelayTracker {
+    DelayTracker {
+        render: Vec.filled(TRACK_RING_MASK + 1, 0.0f32),
+        capture: Vec.filled(TRACK_RING_MASK + 1, [0.0f32; 2]),
+        scores: Vec.filled(TRACK_MAX_LAG + 1, 0.0f32)
+    }
+}
+
+priv fn reset_delay_tracker(mut t: DelayTracker) {
+    t.samples = 0
+    t.cursor = 0
+    t.candidate = .None
+    t.previous_render = 0.0
+    t.previous_capture = [0.0; 2]
+}
+
+priv fn lag_distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn DelayTracker.begin(mut t: DelayTracker) -> bool {
+    t.snapshot = t.samples - TRACK_WINDOW
+    t.limit = std.num.min(TRACK_MAX_LAG + 1, t.snapshot + 1)
+    let energies: [f32; 2] = [0.0; 2]
+    for i in 0..TRACK_WINDOW {
+        let sample = t.capture[(t.snapshot + i) & TRACK_RING_MASK]
+        energies[0] += sample[0] * sample[0]
+        energies[1] += sample[1] * sample[1]
+    }
+    let ch = if energies[0] >= energies[1] { 0u64 } else { 1u64 }
+    t.window_power = energies[ch]
+    if t.window_power < 1e-6 { return false }
+    for i in 0..TRACK_WINDOW { t.window[i] = t.capture[(t.snapshot + i) & TRACK_RING_MASK][ch] }
+    t.best = 0.0
+    t.best_lag = 0
+    true
+}
+
+priv fn DelayTracker.search(mut t: DelayTracker) -> Option<u64> {
+    if t.samples < TRACK_WINDOW || (t.cursor == 0 && !t.begin()) { return .None }
+    let end = std.num.min(t.limit, t.cursor + TRACK_BUDGET)
+    for lag in t.cursor..end {
+        let start = t.snapshot - lag
+        let dot: f32 = 0.0
+        let power: f32 = 0.0
+        for i in 0..TRACK_WINDOW {
+            let x = t.render[(start + i) & TRACK_RING_MASK]
+            dot += x * t.window[i]
+            power += x * x
+        }
+        let score = dot * dot / (t.window_power * power + 1e-10)
+        t.scores[lag] = score
+        if score > t.best {
+            t.best = score
+            t.best_lag = lag
+        }
+    }
+    t.cursor = if end == t.limit { 0 } else { end }
+    if t.cursor != 0 { return .None }
+
+    // Periodic render signals yield several comparable lags. Keep the current model.
+    for lag in 0..t.limit {
+        if lag_distance(lag, t.best_lag) > 2 && t.scores[lag] > t.best * 0.92 {
+            t.candidate = .None
+            return .None
+        }
+    }
+    if t.best < 0.26 {
+        t.candidate = .None
+        return .None
+    }
+    let confirmed = if t.candidate is .Some(previous) { lag_distance(previous, t.best_lag) <= 2 } else { false }
+    t.candidate = .Some(t.best_lag)
+    if confirmed { .Some(t.best_lag * TRACK_DECIMATION) } else { .None }
+}
+
+priv fn track_delay(mut t: DelayTracker, far: [f32], block: [f32], drain: bool) -> Option<u64> {
+    let available = far.len() == BLOCK_SAMPLES
+    for i in 0..BLOCK_FRAMES / TRACK_DECIMATION {
+        let reference: f32 = 0.0
+        let capture: [f32; 2] = [0.0; 2]
+        for j in 0..TRACK_DECIMATION {
+            let index = (i * TRACK_DECIMATION + j) * 2
+            if available { reference += mono(far[index], far[index + 1]).clamp(-8.0, 8.0) }
+            if !drain {
+                for ch in 0..2 { capture[ch] += finite(block[index + ch]).clamp(-8.0, 8.0) }
+            }
+        }
+        let index = t.samples & TRACK_RING_MASK
+        t.render[index] = (reference + t.previous_render) * 0.0625
+        t.capture[index] = [(capture[0] + t.previous_capture[0]) * 0.0625, (capture[1] + t.previous_capture[1]) * 0.0625]
+        t.previous_render = reference
+        t.previous_capture = capture
+        t.samples += 1
+    }
+    if drain || !available {
+        t.cursor = 0
+        t.candidate = .None
+        return .None
+    }
+    t.search()
+}

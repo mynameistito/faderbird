@@ -1,0 +1,90 @@
+namespace dsp;
+
+@derive(Copy)
+priv struct MixerTiming {
+    p50_ms: f64
+    p95_ms: f64
+    p99_ms: f64
+    max_ms: f64
+    late_blocks: u64
+    peak: f32
+}
+
+priv fn realtime_mix(channels: u64, samples: u64) -> MixerTiming needs { std.sys.Clock } {
+    let session = mixmodel.Session { outputs: [probe_bus("stereo"), probe_bus("mono")] }
+    session.outputs[1].mode = .Mono
+    session.outputs[1].gain = -3.0
+    let inputs: Vec<Vec<f32>> = []
+    for i in 0..channels {
+        let c = mixmodel.channel(mixmodel.Device { id: "mic$i", name: "Voice $i" }, 2)
+        c.mono = false
+        c.sends[1] = true
+        c.stages[stage_index(.Echo)].on = true
+        c.stages[stage_index(.Suppression)].on = true
+        c.stages[stage_index(.DeEss)].on = true
+        session.inputs.push(move c)
+        inputs.push(silence())
+    }
+    let engine = new_engine(session)
+    let far = silence()
+    let outputs: Vec<Vec<f32>> = [silence(), silence()]
+    let room = Vec.filled(32768, 0.0f32)
+    let seed: u32 = 23586
+    let position: u64 = 0
+    let timings: Vec<u64> = Vec.with_capacity(samples)
+    let warmup = if samples >= 800 { 120u64 } else { 0u64 }
+    let blocks = warmup + samples
+    let late: u64 = 0
+    let maximum: f32 = 0.0
+    for block in 0..blocks {
+        let bulk_delay = if block < blocks / 2 { 1800u64 } else { 6900u64 }
+        let envelope = if block % 30 < 20 { 0.15f32 } else { 0.0f32 }
+        for frame in 0..BLOCK_FRAMES {
+            let k = 2 * frame
+            let render = 0.24 * probe_random(mut seed)
+            room[position] = render
+            far[k] = render
+            far[k + 1] = render
+            for i in 0..channels {
+                let direct = room[(position + 32768 - bulk_delay - i * 11) % 32768]
+                let late_echo = room[(position + 32768 - bulk_delay - 1460 - i * 29) % 32768]
+                let time = (block * BLOCK_FRAMES + frame).to_f32() / 48000.0
+                let angle = std.f32.TAU * time * (170.0 + i.to_f32() * 32.0)
+                let near = envelope * (angle.sin() + 0.3 * (3.0 * angle).sin())
+                inputs[i][k] = near + 0.51 * direct + 0.23 * late_echo + 0.012 * probe_random(mut seed)
+                inputs[i][k + 1] = 0.8 * near + 0.48 * direct + 0.22 * late_echo + 0.010 * probe_random(mut seed)
+            }
+            position = (position + 1) % 32768
+        }
+        let start = std.sys.Clock.now()
+        process_with_io(mut engine, session, mut inputs, [], mut outputs, [], far, no_insert)
+        let duration = std.sys.Clock.now() - start
+        if block >= warmup {
+            timings.push(duration)
+            if duration >= 10_000_000 { late += 1 }
+            maximum = maximum.max(peak(outputs[0]))
+        }
+    }
+    timings.sort()
+    MixerTiming {
+        p50_ms: timings[samples / 2].to_f64() / 1e6,
+        p95_ms: timings[samples * 95 / 100].to_f64() / 1e6,
+        p99_ms: timings[samples * 99 / 100].to_f64() / 1e6,
+        max_ms: timings[samples - 1].to_f64() / 1e6,
+        late_blocks: late, peak: maximum
+    }
+}
+
+test "native real-time mixer budget on two and four active stereo channels" {
+    provide { std.sys.Host } {
+        let timed = std.sys.Env.var("FADERBIRD_DSP_BENCH").is_some()
+        for channels in [2u64, 4] {
+            let m = realtime_mix(channels, if timed { 800 } else { 16 })
+            assert m.peak > 0.05 && m.peak <= 0.9885
+            if timed {
+                std.sys.Stdio.eprintln("$channels channels over 800 blocks, milliseconds p50 ${m.p50_ms}, p95 ${m.p95_ms}, p99 ${m.p99_ms}, max ${m.max_ms}, late ${m.late_blocks}")
+                assert m.p99_ms < 10.0
+            }
+        }
+    }
+}

@@ -263,6 +263,23 @@ test "pitch doubles a test tone and reverb keeps separate stereo tap times" {
     assert (right + 0.1).abs() < 1e-6
 }
 
+test "pan and fractional synchronization delay preserve frame alignment across blocks" {
+    let c = effect_channel(.Pitch)
+    c.stages[0].values[0] = 1e-80
+    c.pan = 0.5
+    c.delay = 10.03125
+    let chain = new_chain(c)
+    let b = silence()
+    b[0] = 0.4
+    b[1] = -0.3
+    render_chain(mut chain, c, mut b, [])
+    assert peak(b) == 0.0
+    render_chain(mut chain, c, mut b, [])
+    assert b[0] == 0.0 && b[1] == 0.0
+    assert b[2] == 0.2 && b[3] == -0.3
+    assert b[4] == 0.0 && b[5] == 0.0
+}
+
 test "echo learns a delayed render reference and blocks capture when loopback is unavailable" {
     let c = probe_channel("voice", 1)
     let fx = mixmodel.stage(.Echo)
@@ -285,4 +302,177 @@ test "echo learns a delayed render reference and blocks capture when loopback is
     }
     assert e.meters.reference_ready
     assert peak(out[0]) < 0.01
+}
+
+@overflow(wrap)
+priv fn probe_random(mut state: u32) -> f32 {
+    state = state * 1664525 + 1013904223
+    (state >> 8).to_f32() / 8388608.0 - 1.0
+}
+
+test "spectral suppression learns louder room noise and preserves foreground stereo speech" {
+    let c = effect_channel(.Suppression)
+    let chain = new_chain(c)
+    let b = silence()
+    let seed: u32 = 297398
+    let noise_power: f64 = 0.0
+    let residual: f64 = 0.0
+    let voice_projection: f64 = 0.0
+    let voice_power: f64 = 0.0
+    for block in 0..125 {
+        for i in 0..BLOCK_FRAMES {
+            let t = (std.f32.TAU * 300.0 * i.to_f32() / 48000.0).sin()
+            let noise = probe_random(mut seed) * 0.035
+            if block >= 95 && block < 110 { noise_power += (noise * noise).to_f64() }
+            let sample = if block >= 110 { noise + 0.20 * t } else { noise }
+            b[i * 2] = sample
+            b[i * 2 + 1] = sample * -0.5
+        }
+        render_chain(mut chain, c, mut b, [])
+        if block < 95 { continue }
+        for i in 0..BLOCK_FRAMES {
+            let x = b[i * 2]
+            assert (b[i * 2 + 1] + x * 0.5).abs() < 1e-6
+            if block < 110 {
+                residual += (x * x).to_f64()
+            } else if block > 110 {
+                let delayed = (i + BLOCK_FRAMES - 240) % BLOCK_FRAMES
+                let voice = (std.f32.TAU * 300.0 * delayed.to_f32() / 48000.0).sin() * 0.20
+                voice_projection += (x * voice).to_f64()
+                voice_power += (voice * voice).to_f64()
+            }
+        }
+    }
+    assert residual < noise_power * 0.078
+    assert voice_projection > voice_power * 0.88
+}
+
+test "echo cancels late stereo reflections and preserves simultaneous near-end signal" {
+    let c = effect_channel(.Echo)
+    c.stages[0].values[0] = 25.0
+    let chain = new_chain(c)
+    let far = silence()
+    let b = silence()
+    let room = [0.0f32; 4096]
+    let pos: u64 = 0
+    let seed: u32 = 84131
+    let input_power: f64 = 0.0
+    let residual: f64 = 0.0
+    let original_voice: [f64; 2] = [0.0; 2]
+    let preserved_voice: [f64; 2] = [0.0; 2]
+    for block in 0..190 {
+        let talker = if block < 175 { 0u64 } else { 1u64 }
+        let near_level: f32 = if talker == 0 { 0.24 } else { 0.018 }
+        for i in 0..BLOCK_FRAMES {
+            let render = probe_random(mut seed) * 0.28
+            room[pos] = render
+            let direct = room[(pos + 4096 - 1063) % 4096]
+            let reflection = room[(pos + 4096 - 2187) % 4096]
+            let tail = room[(pos + 4096 - 3061) % 4096]
+            let near = if block >= 160 { (std.f32.TAU * 200.0 * i.to_f32() / 48000.0).sin() * near_level } else { 0.0 }
+            b[i * 2] = 0.55 * direct + 0.34 * reflection + 0.28 * tail + near
+            b[i * 2 + 1] = 0.36 * direct - 0.38 * reflection + 0.19 * tail - 0.7 * near
+            far[i * 2] = render
+            far[i * 2 + 1] = render
+            pos = (pos + 1) % 4096
+        }
+        if block >= 140 && block < 160 {
+            for x in b { input_power += (x * x).to_f64() }
+        }
+        render_chain(mut chain, c, mut b, far)
+        assert finite_block(b)
+        if block >= 140 && block < 160 {
+            for x in b { residual += (x * x).to_f64() }
+        } else if block >= 160 {
+            for i in 0..BLOCK_FRAMES {
+                let near = (std.f32.TAU * 200.0 * i.to_f32() / 48000.0).sin() * near_level
+                original_voice[talker] += (near * near * 1.49).to_f64()
+                preserved_voice[talker] += ((b[i * 2] - 0.7 * b[i * 2 + 1]) * near).to_f64()
+            }
+        }
+    }
+    assert residual < input_power * 0.004
+    assert (preserved_voice[0] / original_voice[0] - 1.0).abs() < 0.03
+    assert (preserved_voice[1] / original_voice[1] - 1.0).abs() < 0.08
+    clear_block(mut b)
+    render_chain(mut chain, c, mut b, far)
+    assert peak(b) == 0.0
+}
+
+test "speech overlap cannot route a previous mute interval or erase the first fresh voiced block" {
+    let c = effect_channel(.Suppression)
+    let echo = mixmodel.stage(.Echo)
+    echo.on = true
+    c.stages.push(move echo)
+    let s = mixmodel.Session { inputs: [move c], outputs: [probe_bus("main")] }
+    s.inputs[0].mute = true
+    let e = new_engine(s)
+    let voice = test_tone(800.0, 0.2)
+    let input: Vec<Vec<f32>> = [silence()]
+    let out: Vec<Vec<f32>> = [silence()]
+    let far = test_tone(1800.0, 0.15)
+    for _ in 0..6 {
+        copy_block(mut input[0], voice)
+        process_with_io(mut e, s, mut input, [], mut out, [.Primary], far, no_insert)
+        assert peak(out[0]) == 0.0
+    }
+    assert e.meters.inputs[0].processed > 0.05
+    s.inputs[0].mute = false
+    for _ in 0..2 {
+        process_with_io(mut e, s, mut input, [], mut out, [.Primary], far, no_insert)
+        assert peak(out[0]) == 0.0
+    }
+    copy_block(mut input[0], voice)
+    process_with_io(mut e, s, mut input, [], mut out, [.Primary], far, no_insert)
+    assert peak(out[0]) > 0.15
+}
+
+test "echo tracks large fractional delay changes beyond the configured cancellation window" {
+    let c = effect_channel(.Echo)
+    c.stages[0].values[0] = 25.0
+    let chain = new_chain(c)
+    let far = silence()
+    let b = silence()
+    let room = Vec.filled(32768, 0.0f32)
+    let pos: u64 = 0
+    let seed: u32 = 3491
+    let delays: [u64; 3] = [6013, 25793, 1811]
+    for delay in delays {
+        let dry: f64 = 0.0
+        let wet: f64 = 0.0
+        for block in 0..170 {
+            for i in 0..BLOCK_FRAMES {
+                let render = probe_random(mut seed) * 0.26
+                room[pos] = render
+                let direct = room[(pos + 32768 - delay) % 32768]
+                let reflection = room[(pos + 32768 - delay - 271) % 32768]
+                far[2 * i] = render
+                far[2 * i + 1] = render
+                b[2 * i] = 0.58 * direct + 0.19 * reflection
+                b[2 * i + 1] = -0.46 * direct + 0.25 * reflection
+                pos = (pos + 1) % 32768
+            }
+            if block >= 150 { for x in b { dry += (x * x).to_f64() } }
+            render_chain(mut chain, c, mut b, far)
+            if block >= 150 { for x in b { wet += (x * x).to_f64() } }
+        }
+        assert wet < dry * 0.01
+    }
+}
+
+test "speech suppression adds five milliseconds and echo adds no capture delay" {
+    for kind in [mixmodel.Fx.Suppression, mixmodel.Fx.Echo] {
+        let c = effect_channel(kind)
+        let chain = new_chain(c)
+        let b = silence()
+        b[0] = 0.4
+        b[1] = 0.4
+        render_chain(mut chain, c, mut b, [])
+        let peak_frame = 0u64
+        for i in 1..BLOCK_FRAMES {
+            if b[2 * i].abs() > b[2 * peak_frame].abs() { peak_frame = i }
+        }
+        let expected = if kind == .Suppression { 240 } else { 0 }
+        assert peak_frame == expected
+    }
 }

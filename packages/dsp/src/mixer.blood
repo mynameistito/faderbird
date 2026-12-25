@@ -126,6 +126,7 @@ pub struct Engine {
     priv ceilings: Vec<Ceiling>
     priv analyzers: Vec<Analyzer>
     priv paths: Vec<CapturePath>
+    priv pressed: Vec<bool>
     priv media_mix: Vec<f32>
     priv triggers: [bool; 480] = [false; 480]
     priv duck_gains: [f32; 480] = [1.0; 480]
@@ -142,6 +143,7 @@ pub fn new_engine(s: mixmodel.Session) -> Engine {
     let outputs = analyzers.len()
     Engine {
         chains, analyzers, media_mix: silence(), paths: Vec.filled(inputs, .Offline),
+        pressed: Vec.filled(inputs, false),
         ceilings: Vec.filled(outputs, Ceiling {}),
         meters: Meters {
             inputs: move input_meters,
@@ -174,6 +176,36 @@ priv fn Meters.reset_window(mut m: Meters) {
     }
 }
 
+priv fn Meters.extend_media(mut m: Meters, inputs: u64, outputs: u64) {
+    let old_inputs = m.inputs.len()
+    let old_outputs = m.outputs.len()
+    let media: Vec<Option<MediaPeak>> = Vec.filled(inputs * outputs, .None)
+    for bus in 0..old_outputs {
+        for i in 0..old_inputs { media[bus * inputs + i] = m.media[bus * old_inputs + i] }
+    }
+    m.media = move media
+}
+
+priv fn Engine.extend(mut e: Engine, next: mixmodel.Session) {
+    let inputs = next.inputs.len()
+    let outputs = next.outputs.len()
+    if inputs == e.chains.len() && outputs == e.ceilings.len() { return }
+    e.meters.extend_media(inputs, outputs)
+    for i in e.chains.len()..inputs {
+        e.chains.push(new_chain(next.inputs[i]))
+        e.paths.push(.Offline)
+        e.pressed.push(false)
+        e.meters.inputs.push(InputMeter { offline: true })
+    }
+    for _ in e.ceilings.len()..outputs {
+        e.ceilings.push(Ceiling {})
+        e.analyzers.push(new_analyzer())
+        e.meters.outputs.push(0.0)
+        e.meters.stereo_outputs.push(StereoMeter {})
+        e.meters.loudness.push(Loudness {})
+    }
+}
+
 priv fn Engine.clear_input_media(mut e: Engine, i: u64) {
     for bus in 0..e.ceilings.len() { e.meters.media[bus * e.chains.len() + i] = .None }
 }
@@ -193,7 +225,30 @@ pub fn Engine.reset_output(mut e: Engine, index: u64) {
     e.meters.loudness[index] = Loudness {}
 }
 
-priv fn stage_changed(a: [mixmodel.Stage], b: [mixmodel.Stage]) -> bool {
+/// Observe a capture gate closure even when no audio block runs before the gate reopens.
+pub fn Engine.close_input(mut e: Engine, index: u64) {
+    if index >= e.chains.len() || !close_chain(mut e.chains[index]) { return }
+    e.meters.inputs[index].audible = false
+    e.meters.inputs[index].peak = 0.0
+    e.meters.inputs[index].mono_peak = 0.0
+    e.meters.inputs[index].window.stereo = 0.0
+    e.meters.inputs[index].window.mono = 0.0
+    e.clear_input_media(index)
+}
+
+/// Flush an input's chain when its effective audition changes. The host owns its VST insert.
+pub fn Engine.reset_audition(mut e: Engine, index: u64, channel: mixmodel.Channel) {
+    if index >= e.chains.len() { return }
+    e.chains[index].reset_capture(channel)
+    let capture = e.paths[index]
+    let changes = e.meters.inputs[index].capture_changes
+    e.meters.inputs[index] = InputMeter {
+        backup: capture == .Backup, offline: capture == .Offline, capture_changes: changes
+    }
+    e.clear_input_media(index)
+}
+
+pub fn stage_changed(a: [mixmodel.Stage], b: [mixmodel.Stage]) -> bool {
     if a.len() != b.len() { return true }
     for i in 0..a.len() {
         if a[i].kind != b[i].kind || a[i].on != b[i].on || a[i].values.len() != b[i].values.len() { return true }
@@ -217,15 +272,24 @@ priv fn send_changed(a: mixmodel.Channel, b: mixmodel.Channel, bus: u64) -> bool
 }
 
 /// Apply every accepted edit, including edits superseded before the next audio block.
-/// The caller recreates the engine when input or output topology changes.
+/// The caller validates that existing stream indices are stable before reusing the engine.
 pub fn configure_engine(mut e: Engine, previous: mixmodel.Session, next: mixmodel.Session) {
-    if previous.inputs.len() != e.chains.len() || next.inputs.len() != e.chains.len()
-        || previous.outputs.len() != e.ceilings.len() || next.outputs.len() != e.ceilings.len() { return }
+    let old_inputs = previous.inputs.len()
+    let old_outputs = previous.outputs.len()
+    if old_inputs != e.chains.len() || next.inputs.len() < old_inputs
+        || old_outputs != e.ceilings.len() || next.outputs.len() < old_outputs { return }
+    e.extend(next)
     e.meters.edit += 1
     e.meters.reset_window()
-    for i in 0..e.chains.len() { e.chains[i].configure(next.inputs[i]) }
-    let solo_changed = any_solo(previous) != any_solo(next)
-    for j in 0..e.ceilings.len() {
+    let solo = any_solo(next)
+    let solo_changed = any_solo(previous) != solo
+    for i in 0..old_inputs {
+        let ch = next.inputs[i]
+        let key_closed = ch.key != 0 && ch.key == previous.inputs[i].key && ch.talk != e.pressed[i]
+        if ch.mute || (solo && !ch.solo) || key_closed { e.close_input(i) }
+        e.chains[i].configure(ch)
+    }
+    for j in 0..old_outputs {
         let old = previous.outputs[j]
         let output = next.outputs[j]
         if output.mute || output.duck_db <= 0.0 {
@@ -236,11 +300,14 @@ pub fn configure_engine(mut e: Engine, previous: mixmodel.Session, next: mixmode
         let changed = solo_changed || old.gain != output.gain || old.mute != output.mute
             || old.mode != output.mode || old.duck_db != output.duck_db || old.device != output.device
         if !changed {
-            for i in 0..e.chains.len() {
+            for i in 0..old_inputs {
                 if send_changed(previous.inputs[i], next.inputs[i], j) {
                     changed = true
                     break
                 }
+            }
+            for i in old_inputs..next.inputs.len() {
+                if sent(next.inputs[i], j) { changed = true }
             }
         }
         if changed { e.clear_bus_media(j) }
@@ -432,6 +499,7 @@ pub fn process_with_capture(mut e: Engine, s: mixmodel.Session, mut inputs: Vec<
     e.meters.reference_ready = reference_ready
     for i in 0..s.inputs.len() {
         let c = s.inputs[i]
+        e.pressed[i] = i < pressed.len() && pressed[i]
         let path: CapturePath = if i >= inputs.len() || inputs[i].len() != BLOCK_SAMPLES { .Offline }
             else if i < paths.len() { paths[i] }
             else { .Primary }
@@ -448,7 +516,7 @@ pub fn process_with_capture(mut e: Engine, s: mixmodel.Session, mut inputs: Vec<
             let count = std.num.min(BLOCK_FRAMES, blocked_frames[i]) * 2
             for j in 0..count { inputs[i][j] = 0.0 }
         }
-        let switches = mixmodel.Switches { any_solo: solo, pressed: i < pressed.len() && pressed[i] }
+        let switches = mixmodel.Switches { any_solo: solo, pressed: e.pressed[i] }
         let audible = !blocked && mixmodel.audible(c, switches)
         e.chains[i].configure(c)
         chain_run(mut e.chains[i], c, mut inputs[i], reference, audible, i, insert)
