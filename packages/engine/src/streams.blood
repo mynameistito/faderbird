@@ -90,6 +90,7 @@ priv fn blocked_on_reopen(mut src: Option<Source>) -> u64 needs { Audio, std.Uns
     }
 }
 
+@derive(Copy)
 priv enum OutputPoll { Capacity, Drain }
 
 priv fn poll_output(mut dest: Option<Sink>, mode: OutputPoll) -> bool

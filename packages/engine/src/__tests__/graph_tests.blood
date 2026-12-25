@@ -59,7 +59,7 @@ test "one queued mute and unmute masks only the captured prefix, even over empty
             configure_graph(mut g, move clean, .None)
             assert g.sources[0].audible && g.sources[0].primary.gate.closed && g.sources[0].backup.gate.closed
 
-            let gate = g.sources[0].primary.gate.clone()
+            let gate = g.sources[0].primary.gate
             CaptureGate.reopen(mut gate, 580)
             for _ in 0..9 { CaptureGate.consume(mut gate, false) }
             assert gate.remaining == 580 && gate.blocked == 0

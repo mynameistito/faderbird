@@ -33,6 +33,7 @@ priv fn zero(mut samples: Vec<f32>) {
 
 // A read can buffer a partial packet without yielding any frames. Count down
 // only what crossed the device boundary, independently on each capture path.
+@derive(Copy)
 priv struct CaptureGate {
     closed: bool = false
     remaining: u64 = 0
