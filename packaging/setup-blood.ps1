@@ -55,7 +55,7 @@ if ($IsWindows) {
 } else {
     tar -xzf $archive -C $toolchain
     $cc = if ($IsLinux) { 'clang-18' } else { 'clang' }
-    $clang = (Get-Command $cc -CommandType Application).Source
+    $clang = (Get-Command $cc -CommandType Application | Select-Object -First 1).Source
     "BLOOD_CC=$clang" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
 }
 if (!(Test-Path -LiteralPath (Join-Path $store 'sysroot.k2') -PathType Leaf)) {
