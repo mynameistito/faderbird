@@ -62,6 +62,8 @@ pub struct ShellExecute {
 }
 
 pub shareable extern service Windows {
+    fn join_audio(@ptr name: [u16], mut index: u32) -> u64 = "AvSetMmThreadCharacteristicsW"
+    fn leave_audio(handle: u64) -> i32 = "AvRevertMmThreadCharacteristics"
     fn interface_list_size(mut length: u32, guid: Guid, filter: u64, flags: u32) -> u32 = "CM_Get_Device_Interface_List_SizeW"
     fn interface_list(guid: Guid, filter: u64, @ptr mut list: [u16], length: u32, flags: u32) -> u32 = "CM_Get_Device_Interface_ListW"
     fn locate(mut instance: u32, @ptr id: [u16], flags: u32) -> u32 = "CM_Locate_DevNodeW"
@@ -101,6 +103,19 @@ pub const INVALID_HANDLE: u64 = 0xffffffffffffffff
 pub const CR_NO_SUCH_DEVNODE: u32 = 13
 priv const CR_BUFFER_SMALL: u32 = 26
 priv const ERROR_NO_MORE_ITEMS: u32 = 259
+
+// MMCSS registration is per thread and optional. A zero handle keeps normal scheduling.
+priv fn join_audio_thread() -> u64 needs { Windows } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let name = std.utf16.utf8_to_utf16("Audio")
+    name.push(0)
+    let index = 0u32
+    Windows.join_audio(name, mut index)
+}
+
+priv fn leave_audio_thread(handle: u64) needs { Windows } {
+    if std.os.target() is .Windows && handle != 0 { let _ = Windows.leave_audio(handle) }
+}
 
 pub fn windows_error(operation: str, code: u32) -> MicError {
     MicError { message: "$operation failed ($code)." }

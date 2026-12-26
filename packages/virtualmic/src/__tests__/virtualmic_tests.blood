@@ -227,28 +227,89 @@ test "feed rejects malformed blocks and never replays stale samples" {
     assert feed.sample(19 * BLOCK_SAMPLES) == 0
 }
 
-test "transport keeps only the newest block and clears pending audio on silence and stop" {
+test "catch-up writes remain audible in consecutive USB captures" {
+    provide { std.sys.Clock.Fixed } {
+        let transport = new_transport(.Connected(NAME))
+        defer release_transport(move transport)
+        transport.write(Vec.filled(BLOCK_SAMPLES, 0.25f32))?
+        transport.write(Vec.filled(BLOCK_SAMPLES, -0.5f32))?
+        let blocks = Vec.with_capacity<TransportBlock>(PENDING_BLOCKS)
+        let _ = take_request(transport.mailbox, mut blocks)
+        let feed = Feed.new()
+        publish_pending(mut feed, blocks, 0, 15000000)
+        let protocol = Protocol { imported: true }
+        for i in 0..2 {
+            let start = (FEED_LEAD + i) * BLOCK_NS
+            let capture = iso_request(i.to_u32() + 1, 80)
+            let _ = protocol.message(capture.view_of(), start)?
+            let reply = protocol.complete_due(feed, start + BLOCK_NS)
+            let expected: u16 = if i == 0 { 0x2000 } else { 0xc000 }
+            for at in 0..BLOCK_SAMPLES {
+                assert le16(reply.view_of(), 50 + 4 * at) == expected
+            }
+        }
+    }
+}
+
+test "catch-up audio expires when its assigned USB slot starts" {
+    for drain in [3u64, 4u64] {
+        let feed = Feed.new()
+        write_recent(mut feed, [0.25f32; 960], 0, 5000000)
+        write_recent(mut feed, [0.5f32; 960], 0, 5000000)
+        write_recent(mut feed, [0.75f32; 960], BLOCK_NS, drain * BLOCK_NS)
+        let protocol = Protocol { imported: true }
+        for i in 0..3 {
+            let start = (FEED_LEAD + i) * BLOCK_NS
+            let capture = iso_request(i.to_u32() + 1, 80)
+            let _ = protocol.message(capture.view_of(), start)?
+            let reply = protocol.complete_due(feed, start + BLOCK_NS)
+            let expected: u16 = if i == 2 && drain == 4 { 0 } else { ((i + 1) * 0x2000).to_u16() }
+            for at in 0..BLOCK_SAMPLES {
+                assert le16(reply.view_of(), 50 + 4 * at) == expected
+            }
+        }
+        assert feed.sample(5 * BLOCK_SAMPLES) == 0
+    }
+}
+
+test "short scheduling jitter preserves a still playable feed slot" {
+    let feed = Feed.new()
+    let first: [f32; 960] = [0.25; 960]
+    let second: [f32; 960] = [-0.5; 960]
+    write_recent(mut feed, first, 9000000, 9000000)
+    write_recent(mut feed, second, 20000000, 20000000)
+    assert feed.sample(2 * BLOCK_SAMPLES) == 0x20000000
+    assert feed.sample(3 * BLOCK_SAMPLES) == 0xc0000000
+    assert feed.sample(4 * BLOCK_SAMPLES) == 0
+}
+
+test "transport bounds pending audio and clears all blocks on silence and stop" {
     provide { std.sys.Clock.Fixed } {
         let transport = new_transport(.Connected(NAME))
         defer release_transport(move transport)
         let first = Vec.filled(960, 0.25f32)
         let second = Vec.filled(960, -0.5f32)
+        let blocks = Vec.with_capacity<TransportBlock>(PENDING_BLOCKS)
         transport.write(first)?
-        transport.write(second)?
-        let latest = take_request(transport.mailbox)
-        assert latest.pending is .Some(block) && block.samples[0] == -0.5
-        assert take_request(transport.mailbox).pending.is_none()
+        for _ in 0..PENDING_BLOCKS { transport.write(second)? }
+        let latest = take_request(transport.mailbox, mut blocks)
+        assert blocks.len() == PENDING_BLOCKS
+        for block in blocks { assert block.samples[0] == -0.5 }
+        let _ = take_request(transport.mailbox, mut blocks)
+        assert blocks.is_empty()
 
         transport.write(first)?
+        transport.write(second)?
         transport.silence()
-        let silent = take_request(transport.mailbox)
-        assert silent.pending.is_none() && silent.audio == latest.audio + 1
+        let silent = take_request(transport.mailbox, mut blocks)
+        assert blocks.is_empty() && silent.audio == latest.audio + 1
         assert transport.status() == .Connected(NAME)
 
         transport.write(first)?
+        transport.write(second)?
         transport.stop()
-        let stopped = take_request(transport.mailbox)
-        assert stopped.pending.is_none() && !stopped.running && stopped.connection == latest.connection + 1
+        let stopped = take_request(transport.mailbox, mut blocks)
+        assert blocks.is_empty() && !stopped.running && stopped.connection == latest.connection + 1
         assert transport.status() == .Stopped
         assert (try transport.write(first)).is_err()
     }
@@ -381,7 +442,8 @@ test "power event detaches loopback without a mixer command and leaves connect g
         defer release_transport(move idle)
         let start = try idle.start()
         assert start is .Err(error) && error.message == "Faderbird Mic is suspended."
-        let queued = take_request(idle.mailbox)
+        let blocks = Vec.with_capacity<TransportBlock>(PENDING_BLOCKS)
+        let queued = take_request(idle.mailbox, mut blocks)
         assert !queued.running && queued.connection == 0
     }
 }

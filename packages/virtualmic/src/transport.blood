@@ -5,13 +5,16 @@ priv struct TransportBlock {
     samples: [f32; 960]
 }
 
+// Keep the playable lead plus one catch-up block. Never build an unbounded backlog.
+priv const PENDING_BLOCKS: u64 = FEED_LEAD + 1
+
 priv struct Mailbox {
     closing: bool = false
     running: bool = false
     connection: u64 = 0
     audio: u64 = 0
     status: Status = .Stopped
-    pending: Option<TransportBlock> = .None
+    pending: Vec<TransportBlock> = Vec.with_capacity(PENDING_BLOCKS)
 }
 
 /// The mixer's borrowed handle. The transport task owns sockets and driver handles.
@@ -41,7 +44,7 @@ priv fn release_transport(move transport: Transport) {
 priv fn shutdown_transport(transport: Transport) {
     transport.mailbox.with { mut state =>
         state.closing = true
-        state.pending = .None
+        state.pending.clear()
     }
     transport.wake.close()
 }
@@ -63,7 +66,7 @@ pub fn Transport.start(transport: Transport) needs { Windows } fails { MicError 
         }
         state.connection += 1
         state.running = true
-        state.pending = .None
+        state.pending.clear()
         state.status = .Connecting
         true
     }
@@ -76,7 +79,7 @@ pub fn Transport.stop(transport: Transport) {
         if state.status is .Stopped { return }
         state.connection += 1
         state.running = false
-        state.pending = .None
+        state.pending.clear()
         state.status = .Stopped
     }
     let _ = transport.wake.try_send(true)
@@ -86,11 +89,11 @@ pub fn Transport.stop(transport: Transport) {
 pub fn Transport.silence(transport: Transport) {
     transport.mailbox.with { mut state =>
         state.audio += 1
-        state.pending = .None
+        state.pending.clear()
     }
 }
 
-/// Publish one stereo block. If the worker is behind, only the newest block is kept.
+/// Publish a stereo block without waiting for the USB/IP worker to consume it.
 pub fn Transport.write(transport: Transport, samples: Vec<f32>) needs { std.sys.Clock } fails { MicError } {
     if samples.len() != BLOCK_SAMPLES {
         fail MicError { message: "Expected $BLOCK_SAMPLES interleaved samples, received ${samples.len()}." }
@@ -103,24 +106,39 @@ pub fn Transport.write(transport: Transport, samples: Vec<f32>) needs { std.sys.
         if state.closing || !state.running {
             fail MicError { message: "Start Faderbird Mic before writing audio." }
         }
-        state.pending = .Some(TransportBlock { published, samples: pcm })
+        if state.pending.len() == PENDING_BLOCKS {
+            let _ = state.pending.remove(0) catch {
+                std.NotFound { .. } => fail MicError { message: "Could not advance the virtual microphone queue." },
+            }
+        }
+        state.pending.push(TransportBlock { published, samples: pcm })
     }
 }
 
+@derive(Copy)
 priv struct Request {
     closing: bool
     running: bool
     connection: u64
     audio: u64
-    pending: Option<TransportBlock>
 }
 
-priv fn take_request(mailbox: std.sync.Mutex<Mailbox>) -> Request {
+priv fn take_request(mailbox: std.sync.Mutex<Mailbox>, mut blocks: Vec<TransportBlock>) -> Request {
+    blocks.clear()
     mailbox.with { mut state =>
-        let pending = std.mem.replace(mut state.pending, .None)
+        // Swap preallocated buffers so PCM conversion happens outside the mixer lock.
+        std.mem.swap(mut state.pending, mut blocks)
         Request {
             closing: state.closing, running: state.running, connection: state.connection,
-            audio: state.audio, pending: move pending,
+            audio: state.audio,
+        }
+    }
+}
+
+priv fn publish_pending(mut feed: Feed, blocks: Vec<TransportBlock>, origin: u64, now: u64) {
+    for block in blocks {
+        if block.published >= origin && now >= block.published {
+            write_recent(mut feed, block.samples, block.published - origin, now - origin)
         }
     }
 }
@@ -131,7 +149,7 @@ priv fn report_status(mailbox: std.sync.Mutex<Mailbox>, status: Status, connecti
             state.status = status.clone()
             if status is .Failed(_) {
                 state.running = false
-                state.pending = .None
+                state.pending.clear()
             }
         }
     }
@@ -145,7 +163,7 @@ priv fn suspend_transport(mailbox: std.sync.Mutex<Mailbox>, power: PowerSignal, 
     mailbox.with { mut state =>
         state.connection += 1
         state.running = false
-        state.pending = .None
+        state.pending.clear()
         state.status = .Stopped
     }
     if !(mic.state is .Stopped) { detach_mic_socket(mut mic) }
@@ -157,9 +175,12 @@ priv fn suspend_transport(mailbox: std.sync.Mutex<Mailbox>, power: PowerSignal, 
 priv fn run_transport(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<bool>, move mic: Mic,
     power: PowerSignal = PowerSignal {})
     needs { Windows, std.sys.Clock, std.sys.Net } {
+    let task = join_audio_thread()
+    defer leave_audio_thread(task)
     defer Mic.close(move mic)
     let connection: u64 = 0
     let audio: u64 = 0
+    let blocks = Vec.with_capacity<TransportBlock>(PENDING_BLOCKS)
     while !std.tasks.scope_cancelled() {
         if power_requested(power) {
             if wake.is_closed() { return }
@@ -167,7 +188,7 @@ priv fn run_transport(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<b
             std.sys.Clock.sleep(std.time.millis(5))
             continue
         }
-        let request = take_request(mailbox)
+        let request = take_request(mailbox, mut blocks)
         if request.closing { return }
         if request.connection != connection {
             mic.stop()
@@ -185,11 +206,8 @@ priv fn run_transport(mailbox: std.sync.Mutex<Mailbox>, wake: std.sync.Channel<b
             audio = request.audio
             mic.silence()
         }
-        if request.pending is .Some(block) && mic.state is .Connecting | .Connected(_) {
-            let now = std.sys.Clock.now()
-            if block.published >= mic.origin && now >= block.published {
-                write_recent(mut mic.feed, block.samples, block.published - mic.origin, now - mic.origin)
-            }
+        if !blocks.is_empty() && mic.state is .Connecting | .Connected(_) {
+            publish_pending(mut mic.feed, blocks, mic.origin, std.sys.Clock.now())
         }
         let current = mailbox.with { mut state =>
             !state.closing && state.connection == connection && state.audio == audio
@@ -224,7 +242,11 @@ pub fn with_transport<R: ?Discard>(power: PowerSignal = PowerSignal {}, body: |T
             let mic = Mic.new()
             run_transport(mailbox, wake, move mic, power)
         }
-        let result = body(transport)
+        let result = {
+            let task = join_audio_thread()
+            defer leave_audio_thread(task)
+            body(transport)
+        }
         shutdown_transport(transport)
         std.tasks.Task.join_ok(move worker)
         result

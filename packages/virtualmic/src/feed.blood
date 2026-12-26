@@ -49,9 +49,12 @@ pub fn Feed.write(mut feed: Feed, samples: [f32], now: u64) fails { MicError } {
 
 priv fn write_recent(mut feed: Feed, samples: [f32], published: u64, now: u64) {
     let source = published / BLOCK_NS
-    if now / BLOCK_NS >= source + FEED_LEAD { return }
-    let next = std.num.max(source, feed.next ?? source)
-    if next > source + 1 { return }
+    let current = now / BLOCK_NS
+    // Keep phase across short delays. A catch-up write can own the next slot
+    // even after its nominal slot has started.
+    let queued = feed.next ?? source
+    let next = if queued + FEED_LEAD <= current { source } else { queued }
+    if next > source + 1 || current >= next + FEED_LEAD { return }
     store_block(mut feed, samples, next + FEED_LEAD)
 }
 

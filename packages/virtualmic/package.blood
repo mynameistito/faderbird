@@ -7,8 +7,9 @@ Package {
             "GetFileSizeEx", "ReadFile", "SetFilePointerEx", "WinVerifyTrust", "ShellExecuteExW",
             "CoInitializeEx", "CoUninitialize",
             "WaitForSingleObject", "GetExitCodeProcess", "CreateEventW", "SetEvent",
+            "AvSetMmThreadCharacteristicsW", "AvRevertMmThreadCharacteristics",
             "RtlMoveMemory", "RtlCopyMemory", "lstrcpyW",
         ]
-        windows: Link { libs: ["cfgmgr32", "setupapi", "kernel32", "shell32", "wintrust", "ole32"] }
+        windows: Link { libs: ["cfgmgr32", "setupapi", "kernel32", "shell32", "wintrust", "ole32", "avrt"] }
     }
 }
