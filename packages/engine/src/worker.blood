@@ -180,6 +180,33 @@ priv fn activate_pending(mut graph: Graph, studio: Studio, mut pending: Option<P
     true
 }
 
+@derive(Copy)
+priv struct MixClock {
+    deadline: u64 = 0
+    fragment_until: Option<u64> = .None
+}
+
+fn MixClock.advance(mut clock: MixClock, now: u64, buffered: Option<u64>) -> bool {
+    if buffered is .Some(frames) && frames < portable.FRAMES {
+        // Start at the first short read. Keep the expired deadline through an outage
+        // so silence stays on cadence even after playback backpressure.
+        let until = clock.fragment_until ?? (now + PERIOD)
+        if now < until {
+            clock.fragment_until = .Some(until)
+            return false
+        }
+    } else {
+        clock.fragment_until = .None
+    }
+    // Keep phase only across short stalls with another fresh block waiting.
+    // Every tick still checks commands, gates and playback capacity.
+    let refill = clock.deadline != 0 && now < clock.deadline + 3 * PERIOD &&
+        (buffered ?? 0) >= 2 * portable.FRAMES
+    let next = clock.deadline + PERIOD
+    clock.deadline = if now > next && !refill { now + PERIOD } else { next }
+    true
+}
+
 /// Own capture, render and insert handles on one native thread. USB/IP has
 /// an independent service loop so a slow endpoint open cannot block it.
 priv fn run(commands: std.sync.Channel<Command>, reports: std.sync.Channel<Snapshot>, mic: virtualmic.Transport)
@@ -189,7 +216,7 @@ priv fn run(commands: std.sync.Channel<Command>, reports: std.sync.Channel<Snaps
     let studio = new_studio()
     defer { close_studio(move studio) }
     let revision: u64 = 0
-    let next_block: u64 = 0
+    let clock = MixClock {}
     let next_studio: u64 = 0
     let next_report: u64 = 0
     let error: Option<str> = .None
@@ -246,17 +273,18 @@ priv fn run(commands: std.sync.Channel<Command>, reports: std.sync.Channel<Snaps
             }
         }
         let live = !graph.session.inputs.is_empty()
-        let due = live && now >= next_block
-        let render = due && master_ready(mut graph, now)
+        let due = live && now >= clock.deadline
+        let render = if due && master_ready(mut graph, now) {
+            let buffered: Option<u64> = if awaiting_block { .None } else { bridge_frames(graph) }
+            clock.advance(now, buffered)
+        } else { false }
         if render {
-            awaiting_block = false
-            // Do not burst stale blocks after slow device activation.
-            next_block = if now > next_block + PERIOD { now + PERIOD } else { next_block + PERIOD }
             capture_inputs(mut graph, now)
+            awaiting_block = false
         } else if due {
             observe_gates(mut graph)
             // A stalled output must not keep a guarded edit pending indefinitely.
-            if guarded.is_some() && now >= next_block + PERIOD * 4 {
+            if guarded.is_some() && now >= clock.deadline + PERIOD * 4 {
                 guarded = .None
                 next_report = 0
             }
@@ -292,7 +320,7 @@ priv fn run(commands: std.sync.Channel<Command>, reports: std.sync.Channel<Snaps
         }
         if pending.is_some() && activate_pending(mut graph, studio, mut pending) {
             awaiting_block = true
-            next_block = 0
+            clock = MixClock {}
             next_report = 0
         }
         let busy = studio_busy(studio)

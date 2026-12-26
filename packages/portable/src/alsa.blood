@@ -172,8 +172,8 @@ priv fn alsa_open(d: mixmodel.Device, input: bool) -> u64 needs { Alsa } fails {
         alsa_check(code, "Open ${d.name}")?
         errdefer { let _ = Alsa.pcm_close(handle) }
         let format = Alsa.pcm_format(c"FLOAT_LE")
-        // Five whole blocks let Pulse request 600-frame periods, allowing a 512-frame PipeWire quantum.
-        let latency_us: u32 = if bridge { 50000 } else { 40000 }
+        // Keep 600-frame Pulse periods on capture. Give the primed mix room for catch-up writes.
+        let latency_us: u32 = if name == MIX_PCM { 60000 } else if name == APPS_PCM { 50000 } else { 40000 }
         alsa_check(Alsa.pcm_configure(handle, format, ALSA_INTERLEAVED, 2, RATE, 1, latency_us),
             "Configure ${d.name} for 48 kHz stereo")?
         if input { alsa_check(Alsa.pcm_start(handle), "Start capture")? }

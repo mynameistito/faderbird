@@ -75,6 +75,18 @@ pub fn read(mut src: Source, mut samples: Vec<f32>) -> bool needs { Alsa, CoreAu
     false
 }
 
+/// Count complete and partial frames on a live private Apps-to-Mix route.
+pub fn bridge_frames(src: Source, output: mixmodel.Device) -> Option<u64> needs { Alsa, std.Unsafe } {
+    if std.os.target() is .Linux && src.bridge is .Live && output.id == "alsa:$MIX_PCM" {
+        provide { Alsa } {
+            // Let the normal capture path handle errors and recovery.
+            let available = Alsa.pcm_available(src.handle)
+            if available >= 0 { return .Some(src.filled / 2 + available.to_u64()) }
+        }
+    }
+    .None
+}
+
 /// Count capture frames already buffered when a muted input is reopened.
 pub fn blocked_on_reopen(mut src: Source) -> u64 needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
     if std.os.target() is .Linux { return alsa_capture_pending(mut src)? }
@@ -170,8 +182,8 @@ priv fn silent_block() -> Vec<f32> {
 priv fn playback_queue(id: str) -> PlaybackQueue {
     let samples = Vec.with_capacity<f32>(PLAYBACK_SAMPLES)
     for _ in 0..PLAYBACK_SAMPLES { samples.push(0.0) }
-    // Prime only the virtual mix with one silent block so a late write need not starve PipeWire.
-    let end = if id == "alsa:$MIX_PCM" { SAMPLES } else { 0 }
+    // Leave 30 ms ahead of the first mix so PipeWire can play through a late worker wakeup.
+    let end = if id == "alsa:$MIX_PCM" { 3 * SAMPLES } else { 0 }
     PlaybackQueue { samples, end }
 }
 

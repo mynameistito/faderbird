@@ -195,6 +195,14 @@ priv fn capture_inputs(mut g: Graph, now: u64) needs { Audio, std.Unsafe } {
     }
 }
 
+priv fn bridge_frames(g: Graph) -> Option<u64> needs { Audio, std.Unsafe } {
+    if g.sources.len() != 1 || g.destinations.len() != 1 || g.loopback.is_some() ||
+        g.session.inputs[0].fallback.is_some() || !g.sources[0].primary.health.ready ||
+        g.destinations[0].stream is .None { return .None }
+    let .Some(.Other(src)) = g.sources[0].primary.stream else { return .None }
+    portable.bridge_frames(src, g.session.outputs[0].device)
+}
+
 priv fn master_ready(mut g: Graph, now: u64) -> bool needs { Audio, std.Unsafe, std.sys.Clock } {
     let .Some(j) = mixmodel.main_output(g.session) else { return true }
     if mixmodel.is_mixer(g.session.outputs[j].device) || g.destinations[j].stream is .None { return true }

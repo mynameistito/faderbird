@@ -157,12 +157,15 @@ priv fn stereo_packet(left: f32, right: f32) -> Vec<f32> {
     block
 }
 
-test "PipeWire output queues one silent block ahead of the first mix" {
+test "PipeWire output keeps three silent blocks ahead of the first mix across short writes" {
     let queue = playback_queue("alsa:faderbird_mix")
     assert enqueue_samples(mut queue, stereo_packet(0.25, -0.5)) == 0
-    assert queued_samples(queue) == 2 * SAMPLES
-    for i in 0..SAMPLES { assert queue.samples[i] == 0.0 }
-    assert alsa_commit(mut queue, FRAMES.to_i64())? == FRAMES
+    assert queued_samples(queue) == 4 * SAMPLES
+    for i in 0..(3 * SAMPLES) { assert queue.samples[i] == 0.0 }
+    assert alsa_commit(mut queue, 256)? == 256
+    let remainder = 3 * FRAMES - 256
+    assert alsa_commit(mut queue, remainder.to_i64())? == remainder
+    assert queued_samples(queue) == SAMPLES
     assert queue.samples[queue.head] == 0.25 && queue.samples[queue.head + 1] == -0.5
 }
 
