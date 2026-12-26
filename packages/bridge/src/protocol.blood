@@ -2,7 +2,7 @@ namespace bridge
 
 
 pub const LIMIT: u64 = 131072
-pub const VERSION: str = "0.9.2"
+pub const VERSION: str = "0.10.0"
 pub const PROTOCOL_VERSION: str = "2025-11-25"
 priv const BUSY: str = "Faderbird is busy or closed. Check status before retrying."
 priv const OFFLINE: str = "Open Faderbird and check that its MCP server is running."
