@@ -154,9 +154,10 @@ priv fn alsa_open(d: mixmodel.Device, input: bool) -> u64 needs { Alsa } fails {
     }
     let name = d.id[5..d.id.len()].clone()
     let stream: i32 = if input { 1 } else { 0 }
+    let bridge = name == APPS_PCM || name == MIX_PCM
     provide { Alsa, std.mem.Arena } {
         let handle: u64 = 0
-        let code = if name == APPS_PCM || name == MIX_PCM {
+        let code = if bridge {
             if (name == APPS_PCM) != input {
                 fail Error { message: "PipeWire PCM has the opposite direction" }
             }
@@ -171,7 +172,9 @@ priv fn alsa_open(d: mixmodel.Device, input: bool) -> u64 needs { Alsa } fails {
         alsa_check(code, "Open ${d.name}")?
         errdefer { let _ = Alsa.pcm_close(handle) }
         let format = Alsa.pcm_format(c"FLOAT_LE")
-        alsa_check(Alsa.pcm_configure(handle, format, ALSA_INTERLEAVED, 2, RATE, 1, 40000),
+        // Five whole blocks let Pulse request 600-frame periods, allowing a 512-frame PipeWire quantum.
+        let latency_us: u32 = if bridge { 50000 } else { 40000 }
+        alsa_check(Alsa.pcm_configure(handle, format, ALSA_INTERLEAVED, 2, RATE, 1, latency_us),
             "Configure ${d.name} for 48 kHz stereo")?
         if input { alsa_check(Alsa.pcm_start(handle), "Start capture")? }
         handle
@@ -197,16 +200,46 @@ priv fn alsa_open_bridge(mut handle: u64, name: str, stream: i32) -> i32 needs {
     Alsa.pcm_open_local(mut handle, c"bridge", stream, ALSA_NONBLOCK, config)
 }
 
+@derive(Copy)
+priv enum BridgeCapture { Direct, Priming, Live }
+
+priv fn reset_capture(mut src: Source) {
+    src.filled = 0
+    if src.bridge is .Live { src.bridge = .Priming }
+}
+
+priv fn prime_bridge(mut src: Source, available: i64) -> bool needs { Alsa } fails { Error } {
+    if available < 0 {
+        let _ = alsa_recover(src.handle, available, true)?
+        return false
+    }
+    if available < FRAMES.to_i64() { return false }
+    // Leave one 10 ms block in the PCM for late Pulse deliveries. Wait at most one extra tick.
+    src.bridge = .Live
+    available >= (2 * FRAMES).to_i64()
+}
+
 priv fn alsa_read(mut src: Source, mut samples: Vec<f32>) -> bool needs { Alsa } fails { Error } {
     provide { Alsa } {
-        let got = Alsa.pcm_read(src.handle, mut src.block.items.slice_mut(src.filled, SAMPLES),
-            (SAMPLES - src.filled) / 2)
+        let handle = src.handle
+        if src.bridge is .Priming && !prime_bridge(mut src, Alsa.pcm_available(handle))? { return false }
+        alsa_read_block(mut src, mut samples, { mut target, frames => Alsa.pcm_read(handle, mut target, frames) })?
+    }
+}
+
+priv fn alsa_read_block(mut src: Source, mut samples: Vec<f32>, receive: (mut [f32], u64) -> i64)
+    -> bool needs { Alsa } fails { Error } {
+    // Drain short reads in this tick. Bound work even for a device returning one frame at a time.
+    for _ in 0..8 {
+        let remaining = (SAMPLES - src.filled) / 2
+        let got = receive(mut src.block.items.slice_mut(src.filled, SAMPLES), remaining)
         if got <= 0 {
-            if alsa_recover(src.handle, got, true)? { src.filled = 0 }
+            if alsa_recover(src.handle, got, true)? { reset_capture(mut src) }
             return false
         }
-        capture_complete(mut src, mut samples, got.to_u64())
+        if capture_complete(mut src, mut samples, got.to_u64()) { return true }
     }
+    false
 }
 
 priv fn capture_complete(mut src: Source, mut samples: Vec<f32>, frames: u64) -> bool {
@@ -278,7 +311,7 @@ priv fn alsa_capture_pending(mut src: Source) -> u64 needs { Alsa } fails { Erro
         if available != ALSA_XRUN { alsa_check(Alsa.pcm_drop(src.handle), "Discard queued ALSA capture")? }
         alsa_check(Alsa.pcm_prepare(src.handle), "Recover ALSA capture")?
         alsa_check(Alsa.pcm_start(src.handle), "Restart ALSA capture")?
-        src.filled = 0
+        reset_capture(mut src)
         0
     }
 }

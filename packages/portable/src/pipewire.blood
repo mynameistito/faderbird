@@ -133,6 +133,20 @@ pub fn pipewire_run(executable: str, args: Vec<str>, streams: Vec<u32>) -> u8
         let _ = pactl(["move-sink-input", "${stream.index}", APPS])?
         moved.push(stream.clone())
     }
+    if !moved.is_empty() {
+        // A successful move request can precede the session manager's routing decision.
+        // Only recheck the route. Repeating the move could override a user's new selection.
+        for attempt in 0..6 {
+            let .Some(id) = unconfirmed_route(pulse_streams()?, moved, apps_sink) else { break }
+            if attempt == 5 {
+                fail Error { message: "PipeWire did not route playback stream $id to Faderbird Apps. Check the stream and try again." }
+            }
+            let stop = std.sys.Signals.wait(signals, .Some(50000000)) catch {
+                std.sys.IoError { .. } => fail Error { message: "Wait for launcher termination signal" }
+            }
+            if stop is .Some(signal) { return (128 + signal.number()).to_u8() }
+        }
+    }
 
     let monitor_command = pulse_command(["subscribe"])
     std.sys.timeout(mut monitor_command, 0)
@@ -145,7 +159,8 @@ pub fn pipewire_run(executable: str, args: Vec<str>, streams: Vec<u32>) -> u8
 
     let child = std.sys.command(executable)
     child.args = args.clone()
-    child.env = .Some(child_environment(BRIDGE_ENV, "1"))
+    child.env = .Some(bridge_environment())
+    require_desktop_sink(pactl(["get-default-sink"])?)?
     let app = std.sys.spawn_io(child, std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
     }) catch {
@@ -161,15 +176,25 @@ pub fn pipewire_run(executable: str, args: Vec<str>, streams: Vec<u32>) -> u8
             std.sys.IoError { .. } => fail Error { message: "Read PipeWire subscription status" }
         }
         if monitored.is_some() { fail Error { message: "Lost the PipeWire subscription" } }
-        let sink = pactl(["get-default-sink"])?
-        if sink.is_empty() || sink == "@DEFAULT_SINK@" || sink == "auto_null" || sink == APPS || sink == MIX {
-            fail Error { message: "Lost the desktop playback device or the bridge became the system default" }
-        }
+        require_desktop_sink(pactl(["get-default-sink"])?)?
         let stop = std.sys.Signals.wait(signals, .Some(250000000)) catch {
             std.sys.IoError { .. } => fail Error { message: "Wait for launcher termination signal" }
         }
         if stop is .Some(signal) { return (128 + signal.number()).to_u8() }
     }
+}
+
+priv fn require_desktop_sink(sink: str) fails { Error } {
+    if sink.is_empty() || sink == "@DEFAULT_SINK@" || sink == "auto_null" || sink == APPS || sink == MIX {
+        fail Error { message: "Lost the desktop playback device or the bridge became the system default" }
+    }
+}
+
+priv fn bridge_environment() -> Vec<str> needs { std.sys.Env } {
+    let terms = child_environment(BRIDGE_ENV, "1")
+    // Mesa software rendering can otherwise occupy every core during a PipeWire deadline.
+    if std.sys.Env.var("LP_NUM_THREADS").is_none() { terms.push("LP_NUM_THREADS=1") }
+    terms
 }
 
 priv fn child_environment(key: str, value: str) -> Vec<str> needs { std.sys.Env } {
@@ -257,6 +282,14 @@ priv fn select_streams(active: Vec<PlaybackStream>, ids: Vec<u32>) -> Vec<Playba
         selected.push(move stream)
     }
     selected
+}
+
+priv fn unconfirmed_route(active: Vec<PlaybackStream>, moved: Vec<PlaybackStream>, apps: u32) -> Option<u32> {
+    for original in moved {
+        let .Some(current) = pulse_stream(active, original.index) else { return .Some(original.index) }
+        if current.sink != apps || !same_stream(current, original) { return .Some(original.index) }
+    }
+    .None
 }
 
 priv fn same_stream(current: PlaybackStream, original: PlaybackStream) -> bool {

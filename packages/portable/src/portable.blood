@@ -12,6 +12,7 @@ pub linear struct Source {
     priv handle: u64
     priv block: Vec<f32>
     priv filled: u64
+    priv bridge: BridgeCapture = .Direct
 }
 
 pub linear struct Sink {
@@ -52,12 +53,13 @@ pub fn scan() -> mixmodel.Devices needs { Alsa, CoreAudio, std.Unsafe, std.sys.E
 /// Use the same native thread for opening, processing, and closing a Core Audio stream.
 pub fn open_input(d: mixmodel.Device) -> Source needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
     let handle = open_device(d, true)?
-    Source { handle: handle, block: silent_block(), filled: 0 }
+    let bridge: BridgeCapture = if d.id == "alsa:$APPS_PCM" { .Priming } else { .Direct }
+    Source { handle, block: silent_block(), filled: 0, bridge }
 }
 
 pub fn open_output(d: mixmodel.Device) -> Sink needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
     let handle = open_device(d, false)?
-    let queue = if std.os.target() is .Linux { playback_queue() } else { PlaybackQueue {} }
+    let queue = if std.os.target() is .Linux { playback_queue(d.id) } else { PlaybackQueue {} }
     Sink { handle: handle, queue: queue }
 }
 
@@ -131,7 +133,7 @@ priv fn watch_playback(mut watch: PlaybackWatch, progress: u64, idle: bool, now:
 }
 
 pub fn close_input(move src: Source) needs { Alsa, CoreAudio, std.Unsafe } {
-    let Source { handle, block: _, filled: _ } = move src
+    let Source { handle, .. } = move src
     close_device(handle)
 }
 
@@ -165,10 +167,12 @@ priv fn silent_block() -> Vec<f32> {
     samples
 }
 
-priv fn playback_queue() -> PlaybackQueue {
+priv fn playback_queue(id: str) -> PlaybackQueue {
     let samples = Vec.with_capacity<f32>(PLAYBACK_SAMPLES)
     for _ in 0..PLAYBACK_SAMPLES { samples.push(0.0) }
-    PlaybackQueue { samples }
+    // Prime only the virtual mix with one silent block so a late write need not starve PipeWire.
+    let end = if id == "alsa:$MIX_PCM" { SAMPLES } else { 0 }
+    PlaybackQueue { samples, end }
 }
 
 priv fn queued_samples(queue: PlaybackQueue) -> u64 {

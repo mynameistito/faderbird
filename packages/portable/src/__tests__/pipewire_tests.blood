@@ -16,6 +16,23 @@ priv const PLAYBACK_JSON: str = """
 ]
 """
 
+test "PipeWire limits Mesa software rendering only for the desktop and respects an explicit worker count" {
+    provide { std.sys.Env.Empty } {
+        assert bridge_environment() == ["FADERBIRD_PIPEWIRE=1", "LP_NUM_THREADS=1"]
+        assert pulse_command(["info"]).env == .Some(["LC_ALL=C.UTF-8"])
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LP_NUM_THREADS", "0")
+        std.sys.Env.Test.set("FADERBIRD_PIPEWIRE", "0")
+        std.sys.Env.Test.set("PULSE_SERVER", "unix:/test/pulse")
+        let env = bridge_environment()
+        assert env.len() == 3
+        assert env.contains("LP_NUM_THREADS=0")
+        assert env.contains("FADERBIRD_PIPEWIRE=1")
+        assert env.contains("PULSE_SERVER=unix:/test/pulse")
+    }
+}
+
 test "PipeWire list decodes names and each channel level" {
     let streams = decode_streams(PLAYBACK_JSON)?
     assert streams.len() == 2
@@ -36,6 +53,34 @@ test "PipeWire selection preserves order, deduplicates, and rejects a disappeare
     assert (try select_streams(active, [42, 99])).is_err()
     let unbound = decode_streams(r#"[{"index":9,"sink":4294967295,"volume":{},"properties":{}}]"#)?
     assert (try select_streams(unbound, [9])).is_err()
+}
+
+test "PipeWire confirms every requested move against the original stream before launch" {
+    let active = decode_streams(PLAYBACK_JSON)?
+    active[1].properties.insert("object.serial", "323")
+    let selected = select_streams(active, [42, 7])?
+    assert unconfirmed_route(active, [], 100).is_none()
+    assert unconfirmed_route(active, selected, 100) == .Some(42)
+    active[0].sink = 100
+    assert unconfirmed_route(active, selected, 100) == .Some(7)
+    active[1].sink = 100
+    assert unconfirmed_route(active, selected, 100).is_none()
+    assert unconfirmed_route([active[0].clone()], selected, 100) == .Some(7)
+    active[1].properties.insert("object.serial", "445")
+    assert unconfirmed_route(active, selected, 100) == .Some(7)
+}
+
+test "PipeWire rejects a bridge default even after the selected stream reaches Faderbird Apps" {
+    let active = decode_streams(PLAYBACK_JSON)?
+    let selected = select_streams(active, [42])?
+    require_desktop_sink("alsa_output.headphones")?
+
+    active[0].sink = 100
+    assert unconfirmed_route(active, selected, 100).is_none()
+    for sink in ["faderbird_apps", "faderbird_mix", "auto_null", "@DEFAULT_SINK@", ""] {
+        assert (try require_desktop_sink(sink)).is_err()
+    }
+    require_desktop_sink("alsa_output.speakers")?
 }
 
 test "PipeWire restoration rejects reused stream IDs and modules with a different target" {

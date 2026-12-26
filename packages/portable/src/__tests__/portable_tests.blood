@@ -18,8 +18,73 @@ test "capture preserves caller samples until a complete stereo block" {
     assert block[SAMPLES - 2] == -0.25
     assert block[SAMPLES - 1] == 0.5
     assert src.filled == 0
-    let Source { handle, block: _, filled: _ } = move src
+    let Source { handle, .. } = move src
     assert handle == 0
+}
+
+@target(os: "linux")
+test "PipeWire starts with one spare capture block and primes again after recovery" {
+    provide { Alsa } {
+        let src = Source { handle: 0, block: silent_block(), filled: 0, bridge: .Priming }
+        defer { let Source { .. } = move src }
+        assert !prime_bridge(mut src, ALSA_AGAIN)?
+        assert !prime_bridge(mut src, 256)?
+        assert src.bridge is .Priming
+        assert !prime_bridge(mut src, 480)?
+        assert src.bridge is .Live
+        reset_capture(mut src)
+        assert src.bridge is .Priming
+        assert prime_bridge(mut src, 960)?
+        assert src.bridge is .Live
+    }
+}
+
+@target(os: "linux")
+test "ALSA assembles 256 and 224 available frames in one render tick" {
+    provide { Alsa } {
+        let src = Source { handle: 0, block: silent_block(), filled: 0 }
+        defer { let Source { .. } = move src }
+        let block = silent_block()
+        let complete = alsa_read_block(mut src, mut block, { mut target, frames =>
+            if frames == FRAMES {
+                target[0] = 0.25
+                target[511] = -0.25
+                256
+            } else if frames == 224 {
+                target[0] = 0.5
+                target[447] = -0.5
+                224
+            } else { ALSA_AGAIN }
+        })?
+        assert complete
+        assert block[0] == 0.25 && block[511] == -0.25
+        assert block[512] == 0.5 && block[SAMPLES - 1] == -0.5
+        assert src.filled == 0
+    }
+}
+
+@target(os: "linux")
+test "ALSA stops on EAGAIN and retains partial capture without publishing it" {
+    provide { Alsa } {
+        let src = Source { handle: 0, block: silent_block(), filled: 0 }
+        defer { let Source { .. } = move src }
+        let block = silent_block()
+        let reads: u64 = 0
+        let complete = alsa_read_block(mut src, mut block, { mut target, frames =>
+            reads += 1
+            if frames == FRAMES {
+                target[0] = 0.25
+                256
+            } else { ALSA_AGAIN }
+        })?
+        assert !complete && reads == 2 && src.filled == 512 && block[0] == 0.0
+        assert alsa_read_block(mut src, mut block, { mut target, frames =>
+            target[0] = 0.5
+            frames.to_i64()
+        })?
+        assert block[0] == 0.25 && block[512] == 0.5
+        assert src.filled == 0
+    }
 }
 
 test "a callback larger than the Core Audio ring discards complete old frames" {
@@ -92,8 +157,17 @@ priv fn stereo_packet(left: f32, right: f32) -> Vec<f32> {
     block
 }
 
+test "PipeWire output queues one silent block ahead of the first mix" {
+    let queue = playback_queue("alsa:faderbird_mix")
+    assert enqueue_samples(mut queue, stereo_packet(0.25, -0.5)) == 0
+    assert queued_samples(queue) == 2 * SAMPLES
+    for i in 0..SAMPLES { assert queue.samples[i] == 0.0 }
+    assert alsa_commit(mut queue, FRAMES.to_i64())? == FRAMES
+    assert queue.samples[queue.head] == 0.25 && queue.samples[queue.head + 1] == -0.5
+}
+
 test "ALSA short writes and EAGAIN retain distinct stereo packets in order" {
-    let queue = playback_queue()
+    let queue = playback_queue("alsa:default")
     assert enqueue_samples(mut queue, stereo_packet(0.25, -0.5)) == 0
     assert alsa_commit(mut queue, 137)? == 137
     assert alsa_commit(mut queue, ALSA_AGAIN)? == 0
@@ -112,7 +186,7 @@ test "ALSA short writes and EAGAIN retain distinct stereo packets in order" {
 }
 
 test "ALSA backpressure compacts the queue, preserves partial writes and reports only missing frames" {
-    let queue = playback_queue()
+    let queue = playback_queue("alsa:default")
     assert enqueue_samples(mut queue, stereo_packet(0.25, -0.5)) == 0
     for _ in 0..7 { assert enqueue_samples(mut queue, stereo_packet(-0.125, 0.75)) == 0 }
     assert enqueue_samples(mut queue, stereo_packet(1.0, -1.0)) == FRAMES
@@ -185,6 +259,11 @@ test "Linux ALSA null PCM opens, transfers a block, and closes without speakers"
             assert available >= 0
             assert blocked_on_reopen(mut src)? == available.to_u64() + 1
             assert read(mut src, mut samples)?
+            assert samples[0] == 0.25 && samples[1] == -0.5
+            src.filled = 512
+            assert !alsa_read_block(mut src, mut samples, { mut _, _ => ALSA_XRUN })?
+            assert src.filled == 0
+            assert src.bridge is .Direct
             assert samples[0] == 0.25 && samples[1] == -0.5
             assert (try write(mut sink, [])).is_err()
             let short: Vec<f32> = []

@@ -101,11 +101,15 @@ The DEB includes `faderbird-pipewire`. On Ubuntu with PipeWire and its PulseAudi
 
 1. Start playback in the apps you want to mix. Run `faderbird-pipewire list` to see playback stream IDs, channel volumes and names. IDs can change when playback restarts.
 2. Optionally run `faderbird-pipewire volume 56 65` to set stream 56 to 65%. This changes system stream volume and stays in effect after exit.
-3. Run `faderbird-pipewire run 56 61` with your own IDs, or omit the IDs for a mic-only session. Selected streams leave their usual outputs and share one **Faderbird Apps** input. Leave call playback out to avoid echo.
+3. Run `faderbird-pipewire run 56 61` with your own IDs, or omit the IDs for a mic-only session. Selected streams leave their usual outputs and share one **Faderbird Apps** input. Leave call playback out to avoid echo. If the launcher cannot confirm every move, it attempts to restore the streams it moved and exits. Run `faderbird-pipewire list` again to check the IDs.
 4. In **Routing**, add **Faderbird Apps** and/or your physical mic as inputs and **Faderbird Mix** as the output. Enable the desired sends in **Mixer** and choose **Start mix**. Add a separate headphone send to hear the apps locally.
 5. Select **Faderbird_Mic** in your call app and test it. Keep the terminal open. Quitting Faderbird removes the temporary devices and attempts to return each still-routed stream to its previous output. **Stop mix** alone leaves the devices connected.
 
 The launcher adds temporary devices to Faderbird’s ALSA configuration. Keep your headphones or speakers connected. If PipeWire switches the default output to a bridge device, the launcher closes Faderbird to limit unintended sharing. Audio can pass through during the switch. If the launcher is forcibly killed and devices remain, log out and back in to reset the session.
+
+The bridge requests 50 ms buffers for its two virtual devices. To absorb late packets, **Faderbird Apps** can wait one extra 10 ms block at startup and **Faderbird Mix** starts with one 10 ms block of silence. This adds some latency. Physical devices keep their usual buffers, and PipeWire still chooses the session’s processing interval.
+
+On systems using Mesa software rendering, the launcher defaults to one rendering worker for the Faderbird window to leave CPU time for audio. It respects an existing `LP_NUM_THREADS` setting.
 
 **On macOS or Linux with an existing virtual device**
 
