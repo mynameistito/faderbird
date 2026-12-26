@@ -1,0 +1,160 @@
+namespace engine
+
+priv fn graph_session() -> mixmodel.Session {
+    let source = mixmodel.Device { id: "mic", name: "Mic" }
+    let phones = mixmodel.Device { id: "phones", name: "Headphones" }
+    mixmodel.Session {
+        inputs: [mixmodel.Channel { source, mono: false, stages: [], sends: [true] }],
+        outputs: [mixmodel.Bus { device: phones }]
+    }
+}
+
+test "worker send guard rejects a rebuilt or switched capture" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host } {
+            let s = graph_session()
+            s.inputs[0].fallback = .Some(mixmodel.Device { id: "backup", name: "Backup" })
+            s.inputs[0].send_gain = [0.0]
+            mixmodel.add_bus(mut s, mixmodel.Device { id: "spare", name: "Unused" })
+            let g = new_graph(s.clone())
+            defer { close_graph(move g) }
+            g.paths[0] = .Primary
+            process_inputs(mut g)
+            let before = capture_identity(g.generation, g.mixer.meters.inputs[0])
+            let guards: Vec<SendGuard> = [SendGuard { input: "mic", capture: before }]
+            assert guards_current(g, guards)
+
+            mixmodel.remove_bus(mut s, 1)?
+            configure_graph(mut g, move s, .None)
+            g.paths[0] = .Primary
+            process_inputs(mut g)
+            let rebuilt = capture_identity(g.generation, g.mixer.meters.inputs[0])
+            assert before.changes == rebuilt.changes && before.path == rebuilt.path
+            assert !guards_current(g, guards)
+
+            let reviewed: Vec<SendGuard> = [SendGuard { input: "mic", capture: rebuilt }]
+            assert guards_current(g, reviewed)
+            g.paths[0] = .Backup
+            assert !guards_current(g, reviewed)
+            process_inputs(mut g)
+            g.paths[0] = .Primary
+            process_inputs(mut g)
+            assert !guards_current(g, reviewed)
+        }
+    }
+}
+
+test "one queued mute and unmute masks only the captured prefix, even over empty reads" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host } {
+            let clean = graph_session()
+            let g = new_graph(clean.clone())
+            defer { close_graph(move g) }
+            observe_gates(mut g)
+            g.paths[0] = .Primary
+            g.sources[0].path = .Primary
+            let muted = clean.clone()
+            muted.inputs[0].mute = true
+            configure_graph(mut g, move muted, .None)
+            configure_graph(mut g, move clean, .None)
+            assert g.sources[0].audible && g.sources[0].primary.gate.closed && g.sources[0].backup.gate.closed
+
+            let gate = g.sources[0].primary.gate
+            CaptureGate.reopen(mut gate, 580)
+            for _ in 0..9 { CaptureGate.consume(mut gate, false) }
+            assert gate.remaining == 580 && gate.blocked == 0
+            CaptureGate.consume(mut gate, true)
+            g.blocked[0] = gate.blocked
+            g.inputs[0] = Vec.filled(dsp.BLOCK_SAMPLES, 0.45f32)
+            process_inputs(mut g)
+            for sample in g.outputs[0] { assert sample == 0.0 }
+            for _ in 0..9 { CaptureGate.consume(mut gate, false) }
+            assert gate.remaining == 100
+            CaptureGate.consume(mut gate, true)
+            g.blocked[0] = gate.blocked
+            g.inputs[0] = Vec.filled(dsp.BLOCK_SAMPLES, 0.15f32)
+            for i in 0..200 { g.inputs[0][i] = 0.6 }
+            process_inputs(mut g)
+            assert g.mixer.meters.inputs[0].raw == 0.6
+            for i in 0..200 { assert g.outputs[0][i] == 0.0 }
+            assert g.outputs[0][200] == 0.15 && g.outputs[0][201] == 0.15
+            assert gate.remaining == 0
+        }
+    }
+}
+
+test "appending an unconnected bus leaves the current capture, delay and meters running" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host } {
+            let s = graph_session()
+            s.inputs[0].delay = 10.0
+            let g = new_graph(s.clone())
+            defer { close_graph(move g) }
+            g.paths[0] = .Primary
+            g.sources[0].primary.health.last_packet = 47
+            g.inputs[0][20] = 0.25
+            process_inputs(mut g)
+            assert g.outputs[0][20] == 0.0
+            let generation = g.generation
+            s.outputs.push(mixmodel.Bus { device: mixmodel.Device { id: "spare", name: "Unused" } })
+            s.inputs[0].sends.push(false)
+            configure_graph(mut g, move s, .None)
+            assert g.generation == generation
+            assert g.sources[0].primary.health.last_packet == 47
+            zero(mut g.inputs[0])
+            process_inputs(mut g)
+            assert g.mixer.meters.frames == 960
+            assert g.outputs[0][20] == 0.25
+            for sample in g.outputs[1] { assert sample == 0.0 }
+        }
+    }
+}
+
+test "switching presets discards old delayed audio while Keep preserves the heard sound" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host } {
+            let s = graph_session()
+            s.inputs[0].delay = 10.0
+            let g = new_graph(s.clone())
+            defer { close_graph(move g) }
+            g.paths[0] = .Primary
+            g.inputs[0][100] = 0.25
+            process_inputs(mut g)
+            let high = mixmodel.stage(.HighPass)
+            high.on = false
+            s.inputs[0].stages.push(move high)
+            configure_graph(mut g, s.clone(), .Some(Audition { input: "mic", preset: "Preview" }))
+            zero(mut g.inputs[0])
+            g.inputs[0][150] = 0.5
+            process_inputs(mut g)
+            assert g.outputs[0][100] == 0.0
+            configure_graph(mut g, move s, .None)
+            zero(mut g.inputs[0])
+            process_inputs(mut g)
+            assert g.outputs[0][150] == 0.5
+        }
+    }
+}
+
+test "a pending loopback graph is silent until comparison playback drains" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host, std.tasks.PoolTasks } {
+            let studio = new_studio()
+            defer { close_studio(move studio) }
+            prepare_comparison(mut studio)?
+            let g = new_graph(graph_session())
+            defer { close_graph(move g) }
+            let next = graph_session()
+            next.inputs[0].source = mixmodel.loopback(comparison_phones())
+            next.outputs[0].device = mixmodel.virtual_mic()
+            let pending = virtualmic.with_transport { mic =>
+                apply_mix(mut g, mut studio, mic, next.clone(), .None)
+            }
+            assert pending.is_some() && g.session.inputs.is_empty()
+            assert !activate_pending(mut g, studio, mut pending)
+            advance_playback(mut studio, 40, false, { mut _sink, _samples => assert false }, { mut _sink => true })
+            assert activate_pending(mut g, studio, mut pending)
+            assert pending.is_none() && g.session.inputs[0].source == next.inputs[0].source
+        }
+    }
+}

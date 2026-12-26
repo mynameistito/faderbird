@@ -1,0 +1,425 @@
+namespace desk
+
+priv const GUIDE_TITLES: [str; 6] = ["Choose your microphone", "Connect an output", "Review mute and send", "Start the mix", "Speak and verify signal", "Select endpoint in your call app"]
+priv const GUIDE_LABELS: [str; 6] = ["Choose mic", "Output setup", "Mute & send", "Start mix", "Verify signal", "Call app"]
+
+@derive(Copy)
+pub struct GuideReading {
+    pub edit: u64
+    pub frame: u64
+    pub capture_changes: u64
+    pub capture_revision: u64
+    pub last_missed: u64
+    pub passing: bool
+}
+
+struct GuideProof {
+    input: str = ""
+    output: str = ""
+    reading: Option<GuideReading> = .None
+}
+
+@derive(Eq)
+enum GuideAddition { Input(str), Output(str) }
+
+fn queue_guide_addition(s: State, mut local: Local, move addition: GuideAddition) {
+    if local.page != .Setup || local.guide_additions.contains(addition) { return }
+    let request = match addition {
+        .Input(id) => {
+            if input_index(s, id).is_some() { return }
+            action("add_input", arg("input", id))
+        },
+        .Output(id) => {
+            if output_index(s, id).is_some() { return }
+            action("add_output", arg("output", id))
+        },
+    }
+    local.actions.push(move request)
+    local.guide_additions.push(move addition)
+}
+
+priv fn observe_guide_additions(s: State, mut local: Local) {
+    // The app applies edits between ticks. Desktop automation can stage an edit
+    // before the current tick, so wait for the outgoing actions to be drained.
+    if !local.actions.is_empty() { return }
+    for addition in move std.mem.take(mut local.guide_additions) {
+        match move addition {
+            .Input(id) => {
+                if input_index(s, id).is_some() {
+                    handle(mut local, .Input(move id))
+                    local.guide_skipped[0] = false
+                }
+            },
+            .Output(id) => {
+                if output_index(s, id).is_some() {
+                    handle(mut local, .Output(move id))
+                    local.guide_skipped[1] = false
+                }
+            },
+        }
+    }
+}
+
+fn observe_guide(s: State, mut local: Local) {
+    if local.page != .Setup {
+        local.guide_proof = GuideProof {}
+        return
+    }
+    observe_guide_additions(s, mut local)
+    let route = wf_current_guide_route(s, local)
+    if route is .Some(path) {
+        if wf_guide_latched(local.guide_proof, path) { return }
+        if path.guide_reading is .Some(reading) {
+            if local.guide_step == 4 && reading.passing && path.first_call_raw && path.first_call_signal {
+                local.guide_proof = GuideProof { input: path.input.clone(), output: path.output.clone(), reading: .Some(reading) }
+                return
+            }
+        }
+    }
+    local.guide_proof = GuideProof {}
+}
+
+priv fn wf_current_guide_route(s: State, local: Local) -> Option<RouteMeter> {
+    let .Some(i) = wf_guide_input(s, local) else { return .None }
+    let .Some(j) = wf_guide_output(s, local) else { return .None }
+    wf_route(s, s.session.inputs[i].source.id, s.session.outputs[j].device.id)
+}
+
+priv fn wf_guide_latched(proof: GuideProof, route: RouteMeter) -> bool {
+    if proof.input != route.input || proof.output != route.output { return false }
+    let .Some(verified) = proof.reading else { return false }
+    let .Some(current) = route.guide_reading else { return false }
+    current.passing && current.edit == verified.edit && current.frame >= verified.frame && current.last_missed <= verified.frame &&
+        current.capture_changes == verified.capture_changes && current.capture_revision == verified.capture_revision
+}
+
+fn setup(s: State, local: Local, mut v: ui.View<Msg>) {
+    let step = std.num.min<u64>(local.guide_step, 5)
+    let input = wf_guide_input(s, local)
+    let output = wf_guide_output(s, local)
+    let ready = wf_guide_ready(s, local, step)
+    v.row("first-call", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        let side = panel(mut v, fixed(292.0), .Fill)
+        v.col("guideSidebar", side) { mut v =>
+            v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                heading(mut v, "First call")
+                wf_value(mut v, "progress", "${step + 1} / 6", MUTED)
+            }
+            note(mut v, "intro", "Optional checklist. Nothing activates or unmutes automatically.")
+            v.scroll("guideSteps", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                for i in 0..GUIDE_TITLES.len() {
+                    let current = i == step
+                    let checked = wf_guide_ready(s, local, i)
+                    let badge = if checked { "READY" } else if local.guide_skipped[i] { "SKIPPED" } else if current { "NOW" } else { "PENDING" }
+                    let ink = if checked { MINT } else if current { WF_AMBER } else { WF_DIM }
+                    let box = wf_card(mut v, current, true, 10.0)
+                    v.row("guideStep$i", ui.Box { align: .Center, ..box }) { mut v =>
+                        v.on_click(.Guide(i))
+                        v.describe(if current { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${GUIDE_TITLES[i]} · $badge")
+                        wf_value(mut v, "number", "0${i + 1}", if current { CORAL } else { WF_DIM })
+                        wf_text(mut v, "step", GUIDE_LABELS[i], 13.0, if current || checked { INK } else { MUTED })
+                        wf_value(mut v, "badge", badge, ink)
+                    }
+                }
+            }
+            wf_full_button(mut v, "guideClose", "Close guide", false, .Go(.Mixer))
+        }
+        let page = panel(mut v, .Fill, .Fill)
+        v.col("guide", page) { mut v =>
+            v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.col("title", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    wf_cap(mut v, "step", "STEP 0${step + 1} OF 06")
+                    heading(mut v, GUIDE_TITLES[step])
+                }
+                wf_value(mut v, "readiness", if ready { "READY" } else { "MANUAL CHECK" }, if ready { MINT } else { WF_AMBER })
+            }
+            divider(mut v, "headRule")
+            v.scroll("guideContent$step", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                if input is .Some(i) {
+                    let ch = s.session.inputs[i]
+                    let m = input_meter(s, ch.source.id)
+                    if m.capture.starts_with("Backup") {
+                        wf_text(mut v, "guideBackupWarning", "Using ${m.capture} as the backup mic. Reconnect ${wf_short(ch.source)} and speak again to verify it.", 13.0, WF_AMBER)
+                    }
+                }
+                if step == 0 { wf_guide_mics(s, input, mut v) }
+                else if step == 1 { wf_guide_outputs(s, output, mut v) }
+                else { wf_guide_bound(s, local, input, output, step, mut v) }
+            }
+            divider(mut v, "footerRule")
+            v.row("navigate", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if step > 0 { btn(mut v, "guideBack", "Back", INK, .Hug, .Guide(step - 1)) }
+                wf_space(mut v, "remaining")
+                if step < 5 {
+                    btn(mut v, "guideSkip", "Skip", INK, .Hug, .GuideSkip(step))
+                    btn(mut v, "guideNext", "Next", if ready { CORAL } else { INK }, .Hug, .GuideNext(step))
+                } else { btn(mut v, "guideFinish", "Finish · Open Mixer", CORAL, .Hug, .Go(.Mixer)) }
+            }
+        }
+    }
+}
+
+priv fn wf_guide_input(s: State, local: Local) -> Option<u64> {
+    if local.input.is_empty() { selected_input(s, "") } else { input_index(s, local.input) }
+}
+
+priv fn wf_guide_output(s: State, local: Local) -> Option<u64> {
+    if local.output.is_empty() { selected_output(s, "") } else { output_index(s, local.output) }
+}
+
+priv fn wf_guide_output_ready(s: State, j: u64) -> bool {
+    let device = s.session.outputs[j].device
+    if mixmodel.is_mixer(device) { return s.microphone.supported && s.microphone.connected }
+    !output_meter(s, device.id).offline && (s.mix is .Live || device_present(s.devices.outputs, device.id))
+}
+
+priv fn wf_guide_verified(s: State, local: Local, i: u64, j: u64) -> bool {
+    let ch = s.session.inputs[i]
+    if mixmodel.media(ch.source) { return false }
+    let .Some(route) = wf_route(s, ch.source.id, s.session.outputs[j].device.id) else { return false }
+    (route.first_call_raw && route.first_call_signal) || wf_guide_latched(local.guide_proof, route)
+}
+
+priv fn wf_guide_ready(s: State, local: Local, step: u64) -> bool {
+    if step == 1 {
+        let .Some(j) = wf_guide_output(s, local) else { return false }
+        return wf_guide_output_ready(s, j)
+    }
+    let .Some(i) = wf_guide_input(s, local) else { return false }
+    let ch = s.session.inputs[i]
+    if step == 0 {
+        let capture = input_meter(s, ch.source.id).capture
+        return !mixmodel.media(ch.source) && capture != "Offline" && !capture.starts_with("Backup") &&
+            (s.mix is .Live || device_present(s.devices.inputs, ch.source.id))
+    }
+    let .Some(j) = wf_guide_output(s, local) else { return false }
+    let bus = s.session.outputs[j]
+    if step == 2 {
+        if !routed(ch, j) || ch.mute || bus.mute { return false }
+        for other in s.session.inputs { if other.solo && !ch.solo { return false } }
+        return true
+    }
+    if step == 3 { return s.mix is .Live }
+    if !wf_guide_verified(s, local, i, j) { return false }
+    if step == 4 { return true }
+    (mixmodel.is_mixer(bus.device) || mixmodel.cable(bus.device) || local.guide_confirmed_output == bus.device.id) && wf_guide_output_ready(s, j)
+}
+
+priv fn wf_guide_pick(mut v: ui.View<Msg>, key: str, name: str, badge: str, tone: u32, active: bool, move msg: Msg,
+        number: Option<u64> = .None) {
+    let box = wf_card(mut v, active, true, 10.0)
+    v.row(key, ui.Box { align: .Center, ..box }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$name · $badge")
+        if number is .Some(i) { wf_value(mut v, "number", wf_index(i), if active { CORAL } else { WF_DIM }) }
+        body(mut v, "name", name)
+        wf_value(mut v, "badge", badge, tone)
+    }
+}
+
+priv fn wf_guide_mics(s: State, selected: Option<u64>, mut v: ui.View<Msg>) {
+    note(mut v, "intro", "Pick the microphone you will speak into. Adding a mic keeps all sends off until you turn them on in Step 3.")
+    if !s.session.inputs.is_empty() { wf_cap(mut v, "mixer", "IN YOUR MIXER") }
+    for i in 0..s.session.inputs.len() {
+        let ch = s.session.inputs[i]
+        let active = selected == .Some(i)
+        let capture = input_meter(s, ch.source.id).capture
+        let badge = if capture.starts_with("Backup") { "BACKUP MIC" } else if capture == "Offline" ||
+            (!mixmodel.media(ch.source) && !(s.mix is .Live) && !device_present(s.devices.inputs, ch.source.id)) { "OFFLINE" }
+            else if active { "SELECTED" } else if mixmodel.media(ch.source) { "MEDIA" } else { "MIC" }
+        let tone = if badge == "OFFLINE" || badge == "BACKUP MIC" { WF_AMBER } else if active { MINT } else { MUTED }
+        wf_guide_pick(mut v, "guidePickExisting${ch.source.id}", wf_short(ch.source), badge, tone, active, .Input(ch.source.id.clone()), .Some(i))
+    }
+    divider(mut v, "micRule")
+    wf_cap(mut v, "addMic", "ADD MICROPHONE")
+    let found = false
+    for d in s.devices.inputs {
+        if mixmodel.cable(d) || mixmodel.is_mixer(d) || input_index(s, d.id).is_some() { continue }
+        found = true
+        wf_guide_pick(mut v, "guideAddMic${d.id}", wf_short(d), "+ ADD", INK, false, .GuideAdd(.Input(d.id.clone())))
+    }
+    if !found { note(mut v, "none", "All detected microphones are already listed above, or no microphones were found yet.") }
+    v.row("links", ui.Box.row(10.0)) { mut v =>
+        tool(mut v, "guideRefreshMics", "Refresh devices", INK, "list_devices")
+        btn(mut v, "guideOpenRouting", "Open Routing", INK, .Hug, .OpenRouting)
+    }
+}
+
+priv fn wf_guide_outputs(s: State, selected: Option<u64>, mut v: ui.View<Msg>) {
+    if s.microphone.supported {
+        wf_cap(mut v, "virtual", "FADERBIRD MIC (WINDOWS VIRTUAL MICROPHONE)")
+        note(mut v, "intro", "Use Faderbird Mic to send your processed voice straight into Discord, Zoom, Teams or OBS, or pick a portable playback/cable output below.")
+        if s.microphone.connected {
+            wf_text(mut v, "connected", "CONNECTED   Microphone (Faderbird Mic)", 13.0, MINT)
+            note(mut v, "ready", "Faderbird Mic is ready for your call app.")
+        } else if s.microphone.busy {
+            note(mut v, "progress", s.microphone.status)
+        } else if !s.microphone.installed {
+            note(mut v, "installHint", "Windows will ask for administrator approval. USB devices briefly reconnect. Finish calls and file transfers before installing the driver.")
+            tool(mut v, "guideInstallDriver", "Install driver and connect", CORAL, "ui_install_microphone")
+        } else {
+            tool(mut v, "guideConnectMic", "Connect Faderbird Mic", INK, "connect_microphone")
+        }
+        if output_index(s, "voxarc:mic").is_none() && output_index(s, "blood:mic").is_none() {
+            btn(mut v, "guideAddVirtualMic", "+ Add Faderbird Mic output", INK, .Hug, .GuideAdd(.Output(mixmodel.virtual_mic().id)))
+        }
+        divider(mut v, "virtualRule")
+    } else { note(mut v, "unsupported", "Faderbird Mic is Windows-only. Choose a portable playback or virtual cable output for your call app.") }
+    if !s.session.outputs.is_empty() { wf_cap(mut v, "configured", "CONFIGURED OUTPUTS") }
+    for j in 0..s.session.outputs.len() {
+        let d = s.session.outputs[j].device
+        let active = selected == .Some(j)
+        let ready = wf_guide_output_ready(s, j)
+        wf_guide_pick(mut v, "guidePickOutput${d.id}", d.name, if !ready { "NOT CONNECTED" } else if active { "SELECTED" } else { "READY" },
+            if !ready { WF_AMBER } else if active { MINT } else { MUTED }, active, .Output(d.id.clone()))
+    }
+    divider(mut v, "playbackRule")
+    wf_cap(mut v, "playback", "ADD PLAYBACK OUTPUT")
+    for d in s.devices.outputs {
+        if !mixmodel.playback(d) || output_index(s, d.id).is_some() { continue }
+        wf_guide_pick(mut v, "guideAddOutput${d.id}", d.name, "+ ADD", INK, false, .GuideAdd(.Output(d.id.clone())))
+    }
+    tool(mut v, "guideRefreshOutputs", "Refresh devices", INK, "list_devices")
+}
+
+priv fn wf_guide_bound(s: State, local: Local, input: Option<u64>, output: Option<u64>, step: u64, mut v: ui.View<Msg>) {
+    let .Some(i) = input else {
+        note(mut v, "missingMic", "Go back to Choose your microphone and pick a source.")
+        btn(mut v, "guideFixMic", "Choose mic", CORAL, .Hug, .Guide(0))
+        return
+    }
+    let .Some(j) = output else {
+        note(mut v, "missingOutput", "Go back to Connect an output and pick a destination.")
+        btn(mut v, "guideFixOutput", "Output setup", CORAL, .Hug, .Guide(1))
+        return
+    }
+    let ch = s.session.inputs[i]
+    let bus = s.session.outputs[j]
+    match step {
+        2 => wf_guide_routing(s, ch, j, mut v),
+        3 => wf_guide_start(s, ch, bus, mut v),
+        4 => wf_guide_verify(s, local, i, j, mut v),
+        _ => wf_guide_call(local, bus.device, s.broadcast.through_mix, mut v),
+    }
+}
+
+priv fn wf_guide_routing(s: State, ch: mixmodel.Channel, j: u64, mut v: ui.View<Msg>) {
+    let bus = s.session.outputs[j]
+    note(mut v, "intro", "Faderbird never unmutes or turns on sends automatically. Confirm each setting below before going live.")
+    let box = wf_card(mut v, false, false, 12.0, 10.0)
+    v.col("guideRouting", box) { mut v =>
+        v.row("input", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            body(mut v, "source", "Input mute · ${wf_short(ch.source)}")
+            wf_value(mut v, "state", if ch.mute { "MUTED" } else { "UNMUTED" }, if ch.mute { WF_AMBER } else { MINT })
+            tool(mut v, "guideToggleInputMute", if ch.mute { "Unmute input" } else { "Mute input" }, if ch.mute { CORAL } else { INK },
+                "set_input", "${arg("input", ch.source.id)},${flag("mute", !ch.mute)}")
+        }
+        divider(mut v, "inputRule")
+        v.row("send", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                body(mut v, "dest", "Send to ${wf_short(bus.device)}")
+                note(mut v, "gain", "Send level: ${ch.send_gain.get_cloned(j) ?? 0.0} dB")
+            }
+            wf_value(mut v, "state", if routed(ch, j) { "ON" } else { "OFF" }, if routed(ch, j) { MINT } else { WF_AMBER })
+            send_button(s, ch, j, mut v)
+        }
+        divider(mut v, "sendRule")
+        v.row("output", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            body(mut v, "destination", "Output mute · ${wf_short(bus.device)}")
+            wf_value(mut v, "state", if bus.mute { "MUTED" } else { "UNMUTED" }, if bus.mute { WF_AMBER } else { MINT })
+            tool(mut v, "guideToggleOutputMute", if bus.mute { "Unmute output" } else { "Mute output" }, if bus.mute { CORAL } else { INK },
+                "set_output", "${arg("output", bus.device.id)},${flag("mute", !bus.mute)}")
+        }
+    }
+    if !ch.solo {
+        for other in s.session.inputs {
+            if !other.solo { continue }
+            wf_text(mut v, "soloBlocked", "Another channel is soloed. Review solos in Mixer before starting.", 13.0, WF_AMBER)
+            break
+        }
+    }
+    btn(mut v, "guideOpenMixer", "Open Mixer", INK, .Hug, .Go(.Mixer))
+}
+
+priv fn wf_guide_start(s: State, ch: mixmodel.Channel, bus: mixmodel.Bus, mut v: ui.View<Msg>) {
+    note(mut v, "intro", "Faderbird starts audio only when you explicitly click Start mix in the top-right corner.")
+    let live = s.mix is .Live
+    let needs_mic = false
+    for out in s.session.outputs { if mixmodel.is_mixer(out.device) && !s.microphone.connected { needs_mic = true } }
+    let box = wf_card(mut v, false, false, 14.0)
+    v.col("guideStartStatus", box) { mut v =>
+        v.row("engine", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            wf_cap(mut v, "caption", "MIXER ENGINE")
+            wf_value(mut v, "state", if live { "LIVE" } else if s.mix is .Stopping { "STOPPING" } else { "STANDBY" }, if live { MINT } else { WF_AMBER })
+        }
+        body(mut v, "route", "${wf_short(ch.source)}  →  ${wf_short(bus.device)}")
+        note(mut v, "status", if live { "The mix is running. Continue to Step 5 to speak and verify both input and route contribution." }
+            else if needs_mic { "Connect Faderbird Mic in Step 2 (or remove it in Routing) before clicking Start mix." }
+            else if mixmodel.playback_cycle(s.session) { "A feedback loop was detected. Remove the return send in Routing before starting." }
+            else { "Use the Start mix button in the top-right bar whenever you are ready to go live." })
+    }
+    if !live && needs_mic { btn(mut v, "guideFixSetup", "Back to Step 2 · Output setup", CORAL, .Hug, .Guide(1)) }
+    else if !live && mixmodel.playback_cycle(s.session) { btn(mut v, "guideFixSetup", "Open Routing", CORAL, .Hug, .OpenRouting) }
+}
+
+priv fn wf_guide_verify(s: State, local: Local, i: u64, j: u64, mut v: ui.View<Msg>) {
+    let ch = s.session.inputs[i]
+    let bus = s.session.outputs[j]
+    let meter = input_meter(s, ch.source.id)
+    let route = wf_route(s, ch.source.id, bus.device.id) ?? RouteMeter { input: ch.source.id.clone(), output: bus.device.id.clone() }
+    let verified = wf_guide_verified(s, local, i, j)
+    note(mut v, "intro", "Speak at normal volume. Both your raw microphone input AND its own contribution to the chosen output must be present.")
+    let raw = std.num.max<f64>(meter.raw.left_db, meter.raw.right_db)
+    let waiting = !(s.mix is .Live) || meter.capture == "Updating meters" || meter.capture == "Starting"
+    let backup = meter.capture.starts_with("Backup")
+    let input_badge = if waiting { "WAITING" } else if backup { "BACKUP MIC" } else if route.first_call_raw { "SIGNAL DETECTED" } else { "QUIET" }
+    let route_badge = if waiting { "WAITING" } else if route.first_call_signal { "SIGNAL REACHING OUTPUT" } else if route.label.is_empty() { "Updating meters" } else { route.label.clone() }
+    wf_guide_meter(mut v, "guideVerifyInput", "1. Input capture · ${wf_short(ch.source)}", input_badge, if waiting { -100.0 } else { raw }, route.first_call_raw)
+    wf_guide_meter(mut v, "guideVerifyRoute", "2. Route contribution · ${wf_short(bus.device)}", route_badge,
+        if waiting { -100.0 } else { route.contribution_db }, route.first_call_signal)
+    if verified {
+        let box = wf_card(mut v, false, false, 12.0)
+        v.col("guideVerifiedBanner", box) { mut v =>
+            wf_value(mut v, "badge", "VERIFIED", MINT)
+            body(mut v, "text", "${wf_short(ch.source)} is capturing voice and contributing to ${wf_short(bus.device)}. Continue to select the endpoint in your call app.")
+        }
+    } else { wf_text(mut v, "guidance", if route.summary.is_empty() { "Waiting for fresh live readings matching the current routing." } else { route.summary.clone() }, 13.0, WF_AMBER) }
+    btn(mut v, "guideOpenSignal", "Open Signal check", INK, .Hug, .Go(.Signal))
+}
+
+priv fn wf_guide_meter(mut v: ui.View<Msg>, key: str, label: str, badge: str, level: f64, present: bool) {
+    let box = wf_card(mut v, false, false, 12.0, 8.0)
+    v.col(key, box) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            body(mut v, "name", label)
+            wf_value(mut v, "status", badge, if present { MINT } else { WF_AMBER })
+        }
+        v.row("reading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            wf_level_bar(mut v, "meter", 360.0, level)
+            wf_space(mut v, "space")
+            wf_value(mut v, "db", wf_db(level), INK)
+        }
+    }
+}
+
+priv fn wf_guide_call(local: Local, d: mixmodel.Device, through_mix: bool, mut v: ui.View<Msg>) {
+    let virtual = mixmodel.is_mixer(d)
+    let broadcast = virtual && through_mix
+    let cable = mixmodel.cable(d)
+    let box = wf_card(mut v, false, false, 14.0)
+    v.col("guideEndpoint", box) { mut v =>
+        wf_cap(mut v, "caption", if virtual { "SELECT IN YOUR CALL APP" } else if cable { "VIRTUAL CABLE" } else { "PLAYBACK OUTPUT" })
+        wf_text(mut v, "device", if broadcast { "Microphone (NVIDIA Broadcast)" } else if virtual { "Microphone (Faderbird Mic)" } else { d.name.clone() }, 16.0, INK)
+        body(mut v, "instructions", if broadcast { "Faderbird Mic feeds NVIDIA Broadcast. Select its microphone in the call app." }
+            else if virtual { "Choose this microphone in the call app. Keep Faderbird open and the mix running." }
+            else if cable { "Faderbird sends to this playback endpoint. Choose the cable’s matching recording endpoint as the microphone in your call app." }
+            else { "Headphones and speakers are for listening only. For a virtual output, select its matching recording device as the microphone in your call app." })
+    }
+    note(mut v, "test", "Run your call app’s microphone test to confirm it receives the mix.")
+    if !virtual && !cable {
+        let confirmed = local.guide_confirmed_output == d.id
+        btn(mut v, "guideConfirmEndpoint", if confirmed { "Recording device confirmed · Undo" } else { "I selected the matching recording device" },
+            if confirmed { CORAL } else { INK }, .Hug, .GuideConfirm(if confirmed { "" } else { d.id.clone() }))
+    }
+    btn(mut v, "guideOpenSignal", "Open Signal check", INK, .Hug, .Go(.Signal))
+}

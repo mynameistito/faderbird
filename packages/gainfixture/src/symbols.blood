@@ -1,0 +1,37 @@
+namespace gainfixture
+
+priv extern service Symbols {
+    @c_symbol("gainfixture_addref") fn addref() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("gainfixture_release") fn release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("gainfixture_query") fn query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("gainfixture_factory_query") fn factory_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("gainfixture_factory_info") fn factory_info() -> std.ffi.CFn<fn(u64, mut FactoryInfo) -> i32>;
+    @c_symbol("gainfixture_factory_count") fn factory_count() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("gainfixture_class_info") fn class_info() -> std.ffi.CFn<fn(u64, i32, mut ClassInfo) -> i32>;
+    @c_symbol("gainfixture_create") fn create() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("gainfixture_initialize") fn initialize() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("gainfixture_terminate") fn terminate() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("gainfixture_unsupported_stream") fn unsupported_stream() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("gainfixture_io_mode") fn io_mode() -> std.ffi.CFn<fn(u64, i32) -> i32>;
+    @c_symbol("gainfixture_bus_count") fn bus_count() -> std.ffi.CFn<fn(u64, i32, i32) -> i32>;
+    @c_symbol("gainfixture_bus_info") fn bus_info() -> std.ffi.CFn<fn(u64, i32, i32, i32, mut BusInfo) -> i32>;
+    @c_symbol("gainfixture_bus_routing") fn bus_routing() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("gainfixture_bus_activate") fn bus_activate() -> std.ffi.CFn<fn(u64, i32, i32, i32, u8) -> i32>;
+    @c_symbol("gainfixture_set_active") fn set_active() -> std.ffi.CFn<fn(u64, u8) -> i32>;
+    @c_symbol("gainfixture_parameter_count") fn parameter_count() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("gainfixture_parameter_info") fn parameter_info() -> std.ffi.CFn<fn(u64, i32, mut ParameterInfo) -> i32>;
+    @c_symbol("gainfixture_parameter_string") fn parameter_string() -> std.ffi.CFn<fn(u64, u32, f64, u64) -> i32>;
+    @c_symbol("gainfixture_parameter_from_string") fn parameter_from_string() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>;
+    @c_symbol("gainfixture_parameter_identity") fn parameter_identity() -> std.ffi.CFn<fn(u64, u32, f64) -> f64>;
+    @c_symbol("gainfixture_parameter_value") fn parameter_value() -> std.ffi.CFn<fn(u64, u32) -> f64>;
+    @c_symbol("gainfixture_parameter_set") fn parameter_set() -> std.ffi.CFn<fn(u64, u32, f64) -> i32>;
+    @c_symbol("gainfixture_component_handler") fn component_handler() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("gainfixture_create_view") fn create_view() -> std.ffi.CFn<fn(u64, u64) -> u64>;
+    @c_symbol("gainfixture_set_arrangement") fn set_arrangement() -> std.ffi.CFn<fn(u64, u64, i32, u64, i32) -> i32>;
+    @c_symbol("gainfixture_get_arrangement") fn get_arrangement() -> std.ffi.CFn<fn(u64, i32, i32, mut u64) -> i32>;
+    @c_symbol("gainfixture_sample_size") fn sample_size() -> std.ffi.CFn<fn(u64, i32) -> i32>;
+    @c_symbol("gainfixture_no_samples") fn no_samples() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("gainfixture_setup") fn setup() -> std.ffi.CFn<fn(u64, mut ProcessSetup) -> i32>;
+    @c_symbol("gainfixture_set_processing") fn set_processing() -> std.ffi.CFn<fn(u64, u8) -> i32>;
+    @c_symbol("gainfixture_process") fn process() -> std.ffi.CFn<fn(u64, mut ProcessData) -> i32>;
+}

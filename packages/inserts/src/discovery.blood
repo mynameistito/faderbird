@@ -1,0 +1,60 @@
+namespace inserts
+
+priv fn is_vst3(path: str) -> bool {
+    let len = path.len()
+    len > 5 && path.byte(len - 5) == 46 && (path.byte(len - 4) | 32) == 118 &&
+        (path.byte(len - 3) | 32) == 115 && (path.byte(len - 2) | 32) == 116 &&
+        path.byte(len - 1) == 51
+}
+
+priv fn scan_dir(path: str, depth: u64, mut found: Set<str>) needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if depth == 0 && kind is std.sys.IoKind.NotFound { return }
+            fail .Discovery { path: path.clone() }
+        }
+    }
+    for entry in entries {
+        let child = std.path.join(path, entry.name)
+        if is_vst3(entry.name) {
+            found.insert(move child)
+        } else if depth < 4 && entry.kind is std.sys.FileKind.Dir {
+            scan_dir(child, depth + 1, mut found)?
+        }
+    }
+}
+
+/// Find VST3 files and bundles without loading their native code.
+pub fn discover_in(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let found: Set<str> = Set.new()
+    for root in roots { scan_dir(root, 0, mut found)? }
+    let paths: Vec<str> = []
+    for path in found.items_view() { paths.push(path.clone()) }
+    paths.sort()
+    paths
+}
+
+/// Find VST3 files and bundles under the standard system and user directories.
+pub fn discover() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let roots: Vec<str> = []
+    if std.os.target_os() == 2 {
+        if std.sys.Env.var("CommonProgramFiles") is .Some(common) && !common.is_empty() {
+            roots.push(std.path.join(common, "VST3"))
+        }
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) && !local.is_empty() {
+            roots.push(std.path.join(local, "Programs/Common/VST3"))
+        }
+    } else if std.os.target_os() == 1 {
+        roots.push("/Library/Audio/Plug-Ins/VST3")
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            roots.push(std.path.join(home, "Library/Audio/Plug-Ins/VST3"))
+        }
+    } else if std.os.target_os() == 0 {
+        roots.push("/usr/lib/vst3")
+        roots.push("/usr/local/lib/vst3")
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            roots.push(std.path.join(home, ".vst3"))
+        }
+    }
+    discover_in(roots)?
+}

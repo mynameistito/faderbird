@@ -1,0 +1,189 @@
+namespace desk
+
+@derive(std.Json)
+struct TestInput { input: str, pan: f64 }
+
+test "numeric editor emits an exact input patch with scaled pan" {
+    let id = "input \"desk\""
+    let local = Local {}
+    let target = ValueTarget {
+        tool: "set_input", identity: arg("input", id), field: "pan", min: -100.0, max: 100.0, scale: 0.01
+    }
+    handle(mut local, .Edit(NumericEdit { key: "pan", label: "Pan", value: "0", target }))
+    handle(mut local, .Numeric("-47.5"))
+    handle(mut local, .SaveNumber)
+    assert local.actions.len() == 1
+    assert local.actions[0].name == "set_input"
+    let parsed = std.json.decode<TestInput>(local.actions[0].args)?
+    assert parsed.input == id
+    assert parsed.pan == -0.475
+    assert local.numeric.is_none()
+}
+
+test "numeric input stays open when out of range or non-finite" {
+    let local = Local {}
+    let target = ValueTarget {
+        tool: "set_input", identity: arg("input", "mic"), field: "gain_db", min: -36.0, max: 24.0
+    }
+    handle(mut local, .Edit(NumericEdit { key: "gain", label: "Gain", value: "50", target }))
+    handle(mut local, .SaveNumber)
+    assert local.actions.is_empty()
+    assert local.numeric.is_some()
+    assert local.error.contains("between")
+    handle(mut local, .Numeric("nan"))
+    handle(mut local, .SaveNumber)
+    assert local.actions.is_empty()
+}
+
+test "effect parameters preserve exact tool name and JSON nesting" {
+    let s = demo_state()
+    let ch = s.session.inputs[0]
+    let target = ValueTarget { tool: "set_effect", identity: effect_fields(ch.source.id, .Eq),
+        object: "parameters", field: "Mid gain", min: -15.0, max: 15.0 }
+    let .Some(request) = value_action(target, 4.5) else {
+        assert false
+        return
+    }
+    let updated = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, request.name, request.args)?
+    let stage = mixmodel.stage_index(updated.inputs[0], .Eq)?
+    assert updated.inputs[0].stages[stage].values[4] == 4.5
+}
+
+test "matrix stays staged until confirmation and cancel does not apply" {
+    let s = demo_state()
+    let local = Local {}
+    let ch = s.session.inputs[0]
+    handle(mut local, .Patch(send_patch(s, ch, 1, true)))
+    assert local.actions.is_empty()
+    assert local.patches.len() == 1
+    let review = Confirmation { title: "Review", detail: matrix_review(s, local.patches), action: send_batch(local.patches) }
+    assert review.detail.contains("Studio microphone")
+    assert review.detail.contains("Call feed")
+    handle(mut local, .Confirm(review.clone()))
+    handle(mut local, .Cancel)
+    assert local.actions.is_empty()
+    assert local.patches.len() == 1
+    handle(mut local, .Confirm(move review))
+    handle(mut local, .Commit)
+    assert local.patches.is_empty()
+    let req = local.actions[0]
+    let changed = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, req.name, req.args)?
+    assert changed.inputs[0].sends[1]
+}
+
+test "backup route request carries a reviewed capture identity" {
+    let d = mixmodel.Device { id: "backup", name: "Backup" }
+    let s = demo_state()
+    let review = mixmodel.CaptureReview { fallback_id: d.id.clone(), state: .Backup, revision: 42 }
+    let ch = s.session.inputs[0].clone()
+    ch.fallback = .Some(move d)
+    s.input_meters[0].backup_review = .Some(review.clone())
+    let patch = send_patch(s, ch, 1, true)
+    assert patch.expected_capture == .Some(review)
+    assert !patch.expected_enabled
+    let batch = std.json.decode<SendBatch>(send_batch([patch.clone()]).args)?
+    assert batch.patches[0].expected_capture == patch.expected_capture
+    assert send_patch(s, ch, 1, false).expected_capture.is_none()
+}
+
+test "combined EQ response tracks the edited band and flat settings" {
+    let eq = mixmodel.stage(.Eq)
+    assert eq_db_at(eq.values, 1200.0) == 0.0
+    eq.values[4] = 6.0
+    assert std.f64.abs(eq_db_at(eq.values, 1200.0) - 6.0) < 0.001
+    assert eq_db_at(eq.values, 18000.0) < 0.1
+}
+
+test "each desktop page presents text and keyboard targets at minimum width" {
+    let s = demo_state()
+    s.broadcast.detected = true
+    let scene = ui.Scene.new<Msg>(1070.0, 650.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let local = Local { width: 1070.0, height: 650.0 }
+    for page in [Page.Mixer, .Tune, .Signal, .Settings, .Setup, .Profiles, .Matrix, .Compare] {
+        handle(mut local, .Go(page))
+        scene.invalidate()
+        let _ = scene.step_outline_with(local, mut shell, ui.OutlineText {}, |state, mut v| { draw(s, state, mut v) })
+        assert shell.runs > 5
+        assert shell.hits > 4
+    }
+    assert shell.presented == 8
+}
+
+test "dragging a stage maps movement to a bounded chain position" {
+    assert stage_target(3, 17, -1000.0) == 0
+    assert stage_target(3, 17, 1000.0) == 16
+    assert stage_target(3, 17, 7.0) == 3
+    assert stage_target(3, 17, 66.0) == 4
+    assert stage_target(3, 17, 85.0) == 5
+}
+
+test "leaving the preset view or selecting another input cancels only its active preview" {
+    let s = demo_state()
+    s.preview = .Some(Preview { input: s.session.inputs[0].source.id.clone(), name: "Broadcast Voice" })
+    let local = Local { page: .Tune, tune: .Presets }
+    dispatch(s, mut local, .Go(.Tune))
+    assert local.actions.is_empty()
+    dispatch(s, mut local, .Input(s.session.inputs[1].source.id.clone()))
+    assert local.actions.len() == 1
+    assert local.actions[0].name == "finish_preset_preview"
+    assert local.actions[0].args.contains("\"keep\":false")
+    dispatch(s, mut local, .Go(.Mixer))
+    assert local.actions.len() == 1
+}
+
+test "changing the comparison stage rerenders the existing take and leaving discards it" {
+    let s = demo_state()
+    let id = s.session.inputs[0].source.id
+    s.comparison = Comparison { input: id.clone(), ready: true }
+    let local = Local { page: .Compare }
+    let render = compare_render_request(s.comparison, id, .Some(.Gate))
+    dispatch(s, mut local, .CompareStage(.Some(.Gate), move render))
+    assert local.actions[0].name == "ui_compare_render"
+    assert local.actions[0].args.contains("\"effect\":\"Gate\"")
+    assert compare_render_request(s.comparison, "other microphone", .None).is_none()
+    dispatch(s, mut local, .Go(.Tune))
+    assert local.actions[1].name == "ui_compare_discard"
+}
+
+test "comparison falls back to the whole chain when an external edit disables its effect" {
+    let s = demo_state()
+    let id = s.session.inputs[0].source.id
+    s.comparison = Comparison { input: id.clone(), ready: true }
+    let local = Local { page: .Compare, input: id.clone(), compare_stage: .Some(.Compress) }
+    observe_compare(s, mut local)
+    assert local.compare_stage == .Some(.Compress)
+    for i in 0..s.session.inputs[0].stages.len() {
+        if s.session.inputs[0].stages[i].kind == .Compress { s.session.inputs[0].stages[i].on = false }
+    }
+    observe_compare(s, mut local)
+    assert local.compare_stage.is_none()
+    assert local.actions.is_empty()
+    let scene = ui.Scene.new<Msg>(1220.0, 810.0)
+    scene.prefer(.Instant)
+    desk_test_draw(s, local, mut scene)
+    let play = ui.Id.root().child("faderbird").child("voiceComparison").child("comparePanel")
+        .child("transport").child("playAfter")
+    desk_test_click(s, mut local, mut scene, play)
+    assert local.actions.len() == 1
+    assert local.actions[0].name == "ui_compare_play"
+    assert local.actions[0].args.contains("\"effect\":null")
+}
+
+test "about page renders each update worker phase" {
+    let s = demo_state()
+    s.updater.version = "2.4.1"
+    s.updater.filename = "setup.exe"
+    let scene = ui.Scene.new<Msg>(1000.0, 590.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let local = Local { page: .Settings, settings: .About }
+    for phase in [UpdatePhase.Idle, .Checking, .Current, .Available, .Downloading, .Verified, .Installing, .InstallerOpened, .Error] {
+        s.updater.phase = phase
+        scene.invalidate()
+        let _ = scene.step_outline_with(local, mut shell, ui.OutlineText {}, |state, mut v| { draw(s, state, mut v) })
+        assert shell.runs > 5
+    }
+    assert shell.presented == 9
+}

@@ -1,0 +1,149 @@
+namespace gainfixture
+
+@repr(C)
+priv struct FactoryInfo {
+    vendor: [u8; 64],
+    url: [u8; 256],
+    email: [u8; 128],
+    flags: i32
+}
+
+@repr(C)
+priv struct ClassInfo {
+    id: [u8; 16],
+    cardinality: i32,
+    category: [u8; 32],
+    name: [u8; 64]
+}
+
+@repr(C)
+priv struct BusInfo {
+    media: i32,
+    direction: i32,
+    channels: i32,
+    name: [u16; 128],
+    kind: i32,
+    flags: u32
+}
+
+@repr(C)
+priv struct ParameterInfo {
+    id: u32,
+    title: [u16; 128],
+    short_title: [u16; 128],
+    units: [u16; 128],
+    steps: i32,
+    default_value: f64,
+    unit_id: i32,
+    flags: i32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct AudioBus {
+    channels: i32,
+    silence: u64,
+    buffers: u64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct ProcessSetup {
+    mode: i32,
+    size: i32,
+    max_frames: i32,
+    sample_rate: f64
+}
+
+@repr(C)
+priv struct ProcessData {
+    mode: i32,
+    size: i32,
+    frames: i32,
+    input_count: i32,
+    output_count: i32,
+    inputs: u64,
+    outputs: u64,
+    input_parameters: u64,
+    output_parameters: u64,
+    input_events: u64,
+    output_events: u64,
+    context: u64
+}
+
+priv fn uid(a: u32, b: u32, c: u32, d: u32) -> [u8; 16] {
+    let bytes: [u8; 16] = [
+        (a >> 24).to_u8(), (a >> 16).to_u8(), (a >> 8).to_u8(), a.to_u8(),
+        (b >> 24).to_u8(), (b >> 16).to_u8(), (b >> 8).to_u8(), b.to_u8(),
+        (c >> 24).to_u8(), (c >> 16).to_u8(), (c >> 8).to_u8(), c.to_u8(),
+        (d >> 24).to_u8(), (d >> 16).to_u8(), (d >> 8).to_u8(), d.to_u8()
+    ]
+    if std.os.target_os() == 2 {
+        [bytes[3], bytes[2], bytes[1], bytes[0], bytes[5], bytes[4], bytes[7], bytes[6],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]]
+    } else { bytes }
+}
+
+priv fn unknown_id() -> [u8; 16] { uid(0, 0, 0xC0000000, 0x46) }
+priv fn base_id() -> [u8; 16] { uid(0x22888DDB, 0x156E45AE, 0x8358B348, 0x08190625) }
+priv fn factory_id() -> [u8; 16] { uid(0x7A4D811C, 0x52114A1F, 0xAED9D2EE, 0x0B43BF9F) }
+priv fn component_id() -> [u8; 16] { uid(0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802) }
+priv fn processor_id() -> [u8; 16] { uid(0x42043F99, 0xB7DA453C, 0xA569E79D, 0x9AAEC33D) }
+priv fn controller_id() -> [u8; 16] { uid(0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E) }
+priv fn host_id() -> [u8; 16] { uid(0x58E595CC, 0xDB2D4969, 0x8B6AAF8C, 0x36A664E5) }
+priv fn gain_class() -> [u8; 16] { uid(0x718C2C28, 0xBBD84E31, 0xBBEFBADC, 0x9FC2C983) }
+
+priv fn matches(address: u64, expected: [u8]) -> bool needs { std.Unsafe } {
+    if address == 0 { return false }
+    let pointer = std.ffi.Ptr.from_raw<u8>(address)
+    for index in 0..16 {
+        if pointer.read_at(index) != expected[index] { return false }
+    }
+    true
+}
+
+priv fn invalid() -> i32 {
+    if std.os.target_os() == 2 { -2147024809 } else { 2 }
+}
+
+priv fn absent() -> i32 {
+    if std.os.target_os() == 2 { -2147467262 } else { -1 }
+}
+
+priv fn unsupported() -> i32 {
+    if std.os.target_os() == 2 { -2147467263 } else { 3 }
+}
+
+priv fn out_of_memory() -> i32 {
+    if std.os.target_os() == 2 { -2147024882 } else { 6 }
+}
+
+priv fn ascii(text: str, mut out: [u8]) {
+    for index in 0..text.len() { out[index] = text.byte(index) }
+    out[text.len()] = 0
+}
+
+priv fn wide(text: str, mut out: [u16]) {
+    for index in 0..text.len() { out[index] = text.byte(index).to_u16() }
+    out[text.len()] = 0
+}
+
+priv extern service Heap {
+    fn alloc(count: u64, size: u64) -> u64 = "calloc";
+    fn free(pointer: u64) = "free";
+}
+
+priv extern service Host {
+    @indirect priv fn query(fp: u64, object: u64, @ptr requested: [u8], mut out: u64) -> i32;
+    @indirect priv fn name(fp: u64, object: u64, @ptr mut name: [u16]) -> i32;
+    @indirect priv fn release(fp: u64, object: u64) -> u32;
+    @indirect priv fn count(fp: u64, object: u64) -> i32;
+    @indirect priv fn queue(fp: u64, object: u64, index: i32) -> u64;
+    @indirect priv fn parameter_id(fp: u64, object: u64) -> u32;
+    @indirect priv fn point(fp: u64, object: u64, point: i32, mut offset: i32, mut value: f64) -> i32;
+}
+
+priv fn slot(object: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}

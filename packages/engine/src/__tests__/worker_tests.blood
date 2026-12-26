@@ -1,0 +1,56 @@
+namespace engine
+
+test "bridge waits for a late fragment even after playback backpressure" {
+    let clock = MixClock { deadline: SECOND }
+    let first = SECOND + 6000000
+    assert !MixClock.advance(mut clock, first, .Some(360))
+    assert !MixClock.advance(mut clock, first + 4000000, .Some(360))
+    assert MixClock.advance(mut clock, first + 5000000, .Some(480))
+    assert clock.deadline == first + 5000000 + PERIOD
+
+    let due = clock.deadline
+    assert !MixClock.advance(mut clock, due, .Some(0))
+    assert !MixClock.advance(mut clock, due + PERIOD - 1, .Some(0))
+    let timeout = due + PERIOD + 500000
+    assert MixClock.advance(mut clock, timeout, .Some(0))
+    for i in 1..5 {
+        assert clock.deadline == timeout + i * PERIOD
+        assert MixClock.advance(mut clock, timeout + i * PERIOD, .Some(0))
+    }
+    assert MixClock.advance(mut clock, timeout + 5 * PERIOD, .Some(480))
+    assert !MixClock.advance(mut clock, timeout + 6 * PERIOD, .Some(360))
+}
+
+test "only a buffered bridge recovers clock phase after a short wakeup delay" {
+    let clock = MixClock { deadline: SECOND }
+    let late = SECOND + 12200000
+    assert MixClock.advance(mut clock, late, .Some(960))
+    assert clock.deadline == SECOND + PERIOD
+    assert MixClock.advance(mut clock, late + 1000000, .Some(480))
+    assert clock.deadline == SECOND + 2 * PERIOD
+
+    let due = clock.deadline
+    assert MixClock.advance(mut clock, due + 2 * PERIOD, .Some(959))
+    assert clock.deadline == due + 3 * PERIOD
+    assert MixClock.advance(mut clock, due + 5 * PERIOD, .None)
+    assert clock.deadline == due + 6 * PERIOD
+    assert MixClock.advance(mut clock, due + 9 * PERIOD, .Some(1920))
+    assert clock.deadline == due + 10 * PERIOD
+}
+
+test "audio thread owns native handles and closes before joining" {
+    provide { std.Unsafe } {
+        provide { Audio, std.sys.Host, std.tasks.PoolTasks } {
+            scope {
+                let task = fork {
+                    let source: Option<Source> = .None
+                    close_input(move source)
+                    let dest: Option<Sink> = .None
+                    close_output(move dest)
+                    true
+                }
+                assert std.tasks.Task.join_ok(move task)
+            }
+        }
+    }
+}

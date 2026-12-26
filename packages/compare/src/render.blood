@@ -1,0 +1,131 @@
+namespace compare;
+
+pub const PLAYBACK_PEAK: f32 = 0.25
+pub const MAX_PEAKS: u64 = 160
+priv const BLOCKS_PER_TICK: u64 = 4
+
+@derive(Copy)
+pub struct Peak {
+    pub before: f32 = 0.0
+    pub after: f32 = 0.0
+}
+
+priv struct Tuning {
+    channel: mixmodel.Channel
+    stage: Option<mixmodel.Fx>
+}
+
+pub fn stage_available(channel: mixmodel.Channel, kind: mixmodel.Fx) -> bool {
+    for stage in channel.stages {
+        if stage.kind == kind && mixmodel.comparable(stage) { return true }
+    }
+    false
+}
+
+priv fn bounded(value: f64, min: f64, max: f64) -> bool {
+    value >= min && value <= max
+}
+
+priv fn tuning(channel: mixmodel.Channel, stage: Option<mixmodel.Fx>) -> Tuning fails { Error } {
+    let isolated = mixmodel.Channel {
+        source: channel.source.clone(), gain: channel.gain, mono: channel.mono,
+        pan: if stage.is_none() { channel.pan } else { 0.0 },
+        delay: if stage.is_none() { channel.delay } else { 0.0 }, stages: [], sends: []
+    }
+    if !bounded(isolated.gain, -36.0, 24.0) || !bounded(isolated.pan, -1.0, 1.0)
+        || !bounded(isolated.delay, 0.0, 1000.0) { fail .InvalidTuning }
+    let seen: Vec<mixmodel.Fx> = []
+    for effect in channel.stages {
+        if !mixmodel.comparable(effect) { continue }
+        let params = mixmodel.params(effect.kind)
+        if seen.contains(effect.kind) || effect.values.len() != params.len() { fail .InvalidTuning }
+        for i in 0..params.len() {
+            if !bounded(effect.values[i], params[i].min, params[i].max) { fail .InvalidTuning }
+        }
+        seen.push(effect.kind)
+        isolated.stages.push(effect.clone())
+        if stage == .Some(effect.kind) { return Tuning { channel: move isolated, stage } }
+    }
+    if stage.is_some() { fail .UnsupportedStage }
+    Tuning { channel: move isolated, stage }
+}
+
+priv fn matches_tuning(t: Tuning, channel: mixmodel.Channel) -> bool {
+    let planned = t.channel
+    if planned.gain != channel.gain || planned.mono != channel.mono { return false }
+    if t.stage.is_none() && (planned.pan != channel.pan || planned.delay != channel.delay) { return false }
+    let i: u64 = 0
+    for effect in channel.stages {
+        if !mixmodel.comparable(effect) { continue }
+        if i == planned.stages.len() { return false }
+        let previous = planned.stages[i]
+        if previous.kind != effect.kind || previous.values.len() != effect.values.len() { return false }
+        for j in 0..effect.values.len() {
+            if previous.values[j] != effect.values[j] { return false }
+        }
+        i += 1
+        if t.stage == .Some(effect.kind) { return i == planned.stages.len() }
+    }
+    t.stage.is_none() && i == planned.stages.len()
+}
+
+priv struct RenderJob {
+    after: dsp.Chain
+    // A single stage comparison needs a second independent history.
+    before: Vec<dsp.Chain>
+    before_channel: mixmodel.Channel
+    dry: Vec<f32>
+    wet: Vec<f32>
+    reference: Vec<f32>
+    frame: u64 = 0
+    bin: u64 = 0
+}
+
+priv fn new_render_job(t: Tuning) -> RenderJob {
+    let before: Vec<dsp.Chain> = []
+    let channel = t.channel.clone()
+    if t.stage.is_some() {
+        channel.stages.truncate(channel.stages.len() - 1)
+        before.push(dsp.new_chain(channel))
+    }
+    RenderJob {
+        after: dsp.new_chain(t.channel), before: move before, before_channel: move channel,
+        dry: dsp.silence(), wet: dsp.silence(), reference: dsp.silence()
+    }
+}
+
+priv fn finite(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
+priv fn render_block(mut l: Lab, mut job: RenderJob, t: Tuning) {
+    let start = job.frame * 2
+    for s in 0..dsp.BLOCK_SAMPLES {
+        let sample = if start + s < l.raw.len() { l.raw[start + s] } else { 0.0 }
+        job.dry[s] = sample
+        job.wet[s] = sample
+    }
+    if !job.before.is_empty() {
+        dsp.render_chain(mut job.before[0], job.before_channel, mut job.dry, job.reference)
+    }
+    dsp.render_chain(mut job.after, t.channel, mut job.wet, job.reference)
+    let end = std.num.min(job.frame + dsp.BLOCK_FRAMES, l.total_frames)
+    let bins = l.envelope.len()
+    for i in 0..(end - job.frame) {
+        let frame = job.frame + i
+        if frame == (job.bin + 1) * l.total_frames / bins { job.bin += 1 }
+        for j in 0..2 {
+            let s = i * 2 + j
+            let dry = finite(job.dry[s])
+            let wet = finite(job.wet[s])
+            if t.stage.is_some() { l.before_audio.push(dry) }
+            l.after_audio.push(wet)
+            l.envelope[job.bin].before = l.envelope[job.bin].before.max(dry.abs())
+            l.envelope[job.bin].after = l.envelope[job.bin].after.max(wet.abs())
+            l.pair_peak.before = l.pair_peak.before.max(dry.abs())
+            l.pair_peak.after = l.pair_peak.after.max(wet.abs())
+        }
+    }
+    job.frame = end
+    l.progress_frames = end
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "dsp"
+    deps: [Dep { name: "mixmodel", source: .Path { path: "../mixmodel" } }]
+}

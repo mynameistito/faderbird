@@ -1,0 +1,411 @@
+namespace desk
+
+/// One request to the owning application. Arguments are a JSON object.
+pub struct Action {
+    pub name: str
+    pub args: str
+    pub sound_guard: Option<SoundGuard> = .None
+}
+
+pub struct Frame {
+    pub open: bool
+    pub close_requested: bool
+    pub actions: Vec<Action>
+}
+
+@derive(Copy)
+pub enum MixStatus { Standby, Starting, Live, Stopping }
+
+@derive(Copy)
+pub struct Stereo {
+    pub left_db: f64 = -100.0
+    pub right_db: f64 = -100.0
+    pub left_peak_db: f64 = -100.0
+    pub right_peak_db: f64 = -100.0
+}
+
+pub struct InputMeter {
+    pub id: str
+    pub raw: Stereo = Stereo {}
+    pub processed: Stereo = Stereo {}
+    pub post_db: f64 = -100.0
+    pub notes: Vec<str> = []
+    pub capture: str = ""
+    pub first_quiet_effect: str = ""
+    pub backup_review: Option<mixmodel.CaptureReview> = .None
+}
+
+pub struct OutputMeter {
+    pub id: str
+    pub offline: bool = false
+    pub level: Stereo = Stereo {}
+    pub loudness: Option<f64> = .None
+    pub short_loudness: Option<f64> = .None
+    pub true_peak: Option<f64> = .None
+    pub duck_reduction: f64 = 0.0
+    pub protection_reduction: f64 = 0.0
+}
+
+pub struct RouteMeter {
+    pub input: str
+    pub output: str
+    pub diagnosis: str = ""
+    pub label: str = ""
+    pub summary: str = ""
+    pub duck_reduction: f64 = 0.0
+    pub first_call_raw: bool = false
+    pub first_call_signal: bool = false
+    pub guide_reading: Option<GuideReading> = .None
+    pub passing: bool = false
+    pub contribution_db: f64 = -100.0
+}
+
+pub struct StageMeter {
+    pub input: str
+    pub effect: mixmodel.Fx
+    pub before_db: f64 = -100.0
+    pub after_db: f64 = -100.0
+    pub reduction_db: f64 = 0.0
+    pub before_history: Vec<f64> = []
+    pub after_history: Vec<f64> = []
+}
+
+pub struct PluginControl {
+    pub input: str
+    pub id: str
+    pub label: str
+    pub value: f64
+}
+
+pub struct Preset {
+    pub name: str
+    pub description: str = ""
+    pub builtin: bool = false
+    pub revision: u64 = 0
+}
+
+pub struct PresetStatus {
+    pub current: Option<str> = .None
+    pub alternate: Option<str> = .None
+}
+
+pub struct LicenseEntry {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub license: str
+    pub source: str
+    pub text: str
+}
+
+pub struct Profile {
+    pub name: str
+    pub session: mixmodel.Session
+    pub revision: u64 = 0
+}
+
+@derive(Eq)
+pub struct Preview {
+    pub input: str
+    pub name: str
+    pub generation: u64 = 0
+}
+
+pub struct Comparison {
+    pub input: str = ""
+    pub status: str = ""
+    pub ready: bool = false
+    pub busy: bool = false
+    pub recording: bool = false
+    pub playing: bool = false
+    pub has_take: bool = false
+    pub duration: f64 = 0.0
+    pub position: f64 = 0.0
+    pub playing_after: Option<bool> = .None
+    pub dry: Vec<f64> = []
+    pub wet: Vec<f64> = []
+}
+
+@derive(Copy)
+pub struct DesktopSettings {
+    pub login: bool = false
+    pub minimized: bool = false
+    pub close_to_tray: bool = false
+    pub tray_available: bool = false
+}
+
+pub struct Automation {
+    pub running: bool = false
+    pub stop_pending: bool = false
+    pub port: u16 = 47381
+    pub url: str = ""
+    pub cli_installed: bool = false
+    pub tool_calls: u64 = 0
+    pub last_tool: str = ""
+    pub status: str = ""
+}
+
+pub struct BroadcastDevice {
+    pub kind: str
+    pub id: str
+    pub name: str
+    pub active: bool = false
+}
+
+pub struct BroadcastChoice {
+    pub label: str
+    pub value: std.json.Value
+}
+
+pub struct BroadcastParam {
+    pub name: str
+    pub label: str
+    pub value: std.json.Value
+    pub choices: Vec<BroadcastChoice> = []
+}
+
+pub struct BroadcastEffect {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub enabled: bool = false
+    pub parameters: Vec<BroadcastParam> = []
+    pub conflict: str = ""
+    pub image_path: str = ""
+}
+
+pub struct BroadcastResolution {
+    pub device_id: str
+    pub width: u32
+    pub height: u32
+    pub frame_rate: f64
+    pub active: bool = false
+}
+
+pub struct Broadcast {
+    pub detected: bool = false
+    pub connected: bool = false
+    pub through_mix: bool = false
+    pub status: str = ""
+    pub devices: Vec<BroadcastDevice> = []
+    pub effects: Vec<BroadcastEffect> = []
+    pub resolutions: Vec<BroadcastResolution> = []
+}
+
+pub struct Microphone {
+    pub supported: bool = false
+    pub installed: bool = false
+    pub connected: bool = false
+    pub busy: bool = false
+    pub status: str = ""
+}
+
+pub struct Check {
+    pub name: str
+    pub result: str
+    pub passed: bool
+}
+
+@derive(Copy, Eq)
+pub enum UpdatePhase { Idle, Checking, Current, Available, Downloading, Verified, Installing, InstallerOpened, Error }
+
+/// Download and verification state reported by the update worker.
+pub struct Updater {
+    pub phase: UpdatePhase = .Idle
+    pub version: str = ""
+    pub filename: str = ""
+    pub bytes: u64 = 0
+    pub notes: Vec<str> = []
+    pub status: str = ""
+    pub installer_path: str = ""
+    pub install_command: str = ""
+}
+
+/// A read-only snapshot supplied by the application. Meter levels are in dBFS.
+/// Runtime projections are optional and keyed by exact device IDs.
+pub struct State {
+    pub session: mixmodel.Session = mixmodel.Session {}
+    pub devices: mixmodel.Devices = mixmodel.Devices {}
+    pub mix: MixStatus = .Standby
+    pub loading: bool = false
+    pub error: str = ""
+    pub autosave: str = ""
+    pub recovery_required: bool = false
+    pub microphone: Microphone = Microphone {}
+    pub input_meters: Vec<InputMeter> = []
+    pub output_meters: Vec<OutputMeter> = []
+    pub route_meters: Vec<RouteMeter> = []
+    pub stage_meters: Vec<StageMeter> = []
+    pub plugin_paths: Vec<str> = []
+    pub plugin_controls: Vec<PluginControl> = []
+    pub presets: Vec<Preset> = []
+    pub presets_problem: Option<str> = .None
+    pub preset_status: Map<str, PresetStatus> = Map.new()
+    pub licenses: Vec<LicenseEntry> = []
+    pub profiles: Vec<Profile> = []
+    pub profiles_problem: Option<str> = .None
+    pub preview: Option<Preview> = .None
+    pub preset_focus: Option<PresetFocus> = .None
+    pub comparison: Comparison = Comparison {}
+    pub desktop: DesktopSettings = DesktopSettings {}
+    pub automation: Automation = Automation {}
+    pub broadcast: Broadcast = Broadcast {}
+    pub checks: Vec<Check> = []
+    pub version: str = ""
+    pub updater: Updater = Updater {}
+}
+
+@derive(std.Json)
+struct SendBatch {
+    patches: Vec<mixmodel.SendPatch>
+}
+
+struct ValueTarget {
+    tool: str
+    identity: str
+    field: str
+    object: str = ""
+    min: f64
+    max: f64
+    step: f64 = 0.1
+    scale: f64 = 1.0
+}
+
+fn arg(key: str, value: str) -> str {
+    "${std.json.encode(key)}:${std.json.encode(value)}"
+}
+
+fn flag(key: str, value: bool) -> str { "\"$key\":${std.json.encode(value)}" }
+
+fn num(key: str, value: f64) -> str { "${std.json.encode(key)}:${std.json.encode(value)}" }
+
+fn action(name: str, fields: str) -> Action { Action { name: name.clone(), args: "{$fields}" } }
+
+fn effect_fields(input: str, fx: mixmodel.Fx) -> str {
+    "${arg("input", input)},\"effect\":${std.json.encode(fx)}"
+}
+
+fn value_action(target: ValueTarget, raw: f64) -> Option<Action> {
+    if !std.f64.is_finite(raw) || raw < target.min || raw > target.max { return .None }
+    let value = std.f64.round(raw * target.scale * 10000.0) / 10000.0
+    let field = num(target.field, value)
+    let update = if target.object.is_empty() { field.clone() } else { "\"${target.object}\":{$field}" }
+    .Some(action(target.tool, "${target.identity},$update"))
+}
+
+fn amount(value: f64) -> str {
+    if !std.f64.is_finite(value) { return "—" }
+    "${std.f64.round(value * 10.0) / 10.0}"
+}
+
+fn level_db(value: f64) -> str {
+    if value <= -90.0 || !std.f64.is_finite(value) { return "−∞ dB" }
+    "${amount(value)} dB"
+}
+
+fn mode_label(mode: mixmodel.OutputMode) -> str {
+    match mode { .Stereo => "Stereo", .Mono => "Mono", .Swap => "Swap L/R" }
+}
+
+fn mode_arg(mode: mixmodel.OutputMode) -> str {
+    match mode { .Stereo => "stereo", .Mono => "mono", .Swap => "swap" }
+}
+
+fn routed(ch: mixmodel.Channel, index: u64) -> bool {
+    ch.sends.get_cloned(index) ?? false
+}
+
+fn device_present(list: Vec<mixmodel.Device>, id: str) -> bool {
+    for device in list { if device.id == id { return true } }
+    false
+}
+
+fn output_index(s: State, id: str) -> Option<u64> {
+    for i in 0..s.session.outputs.len() {
+        if s.session.outputs[i].device.id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn input_index(s: State, id: str) -> Option<u64> {
+    for i in 0..s.session.inputs.len() {
+        if s.session.inputs[i].source.id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn selected_output(s: State, id: str) -> Option<u64> {
+    if output_index(s, id) is .Some(i) { return .Some(i) }
+    for i in 0..s.session.outputs.len() {
+        if mixmodel.is_mixer(s.session.outputs[i].device) { return .Some(i) }
+    }
+    if s.session.outputs.is_empty() { .None } else { .Some(0u64) }
+}
+
+fn selected_input(s: State, id: str) -> Option<u64> {
+    if input_index(s, id) is .Some(i) { return .Some(i) }
+    if s.session.inputs.is_empty() { .None } else { .Some(0u64) }
+}
+
+fn input_meter(s: State, id: str) -> InputMeter {
+    for meter in s.input_meters {
+        if meter.id == id {
+            return InputMeter {
+                id: id.clone(), raw: meter.raw, processed: meter.processed,
+                post_db: meter.post_db, notes: meter.notes.clone(),
+                capture: meter.capture.clone(), first_quiet_effect: meter.first_quiet_effect.clone(),
+                backup_review: meter.backup_review.clone()
+            }
+        }
+    }
+    InputMeter { id: id.clone() }
+}
+
+fn output_meter(s: State, id: str) -> OutputMeter {
+    for meter in s.output_meters {
+        if meter.id == id {
+            return OutputMeter {
+                id: id.clone(), offline: meter.offline, level: meter.level, loudness: meter.loudness,
+                short_loudness: meter.short_loudness, true_peak: meter.true_peak,
+                duck_reduction: meter.duck_reduction, protection_reduction: meter.protection_reduction
+            }
+        }
+    }
+    OutputMeter { id: id.clone() }
+}
+
+fn send_patch(s: State, ch: mixmodel.Channel, j: u64, enabled: bool) -> mixmodel.SendPatch {
+    let capture: Option<mixmodel.CaptureReview> = if enabled && ch.fallback.is_some() {
+        input_meter(s, ch.source.id).backup_review
+    } else {
+        .None
+    }
+    mixmodel.SendPatch {
+        input: ch.source.id.clone(), output: s.session.outputs[j].device.id.clone(),
+        expected_enabled: routed(ch, j), enabled, expected_capture: move capture
+    }
+}
+
+fn send_batch(patches: Vec<mixmodel.SendPatch>) -> Action {
+    Action { name: "set_sends", args: std.json.encode(SendBatch { patches: patches.clone() }) }
+}
+
+fn why_silent(s: State, ch: mixmodel.Channel, j: u64) -> str {
+    let bus = s.session.outputs[j]
+    for meter in s.route_meters {
+        if meter.input == ch.source.id && meter.output == bus.device.id && !meter.diagnosis.is_empty() {
+            return meter.diagnosis.clone()
+        }
+    }
+    if !routed(ch, j) { return "Send is off" }
+    if ch.mute { return "Input is muted" }
+    if bus.mute { return "Output is muted" }
+    for other in s.session.inputs {
+        if other.solo && !ch.solo { return "Another input is soloed" }
+    }
+    if mixmodel.is_mixer(bus.device) && !s.microphone.connected { return "Faderbird Mic is offline" }
+    if s.mix is .Standby { return "Mixer is in standby" }
+    if s.mix is .Starting { return "Mixer is starting" }
+    if s.mix is .Stopping { return "Mixer is stopping" }
+    "Route open"
+}

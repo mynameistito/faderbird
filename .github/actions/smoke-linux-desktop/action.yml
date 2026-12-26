@@ -1,0 +1,65 @@
+name: Verify Linux desktop controls
+description: Exercise the bundled and public CLI against a native Faderbird window with MCP disabled
+inputs:
+  bin:
+    description: Directory containing the Faderbird desktop and bundled CLI
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        FADERBIRD_BIN_DIR: ${{ inputs.bin }}
+      run: |
+        bin=$(realpath "$FADERBIRD_BIN_DIR")
+        smoke=$(mktemp -d "$RUNNER_TEMP/faderbird-smoke.XXXXXX")
+        mkdir -m 700 "$smoke/home" "$smoke/runtime"
+        mkdir -p "$smoke/home/.config/voxarc"
+        printf '%s\n' '{"port":47381,"enabled":false,"protected_key":[]}' >"$smoke/home/.config/voxarc/mcp.json"
+        # Use only Xvfb, even when the runner has an active Wayland session.
+        env -u WAYLAND_DISPLAY HOME="$smoke/home" XDG_RUNTIME_DIR="$smoke/runtime" LIBGL_ALWAYS_SOFTWARE=1 \
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+          timeout 40 bash -s -- "$bin" <<'BASH'
+        set -euo pipefail
+        bin=$1
+        cli="$bin/faderbird-cli"
+        public="$HOME/.local/bin/faderbird"
+        "$bin/faderbird" --install-cli
+        "$bin/faderbird" >"$HOME/app.log" 2>&1 &
+        gui=$!
+        unapproved=
+        cleanup() {
+          kill "$gui" 2>/dev/null || true
+          wait "$gui" 2>/dev/null || true
+          if [[ -n "$unapproved" ]]; then rm -f -- "$unapproved"; fi
+        }
+        trap cleanup EXIT
+        expect_control() {
+          for attempt in {1..60}; do
+            kill -0 "$gui" || break
+            if "$cli" ui list >"$HOME/controls.json" 2>"$HOME/cli.log" &&
+              jq -e --arg name "$1" 'any(.[]; .name == $name)' "$HOME/controls.json" >/dev/null; then
+              return 0
+            fi
+            sleep .15
+          done
+          cat "$HOME/app.log" "$HOME/cli.log"
+          return 1
+        }
+        expect_control Settings
+        "$public" ui press name:Settings
+        expect_control MCP
+        "$cli" ui press name:MCP
+        expect_control 'Local MCP port'
+        field=$(jq -er '.[] | select(.name == "Local MCP port") | .selector' "$HOME/controls.json")
+        "$cli" ui focus "$field"
+        "$public" ui set 'name:Local MCP port' 3
+        expect_control 'Enter a port between 1024 and 65535.'
+        "$cli" ui scroll "$field"
+        jq -e '.enabled == false' "$HOME/.config/voxarc/mcp.json"
+        if DISPLAY=:65534 "$cli" ui list; then exit 1; fi
+        if WAYLAND_DISPLAY=wayland-other "$cli" ui list; then exit 1; fi
+        unapproved=$(mktemp "$bin/.unapproved-cli.XXXXXX")
+        install -m 755 "$cli" "$unapproved"
+        if "$unapproved" ui list; then exit 1; fi
+        BASH

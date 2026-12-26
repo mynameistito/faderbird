@@ -1,0 +1,264 @@
+namespace gateway
+
+pub enum Job {
+    Broadcast { id: u64, snapshot: Broadcast, action: BroadcastAction },
+    CheckUpdate,
+    DownloadUpdate,
+    CancelUpdate,
+    PrepareInstall,
+    FinishInstall { ticket: u64, saved: bool },
+    OpenReleases,
+}
+
+@derive(Copy, std.Eq)
+pub enum UpdatePhase {
+    Idle, Checking, Current, Available, Downloading, Ready, Verifying, AwaitingSave, Started, Error,
+}
+
+pub struct UpdateStatus {
+    phase: UpdatePhase = .Idle,
+    detail: str = "",
+    version: str = "",
+    notes: str = "",
+    filename: str = "",
+    bytes: u64 = 0,
+}
+
+pub enum Event {
+    Broadcast { id: u64, result: Result<Broadcast, BroadcastError> },
+    Update { status: UpdateStatus },
+    SaveBeforeInstall { ticket: u64 },
+    InstallerStarted { handoff: InstallerHandoff },
+    ReleasesOpened { result: Result<(), UpdateError> },
+}
+
+pub linear struct Worker {
+    priv broadcasts: std.sync.Channel<Job>,
+    priv updates: std.sync.Channel<Job>,
+    priv events: std.sync.Channel<Event>,
+}
+
+/// Enqueue without waiting. False means the queue is full or closed.
+pub fn Worker.submit(worker: Worker, move job: Job) -> bool {
+    if job is .Broadcast { .. } {
+        return worker.broadcasts.try_send(move job).is_ok()
+    }
+    worker.updates.try_send(move job).is_ok()
+}
+
+/// Read one completion or progress event without waiting.
+pub fn Worker.poll(worker: Worker) -> Option<Event> {
+    match move worker.events.try_recv() {
+        .Ok(event) => .Some(move event),
+        .Err(_) => .None,
+    }
+}
+
+/// Run two workers for the lifetime of the desktop. Update downloads never delay Broadcast.
+@inline
+pub fn with_worker<R: ?Discard>(version: str, cache: str, body: |Worker| -> R from { body }) -> R from { body }
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, InstallerWindows } {
+    let worker = Worker {
+        broadcasts: std.sync.Channel.new<Job>(8),
+        updates: std.sync.Channel.new<Job>(8),
+        events: std.sync.Channel.new<Event>(32),
+    }
+    defer release_worker(move worker)
+    let tools = update_tools()
+    scope {
+        let updates: view std.sync.Channel<Job> = worker.updates
+        let broadcasts: view std.sync.Channel<Job> = worker.broadcasts
+        let events: view std.sync.Channel<Event> = worker.events
+        let update_task = fork { run_updates(updates, events, version, cache, tools) }
+        let broadcast_task = fork { run_broadcasts(broadcasts, events, version) }
+        let result = body(worker)
+        worker.updates.close()
+        worker.broadcasts.close()
+        worker.events.close()
+        std.tasks.Task.cancel(move update_task)
+        std.tasks.Task.cancel(move broadcast_task)
+        result
+    }
+}
+
+priv fn release_worker(move worker: Worker) {
+    let Worker { broadcasts, updates, events } = move worker
+    std.sync.Channel.release(move broadcasts)
+    std.sync.Channel.release(move updates)
+    std.sync.Channel.release(move events)
+}
+
+priv fn run_broadcasts(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, version: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    while !jobs.is_closed() {
+        let received = try jobs.recv()
+        let .Ok(job) = received else { return }
+        if jobs.is_closed() { return }
+        if job is .Broadcast { id, snapshot, action: operation } {
+            let result = try request_broadcast(snapshot, operation, version)
+            let _ = events.send(.Broadcast { id, result: move result })
+        }
+    }
+}
+
+priv linear struct UpdateWorker {
+    status: UpdateStatus,
+    offer: Option<UpdateOffer>,
+    staged: Option<StagedInstaller>,
+    prepared: Option<PreparedInstaller>,
+    ticket: u64,
+}
+
+priv fn run_updates(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, version: str, cache: str, tools: UpdateTools)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, InstallerWindows } {
+    let state = UpdateWorker { status: UpdateStatus {}, offer: .None, staged: .None, prepared: .None, ticket: 0 }
+    defer release_update_worker(move state)
+    while !jobs.is_closed() {
+        let received = try jobs.recv()
+        let .Ok(job) = received else { return }
+        if jobs.is_closed() { return }
+        run_update_job(mut state, events, job, version, cache, tools)
+    }
+}
+
+priv fn discard_downloads(mut state: UpdateWorker) needs { std.sys.Fs, InstallerWindows } {
+    let staged = std.mem.replace(mut state.staged, .None)
+    let prepared = std.mem.replace(mut state.prepared, .None)
+    dispose_installers(move staged, move prepared)
+    state.offer = .None
+}
+
+priv fn release_update_worker(move state: UpdateWorker) needs { std.sys.Fs, InstallerWindows } {
+    let UpdateWorker { staged, prepared, status: _, offer: _, ticket: _ } = move state
+    dispose_installers(move staged, move prepared)
+}
+
+priv fn dispose_installers(move staged: Option<StagedInstaller>, move prepared: Option<PreparedInstaller>) needs { std.sys.Fs, InstallerWindows } {
+    match move staged {
+        .Some(package) => discard_installer(move package),
+        .None => (),
+    }
+    match move prepared {
+        .Some(ready) => cancel_installer(move ready),
+        .None => (),
+    }
+}
+
+priv fn tell_update(mut state: UpdateWorker, events: std.sync.Channel<Event>, phase: UpdatePhase, detail: str) {
+    state.status.phase = phase
+    state.status.detail = detail.clone()
+    let _ = events.send(.Update { status: state.status.clone() })
+}
+
+priv fn tell_failure(mut state: UpdateWorker, events: std.sync.Channel<Event>, error: UpdateError) {
+    tell_update(mut state, events, .Error, error.message())
+}
+
+priv fn run_update_job(mut state: UpdateWorker, events: std.sync.Channel<Event>, job: Job, version: str, cache: str, tools: UpdateTools)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, InstallerWindows } {
+    match job {
+        .CheckUpdate => check_on_worker(mut state, events, version, cache, tools),
+        .DownloadUpdate => download_on_worker(mut state, events, cache, tools),
+        .CancelUpdate => {
+            discard_downloads(mut state)
+            state.status = UpdateStatus {}
+            tell_update(mut state, events, .Idle, "")
+        },
+        .PrepareInstall => prepare_on_worker(mut state, events),
+        .FinishInstall { ticket, saved } => finish_on_worker(mut state, events, ticket, saved),
+        .OpenReleases => {
+            let _ = events.send(.ReleasesOpened { result: try open_releases(tools.releases_handler) })
+        },
+        .Broadcast { .. } => (),
+    }
+}
+
+priv fn check_on_worker(mut state: UpdateWorker, events: std.sync.Channel<Event>, version: str, cache: str, tools: UpdateTools)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, InstallerWindows } {
+    discard_downloads(mut state)
+    state.status = UpdateStatus {}
+    tell_update(mut state, events, .Checking, "Checking GitHub for a stable release…")
+    expire_installers(cache)
+    let result = try check_with_tools(version, tools)
+    match move result {
+        .Ok(.Some(offer)) => {
+            state.status.version = offer.version()
+            state.status.notes = offer.notes()
+            state.status.filename = offer.filename()
+            state.status.bytes = offer.bytes()
+            state.offer = .Some(move offer)
+            tell_update(mut state, events, .Available, "A Faderbird update is available.")
+        },
+        .Ok(.None) => tell_update(mut state, events, .Current, "Faderbird is up to date."),
+        .Err(error) => tell_failure(mut state, events, error),
+    }
+}
+
+priv fn download_on_worker(mut state: UpdateWorker, events: std.sync.Channel<Event>, cache: str, tools: UpdateTools)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, InstallerWindows } {
+    if state.status.phase != .Available { return }
+    let .Some(offer) = state.offer else { return }
+    tell_update(mut state, events, .Downloading, "Downloading and verifying the installer…")
+    let result = try stage_with_tools(offer, cache, tools)
+    match move result {
+        .Ok(package) => {
+            // This phase has no retained download. Check and cancel clear each previous phase.
+            dispose_installers(move std.mem.replace(mut state.staged, .Some(move package)), .None)
+            tell_update(mut state, events, .Ready, "Installer verified and ready.")
+        },
+        .Err(error) => tell_failure(mut state, events, error),
+    }
+}
+
+priv fn prepare_on_worker(mut state: UpdateWorker, events: std.sync.Channel<Event>) needs { std.sys.Fs, InstallerWindows } {
+    if state.status.phase != .Ready { return }
+    let package = std.mem.replace(mut state.staged, .None)
+    match move package {
+        .Some(staged) => {
+            tell_update(mut state, events, .Verifying, "Verifying the installer again…")
+            let result = try prepare_installer(move staged)
+            match move result {
+                .Ok(prepared) => {
+                    if state.ticket == std.u64.MAX {
+                        cancel_installer(move prepared)
+                        tell_failure(mut state, events, UpdateError.LaunchFailed { message: "Update confirmation expired." })
+                        return
+                    }
+                    state.ticket += 1
+                    dispose_installers(.None, move std.mem.replace(mut state.prepared, .Some(move prepared)))
+                    tell_update(mut state, events, .AwaitingSave, "Saving the mix before opening the installer…")
+                    let _ = events.send(.SaveBeforeInstall { ticket: state.ticket })
+                },
+                .Err(error) => tell_failure(mut state, events, error),
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn finish_on_worker(mut state: UpdateWorker, events: std.sync.Channel<Event>, ticket: u64, saved: bool)
+    needs { std.sys.Fs, std.sys.Process, InstallerWindows } {
+    if state.status.phase != .AwaitingSave || state.ticket != ticket || events.is_closed() || std.tasks.scope_cancelled() { return }
+    let ready = std.mem.replace(mut state.prepared, .None)
+    match move ready {
+        .Some(prepared) => {
+            let result = try handoff_installer(move prepared, saved)
+            match move result {
+                .Ok(handoff) => {
+                    let detail = if handoff.launched { "Opened the system installer." } else { "Installer ready. Use the command to continue." }
+                    tell_update(mut state, events, .Started, detail)
+                    let _ = events.send(.InstallerStarted { handoff: move handoff })
+                },
+                .Err(error) => tell_failure(mut state, events, error),
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn open_releases(program: str) needs { std.sys.Process } fails { UpdateError } {
+    if program.is_empty() { fail UpdateError.UnsupportedPlatform }
+    if !start_detached(program, [RELEASES.clone()]) {
+        fail UpdateError.LaunchFailed { message: "Could not open GitHub Releases." }
+    }
+}

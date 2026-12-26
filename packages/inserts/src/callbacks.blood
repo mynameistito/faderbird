@@ -1,0 +1,163 @@
+namespace inserts
+
+priv const HOST_VTABLE: u64 = 1
+priv const CHANGES_VTABLE: u64 = HOST_VTABLE + 5
+priv const QUEUE_VTABLE: u64 = CHANGES_VTABLE + 6
+priv const CHANGES_OBJECT: u64 = QUEUE_VTABLE + 7
+priv const CALLBACK_WORDS: u64 = CHANGES_OBJECT + 3
+
+@repr(C)
+@derive(Copy)
+priv struct Changes {
+    table: u64,
+    queues: u64,
+    count: i32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Queue {
+    table: u64,
+    id: u32,
+    value: f64
+}
+
+priv fn address_matches(addr: u64, id: [u8]) -> bool needs { std.Unsafe } {
+    let bytes = std.ffi.Ptr.from_raw<u8>(addr)
+    for index in 0..16 {
+        if bytes.read_at(index) != id[index] { return false }
+    }
+    true
+}
+
+priv fn invalid_argument() -> i32 {
+    if std.os.target_os() == 2 { -2147024809 } else { 2 }
+}
+
+priv fn no_interface() -> i32 {
+    if std.os.target_os() == 2 { -2147467262 } else { -1 }
+}
+
+priv fn not_implemented() -> i32 {
+    if std.os.target_os() == 2 { -2147467263 } else { 3 }
+}
+
+priv fn callback_query(object: u64, requested: u64, out: u64, interface: [u8]) -> i32 needs { std.Unsafe } {
+    if out == 0 { return invalid_argument() }
+    let result = std.ffi.MutPtr.from_raw<u64>(out)
+    result.write(0)
+    if requested == 0 { return invalid_argument() }
+    if address_matches(requested, interface) || address_matches(requested, iid(0, 0, 0xC0000000, 0x46)) {
+        result.write(object)
+        return 0
+    }
+    no_interface()
+}
+
+// All three interfaces are owned by the host, which keeps them live for their full use by the plug-in.
+@c_fn("faderbird_vst3_ref")
+priv fn callback_ref(_self: u64) -> u32 { 1 }
+
+@c_fn("faderbird_vst3_host_query")
+priv fn host_query(object: u64, requested: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        callback_query(object, requested, out, iid(0x58E595CC, 0xDB2D4969, 0x8B6AAF8C, 0x36A664E5))
+    }
+}
+
+@c_fn("faderbird_vst3_host_name")
+priv fn host_name(_self: u64, out: u64) -> i32 {
+    if out == 0 { return invalid_argument() }
+    provide { std.Unsafe } {
+        let name: str = "Faderbird"
+        let wide = std.ffi.MutPtr.from_raw<u16>(out)
+        for index in 0..name.len() { wide.write_at(index, name.byte(index).to_u16()) }
+        wide.write_at(name.len(), 0)
+    }
+    0
+}
+
+@c_fn("faderbird_vst3_host_create")
+priv fn host_create(_self: u64, _class: u64, _requested: u64, out: u64) -> i32 {
+    if out != 0 {
+        provide { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(out).write(0) }
+    }
+    no_interface()
+}
+
+@c_fn("faderbird_vst3_changes_query")
+priv fn changes_query(object: u64, requested: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        callback_query(object, requested, out, iid(0xA4779663, 0x0BB64A56, 0xB44384A8, 0x466FEB9D))
+    }
+}
+
+@c_fn("faderbird_vst3_changes_count")
+priv fn changes_count(object: u64) -> i32 {
+    provide { std.Unsafe } { std.ffi.Ptr.from_raw<Changes>(object).read().count }
+}
+
+@c_fn("faderbird_vst3_changes_data")
+priv fn changes_data(object: u64, index: i32) -> u64 {
+    provide { std.Unsafe } {
+        let changes = std.ffi.Ptr.from_raw<Changes>(object).read()
+        if index < 0 || index >= changes.count { return 0 }
+        std.ffi.Ptr.from_raw<Queue>(changes.queues).add(index.to_u64()).raw()
+    }
+}
+
+@c_fn("faderbird_vst3_changes_add")
+priv fn changes_add(_self: u64, _id: u64, _index: u64) -> u64 { 0 }
+
+@c_fn("faderbird_vst3_queue_query")
+priv fn queue_query(object: u64, requested: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        callback_query(object, requested, out, iid(0x01263A18, 0xED074F6F, 0x98C9D356, 0x4686F9BA))
+    }
+}
+
+@c_fn("faderbird_vst3_queue_id")
+priv fn queue_id(object: u64) -> u32 {
+    provide { std.Unsafe } { std.ffi.Ptr.from_raw<Queue>(object).read().id }
+}
+
+@c_fn("faderbird_vst3_queue_count")
+priv fn queue_count(_self: u64) -> i32 { 1 }
+
+@c_fn("faderbird_vst3_queue_point")
+priv fn queue_point(object: u64, index: i32, offset: u64, value: u64) -> i32 {
+    if index != 0 || offset == 0 || value == 0 { return invalid_argument() }
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<i32>(offset).write(0)
+        std.ffi.MutPtr.from_raw<f64>(value).write(std.ffi.Ptr.from_raw<Queue>(object).read().value)
+    }
+    0
+}
+
+@c_fn("faderbird_vst3_queue_add")
+priv fn queue_add(_self: u64, _offset: i32, _value: f64, _index: u64) -> i32 { not_implemented() }
+
+
+priv fn init_callbacks(address: u64) needs { std.Unsafe, Native } {
+    let reference = Native.reference()
+    let host_q = Native.host_q()
+    let host_n = Native.host_n()
+    let host_c = Native.host_c()
+    let changes_q = Native.changes_q()
+    let changes_n = Native.changes_n()
+    let changes_d = Native.changes_d()
+    let changes_a = Native.changes_a()
+    let queue_q = Native.queue_q()
+    let queue_i = Native.queue_i()
+    let queue_n = Native.queue_n()
+    let queue_p = Native.queue_p()
+    let queue_a = Native.queue_a()
+    let host: [u64; 5] = [host_q.raw(), reference.raw(), reference.raw(), host_n.raw(), host_c.raw()]
+    let changes: [u64; 6] = [changes_q.raw(), reference.raw(), reference.raw(), changes_n.raw(), changes_d.raw(), changes_a.raw()]
+    let queue: [u64; 7] = [queue_q.raw(), reference.raw(), reference.raw(), queue_i.raw(), queue_n.raw(), queue_p.raw(), queue_a.raw()]
+    let pool = std.ffi.MutPtr.from_raw<u64>(address)
+    pool.write(pool.add(HOST_VTABLE).raw())
+    for index in 0..5 { pool.write_at(HOST_VTABLE + index, host[index]) }
+    for index in 0..6 { pool.write_at(CHANGES_VTABLE + index, changes[index]) }
+    for index in 0..7 { pool.write_at(QUEUE_VTABLE + index, queue[index]) }
+}

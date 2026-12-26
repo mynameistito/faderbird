@@ -1,0 +1,284 @@
+namespace gateway
+
+priv const BROADCAST_TIMEOUT: u64 = 4_000_000_000
+priv const HEADER_LIMIT: u64 = 32768
+priv const BODY_LIMIT: u64 = 2 * 1024 * 1024
+
+priv struct GatewayReply {
+    status: u64,
+    session: str,
+    length: Option<u64>,
+    chunked: bool,
+    events: bool,
+    body_at: u64,
+}
+
+priv fn bad_gateway() -> BroadcastError { BroadcastError { message: "Invalid Broadcast gateway response." } }
+
+priv fn http_headers(raw: [u8]) -> Option<GatewayReply> fails { BroadcastError } {
+    let separator = std.bytes.of_str("\r\n\r\n")
+    let at = std.bytes.find(raw, 0, raw.len, separator.view_of())
+    if at > HEADER_LIMIT { fail bad_gateway() }
+    if at == raw.len { return .None }
+    let header = std.text.from_utf8_slice(raw[0..at]) ?? ""
+    let lines = header.split("\r\n")
+    let status_line = (lines.get_cloned(0) ?? "").split(" ")
+    let protocol = status_line.get_cloned(0) ?? ""
+    let code = status_line.get_cloned(1) ?? ""
+    let status = std.num.parse_u64(code) ?? 0
+    if (protocol != "HTTP/1.1" && protocol != "HTTP/1.0") || code.len() != 3 || status < 200 || status > 599 {
+        fail bad_gateway()
+    }
+    let length: Option<u64> = .None
+    let chunked = false
+    let events = false
+    let session = ""
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { fail bad_gateway() }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = line[colon + 1..line.len()].trim()
+        match name {
+            "content-length" => {
+                let size = std.num.parse_u64(value) ?? (BODY_LIMIT + 1)
+                if length.is_some() || size > BODY_LIMIT { fail bad_gateway() }
+                length = .Some(size)
+            },
+            "transfer-encoding" => {
+                if chunked || std.text.ascii_lower_str(value) != "chunked" { fail bad_gateway() }
+                chunked = true
+            },
+            "mcp-session-id" => {
+                if !session.is_empty() || value.is_empty() || value.len() > 256 { fail bad_gateway() }
+                for j in 0..value.len() {
+                    let byte = value.byte(j)
+                    if byte < 33 || byte > 126 { fail bad_gateway() }
+                }
+                session = value.clone()
+            },
+            "content-type" => {
+                let content_type = std.text.ascii_lower_str(value)
+                let end = content_type.find(";") ?? content_type.len()
+                events = content_type[0..end].trim() == "text/event-stream"
+            },
+            _ => (),
+        }
+    }
+    if chunked && length.is_some() { fail bad_gateway() }
+    .Some(GatewayReply { status, session, length, chunked, events, body_at: at + 4 })
+}
+
+priv struct GatewayChunks {
+    data: std.bytes.Bytes,
+    read: u64 = 0,
+}
+
+priv fn decode_chunks(mut chunks: GatewayChunks, body: [u8]) -> bool fails { BroadcastError } {
+    let ending = std.bytes.of_str("\r\n")
+    while chunks.read < body.len {
+        let end = std.bytes.find(body, chunks.read, body.len, ending.view_of())
+        if end - chunks.read > 1024 { fail bad_gateway() }
+        if end == body.len { return false }
+        let line = std.text.from_utf8_slice(body[chunks.read..end]) ?? ""
+        let semi = line.find(";") ?? line.len()
+        let size_text = line[0..semi]
+        if size_text.is_empty() { fail bad_gateway() }
+        for i in 0..size_text.len() {
+            if std.enc.hex_nibble(size_text.byte(i)).is_none() { fail bad_gateway() }
+        }
+        let count = std.num.parse_u64_radix(size_text, 16) ?? (BODY_LIMIT + 1)
+        if count > BODY_LIMIT - chunks.data.len() { fail bad_gateway() }
+        let start = end + 2
+        if count == 0 {
+            // Trailer fields are irrelevant. The terminating blank line still has to arrive.
+            if body.len >= start + 2 && body[start] == 13 && body[start + 1] == 10 { return true }
+            let terminator = std.bytes.of_str("\r\n\r\n")
+            return std.bytes.find(body, start, body.len, terminator.view_of()) < body.len
+        }
+        let after = start + count
+        if body.len < after + 2 { return false }
+        if body[after] != 13 || body[after + 1] != 10 { fail bad_gateway() }
+        chunks.data.push_bytes(body[start..after])
+        chunks.read = after + 2
+    }
+    false
+}
+
+priv fn rpc_id(message: std.json.Value, id: u64) -> bool {
+    field(message, "id").as_u64() == .Some(id) && json_string(message, "jsonrpc") == "2.0"
+}
+
+priv fn sse_response(raw: [u8], id: u64) -> Option<std.json.Value> {
+    let text = std.text.from_utf8_slice(raw) ?? ""
+    let event = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        if end == text.len() { break }
+        let line = text[at..end]
+        at = end + 1
+        if line.is_empty() || line == "\r" {
+            if !event.is_empty() {
+                let parsed = try std.json.Value.parse_bytes(event.view_of())
+                if parsed is .Ok(message) && rpc_id(message, id) { return .Some(message.clone()) }
+                event.clear()
+            }
+        } else if line.starts_with("data:") {
+            if !event.is_empty() { event.push_byte(10) }
+            event.push_str(line[5..line.len()].trim())
+        }
+    }
+    .None
+}
+
+priv fn rpc_message(bytes: [u8], id: u64) -> std.json.Value fails { BroadcastError } {
+    let parsed = try std.json.Value.parse_bytes(bytes)
+    if parsed is .Ok(message) {
+        if !rpc_id(message, id) { fail BroadcastError { message: "Unexpected Broadcast response ID." } }
+        return message.clone()
+    }
+    if sse_response(bytes, id) is .Some(event) { return event.clone() }
+    fail bad_gateway()
+}
+
+priv fn wait_gateway(mut poller: std.sys.Poller, began: u64) needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, BroadcastError } {
+    let elapsed = std.sys.Clock.now() - began
+    if elapsed >= BROADCAST_TIMEOUT { fail BroadcastError { message: "Broadcast gateway timed out." } }
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(BROADCAST_TIMEOUT - elapsed))?
+}
+
+priv fn write_gateway(fd: std.os.Fd, mut poller: std.sys.Poller, request: std.bytes.Bytes, began: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { BroadcastError, std.sys.IoError } {
+    let sent: u64 = 0
+    while sent < request.len() {
+        wait_gateway(mut poller, began)?
+        let n = try { std.sys.Net.send_from(fd, request, sent)? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .WouldBlock { continue }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        if n == 0 { fail bad_gateway() }
+        sent += n
+    }
+}
+
+priv fn read_gateway(fd: std.os.Fd, mut poller: std.sys.Poller, id: u64, began: u64) -> (str, std.json.Value) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { BroadcastError, std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    let chunks = GatewayChunks { data: std.bytes.Bytes.new() }
+    let parsed: Option<GatewayReply> = .None
+    let max_wire = 2 * BODY_LIMIT + HEADER_LIMIT
+    while raw.len() < max_wire {
+        wait_gateway(mut poller, began)?
+        let count = try { std.sys.Net.recv_upto(fd, mut raw, std.num.min(65536, max_wire - raw.len()))? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .WouldBlock { continue }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        if parsed.is_none() { parsed = http_headers(raw.view_of())? }
+        if parsed is .Some(head) {
+            if head.status < 200 || head.status >= 300 {
+                fail BroadcastError { message: "Broadcast gateway returned HTTP ${head.status}." }
+            }
+            if id == 0 { return (head.session.clone(), .Null) }
+            let body = raw.view_of()[head.body_at..raw.len()]
+            if head.chunked {
+                let finished = decode_chunks(mut chunks, body)?
+                if finished || (head.events && count == 0) {
+                    return (head.session.clone(), rpc_message(chunks.data.view_of(), id)?)
+                }
+                if head.events && sse_response(chunks.data.view_of(), id) is .Some(message) {
+                    return (head.session.clone(), message.clone())
+                }
+            } else {
+                if body.len > BODY_LIMIT { fail bad_gateway() }
+                if head.length is .Some(size) && body.len >= size {
+                    return (head.session.clone(), rpc_message(body[0..size], id)?)
+                }
+                if head.events && sse_response(body, id) is .Some(message) {
+                    return (head.session.clone(), message.clone())
+                }
+                if count == 0 && head.length.is_none() {
+                    return (head.session.clone(), rpc_message(body, id)?)
+                }
+            }
+        }
+        if count == 0 { break }
+    }
+    fail bad_gateway()
+}
+
+priv fn exchange_broadcast(session: str, payload: str, id: u64) -> (str, std.json.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BroadcastError, std.sys.IoError } {
+    let began = std.sys.Clock.now()
+    let fd = std.sys.Net.connect(broadcast_address(), .Some(std.os.Timespec { sec: 4, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))?
+    let request = std.bytes.Bytes.new()
+    request.push_str("POST /gateway HTTP/1.1\r\nHost: 127.0.0.1:18100\r\nConnection: close\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMCP-Protocol-Version: $MCP_PROTOCOL\r\n")
+    if !session.is_empty() { request.push_str("Mcp-Session-Id: $session\r\n") }
+    request.push_str("Content-Length: ${payload.len()}\r\n\r\n$payload")
+    write_gateway(fd, mut poller, request, began)?
+    std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    read_gateway(fd, mut poller, id, began)?
+}
+
+priv fn broadcast_rpc(session: str, method: str, params: std.json.Value, id: u64) -> (str, std.json.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BroadcastError } {
+    let request = std.json.object()
+    request.push("jsonrpc", json_text("2.0"))
+    request.push("method", json_text(method))
+    request.push("params", params)
+    if id != 0 { request.push("id", std.json.Value.from_u64(id)) }
+    let payload = std.json.ObjectBuilder.finish(move request).encode()
+    let (next_session, response) = try { exchange_broadcast(session, payload, id)? } catch {
+        std.sys.IoError { .. } => fail BroadcastError { message: "Could not reach the local NVIDIA Broadcast gateway." },
+        _ => ?,
+    }
+    if id == 0 { return (next_session, .Null) }
+    if response.get_view("error").is_some() {
+        let message = field(field(response, "error"), "message").as_str() ?? "Broadcast request failed."
+        fail BroadcastError { message }
+    }
+    if response.get_view("result").is_none() { fail bad_gateway() }
+    (next_session, field(response, "result"))
+}
+
+priv fn open_broadcast(version: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BroadcastError } {
+    let info = std.json.object()
+    info.push("name", json_text("Faderbird"))
+    info.push("version", json_text(version))
+    let params = std.json.object()
+    params.push("protocolVersion", json_text(MCP_PROTOCOL))
+    params.push("clientInfo", std.json.ObjectBuilder.finish(move info))
+    params.push("capabilities", json_object())
+    let (session, result) = broadcast_rpc("", "initialize", std.json.ObjectBuilder.finish(move params), 1)?
+    if json_string(result, "protocolVersion") != MCP_PROTOCOL {
+        fail BroadcastError { message: "Broadcast gateway did not negotiate MCP $MCP_PROTOCOL." }
+    }
+    let _ = broadcast_rpc(session, "notifications/initialized", json_object(), 0)?
+    session
+}
+
+priv fn tool_content(response: std.json.Value) -> std.json.Value fails { BroadcastError } {
+    let msg = field(item(field(response, "content"), 0), "text").as_str() ?? "Broadcast request failed."
+    if json_bool(response, "isError") { fail BroadcastError { message: msg } }
+    if response.get_view("structuredContent").is_some() { return field(response, "structuredContent") }
+    let parsed = try std.json.Value.parse(msg)
+    if parsed is .Ok(value) { return value.clone() }
+    let fallback = std.json.object()
+    fallback.push("message", json_text(msg))
+    std.json.ObjectBuilder.finish(move fallback)
+}
+
+priv fn broadcast_call(session: str, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BroadcastError } {
+    let params = std.json.object()
+    params.push("name", json_text(name))
+    params.push("arguments", args)
+    let (_, result) = broadcast_rpc(session, "tools/call", std.json.ObjectBuilder.finish(move params), 2)?
+    tool_content(result)?
+}

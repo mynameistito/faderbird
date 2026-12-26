@@ -1,0 +1,77 @@
+namespace compare;
+
+@derive(Copy, Eq)
+pub enum Error {
+    Busy, LocalEndpointRequired, MicrophoneUnavailable, HeadphonesRequired,
+    OutputCaptured, CaptureInterrupted, InvalidBlock, NoAudio, NotRendered,
+    UnsupportedStage, InvalidTuning, Stale, TimedOut, Expired
+}
+
+pub fn Error.message(error: Error) -> str {
+    match error {
+        .Busy => "Voice comparison is busy.",
+        .LocalEndpointRequired => "Choose a local endpoint without virtual microphone, cable or loopback routing.",
+        .MicrophoneUnavailable => "Microphone unavailable. Reconnect it and refresh devices.",
+        .HeadphonesRequired => "Choose a connected headphone output before playing the take.",
+        .OutputCaptured => "These headphones are captured by speaker audio or Echo. Choose another output or stop the mix.",
+        .CaptureInterrupted => "Capture interrupted. Check the original microphone and record again.",
+        .InvalidBlock => "Expected up to 480 frames of interleaved stereo capture.",
+        .NoAudio => "No audio received from the comparison microphone.",
+        .NotRendered => "Render a comparison first.",
+        .UnsupportedStage => "Enable a supported effect to compare it.",
+        .InvalidTuning => "Invalid effect or channel settings.",
+        .Stale => "Tuning changed. Render the comparison again before playing.",
+        .TimedOut => "Voice comparison timed out.",
+        .Expired => "The voice take expired. Record again to compare."
+    }
+}
+
+pub fn eligible(device: mixmodel.Device) -> bool {
+    let lowered = std.text.ascii_lower_str(device.id)
+    let id = lowered.trim()
+    if id.is_empty() || id.starts_with("pid:") || id.starts_with("loopback:")
+        || id == "voxarc:mic" || id == "blood:mic" { return false }
+    let name = std.text.ascii_lower_str(device.name)
+    for excluded in ["faderbird mic", "voxarc mic", "bloodmixer", "cable", "loopback", "monitor", "stereo mix"] {
+        if name.contains(excluded) { return false }
+    }
+    true
+}
+
+pub fn listen_output(devices: mixmodel.Devices, device: mixmodel.Device) -> bool {
+    devices.headphones.contains(device.id) && eligible(device)
+        && !std.text.ascii_lower_str(device.name).contains("nvidia broadcast")
+}
+
+pub fn output_captured(session: mixmodel.Session, output: str) -> bool {
+    let echo_reference = if session.reference is .Some(device) { device.id == output } else { false }
+    for channel in session.inputs {
+        let id = channel.source.id
+        if id.starts_with("loopback:") && id[9..id.len()] == output { return true }
+        if echo_reference && mixmodel.active(channel, .Echo) { return true }
+    }
+    false
+}
+
+priv fn input_index(session: mixmodel.Session, input: str) -> Option<u64> {
+    for i in 0..session.inputs.len() {
+        if session.inputs[i].source.id == input { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_input(input: str, session: mixmodel.Session, devices: mixmodel.Devices) fails { Error } {
+    let .Some(i) = input_index(session, input) else { fail .MicrophoneUnavailable }
+    if !eligible(session.inputs[i].source) { fail .LocalEndpointRequired }
+    for device in devices.inputs {
+        if device.id == input && eligible(device) { return }
+    }
+    fail .MicrophoneUnavailable
+}
+
+priv fn check_output(output: str, devices: mixmodel.Devices) fails { Error } {
+    for device in devices.outputs {
+        if device.id == output && listen_output(devices, device) { return }
+    }
+    fail .HeadphonesRequired
+}

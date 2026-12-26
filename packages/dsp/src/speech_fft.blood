@@ -1,0 +1,81 @@
+namespace dsp;
+
+priv const SPEECH_HOP: u64 = 240
+priv const SPEECH_FFT: u64 = 512
+priv const SPEECH_BINS: u64 = 257
+
+@derive(Copy)
+priv struct Complex {
+    real: f32 = 0.0
+    imag: f32 = 0.0
+}
+
+priv struct SpeechFft {
+    twiddle: [Complex; 256]
+    reversed: [u64; 512]
+}
+
+priv fn speech_fft() -> SpeechFft {
+    let twiddle = [Complex {}; 256]
+    for i in 0..256 {
+        let angle = -std.f64.TAU * i.to_f64() / SPEECH_FFT.to_f64()
+        twiddle[i] = Complex { real: angle.cos().to_f32(), imag: angle.sin().to_f32() }
+    }
+    let reversed = [0u64; 512]
+    for i in 1..SPEECH_FFT { reversed[i] = (reversed[i >> 1] >> 1) | ((i & 1) << 8) }
+    SpeechFft { twiddle, reversed }
+}
+
+@inline
+priv fn product(a: Complex, b: Complex) -> Complex {
+    Complex { real: a.real * b.real - a.imag * b.imag, imag: a.real * b.imag + a.imag * b.real }
+}
+
+@inline
+priv fn power(a: Complex) -> f32 { a.real * a.real + a.imag * a.imag }
+
+priv fn transform(plan: SpeechFft, mut bins: [Complex], inverse: bool) {
+    for i in 0..SPEECH_FFT {
+        let j = plan.reversed[i]
+        if j > i {
+            let v = bins[i]
+            bins[i] = bins[j]
+            bins[j] = v
+        }
+    }
+    let width: u64 = 2
+    while width <= SPEECH_FFT {
+        let half = width / 2
+        let stride = SPEECH_FFT / width
+        let start: u64 = 0
+        while start < SPEECH_FFT {
+            for offset in 0..half {
+                let i = start + offset
+                let j = i + half
+                let w = plan.twiddle[offset * stride]
+                if inverse { w.imag = -w.imag }
+                let a = bins[i]
+                let b = product(w, bins[j])
+                bins[i] = Complex { real: a.real + b.real, imag: a.imag + b.imag }
+                bins[j] = Complex { real: a.real - b.real, imag: a.imag - b.imag }
+            }
+            start += width
+        }
+        width *= 2
+    }
+    if inverse {
+        for x in mut bins {
+            x.real *= 1.0 / 512.0
+            x.imag *= 1.0 / 512.0
+        }
+    }
+}
+
+priv fn mirror_bins(mut bins: [Complex]) {
+    bins[0].imag = 0.0
+    bins[256].imag = 0.0
+    for k in 1..256 {
+        let v = bins[k]
+        bins[SPEECH_FFT - k] = Complex { real: v.real, imag: -v.imag }
+    }
+}

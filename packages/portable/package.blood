@@ -1,0 +1,15 @@
+Package {
+    name: "portable"
+    deps: [Dep { name: "mixmodel", source: .Path { path: "../mixmodel" } }]
+    ffi: Ffi {
+        symbols: [
+            "snd_pcm_*", "snd_device_name_*", "snd_config_*", "snd_strerror",
+            "snd_card_next", "snd_ctl_*",
+            "AudioObjectGetPropertyData*", "AudioQueue*", "CFString*", "CFRelease",
+            "CFRunLoop*", "calloc", "free",
+            "faderbird_queue_input", "faderbird_queue_output"
+        ]
+        linux: Link { libs: ["asound"] }
+        macos: Link { frameworks: ["CoreAudio", "AudioToolbox", "CoreFoundation"] }
+    }
+}

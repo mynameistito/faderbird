@@ -1,0 +1,64 @@
+namespace desk
+
+test "first call proof survives quiet frames on the same delivered route" {
+    let s = demo_state()
+    let source = s.session.inputs[0].source.id
+    let bus = s.session.outputs[0].device.id
+    let local = Local { page: .Setup, guide_step: 4, input: source.clone(), output: bus.clone() }
+    let reading = GuideReading { edit: 3, frame: 2000, capture_changes: 2, capture_revision: 4, last_missed: 0, passing: true }
+    s.route_meters = [RouteMeter {
+        input: source.clone(), output: bus.clone(), first_call_raw: true, first_call_signal: true, guide_reading: .Some(reading)
+    }]
+    observe_guide(s, mut local)
+    assert wf_guide_ready(s, local, 4)
+
+    handle(mut local, .GuideNext(4))
+    s.route_meters[0].first_call_raw = false
+    s.route_meters[0].first_call_signal = false
+    s.route_meters[0].guide_reading = .Some(GuideReading { frame: 4000, ..reading })
+    observe_guide(s, mut local)
+    assert wf_guide_ready(s, local, 4)
+
+    s.route_meters[0].guide_reading = .Some(GuideReading { frame: 6000, last_missed: 3000, ..reading })
+    observe_guide(s, mut local)
+    assert !wf_guide_ready(s, local, 4)
+}
+
+test "changing the selected endpoint cannot inherit a first call proof" {
+    let s = demo_state()
+    let local = Local { page: .Setup, guide_step: 4, input: s.session.inputs[0].source.id.clone(), output: s.session.outputs[0].device.id.clone() }
+    s.route_meters = [RouteMeter {
+        input: local.input.clone(), output: local.output.clone(), first_call_raw: true, first_call_signal: true,
+        guide_reading: .Some(GuideReading { edit: 0, frame: 1920, capture_changes: 1, capture_revision: 1, last_missed: 0, passing: true })
+    }]
+    observe_guide(s, mut local)
+    assert wf_guide_ready(s, local, 4)
+    handle(mut local, .Output(s.session.outputs[1].device.id.clone()))
+    observe_guide(s, mut local)
+    assert !wf_guide_ready(s, local, 4)
+    assert local.guide_proof.reading.is_none()
+}
+
+test "saving a profile requires an explicit confirmation before overwriting" {
+    let s = demo_state()
+    let local = Local {}
+    let original = s.profiles[0].name
+    handle(mut local, wf_profile_save(s, original))
+    assert local.actions.is_empty() && local.confirm.is_some()
+    handle(mut local, .Commit)
+    assert local.actions[0].name == "save_profile"
+    assert local.actions[0].args.contains("\"replace\":true")
+}
+
+test "comparison only lists physical devices identified as headphones" {
+    let s = demo_state()
+    let headphones = mixmodel.Device { id: "phones", name: "Studio Headphones" }
+    let broadcast = mixmodel.Device { id: "nv", name: "Headphones (NVIDIA Broadcast)" }
+    let cable = mixmodel.Device { id: "cable", name: "Virtual Cable" }
+    s.devices.headphones = [headphones.id.clone(), broadcast.id.clone(), cable.id.clone()]
+    assert wf_compare_headphones(s, headphones)
+    assert !wf_compare_headphones(s, broadcast)
+    assert !wf_compare_headphones(s, cable)
+    s.devices.headphones = []
+    assert !wf_compare_headphones(s, headphones)
+}

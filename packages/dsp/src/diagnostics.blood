@@ -1,0 +1,340 @@
+namespace dsp
+
+pub const SELF_TEST_LIMITATION: str = "In-memory synthetic signal only. Does not verify physical microphones, speakers, virtual mic drivers, VST3 plugins, network, or OS audio endpoints."
+priv const SILENCE_CEILING: f32 = 1e-6
+
+@derive(Eq, std.Json)
+pub struct CheckResult {
+    pub id: str
+    pub name: str
+    pub passed: bool
+    pub detail: str
+}
+
+@derive(Eq, std.Json)
+pub struct Report {
+    pub checks: Vec<CheckResult>
+    pub limitation: str
+}
+
+pub fn Report.passed_count(r: Report) -> u64 {
+    let count: u64 = 0
+    for c in r.checks { if c.passed { count += 1 } }
+    count
+}
+
+pub fn Report.failed_count(r: Report) -> u64 { r.checks.len() - r.passed_count() }
+
+pub fn Report.passed(r: Report) -> bool { !r.checks.is_empty() && r.failed_count() == 0 }
+
+pub fn Report.format_text(r: Report) -> str {
+    let status = if r.passed() { "PASS" } else { "FAIL" }
+    let out = "Faderbird native audio self-test: $status (${r.passed_count()}/${r.checks.len()} checks passed)\n"
+    out.push("Mode: deterministic in-memory DSP & bus mixing (48 kHz stereo, 10 ms blocks)\n\n")
+    for c in r.checks {
+        let tag = if c.passed { "PASS" } else { "FAIL" }
+        out.push("  [$tag] ${c.name} -- ${c.detail}\n")
+    }
+    out.push("\nLimitation: ${r.limitation}\n")
+    out
+}
+
+priv fn probe_bus(id: str) -> mixmodel.Bus {
+    mixmodel.Bus { device: mixmodel.Device { id: id.clone(), name: id.clone() } }
+}
+
+priv fn probe_channel(id: str, n: u64) -> mixmodel.Channel {
+    mixmodel.Channel {
+        source: mixmodel.Device { id: id.clone(), name: id.clone() }, mono: false,
+        sends: Vec.filled(n, true), stages: [], send_gain: Vec.filled(n, 0.0f64)
+    }
+}
+
+priv fn constant_block(l: f32, r: f32) -> Vec<f32> {
+    let b = silence()
+    for i in 0..BLOCK_FRAMES {
+        b[i * 2] = l
+        b[i * 2 + 1] = r
+    }
+    b
+}
+
+priv fn test_tone(hz: f32, amplitude: f32) -> Vec<f32> {
+    let b = silence()
+    for i in 0..BLOCK_FRAMES {
+        let x = (std.f32.TAU * hz * i.to_f32() / 48000.0).sin() * amplitude
+        b[i * 2] = x
+        b[i * 2 + 1] = x
+    }
+    b
+}
+
+priv fn finite_block(b: [f32]) -> bool {
+    for x in b { if !x.is_finite() { return false } }
+    true
+}
+
+priv fn check_silence() -> CheckResult {
+    let channel = mixmodel.channel(mixmodel.Device { id: "voice", name: "Voice" }, 1)
+    let s = mixmodel.Session { inputs: [move channel], outputs: [probe_bus("main")] }
+    let e = new_engine(s)
+    let out: Vec<Vec<f32>> = [silence()]
+    let maximum: f32 = 0.0
+    let valid = true
+    let input: Vec<Vec<f32>> = [silence()]
+    for _ in 0..10 {
+        process(mut e, s, mut input, [], mut out)
+        maximum = maximum.max(peak(out[0]))
+        valid = valid && finite_block(out[0])
+    }
+    let open = e.meters.inputs[0].gate_open
+    CheckResult {
+        id: "silence", name: "Silence baseline", passed: valid && maximum < SILENCE_CEILING && !open,
+        detail: "peak $maximum, gate open $open, finite $valid"
+    }
+}
+
+priv fn check_dsp() -> CheckResult {
+    let c = mixmodel.channel(mixmodel.Device { id: "voice", name: "Voice" }, 1)
+    let eq = stage_index(.Eq)
+    c.stages[eq].on = true
+    c.stages[eq].values[4] = 3.0
+    let chain = new_chain(c)
+    let quiet = test_tone(1200.0, amp(-60.0))
+    let tone = test_tone(1200.0, amp(-10.0))
+    let block = silence()
+    let quiet_max: f32 = 0.0
+    let valid = true
+    for _ in 0..10 {
+        copy_block(mut block, quiet)
+        render_chain(mut chain, c, mut block, [])
+        quiet_max = quiet_max.max(peak(block))
+        valid = valid && finite_block(block)
+    }
+    let quiet_open = chain.open
+    for _ in 0..30 {
+        copy_block(mut block, tone)
+        render_chain(mut chain, c, mut block, [])
+        valid = valid && finite_block(block)
+    }
+    let hp = chain.levels[stage_index(.HighPass)]
+    let band = chain.levels[eq]
+    let cut = chain.levels[stage_index(.Compress)].reduction_db
+    let tone_db = db(peak(block))
+    let passed = valid && !quiet_open && quiet_max < amp(-55.0) && chain.open
+        && hp.before > 0.1 && hp.after >= hp.before * 0.9 && band.before > 0.1 && band.after > band.before * 1.25
+        && cut > 1.5 && tone_db >= -18.0 && tone_db <= -1.0
+    CheckResult {
+        id: "dsp_chain", name: "Voice DSP chain & gate", passed,
+        detail: "quiet peak $quiet_max, tone $tone_db dBFS, compressor $cut dB reduction"
+    }
+}
+
+priv fn check_sends() -> CheckResult {
+    let c0 = probe_channel("voice", 2)
+    c0.sends[1] = false
+    let c1 = probe_channel("media", 2)
+    c1.sends[0] = false
+    c1.gain = -3.0
+    c1.send_gain[1] = -6.0
+    let s = mixmodel.Session { inputs: [move c0, move c1], outputs: [probe_bus("main"), probe_bus("monitor")] }
+    s.outputs[1].gain = -3.0
+    let input: Vec<Vec<f32>> = [test_tone(1000.0, amp(-18.0)), test_tone(600.0, amp(-18.0))]
+    let out: Vec<Vec<f32>> = [silence(), silence()]
+    let e = new_engine(s)
+    process(mut e, s, mut input, [], mut out)
+    let main = db(peak(out[0]))
+    let monitor = db(peak(out[1]))
+    let valid = finite_block(out[0]) && finite_block(out[1])
+    s.inputs[0].sends[0] = false
+    process(mut e, s, mut input, [], mut out)
+    let off = peak(out[0])
+    CheckResult {
+        id: "send_and_gain", name: "Send routing & gain",
+        passed: valid && (main + 18.0).abs() < 0.3 && (monitor + 30.0).abs() < 0.3 && off < SILENCE_CEILING,
+        detail: "main $main dBFS, monitor $monitor dBFS, disabled send peak $off"
+    }
+}
+
+priv fn check_mute() -> CheckResult {
+    let s = mixmodel.Session { inputs: [probe_channel("voice", 1)], outputs: [probe_bus("main")] }
+    let e = new_engine(s)
+    let tone = test_tone(1000.0, amp(-12.0))
+    let input: Vec<Vec<f32>> = [tone.clone()]
+    let out: Vec<Vec<f32>> = [silence()]
+    process(mut e, s, mut input, [], mut out)
+    let active_level = db(peak(out[0]))
+    let active_audible = e.meters.inputs[0].audible
+    s.inputs[0].mute = true
+    process(mut e, s, mut input, [], mut out)
+    let muted = peak(out[0])
+    let input_muted = !e.meters.inputs[0].audible && e.meters.inputs[0].processed > amp(-13.0)
+    s.inputs[0].mute = false
+    s.outputs[0].mute = true
+    copy_block(mut input[0], tone)
+    process(mut e, s, mut input, [], mut out)
+    let bus = peak(out[0])
+    let bus_muted = e.meters.inputs[0].audible && e.ceilings[0].gain == 1.0
+    s.outputs[0].mute = false
+    s.inputs[0].key = 0x76
+    let keys_ok = true
+    for mode in [true, false] {
+        s.inputs[0].talk = mode
+        s.inputs[0].delay = 10.0
+        copy_block(mut input[0], tone)
+        process(mut e, s, mut input, [!mode], mut out)
+        keys_ok = keys_ok && !e.meters.inputs[0].audible && peak(out[0]) < SILENCE_CEILING
+        clear_block(mut input[0])
+        process(mut e, s, mut input, [mode], mut out)
+        keys_ok = keys_ok && e.meters.inputs[0].audible && peak(out[0]) < SILENCE_CEILING
+    }
+    CheckResult {
+        id: "mute_control", name: "Input & bus mute",
+        passed: active_audible && (active_level + 12.0).abs() < 0.3 && input_muted
+            && muted < SILENCE_CEILING && bus_muted && bus < SILENCE_CEILING && keys_ok,
+        detail: "active $active_level dBFS, input mute peak $muted, bus mute peak $bus, clean push-key reopen $keys_ok"
+    }
+}
+
+priv fn check_solo() -> CheckResult {
+    let s = mixmodel.Session { inputs: [probe_channel("a", 1), probe_channel("b", 1)], outputs: [probe_bus("main")] }
+    s.inputs[1].solo = true
+    s.inputs[0].delay = 10.0
+    let input: Vec<Vec<f32>> = [test_tone(1000.0, amp(-12.0)), test_tone(440.0, amp(-18.0))]
+    let out: Vec<Vec<f32>> = [silence()]
+    let e = new_engine(s)
+    process(mut e, s, mut input, [], mut out)
+    let solo = db(peak(out[0]))
+    let isolated = !e.meters.inputs[0].audible && e.meters.inputs[1].audible
+    s.inputs[1].mute = true
+    process(mut e, s, mut input, [], mut out)
+    let muted = peak(out[0])
+    let mute_solo = !e.meters.inputs[0].audible && !e.meters.inputs[1].audible
+    s.inputs[1].solo = false
+    process(mut e, s, mut input, [], mut out)
+    let clean = e.meters.inputs[0].audible && peak(out[0]) < SILENCE_CEILING
+    CheckResult {
+        id: "solo_control", name: "Solo isolation",
+        passed: isolated && (solo + 18.0).abs() < 0.3 && mute_solo && muted < SILENCE_CEILING && clean,
+        detail: "soloed channel $solo dBFS, muted solo peak $muted, clean reopen $clean"
+    }
+}
+
+priv fn check_sum() -> CheckResult {
+    let s = mixmodel.Session { inputs: [probe_channel("a", 1), probe_channel("b", 1)], outputs: [probe_bus("main")] }
+    s.inputs[1].sends[0] = false
+    let tone = test_tone(1000.0, amp(-18.0))
+    let input: Vec<Vec<f32>> = [tone.clone(), tone.clone()]
+    let out: Vec<Vec<f32>> = [silence()]
+    let e = new_engine(s)
+    process(mut e, s, mut input, [], mut out)
+    let single = db(peak(out[0]))
+    s.inputs[1].sends[0] = true
+    let valid = true
+    for _ in 0..44 {
+        process(mut e, s, mut input, [], mut out)
+        valid = valid && finite_block(out[0])
+    }
+    let both = db(peak(out[0]))
+    let delta = both - single
+    let loudness = e.meters.loudness[0]
+    let lufs = loudness.momentary_lufs ?? -100.0
+    let tp = loudness.true_peak_dbtp ?? -100.0
+    CheckResult {
+        id: "bus_mixing", name: "Bus summing & loudness",
+        passed: valid && (delta - 6.02).abs() < 0.3 && (lufs + 12.0).abs() < 0.6 && (tp + 12.0).abs() < 0.6,
+        detail: "sum gain +$delta dB, momentary $lufs LUFS, true peak $tp dBTP"
+    }
+}
+
+priv fn check_modes() -> CheckResult {
+    let s = mixmodel.Session { inputs: [probe_channel("stereo", 2)], outputs: [probe_bus("main"), probe_bus("monitor")] }
+    let input: Vec<Vec<f32>> = [constant_block(0.75, -0.25)]
+    let out: Vec<Vec<f32>> = [silence(), silence()]
+    let e = new_engine(s)
+    input[0][0] = 1.5
+    input[0][1] = -1.5
+    input[0][2] = 1.5
+    input[0][3] = 0.0
+    s.outputs[1].mode = .Mono
+    process(mut e, s, mut input, [], mut out)
+    let mono_ok = out[1][0] == 0.0 && out[1][1] == 0.0 && out[1][2] == 0.75 && out[1][3] == 0.75
+        && out[1][4] == 0.25 && out[1][5] == 0.25
+    s.outputs[1].mode = .Swap
+    let steady = constant_block(0.75, -0.25)
+    copy_block(mut input[0], steady)
+    e.reset_output(0)
+    e.reset_output(1)
+    process(mut e, s, mut input, [], mut out)
+    let swap_ok = out[1] == constant_block(-0.25, 0.75)
+    let stereo_ok = out[0] == steady
+    CheckResult {
+        id: "output_modes", name: "Output modes", passed: mono_ok && swap_ok && stereo_ok,
+        detail: "stereo $stereo_ok, mono with opposite-phase cancellation $mono_ok, swapped $swap_ok"
+    }
+}
+
+priv fn check_ducking() -> CheckResult {
+    let s = mixmodel.Session {
+        inputs: [probe_channel("mic", 2), probe_channel("loopback:media", 2)],
+        outputs: [probe_bus("main"), probe_bus("monitor")]
+    }
+    s.inputs[0].sends[1] = false
+    s.outputs[0].duck_db = 12.0
+    s.outputs[1].duck_db = 24.0
+    let e = new_engine(s)
+    let voice = constant_block(0.2, 0.0)
+    let music = constant_block(0.0, 0.15)
+    let input: Vec<Vec<f32>> = [voice.clone(), music.clone()]
+    let out: Vec<Vec<f32>> = [silence(), silence()]
+    for _ in 0..12 { process(mut e, s, mut input, [], mut out) }
+    let reduced = db(0.15) - db(out[0][1])
+    let separate = out[1] == music
+    let voice_ok = out[0][0] == voice[0]
+    clear_block(mut input[0])
+    for _ in 0..110 { process(mut e, s, mut input, [], mut out) }
+    let residual = db(0.15) - db(out[0][1])
+    CheckResult {
+        id: "ducking", name: "Media ducking",
+        passed: finite_block(out[0]) && voice_ok && separate && (reduced - 12.0).abs() < 0.05 && residual.abs() < 0.05,
+        detail: "media reduced $reduced dB, released to $residual dB reduction, monitor unchanged $separate"
+    }
+}
+
+priv fn check_limiters() -> CheckResult {
+    let c = probe_channel("hot", 1)
+    let limiter = mixmodel.stage(.Limit)
+    limiter.on = true
+    c.stages.push(move limiter)
+    let chain = new_chain(c)
+    let tone = test_tone(1000.0, amp(6.0))
+    let block = silence()
+    let valid = true
+    for _ in 0..6 {
+        copy_block(mut block, tone)
+        render_chain(mut chain, c, mut block, [])
+        valid = valid && finite_block(block)
+    }
+    let ch = peak(block)
+    let cut = chain.levels[stage_index(.Limit)].reduction_db
+    let s = mixmodel.Session { inputs: [probe_channel("raw", 1)], outputs: [probe_bus("main")] }
+    let input: Vec<Vec<f32>> = [constant_block(1.6, 0.4)]
+    let out: Vec<Vec<f32>> = [silence()]
+    let e = new_engine(s)
+    process(mut e, s, mut input, [], mut out)
+    let bus = peak(out[0])
+    let stereo = out[0][0] > 0.1 && (out[0][1] / out[0][0] - 0.25).abs() < 0.005
+    CheckResult {
+        id: "limiter_ceiling", name: "Channel & bus limiter",
+        passed: valid && finite_block(out[0]) && ch <= amp(-1.0) + 0.002 && ch > amp(-2.0) && cut >= 5.0
+            && bus >= 0.980 && bus <= 0.9885 && stereo && e.ceilings[0].gain < 0.7,
+        detail: "channel peak $ch ($cut dB reduction), bus peak $bus, stereo linked $stereo"
+    }
+}
+
+pub fn self_test() -> Report {
+    Report {
+        checks: [check_silence(), check_dsp(), check_sends(), check_mute(), check_solo(), check_sum(), check_modes(), check_ducking(), check_limiters()],
+        limitation: SELF_TEST_LIMITATION.clone()
+    }
+}

@@ -1,0 +1,178 @@
+namespace faderbird
+
+@derive(std.Json)
+priv struct ScanVolumes {
+    volumes: Map<str, mixmodel.Volume>
+}
+
+priv fn scan_state(paths: library.SettingsPaths) -> App needs { std.sys.Fs } {
+    let app = load_app(Launch {}, paths, "")
+    app.initial_scan = false
+    app.screen.loading = false
+    app
+}
+
+priv fn scan_volume_fixture(percent: f64) -> mixmodel.Devices {
+    let devices = mixmodel.Devices {
+        outputs: [
+            mixmodel.Device { id: "phones", name: "Headphones" },
+            mixmodel.Device { id: "dock", name: "Desk speakers" }
+        ]
+    }
+    devices.volumes.insert("phones", mixmodel.Volume { percent, mute: false })
+    devices.volumes.insert("dock", mixmodel.Volume { percent, mute: false })
+    devices
+}
+
+test "a scan preserves successful endpoint writes and never revives a removed output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-scan-volume")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = scan_state(library.SettingsPaths.in_dir(temp.path()))
+        let scans = new_discovery()
+        defer release_discovery(move scans)
+        app.meta.context.windows = true
+        app.screen.devices = scan_volume_fixture(30.0)
+        request_scan(mut app, scans, .Some(4))?
+
+        let updated = playback_volume(mut app, "phones", .Some(65.0), .Some(true), |id, percent, mute| {
+            assert id == "phones" && percent == .Some(65.0) && mute == .Some(true)
+            .Ok(mixmodel.Volume { percent: 65.0, mute: true })
+        })?
+        assert updated.percent == 65.0 && updated.mute
+        let _ = playback_volume(mut app, "dock", .Some(45.0), .None, |_, _, _| {
+            .Ok(mixmodel.Volume { percent: 45.0, mute: false })
+        })?
+        let scanned = scan_volume_fixture(30.0)
+        scanned.outputs = [scanned.outputs[0].clone()]
+        let _ = scanned.volumes.remove("phones")
+        accept_devices(mut app, .Ok(move scanned))
+        accept_plugins(mut app, .Ok([]))
+
+        let listing = std.json.decode<ScanVolumes>(reports.list_devices(app.screen.devices, app.meta))?
+        let .Some(level) = listing.volumes.lookup("phones") else { assert false; return }
+        assert level.percent == 65.0 && level.mute
+        assert !listing.volumes.contains("dock") && app.screen.devices.outputs.len() == 1
+        assert app.volume_edits.len() == 0 && !app.scan_again
+    }
+}
+
+test "a failed volume edit supersedes an outstanding scan with readback or unknown state" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-volume-readback")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        for readable in [true, false] {
+            let app = scan_state(paths)
+            app.meta.context.windows = true
+            app.scanning = true
+            app.screen.devices = scan_volume_fixture(30.0)
+            let _ = playback_volume(mut app, "phones", .Some(45.0), .None, |_, _, _| {
+                .Ok(mixmodel.Volume { percent: 45.0, mute: true })
+            })?
+            let failed = try playback_volume(mut app, "phones", .Some(63.0), .Some(false), |id, percent, mute| {
+                assert id == "phones"
+                if percent.is_some() {
+                    assert mute == .Some(false)
+                    return .Err(winaudio.Error { message: "unmute failed" })
+                }
+                assert mute.is_none()
+                if !readable { return .Err(winaudio.Error { message: "readback failed" }) }
+                .Ok(mixmodel.Volume { percent: 63.0, mute: true })
+            })
+            assert failed is .Err(mixmodel.Error { message }) && message == "unmute failed"
+            accept_devices(mut app, .Ok(scan_volume_fixture(30.0)))
+            let listing = std.json.decode<ScanVolumes>(reports.list_devices(app.screen.devices, app.meta))?
+            assert listing.volumes.contains("phones") == readable
+            if listing.volumes.lookup("phones") is .Some(level) { assert level.percent == 63.0 && level.mute }
+            assert listing.volumes.contains("dock") && app.volume_edits.len() == 0
+
+            accept_devices(mut app, .Ok(scan_volume_fixture(71.0)))
+            let .Some(fresh) = app.screen.devices.volumes.lookup("phones") else { assert false; return }
+            assert fresh.percent == 71.0 && !fresh.mute
+        }
+    }
+}
+
+test "failed VST3 scan retains the last catalog but a deleted insert cannot be enabled or tuned" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-vst3-catalog")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("File.vst3")?
+        let bundle = temp.join("Bundle.vst3")?
+        std.sys.write_text(file, "")?
+        std.sys.Fs.make_dir_all(bundle)?
+        let app = scan_state(library.SettingsPaths.in_dir(temp.path()))
+        app.screen.session.inputs = [mixmodel.channel(mixmodel.Device { id: "mic", name: "Desk" }, 0)]
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        accept_plugins(mut app, .Ok([file.clone(), bundle.clone()]))
+        let select = "{\"input\":\"mic\",\"path\":${std.json.encode(file)}}"
+        let enable = r#"{"input":"mic","effect":"Plugin","enabled":true}"#
+        let _ = run_command(mut app, commands, "set_plugin", select, 10)?
+        let _ = run_command(mut app, commands, "set_effect", enable, 11)?
+        let wet = r#"{"input":"mic","effect":"Plugin","parameters":{"Wet":75}}"#
+        let _ = run_command(mut app, commands, "set_effect", wet, 12)?
+        let saved = mixmodel.encode(app.screen.session)
+        let due = app.store.pending_at()
+        std.sys.Fs.remove(file)?
+        accept_plugins(mut app, .Err("Another plugin folder could not be read"))
+        assert app.meta.context.plugins == [file.clone(), bundle.clone()]
+        assert app.screen.plugin_paths == app.meta.context.plugins
+        assert !app.plugin_error.is_empty()
+        accept_devices(mut app, .Ok(mixmodel.Devices {}))
+        assert app.screen.plugin_paths.len() == 2
+
+        let _ = run_command(mut app, commands, "set_effect", enable, 13)?
+        let _ = run_command(mut app, commands, "set_effect", wet, 14)?
+        let change = r#"{"input":"mic","effect":"Plugin","parameters":{"Wet":50}}"#
+        let bad = try run_command(mut app, commands, "set_effect", change, 15)
+        assert bad is .Err(mixmodel.Error { message }) && message.contains("Rescan")
+        assert mixmodel.encode(app.screen.session) == saved && app.store.pending_at() == due
+        let bypass = r#"{"input":"mic","effect":"Plugin","enabled":false}"#
+        let _ = run_command(mut app, commands, "set_effect", bypass, 16)?
+        assert (try run_command(mut app, commands, "set_effect", enable, 17)).is_err()
+        let select_bundle = "{\"input\":\"mic\",\"path\":${std.json.encode(bundle)}}"
+        let _ = run_command(mut app, commands, "set_plugin", select_bundle, 18)?
+        let _ = run_command(mut app, commands, "set_effect", enable, 19)?
+        assert mixmodel.active(app.screen.session.inputs[0], .Plugin) && !app.plugin_error.is_empty()
+        accept_plugins(mut app, .Ok([bundle.clone()]))
+        assert app.screen.plugin_paths == [bundle.clone()] && app.plugin_error.is_empty()
+        assert commands.try_recv().is_err()
+    }
+}
+
+test "open CLI queues once, keeps discovery available and returns completion to the owner" {
+    provide { std.Unsafe } {
+        provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Random.Live, bridge.ProtectData } {
+            let temp = std.r#test.TempDir.with_prefix("faderbird-cli-request")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let app = scan_state(library.SettingsPaths.in_dir(temp.path()))
+            let scans = new_discovery()
+            defer release_discovery(move scans)
+            let commands = std.sync.Channel.new<engine.Command>(0)
+            defer std.sync.Channel.release(move commands)
+            let server = bridge.Server.new()
+            defer bridge.Server.close(move server)
+            assert !pump_devices(mut app, scans, commands, mut server)
+            queue_open_cli(mut app, scans)?
+            queue_open_cli(mut app, scans)?
+            assert app.opening_cli && app.screen.automation.status == "Opening CLI…"
+            assert scans.cli.jobs.try_recv() is .Ok(.OpenCli) && scans.cli.jobs.try_recv().is_err()
+
+            app.scan_again = true
+            assert pump_devices(mut app, scans, commands, mut server)
+            assert scans.devices.jobs.try_recv() is .Ok(.Devices) && scans.plugins.jobs.try_recv() is .Ok(.Plugins)
+            assert app.opening_cli && !pump_devices(mut app, scans, commands, mut server)
+
+            assert scans.cli.events.try_send(.OpenCli { result: .Err("Terminal permission denied") }).is_ok()
+            assert pump_devices(mut app, scans, commands, mut server)
+            assert !app.opening_cli && app.screen.automation.status == "Could not open CLI. Terminal permission denied"
+            queue_open_cli(mut app, scans)?
+            assert scans.cli.jobs.try_recv() is .Ok(.OpenCli)
+            assert scans.cli.events.try_send(.OpenCli { result: .Ok(()) }).is_ok()
+            assert pump_devices(mut app, scans, commands, mut server)
+            assert !app.opening_cli && app.screen.automation.status == "CLI launched."
+        }
+    }
+}

@@ -1,0 +1,193 @@
+namespace delivery
+
+priv const BACKUP_SEPARATOR: str = ".faderbird-old-"
+pub const WINDOWS_IMAGES: [str; 3] = ["Faderbird.exe", "faderbird-cli.exe", "voxarcctl.exe"]
+
+@target(os: "windows")
+pub shareable extern service ImageMove {
+    fn rename(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn last_error() -> u32 = "GetLastError"
+}
+
+@derive(std.Json)
+pub struct ImageBackup {
+    name: str,
+    slot: u64,
+    sha256: str,
+}
+
+@derive(std.Json)
+pub struct ImageJournal {
+    directory: str,
+    backups: Vec<ImageBackup> = [],
+}
+
+priv fn backup_name(image: ImageBackup) -> str {
+    "${image.name}$BACKUP_SEPARATOR${image.sha256}-${image.slot}"
+}
+
+priv fn hex_digest(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if !std.text.is_ascii_hexdigit(byte) { return false }
+    }
+    true
+}
+
+priv fn image_hash(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File {
+        fail problem("Expected a regular program file at $path")
+    }
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.with_capacity(65536)
+    while std.sys.Fs.read_some_max(fd, mut bytes, 65536)? > 0 {
+        hash.update(bytes.view_of())
+        bytes.clear()
+    }
+    let data = std.bytes.Bytes.with_capacity(32)
+    data.push_bytes(hash.finish())
+    std.text.to_hex(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn rename_image(from: str, to: str, replace: bool) -> u32 needs { ImageMove } {
+    if std.os.target() is .Windows {
+        let flags: u32 = if replace { 1 } else { 0 }
+        if ImageMove.rename(std.sys.to_win32_wide_path(from), std.sys.to_win32_wide_path(to), flags) != 0 { return 0 }
+        return ImageMove.last_error()
+    }
+    50
+}
+
+priv fn stage_image(directory: str, name: str) -> Option<ImageBackup>
+    needs { ImageMove, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = windows_path(directory, name)
+    if !std.sys.Fs.exists(path)? { return .None }
+    let sha = image_hash(path)?
+    for slot in 0..16 {
+        let backup = ImageBackup { name: name.clone(), slot: slot, sha256: sha.clone() }
+        let candidate = windows_path(directory, backup_name(backup))
+        if std.sys.Fs.exists(candidate)? { continue }
+        let result = rename_image(path, candidate, false)
+        if result == 0 { return .Some(backup) }
+        if result != 80 && result != 183 {
+            fail problem("Close Faderbird and its CLI sessions, then retry. Could not stage $name (Windows error $result)")
+        }
+    }
+    fail problem("No free backup slot for $name. Close Faderbird and its CLI sessions, then retry")
+}
+
+priv fn restore_image(directory: str, backup: ImageBackup, replace: bool) -> Option<str>
+    needs { ImageMove, std.sys.Fs } {
+    let previous = windows_path(directory, backup_name(backup))
+    let actual = image_hash(previous) ?? ""
+    if !std.text.eq_ignore_ascii_case(actual, backup.sha256) {
+        return .Some("Could not verify the previous ${backup.name} at $previous")
+    }
+    let result = rename_image(previous, windows_path(directory, backup.name), replace)
+    if result == 0 { return .None }
+    .Some("Could not restore ${backup.name} (Windows error $result). The previous copy is at $previous")
+}
+
+pub fn restore_images(journal: ImageJournal, replace: bool)
+    needs { ImageMove, std.sys.Fs } fails { Error } {
+    let errors: Vec<str> = []
+    for backup in journal.backups {
+        if restore_image(journal.directory, backup, replace) is .Some(message) { errors.push(message) }
+    }
+    if !errors.is_empty() { fail problem(std.text.join(errors, "\n")) }
+}
+
+pub fn recover_images(journal: ImageJournal) needs { ImageMove, std.sys.Fs, std.sys.Stdio } {
+    restore_images(journal, false) catch { Error { message } => std.sys.Stdio.eprintln(message) }
+}
+
+pub fn stage_images(directory: str, names: [str]) -> ImageJournal
+    needs { ImageMove, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let journal = ImageJournal { directory: std.sys.Fs.resolve(directory)? }
+    errdefer { recover_images(journal) }
+    for name in names {
+        if stage_image(journal.directory, name)? is .Some(backup) { journal.backups.push(backup) }
+    }
+    journal
+}
+
+priv fn backup_checksum(name: str, filename: str) -> Option<str> {
+    let prefix = "${std.text.ascii_lower_str(name)}$BACKUP_SEPARATOR"
+    if filename.len() <= prefix.len() + 65 || !std.text.ascii_lower_str(filename).starts_with(prefix) ||
+        filename.byte(prefix.len() + 64) != 45 { return .None }
+    let hash = filename[prefix.len()..prefix.len() + 64].clone()
+    if !hex_digest(hash) { return .None }
+    let suffix = filename[prefix.len() + 65..filename.len()]
+    let slot = std.num.parse_u64(suffix) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if slot >= 16 || suffix != "$slot" { return .None }
+    .Some(hash)
+}
+
+priv fn clean_images(directory: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(directory)? {
+        if entry.kind != .File { continue }
+        for name in WINDOWS_IMAGES {
+            let .Some(expected) = backup_checksum(name, entry.name) else { continue }
+            let path = windows_path(directory, entry.name)
+            let actual = image_hash(path) ?? ""
+            if std.text.eq_ignore_ascii_case(actual, expected) {
+                std.sys.Fs.remove(path) catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("Previous program remains in use or inaccessible at $path")
+                }
+            }
+            break
+        }
+    }
+}
+
+pub fn clean_installed_images(directory: str) needs { std.sys.Fs, std.sys.Stdio } {
+    clean_images(directory) catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("Could not check for previous programs ($kind at $path)")
+    }
+}
+
+pub fn validate_image_journal(journal: ImageJournal, directory: str) fails { Error } {
+    if journal.directory != directory { fail problem("Installer backup folder does not match the installation") }
+    let seen: Set<str> = Set.new()
+    for backup in journal.backups {
+        if (backup.name != WINDOWS_IMAGES[0] && backup.name != WINDOWS_IMAGES[1] && backup.name != WINDOWS_IMAGES[2]) ||
+            backup.slot >= 16 ||
+            !hex_digest(backup.sha256) || !seen.insert(backup.name.clone()) {
+            fail problem("Invalid installer backup journal")
+        }
+    }
+}
+
+priv fn discard_new_images(directory: str, published: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Stdio } {
+    for (name, expected) in published {
+        let destination = windows_path(directory, name)
+        if (image_hash(destination) ?? "") == expected {
+            std.sys.Fs.remove(destination) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("Could not remove the failed copy at $destination")
+            }
+        }
+    }
+}
+
+pub fn install_local_images(directory: str, artifacts: str)
+    needs { ImageMove, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let names: [str; 2] = ["Faderbird.exe", "faderbird-cli.exe"]
+    let journal = stage_images(directory, names)?
+    errdefer { recover_images(journal) }
+    let published: Vec<(str, str)> = []
+    errdefer { discard_new_images(journal.directory, published) }
+    for name in names {
+        let source = windows_path(artifacts, std.text.ascii_lower_str(name))
+        let destination = windows_path(journal.directory, name)
+        let expected = image_hash(source)?
+        let _ = std.sys.Fs.copy_file_with(source, destination, std.sys.CopyOptions { overwrite: .FailIfExists })?
+        published.push((name.clone(), expected.clone()))
+        if image_hash(destination)? != expected { fail problem("Copied program did not match $source") }
+    }
+    clean_installed_images(journal.directory)
+}

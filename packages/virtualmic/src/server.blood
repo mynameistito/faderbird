@@ -1,0 +1,102 @@
+namespace virtualmic
+
+pub linear struct Server {
+    priv socket: Option<std.os.Fd>
+    priv listening: bool
+    pub port: u16
+    priv protocol: Protocol
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    priv sent: u64
+    priv audio_end: u64 = 0
+}
+
+pub fn Server.idle() -> Server {
+    Server {
+        socket: .None, listening: false, port: 0, protocol: Protocol {},
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0,
+    }
+}
+
+pub fn Server.open() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {
+        reuse_addr: false, backlog: 1,
+    })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    Server {
+        socket: .Some(move fd), listening: true, port, protocol: Protocol {},
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0,
+    }
+}
+
+pub fn Server.close(move server: Server) needs { std.sys.Net } {
+    let Server { socket, .. } = move server
+    match move socket {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+pub fn Server.imported(server: Server) -> bool { server.protocol.imported }
+
+priv fn silence_server(mut server: Server) {
+    let start = std.num.max(server.sent, 48)
+    if start >= server.audio_end { return }
+    let audio = server.tx.slice_mut(start, server.audio_end)
+    for byte in mut audio { byte = 0 }
+}
+
+priv fn Server.accept(mut server: Server) needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(listener) = server.socket else { return }
+    let client = std.sys.Net.accept_nonblocking(listener) catch {
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => return,
+        e => fail e,
+    }
+    let old = std.mem.replace(mut server.socket, .Some(move client))
+    match move old {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+    server.listening = false
+}
+
+pub fn Server.tick(mut server: Server, feed: Feed, now: u64) needs { std.sys.Net } fails { std.sys.IoError, MicError } {
+    if server.listening { server.accept()? }
+    if server.listening { return }
+    let .Some(fd) = server.socket else { return }
+    // Bound work even if a local peer continually submits immediate control requests.
+    for _ in 0..256 {
+        if server.sent < server.tx.len() {
+            let count = std.sys.Net.send_from(fd, server.tx, server.sent) catch {
+                std.sys.IoError { kind, .. } if kind is .WouldBlock => return,
+                e => fail e,
+            }
+            if count == 0 { fail MicError { message: "USB/IP peer closed the connection." } }
+            server.sent += count
+            continue
+        }
+        if server.protocol.rejected { fail MicError { message: "USB/IP peer requested an unknown device." } }
+        server.tx = server.protocol.complete_due(feed, now)
+        server.sent = 0
+        server.audio_end = 0
+        if !server.tx.is_empty() {
+            server.audio_end = 48 + word(server.tx.view_of(), 24).to_u64()
+            continue
+        }
+
+        let size = server.protocol.message_size(server.rx.view_of())?
+        if server.rx.len() == size {
+            server.tx = server.protocol.message(server.rx.view_of(), now)?
+            server.rx.clear()
+            continue
+        }
+        let remaining = size - server.rx.len()
+        let received = std.sys.Net.recv_upto(fd, mut server.rx, remaining) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => return,
+            e => fail e,
+        }
+        if received == 0 { fail MicError { message: "USB/IP peer disconnected." } }
+    }
+}

@@ -1,0 +1,233 @@
+namespace brand
+
+priv const DESCRIPTION: str = "Faderbird microphone mixer and NVIDIA Broadcast controls"
+priv const PROGRAMS: [u32; 4] = [0xa77f5d77, 0x44c32e2b, 0xa6aba2a6, 0x514a0501]
+priv const SHELL_LINK: [u32; 4] = [0x00021401, 0, 0x000000c0, 0x46000000]
+priv const SHELL_LINK_W: [u32; 4] = [0x000214f9, 0, 0x000000c0, 0x46000000]
+priv const PERSIST_FILE: [u32; 4] = [0x0000010b, 0, 0x000000c0, 0x46000000]
+priv const MOUNT_POINT: u32 = 0xa0000003
+priv const SET_REPARSE_POINT: u32 = 0x000900a4
+
+@target(os: "windows")
+pub shareable extern service Windows {
+    fn last_error() -> u32 = "GetLastError"
+    fn version_size(@ptr path: [u16], mut unused: u32) -> u32 = "GetFileVersionInfoSizeW"
+    fn version_data(@ptr path: [u16], handle: u32, size: u32, @ptr mut data: [u8]) -> i32 = "GetFileVersionInfoW"
+    fn version_query(@ptr data: [u8], @ptr key: [u16], mut address: u64, mut length: u32) -> i32 = "VerQueryValueW"
+    fn com_initialize(reserved: u64, flags: u32) -> i32 = "CoInitializeEx"
+    fn com_uninitialize() = "CoUninitialize"
+    fn com_create(@ptr class: [u32], outer: u64, context: u32, @ptr interface: [u32], mut out: u64) -> i32 = "CoCreateInstance"
+    fn com_free(address: u64) = "CoTaskMemFree"
+    fn known_folder(@ptr folder: [u32], flags: u32, token: u64, mut path: u64) -> i32 = "SHGetKnownFolderPath"
+    @indirect fn release(function: u64, object: u64) -> u32
+    @indirect fn interface(function: u64, object: u64, @ptr interface: [u32], mut out: u64) -> i32
+    @indirect fn text(function: u64, object: u64, @ptr text: [u16]) -> i32
+    @indirect fn load(function: u64, object: u64, @ptr path: [u16], mode: u32) -> i32
+    @indirect fn save(function: u64, object: u64, @ptr path: [u16], remember: i32) -> i32
+    fn make_directory(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW"
+    fn remove_directory(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
+    fn open_directory(@ptr path: [u16], access: u32, share: u32, security: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn set_reparse(handle: u64, control: u32, @ptr data: [u8], length: u32, output: u64, capacity: u32, mut written: u32, overlap: u64) -> i32 = "DeviceIoControl"
+}
+
+priv fn native_error(operation: str) -> Error needs { Windows } {
+    let status = Windows.last_error()
+    Error { message: "$operation failed (Windows error $status)" }
+}
+
+priv fn resolved_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() || path.contains("\0") { fail Error { message: "Expected a nonempty Windows path without NUL characters" } }
+    std.sys.Fs.resolve(path) catch { error => fail io_error(error) }
+}
+
+priv fn read_wide(address: u64, maximum: u64) -> str needs { std.Unsafe } fails { Error } {
+    if address == 0 { fail Error { message: "Windows returned a missing string" } }
+    let units: Vec<u16> = []
+    let characters = std.ffi.Ptr.from_raw<u16>(address)
+    for index in 0..maximum {
+        let unit = characters.read_at(index)
+        if unit == 0 {
+            return std.utf16.utf16_to_utf8_strict(units) catch {
+                std.Malformed { .. } => fail Error { message: "Windows returned invalid UTF-16" }
+            }
+        }
+        units.push(unit)
+    }
+    fail Error { message: "Windows returned an unterminated string" }
+}
+
+priv fn version_value(block: [u8], table: str) -> Option<str> needs { Windows, std.Unsafe } fails { Error } {
+    let address: u64 = 0
+    let length: u32 = 0
+    if Windows.version_query(block, wide("\\StringFileInfo\\$table\\ProductVersion"), mut address, mut length) == 0 ||
+        length == 0 || length.to_u64() > block.len() / 2 { return .None }
+    let version = read_wide(address, length.to_u64())?
+    if version.is_empty() { return .None }
+    .Some(version)
+}
+
+priv fn product_version_windows(path: str) -> str needs { Windows, std.Unsafe, std.sys.Fs } fails { Error } {
+    let absolute = native_path(resolved_path(path)?)
+    let unused: u32 = 0
+    let size = Windows.version_size(absolute, mut unused)
+    if size == 0 { fail native_error("Find the Windows product version") }
+    let block = Vec.with_capacity<u8>(size.to_u64())
+    for _ in 0..size.to_u64() { block.push(0) }
+    if Windows.version_data(absolute, 0, size, mut block) == 0 {
+        fail native_error("Read the Windows version resource")
+    }
+    if version_value(block, "040904B0")? is .Some(version) { return version }
+    let translation: u64 = 0
+    let length: u32 = 0
+    if Windows.version_query(block, wide(r"\VarFileInfo\Translation"), mut translation, mut length) != 0 &&
+        translation != 0 && length.to_u64() <= block.len() {
+        let pairs = std.ffi.Ptr.from_raw<u16>(translation)
+        for index in 0..length.to_u64() / 4 {
+            let language = std.text.fmt_hex_u64_upper(pairs.read_at(index * 2).to_u64(), 4)
+            let page = std.text.fmt_hex_u64_upper(pairs.read_at(index * 2 + 1).to_u64(), 4)
+            if version_value(block, "$language$page")? is .Some(version) { return version }
+        }
+    }
+    fail Error { message: "The executable has no ProductVersion string" }
+}
+
+pub fn product_version(path: str) -> str needs { Windows, std.Unsafe, std.sys.Fs } fails { Error } {
+    if std.os.target() is .Windows { return product_version_windows(path)? }
+    fail Error { message: "Reading Windows product versions requires Windows" }
+}
+
+priv fn check_com(status: i32, operation: str) fails { Error } {
+    if status < 0 { fail Error { message: "$operation failed (HRESULT $status)" } }
+}
+
+priv fn enter_shell() -> bool needs { Windows } fails { Error } {
+    let status = Windows.com_initialize(0, 2)
+    if status == -2147417850 { return false }
+    check_com(status, "Initialize the Windows Shell")?
+    true
+}
+
+priv fn com_slot(object: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let vtable = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(vtable).read_at(index)
+}
+
+priv fn set_link_field(link: u64, index: u64, value: str, field: str) needs { Windows, std.Unsafe } fails { Error } {
+    check_com(Windows.text(com_slot(link, index), link, wide(value)), field)?
+}
+
+priv fn save_link(path: str, target: str, working: str) needs { Windows, std.Unsafe, std.sys.Fs } fails { Error } {
+    let destination = destination_path(path)?
+    let executable = windows_spelling(resolved_path(target)?)
+    let folder = windows_spelling(resolved_path(working)?)
+    let link: u64 = 0
+    check_com(Windows.com_create(SHELL_LINK, 0, 1, SHELL_LINK_W, mut link), "Create the Windows Shell Link")?
+    defer { let _ = Windows.release(com_slot(link, 2), link) }
+    let persistence: u64 = 0
+    check_com(Windows.interface(com_slot(link, 0), link, PERSIST_FILE, mut persistence), "Open shortcut persistence")?
+    defer { let _ = Windows.release(com_slot(persistence, 2), persistence) }
+    let existing = std.sys.Fs.exists(destination) catch { error => fail io_error(error) }
+    let name = wide(destination)
+    if existing {
+        check_com(Windows.load(com_slot(persistence, 5), persistence, name, 0), "Read the existing Faderbird shortcut")?
+    }
+    set_link_field(link, 20, executable, "Set shortcut target")?
+    set_link_field(link, 9, folder, "Set shortcut working directory")?
+    set_link_field(link, 7, DESCRIPTION, "Set shortcut description")?
+    check_com(Windows.save(com_slot(persistence, 6), persistence, name, 1), "Save the Faderbird shortcut")?
+}
+
+priv fn windows_spelling(path: str) -> str {
+    path.replace("/", "\\")
+}
+
+pub fn save_shortcut(path: str, target: str, working: str) needs { Windows, std.Unsafe, std.sys.Fs } fails { Error } {
+    if std.os.target() is .Windows {
+        let initialized = enter_shell()?
+        defer { if initialized { Windows.com_uninitialize() } }
+        save_link(path, target, working)?
+        return
+    }
+    fail Error { message: "Creating a Windows Shell Link requires Windows" }
+}
+
+priv fn program_shortcut(target: str, working: str) needs { Windows, std.Unsafe, std.sys.Fs } fails { Error } {
+    let initialized = enter_shell()?
+    defer { if initialized { Windows.com_uninitialize() } }
+    let address: u64 = 0
+    let status = Windows.known_folder(PROGRAMS, 0x8000, 0, mut address)
+    defer { if address != 0 { Windows.com_free(address) } }
+    check_com(status, "Find the Start menu Programs folder")?
+    let folder = read_wide(address, 32768)?
+    let shortcut = std.path.join_in(.Windows, folder, "Faderbird.lnk")
+    save_shortcut(shortcut, target, working)?
+}
+
+pub fn install_shortcut(target: str, working: str) needs { Windows, std.Unsafe, std.sys.Fs } fails { Error } {
+    if std.os.target() is .Windows {
+        program_shortcut(target, working)?
+        return
+    }
+    fail Error { message: "Installing a Start menu shortcut requires Windows" }
+}
+
+priv fn destination_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() || path.contains("\0") { fail Error { message: "Expected a nonempty Windows path without NUL characters" } }
+    let parent = std.path.parent_in(.Windows, path) ?? "."
+    let name = std.path.file_name_in(.Windows, path) catch {
+        std.NotFound { .. } => fail Error { message: "Expected a Windows destination name" }
+    }
+    std.path.join_in(.Windows, resolved_path(parent)?, name)
+}
+
+priv fn junction_buffer(path: str) -> Vec<u8> fails { Error } {
+    let target = windows_spelling(path)
+    let ordinary = if target.starts_with(r"\\?\") { target[4..target.len()].clone() } else { target.clone() }
+    if ordinary.len() < 3 || ordinary.byte(1) != 58 || ordinary.byte(2) != 92 ||
+        !std.text.is_ascii_alpha(ordinary.byte(0)) {
+        fail Error { message: "A junction target must be an absolute directory on a local Windows drive" }
+    }
+    let substitute = wide("\\??\\$ordinary")
+    let display = wide(ordinary)
+    let substitute_bytes = substitute.len() * 2
+    let display_bytes = display.len() * 2
+    let data_length = 8 + substitute_bytes + display_bytes
+    if data_length + 8 > 16384 { fail Error { message: "The junction target is too long" } }
+    let data = std.bytes.Bytes.with_capacity(data_length + 8)
+    data.push_u32_le(MOUNT_POINT)
+    data.push_u16_le(data_length.to_u16())
+    data.push_u16_le(0)
+    data.push_u16_le(0)
+    data.push_u16_le((substitute_bytes - 2).to_u16())
+    data.push_u16_le(substitute_bytes.to_u16())
+    data.push_u16_le((display_bytes - 2).to_u16())
+    for unit in substitute { data.push_u16_le(unit) }
+    for unit in display { data.push_u16_le(unit) }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn write_junction(path: str, target: str) needs { Windows, std.sys.Fs } fails { Error } {
+    let destination = native_path(destination_path(path)?)
+    let physical = resolved_path(target)?
+    let info = std.sys.Fs.stat(physical) catch { error => fail io_error(error) }
+    if info.kind != .Dir { fail Error { message: "The junction target is not a directory" } }
+    let data = junction_buffer(physical)?
+    if Windows.make_directory(destination, 0) == 0 { fail native_error("Create the junction directory") }
+    errdefer { let _ = Windows.remove_directory(destination) }
+    let handle = Windows.open_directory(destination, 0x40000000, 0, 0, 3, 0x02200000, 0)
+    if handle == 0xffffffffffffffff { fail native_error("Open the junction directory") }
+    defer { let _ = Windows.close(handle) }
+    let written: u32 = 0
+    if Windows.set_reparse(handle, SET_REPARSE_POINT, data, data.len().to_u32(), 0, 0, mut written, 0) == 0 {
+        fail native_error("Set the Windows junction mount point")
+    }
+}
+
+pub fn create_junction(path: str, target: str) needs { Windows, std.sys.Fs } fails { Error } {
+    if std.os.target() is .Windows {
+        write_junction(path, target)?
+        return
+    }
+    fail Error { message: "Creating Windows junctions requires Windows" }
+}

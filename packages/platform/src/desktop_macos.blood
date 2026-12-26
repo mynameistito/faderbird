@@ -1,0 +1,50 @@
+namespace platform
+
+priv const TERMINAL_ERROR: str = "Terminal automation failed. Check System Settings → Privacy & Security → Automation."
+
+@target(os: "macos")
+pub shareable extern service MacDesktop {
+    fn trusted() -> u8 = "AXIsProcessTrusted";
+    fn event_address(kind: u32, @ptr bytes: [u8], length: i64, @ptr mut event: [u64]) -> i16 = "AECreateDesc";
+    fn event_create(class: u32, id: u32, @ptr target: [u64], return_id: i16, transaction: i32, @ptr mut event: [u64]) -> i16 = "AECreateAppleEvent";
+    fn event_put(@ptr event: [u64], key: u32, kind: u32, @ptr bytes: [u8], length: i64) -> i16 = "AEPutParamPtr";
+    fn event_send(@ptr event: [u64], @ptr mut reply: [u64], mode: i32, ticks: i64) -> i32 = "AESendMessage";
+    fn event_get(@ptr event: [u64], key: u32, kind: u32, actual_type: u64, mut value: i32, capacity: i64, actual_size: u64) -> i16 = "AEGetParamPtr";
+    fn event_dispose(@ptr mut event: [u64]) -> i16 = "AEDisposeDesc";
+}
+
+priv fn terminal_command(executable: str) -> str {
+    let escaped = executable.replace("'", "'\\''")
+    "'$escaped' shell"
+}
+
+priv fn open_terminal(executable: str) needs { std.sys.Process, MacDesktop } fails { Error } {
+    let launch = std.sys.argv_command(["/usr/bin/open", "-a", "Terminal"])
+    let result = std.sys.Process.run_status(launch) catch { error => fail cli_io(error) }
+    if !(result.status is .Code { code: 0 }) { fail Error { message: TERMINAL_ERROR.clone() } }
+    provide { MacDesktop } {
+        let address: [u64; 2] = [0; 2]
+        let event: [u64; 2] = [0; 2]
+        let reply: [u64; 2] = [0; 2]
+        let terminal = "com.apple.Terminal"
+        if MacDesktop.event_address(0x62756e64, std.bytes.of_str(terminal), terminal.len().to_i64(), mut address) != 0 {
+            fail Error { message: TERMINAL_ERROR.clone() }
+        }
+        defer { let _ = MacDesktop.event_dispose(mut address) }
+        if MacDesktop.event_create(0x636f7265, 0x646f7363, address, -1, 0, mut event) != 0 {
+            fail Error { message: TERMINAL_ERROR.clone() }
+        }
+        defer { let _ = MacDesktop.event_dispose(mut event) }
+        defer { let _ = MacDesktop.event_dispose(mut reply) }
+        let command = terminal_command(executable)
+        if MacDesktop.event_put(event, 0x2d2d2d2d, 0x75746638, std.bytes.of_str(command), command.len().to_i64()) != 0 {
+            fail Error { message: TERMINAL_ERROR.clone() }
+        }
+        let sent = MacDesktop.event_send(event, mut reply, 3, 600)
+        if sent != 0 { fail Error { message: "$TERMINAL_ERROR (Apple event error $sent)" } }
+        let error: i32 = 0
+        if MacDesktop.event_get(reply, 0x6572726e, 0x6c6f6e67, 0, mut error, 4, 0) == 0 && error != 0 {
+            fail Error { message: "$TERMINAL_ERROR (Terminal error $error)" }
+        }
+    }
+}

@@ -1,0 +1,139 @@
+namespace desk
+
+fn draw(s: State, local: Local, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(color(BG)) })
+    v.col("faderbird", ui.Box { h: .Fill, pad: ui.Insets.xy(20.0, 0.0), style: root }) { mut v =>
+        header(s, local, mut v)
+        if s.loading {
+            let empty = panel(mut v, .Fill, .Fill)
+            v.col("loading", empty) { mut v => heading(mut v, "Loading your mix…") }
+        } else if local.confirm is .Some(confirm) {
+            confirm_view(confirm, mut v)
+        } else {
+            match local.page {
+                .Mixer => mixer(s, local, mut v)
+                .Tune => tune(s, local, mut v)
+                .Signal => signal(s, local, mut v)
+                .Settings => settings(s, local, mut v)
+                .Setup => setup(s, local, mut v)
+                .Profiles => profiles(s, local, mut v)
+                .Matrix => matrix(s, local, mut v)
+                .Compare => compare(s, local, mut v)
+            }
+        }
+        footer(s, local, mut v)
+    }
+}
+
+fn header(s: State, local: Local, mut v: ui.View<Msg>) {
+    let status = header_status(s)
+    let height = if local.page == .Settings { 58.0 } else { 74.0 }
+    v.row("primaryNav", ui.Box { h: fixed(height), gap: 12.0, align: .Center }) { mut v =>
+        v.image("mark", ui.Size { w: 40.0, h: 40.0 }, local.mark)
+        desk_line(mut v, "brand", "Faderbird", 21.0, FONT_BOLD, INK, fixed(100.0))
+        if local.confirm.is_none() {
+            v.row("navigation", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                nav(mut v, "nav0", "Mixer", local.page == .Mixer || local.page == .Setup || local.page == .Matrix || local.page == .Profiles, .Mixer)
+                nav(mut v, "nav6", "Tune", local.page == .Tune || local.page == .Compare, .Tune)
+                nav(mut v, "nav4", "Signal check", local.page == .Signal, .Signal)
+                nav(mut v, "nav1", "Settings", local.page == .Settings, .Settings)
+            }
+        }
+        v.spacer("space", .Fill, fixed(1.0))
+        v.row("indicator", ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            dot(mut v, "dot", status.dot)
+            desk_line(mut v, "headerStatus", status.status, 12.0, FONT_SEMIBOLD, status.ink, .Hug)
+        }
+        if local.confirm.is_none() { header_button(status, mut v) }
+    }
+}
+
+fn nav(mut v: ui.View<Msg>, key: str, label: str, active: bool, page: Page) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(if active { 0x2b2c35 } else { BG })), hover_bg: .Some(color(RAISED)),
+        pressed_bg: .Some(color(EDGE)), color: .Some(color(if active { INK } else { MUTED })),
+        font: ui.Font.sized(14.0, FONT_BOLD), text_trim: .Cap, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0)
+    })
+    v.button_box(key, label, .Hug, fixed(36.0), style, .Go(page))
+}
+
+fn header_button(status: Header, mut v: ui.View<Msg>) {
+    let stop = status.action == .Stop
+    let disabled = status.action == .Disabled
+    let style = v.style(ui.Style {
+        bg: .Some(color(if disabled { RAISED } else if stop { RED_BG } else { MINT })),
+        hover_bg: .Some(color(if disabled { RAISED } else if stop { 0x562c39 } else { 0x9afad3 })),
+        color: .Some(color(if disabled { MUTED } else if stop { CORAL } else { 0x101c19 })),
+        font: ui.Font.sized(14.0, FONT_BOLD), text_trim: .Cap, radius: 9.0, pad: ui.Insets.xy(16.0, 0.0)
+    })
+    let key = match status.action {
+        .Start => "headerStart", .Stop => "headerStop", .Routing => "headerRouting", .Disabled => "headerStopping"
+    }
+    v.button_box(key, status.label, .Hug, fixed(38.0), style, .Header(status.action))
+    if disabled { v.describe(ui.DISABLED, "") }
+}
+
+fn confirm_view(confirm: Confirmation, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Cancel)
+    v.col("confirmation", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let layout = panel(mut v, fixed(580.0), .Hug)
+        v.col("confirm", ui.Box { max_h: 440.0, ..layout }) { mut v =>
+            heading(mut v, confirm.title)
+            v.scroll("detail", ui.Box { max_h: 270.0, gap: 4.0 }) { mut v =>
+                let lines = confirm.detail.lines()
+                for i in 0..lines.len() { body(mut v, "line$i", lines[i]) }
+            }
+            v.row("decision", ui.Box.row(6.0)) { mut v =>
+                btn(mut v, "cancel", "Cancel", INK, .Hug, .Cancel)
+                if profile_commit_key(confirm.action) is .Some(key) {
+                    btn(mut v, key, confirm.label, MINT, .Hug, .CommitProfile(key.clone()))
+                } else {
+                    btn(mut v, "commit", confirm.label, MINT, .Hug, .Commit)
+                }
+            }
+        }
+    }
+}
+
+fn footer(s: State, local: Local, mut v: ui.View<Msg>) {
+    if s.recovery_required {
+        v.row("recovery", ui.Box.row(8.0)) { mut v =>
+            note(mut v, "status", if s.autosave.is_empty() { "Session autosave is paused pending recovery." } else { s.autosave.clone() })
+            tool(mut v, "retry", "Retry load", INK, "ui_retry_session_load")
+            btn(mut v, "replace", "Back up and replace", CORAL, .Hug, .Confirm(Confirmation {
+                title: "Recover session", detail: "Back up the saved session and replace it with the mix shown here?",
+                action: action("ui_recover_session", "")
+            }))
+        }
+    } else if !s.autosave.is_empty() {
+        v.row("autosave", ui.Box.row(8.0)) { mut v =>
+            note(mut v, "notice", s.autosave)
+            tool(mut v, "retry", "Retry save", INK, "ui_retry_session_save")
+        }
+    }
+    let error = if !local.error.is_empty() { local.error.clone() } else { s.error.clone() }
+    if !error.is_empty() && error != local.dismissed_error {
+        v.row("error", ui.Box.row(8.0)) { mut v =>
+            text_at(mut v, "message", error, 13.0, FONT_MEDIUM, CORAL)
+            btn(mut v, "dismiss", "Dismiss", INK, .Hug, .Dismiss(error.clone()))
+        }
+    } else {
+        v.row("monitor", ui.Box { h: fixed(56.0), pad: ui.Insets.xy(4.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+            desk_cap(mut v, "main", "MAIN OUT")
+            let main = mixmodel.main_output(s.session)
+            if main is .Some(j) {
+                let bus = s.session.outputs[j]
+                let badge = bus_badge(s, bus)
+                v.row("output", ui.Box { w: .Hug, max_w: 275.0, align: .Center }) { mut v =>
+                    desk_line(mut v, "name", bus.device.name, 14.0, FONT_BOLD, INK, .Hug)
+                }
+                stereo(mut v, "meters", badge.meter, 155.0, MINT)
+                draw_badge(mut v, badge)
+            } else { desk_line(mut v, "none", "No output", 14.0, FONT_MEDIUM, MUTED, .Hug) }
+            v.spacer("space", .Fill, fixed(1.0))
+            let format = if main is .Some(j) { "48 kHz   /   ${mode_label(s.session.outputs[j].mode)}" } else { "48 kHz" }
+            desk_line(mut v, "format", format, 12.0, FONT_MONO, DIM, .Hug)
+            if local.confirm.is_none() { btn(mut v, "routing", "Routing", INK, .Hug, .OpenRouting) }
+        }
+    }
+}

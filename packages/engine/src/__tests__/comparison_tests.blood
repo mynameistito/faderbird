@@ -1,0 +1,180 @@
+namespace engine
+
+priv fn comparison_phones() -> mixmodel.Device {
+    mixmodel.Device { id: "phones", name: "Headphones" }
+}
+
+priv fn prepare_comparison(mut st: Studio) fails { compare.Error } {
+    let source = mixmodel.Device { id: "mic", name: "Desk microphone" }
+    let devices = mixmodel.Devices { inputs: [source.clone()], outputs: [comparison_phones()], headphones: ["phones"] }
+    let channel = mixmodel.Channel { source: move source, mono: false, stages: [], sends: [] }
+    st.session = mixmodel.Session { inputs: [move channel] }
+    st.lab.start_record("mic", st.session, devices, 0)?
+    st.lab.offer(Vec.filled(dsp.BLOCK_SAMPLES, 0.1f32))?
+    st.lab.offer([0.175f32, -0.15f32])?
+    st.lab.stop()
+    st.lab.render(st.session.inputs[0], .None, 20)?
+    st.lab.tick(20)?
+    st.lab.play("phones", compare.Playback { live: true, after: true }, st.session, devices, 30)?
+    st.monitor = Monitor { output: "phones", after: true }
+}
+
+test "comparison submits the final block and holds its output until the sink drains" {
+    provide { std.Unsafe } {
+        provide { Audio } {
+            let studio = new_studio()
+            defer { close_studio(move studio) }
+            prepare_comparison(mut studio)?
+            let sent: Vec<Vec<f32>> = []
+            let pumps: u64 = 0
+            for i in 0..6 {
+                advance_playback(mut studio, 30 + 140 * i, i != 1,
+                    { mut _sink, samples => sent.push(samples.clone()) },
+                    { mut _sink =>
+                        pumps += 1
+                        pumps == 3
+                    })
+                if i < 5 {
+                    assert comparison(studio).phase == .Playing && studio_busy(studio)
+                    assert comparison(studio).playing_after == .Some(true)
+                }
+                if i == 1 {
+                    assert sent.len() == 1 && pumps == 0
+                    assert comparison(studio).position < comparison(studio).duration
+                }
+                if i == 2 {
+                    assert sent.len() == 2 && pumps == 0
+                    assert sent[1][0] == 0.175 && sent[1][1] == -0.15 && sent[1][2] == 0.0
+                    assert sent[1][959] == 0.0
+                    assert comparison(studio).position == comparison(studio).duration
+                }
+                if i == 3 {
+                    let edited = studio.session.clone()
+                    edited.inputs.push(mixmodel.Channel {
+                        source: mixmodel.loopback(comparison_phones()), stages: [], sends: []
+                    })
+                    tune_studio(mut studio, edited, true)
+                    assert studio_blocks_capture(studio, edited)
+                    assert comparison(studio).detail == compare.Error.message(.OutputCaptured)
+                }
+                if i == 4 { assert studio_blocks_capture(studio, studio.session) }
+            }
+            assert sent.len() == 2 && pumps == 3
+            assert !studio_blocks_capture(studio, studio.session) && !studio_busy(studio)
+            assert comparison(studio).phase == .Ready && comparison(studio).playing_after.is_none()
+        }
+    }
+}
+
+test "a stalled drain closes the sink before lifting the reservation" {
+    provide { std.Unsafe } {
+        provide { Audio } {
+            let studio = new_studio()
+            defer { close_studio(move studio) }
+            prepare_comparison(mut studio)?
+            let edited = studio.session.clone()
+            edited.inputs.push(mixmodel.Channel {
+                source: mixmodel.loopback(comparison_phones()), stages: [], sends: []
+            })
+            tune_studio(mut studio, edited, true)
+            for now in [30u64, 3029u64] {
+                advance_playback(mut studio, now, false,
+                    { mut _sink, _samples => assert false }, { mut _sink => false })
+                assert studio_blocks_capture(studio, edited)
+            }
+            advance_playback(mut studio, 3030, false,
+                { mut _sink, _samples => assert false }, { mut _sink => false })
+            assert !studio_blocks_capture(studio, edited)
+            assert comparison(studio).phase == .Ready
+            assert comparison(studio).detail == "Headphone playback did not finish draining."
+        }
+    }
+}
+
+test "clearing a take stops speech writes but retains the Echo reservation through drain" {
+    provide { std.Unsafe } {
+        provide { Audio } {
+            let studio = new_studio()
+            defer { close_studio(move studio) }
+            prepare_comparison(mut studio)?
+            let submitted: u64 = 0
+            advance_playback(mut studio, 30, true,
+                { mut _sink, _samples => submitted += 1 }, { mut _sink => false })
+            let edited = studio.session.clone()
+            let echo = mixmodel.stage(.Echo)
+            echo.on = true
+            edited.inputs[0].stages.push(move echo)
+            edited.reference = .Some(comparison_phones())
+            operate(mut studio, .Clear, edited, mixmodel.Devices {}, true, 40)?
+            tune_studio(mut studio, edited, true)
+            assert studio_blocks_capture(studio, edited)
+            assert comparison(studio).phase == .Playing && comparison(studio).dry.is_empty()
+            advance_playback(mut studio, 40, false,
+                { mut _sink, _samples => submitted += 1 }, { mut _sink => false })
+            assert studio_blocks_capture(studio, edited) && submitted == 1
+            advance_playback(mut studio, 50, false,
+                { mut _sink, _samples => submitted += 1 }, { mut _sink => true })
+            assert submitted == 1 && !studio_blocks_capture(studio, edited)
+            assert comparison(studio).phase == .Empty
+        }
+    }
+}
+
+test "a healthy live input cannot start a comparison with clock padding" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host } {
+            let source = mixmodel.Device { id: "mic", name: "Desk microphone" }
+            let devices = mixmodel.Devices { inputs: [source.clone()] }
+            let session = mixmodel.Session { inputs: [mixmodel.Channel { source: move source, stages: [], sends: [] }] }
+            let graph = new_graph(session.clone())
+            defer { close_graph(move graph) }
+            let studio = new_studio()
+            defer { close_studio(move studio) }
+            graph.paths[0] = .Primary
+            graph.sources[0].primary.health.ready = true
+            graph.sources[0].primary.packet = true
+            graph.sources[0].primary.health.retry = 100
+            assert !capture_block(mut graph.sources[0].primary, session.inputs[0].source, 99, mut graph.inputs[0], true)
+            assert !graph.sources[0].primary.packet && graph.sources[0].primary.health.ready
+
+            studio.lab.start_record("mic", session, devices, 100)?
+            for _ in 0..3 { offer_live(mut studio, graph)? }
+            assert studio.lab.status().duration_frames == 0
+            assert studio.lab.recording_peaks().is_empty()
+
+            graph.sources[0].primary.packet = true
+            offer_live(mut studio, graph)?
+            assert studio.lab.status().duration_frames == dsp.BLOCK_FRAMES
+            assert studio.lab.recording_peaks() == [0.0f32]
+
+            graph.sources[0].primary.packet = false
+            offer_live(mut studio, graph)?
+            assert studio.lab.status().duration_frames == dsp.BLOCK_FRAMES * 2
+        }
+    }
+}
+
+test "standby expiry requests one snapshot with the take cleared" {
+    provide { std.Unsafe } {
+        provide { Runtime, std.sys.Host } {
+            let graph = new_graph(mixmodel.Session {})
+            defer { close_graph(move graph) }
+            let studio = new_studio()
+            defer { close_studio(move studio) }
+            prepare_comparison(mut studio)?
+            studio.lab.stop()
+            advance_playback(mut studio, 40, false, { mut _sink, _samples => assert false }, { mut _sink => true })
+            assert !studio_busy(studio)
+            assert comparison(studio).phase == .Ready
+            assert !comparison(studio).wet.is_empty()
+            assert !tick_studio(mut studio, graph, compare.TAKE_TTL_MS - 1)
+
+            assert tick_studio(mut studio, graph, compare.TAKE_TTL_MS)
+            let expired = comparison(studio)
+            assert expired.phase == .Empty && expired.input.is_empty()
+            assert expired.duration == 0.0 && expired.dry.is_empty() && expired.wet.is_empty()
+            assert expired.detail == compare.Error.message(.Expired)
+            assert !tick_studio(mut studio, graph, compare.TAKE_TTL_MS + 10)
+        }
+    }
+}

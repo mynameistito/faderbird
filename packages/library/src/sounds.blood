@@ -1,0 +1,311 @@
+namespace library
+
+pub enum Reply {
+    Data(str)
+    Status
+    Chain(str)
+}
+
+pub struct Sounds {
+    profiles: Profiles
+    presets: Presets
+    preview: Option<PresetPreview> = .None
+    preview_generation: u64 = 0
+    alternates: Map<str, Vec<mixmodel.Stage>> = Map.new()
+}
+
+pub fn Sounds.open(paths: SettingsPaths) -> Sounds needs { std.sys.Fs } {
+    Sounds { profiles: Profiles.open(paths.profiles), presets: Presets.open(paths.presets) }
+}
+
+pub fn Sounds.cancel(mut sounds: Sounds) {
+    sounds.preview = .None
+}
+
+pub fn Sounds.reset(mut sounds: Sounds) {
+    sounds.cancel()
+    sounds.alternates.clear()
+}
+
+priv fn preview_index(sounds: Sounds, session: mixmodel.Session, preview: PresetPreview) -> Option<u64> {
+    let index = try { mixmodel.input_index(session, preview.source_id)? } catch { mixmodel.Error { .. } => return .None }
+    if sounds.presets.preview_valid(session.inputs[index], preview) { return .Some(index) }
+    .None
+}
+
+/// Returns true when the effective mix needs to lose an invalidated preview.
+pub fn Sounds.revalidate(mut sounds: Sounds, session: mixmodel.Session) -> bool {
+    sounds.alternates.retain { id, _ => (try mixmodel.input_index(session, id)).is_ok() }
+    if sounds.preview is .Some(preview) {
+        if preview_index(sounds, session, preview).is_none() {
+            sounds.cancel()
+            return true
+        }
+    }
+    false
+}
+
+pub fn Sounds.effective(sounds: Sounds, session: mixmodel.Session) -> mixmodel.Session {
+    let live = session.clone()
+    if sounds.preview is .Some(preview) {
+        if preview_index(sounds, session, preview) is .Some(index) {
+            let _ = sounds.presets.overlay_preview(mut live, index, preview)
+        }
+    }
+    live
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListProfiles { name: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SaveProfile { name: str, replace: Option<bool> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConfirmSound { name: str, confirm: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListPresets { input: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InputPreset { input: str, name: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavePreset { input: str, name: str, replace: Option<bool> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FinishPreset { input: str, name: str, keep: bool }
+
+priv fn sound_args<T: std.Json>(args: str) -> T fails { Error } {
+    try { mixmodel.arguments<T>(args)? } catch {
+        mixmodel.Error { message } => fail Error { message },
+    }
+}
+
+priv fn sound_input(session: mixmodel.Session, id: str) -> u64 fails { Error } {
+    try { mixmodel.input_index(session, id)? } catch {
+        mixmodel.Error { message } => fail Error { message },
+    }
+}
+
+priv fn validate_sound_edit(session: mixmodel.Session, ctx: mixmodel.Context) fails { Error } {
+    try { mixmodel.validate_edit(session, ctx)? } catch {
+        mixmodel.Error { message } => fail Error { message },
+    }
+}
+
+priv fn profile_feedback(session: mixmodel.Session, ctx: mixmodel.Context) -> bool {
+    if mixmodel.feedback(session, ctx.broadcast_source) { return true }
+    if ctx.pending_source is .Some(name) { return mixmodel.feedback(session, name) }
+    false
+}
+
+@derive(std.Json)
+priv struct PresetSummary {
+    name: str
+    built_in: bool
+    description: str
+    effects: Vec<mixmodel.Fx>
+    matches: Option<bool>
+}
+
+@derive(std.Json)
+priv struct PresetList {
+    presets: Vec<PresetSummary>
+    problem: Option<str>
+    current: Option<str>
+    alternate: Option<str>
+}
+
+priv fn list_presets(sounds: Sounds, session: mixmodel.Session, selected: Option<u64>) -> Reply {
+    let entries: Vec<PresetSummary> = []
+    for preset in sounds.presets.items() {
+        let matches: Option<bool> = if selected is .Some(i) { .Some(preset.matches(session.inputs[i])) } else { .None }
+        entries.push(PresetSummary {
+            name: preset.name.clone(), built_in: preset.built_in(),
+            description: preset.description.clone(), effects: preset.effects(), matches,
+        })
+    }
+    let current: Option<str> = .None
+    let alternate: Option<str> = .None
+    if selected is .Some(i) {
+        let channel = session.inputs[i]
+        current = sounds.presets.current(channel)
+        if sounds.alternates.get_view(channel.source.id) is .Some(previous) {
+            alternate = .Some(sounds.presets.alternate(previous))
+        }
+    }
+    .Data(std.json.encode(PresetList { presets: entries, problem: sounds.presets.problem(), current, alternate }))
+}
+
+priv fn encode_profile_source(source: ProfileSourceReview) -> str {
+    let fallback = if source.fallback is .Some((name, available)) {
+        "[${std.json.encode(name)},$available]"
+    } else { "null" }
+    let head = "{\"name\":${std.json.encode(source.name)},\"kind\":${std.json.encode(source.kind)},\"available\":${source.available}"
+    let levels = ",\"gain\":${std.json.encode(source.gain)},\"mute\":${source.mute},\"solo\":${source.solo}"
+    let tuning = ",\"active_effects\":${source.active_effects},\"hotkey\":${std.json.encode(source.hotkey)},\"fallback\":$fallback"
+    "$head$levels$tuning,\"sends\":${std.json.encode(source.sends)},\"has_plugin\":${source.has_plugin}}"
+}
+
+priv fn encode_profile_review(review: ProfileReview) -> str {
+    let sources: Vec<str> = []
+    for source in review.sources { sources.push(encode_profile_source(source)) }
+    let head = "{\"sources\":[${std.text.join(sources, ",")}],\"destinations\":${std.json.encode(review.destinations)}"
+    let endpoints = ",\"reference\":${std.json.encode(review.reference)},\"missing_sources\":${review.missing_sources},\"missing_fallbacks\":${review.missing_fallbacks}"
+    "$head$endpoints,\"missing_destinations\":${review.missing_destinations},\"missing_reference\":${review.missing_reference},\"bypassed_plugins\":${review.bypassed_plugins}}"
+}
+
+priv fn list_profiles(sounds: Sounds, devices: mixmodel.Devices, ctx: mixmodel.Context, name: Option<str>) -> Reply fails { Error } {
+    let names: Vec<str> = []
+    for profile in sounds.profiles.items() { names.push(profile.name.clone()) }
+    let review = if name is .Some(selected) {
+        let .Some(profile) = sounds.profiles.find(selected) else { fail Error { message: "Unknown profile." } }
+        let options = ProfileReviewOptions {
+            virtual_mic_available: ctx.windows && ctx.mic_connected,
+            native_playback_capture: ctx.windows,
+        }
+        encode_profile_review(profile.review(devices, options))
+    } else { "null" }
+    .Data("{\"profiles\":${std.json.encode(names)},\"review\":$review,\"error\":${std.json.encode(sounds.profiles.problem())}}")
+}
+
+priv fn recall_profile(mut sounds: Sounds, mut session: mixmodel.Session, ctx: mixmodel.Context, name: str) fails { Error } {
+    if ctx.running { fail Error { message: "Stop the mix before recalling a profile." } }
+    if ctx.stopping { fail Error { message: "Audio devices are still closing. Try recalling again in a moment." } }
+    let next = sounds.profiles.prepare_recall(name)?
+    if profile_feedback(next, ctx) {
+        fail Error { message: "Feedback risk. Choose a physical mic in Broadcast and refresh devices before recalling this profile." }
+    }
+    next.broadcast_mix = session.broadcast_mix && next.outputs.any { bus => mixmodel.is_mixer(bus.device) }
+    validate_sound_edit(next, ctx)?
+    session = move next
+    sounds.reset()
+}
+
+priv fn confirm_sound(confirm: bool, operation: str) fails { Error } {
+    if !confirm { fail Error { message: "Confirm $operation with confirm=true" } }
+}
+
+priv fn stage_preview(mut sounds: Sounds, session: mixmodel.Session, ctx: mixmodel.Context, args: InputPreset) fails { Error } {
+    let i = sound_input(session, args.input)?
+    let candidate = sounds.presets.preview(session.inputs[i], args.name)?
+    if candidate is .Some(preview) {
+        let live = session.clone()
+        let _ = sounds.presets.overlay_preview(mut live, i, preview)
+        validate_sound_edit(live, ctx)?
+    }
+    sounds.preview = move candidate
+    sounds.preview_generation = std.u64.wrapping_add(sounds.preview_generation, 1)
+}
+
+priv fn finish_preview(mut sounds: Sounds, mut session: mixmodel.Session, ctx: mixmodel.Context, args: FinishPreset) fails { Error } {
+    let .Some(preset) = sounds.presets.find(args.name) else { fail Error { message: "Unknown preset." } }
+    let .Some(preview) = sounds.preview.clone() else { fail Error { message: "No matching active preview" } }
+    if preview.source_id != args.input || preview.preset != preset.name {
+        fail Error { message: "No matching active preview" }
+    }
+    let .Some(i) = preview_index(sounds, session, preview) else { fail Error { message: "No matching active preview" } }
+    if args.keep {
+        let next = session.clone()
+        let .Some(previous) = sounds.presets.commit_preview(mut next.inputs[i], preview) else {
+            fail Error { message: "No matching active preview" }
+        }
+        validate_sound_edit(next, ctx)?
+        session = move next
+        sounds.alternates.insert(args.input.clone(), previous)
+    }
+    sounds.cancel()
+}
+
+priv fn apply_or_swap(mut sounds: Sounds, mut session: mixmodel.Session, ctx: mixmodel.Context, input: str, preset: Option<str>) fails { Error } {
+    let i = sound_input(session, input)?
+    let next = session.clone()
+    let before = if preset is .Some(name) {
+        sounds.presets.apply(mut next.inputs[i], name)?
+    } else {
+        let .Some(previous) = sounds.alternates.get_view(input) else { fail Error { message: "Apply a preset before comparing." } }
+        swap_tuning(mut next.inputs[i], previous)?
+    }
+    validate_sound_edit(next, ctx)?
+    if before is .Some(previous) {
+        session = move next
+        sounds.alternates.insert(input.clone(), previous)
+    }
+    if sounds.preview is .Some(preview) {
+        if preview.source_id == input { sounds.cancel() }
+    }
+}
+
+pub fn Sounds.dispatch(mut sounds: Sounds, mut session: mixmodel.Session, devices: mixmodel.Devices,
+    ctx: mixmodel.Context, name: str, args: str) -> Reply needs { std.sys.Fs } fails { Error }
+{
+    match name {
+        "list_profiles" => list_profiles(sounds, devices, ctx, sound_args<ListProfiles>(args)?.name)?,
+        "save_profile" => {
+            let a = sound_args<SaveProfile>(args)?
+            Profile.validate_name(trim_name(a.name))?
+            if (try Profile.snapshot(session)) is .Ok((candidate, _, _)) && profile_feedback(candidate, ctx) {
+                fail Error { message: "Feedback risk. Choose a physical mic in Broadcast and refresh devices before saving this profile." }
+            }
+            .Data(std.json.encode(sounds.profiles.save(session, a.name, a.replace ?? false)?))
+        },
+        "recall_profile" => {
+            let a = sound_args<ConfirmSound>(args)?
+            confirm_sound(a.confirm, "recall")?
+            recall_profile(mut sounds, mut session, ctx, a.name)?
+            .Status
+        },
+        "delete_profile" => {
+            let a = sound_args<ConfirmSound>(args)?
+            confirm_sound(a.confirm, "deletion")?
+            let _ = sounds.profiles.remove(a.name)?
+            .Data("{\"deleted\":${std.json.encode(a.name)}}")
+        },
+        "list_presets" => {
+            let a = sound_args<ListPresets>(args)?
+            let selected: Option<u64> = if a.input is .Some(id) { .Some(sound_input(session, id)?) } else { .None }
+            list_presets(sounds, session, selected)
+        },
+        "save_preset" => {
+            let a = sound_args<SavePreset>(args)?
+            let i = sound_input(session, a.input)?
+            sounds.presets.save(session.inputs[i], a.name, a.replace ?? false)?
+            let _ = sounds.revalidate(session)
+            list_presets(sounds, session, .Some(i))
+        },
+        "delete_preset" => {
+            let a = sound_args<ConfirmSound>(args)?
+            confirm_sound(a.confirm, "deletion")?
+            sounds.presets.remove(a.name)?
+            let _ = sounds.revalidate(session)
+            list_presets(sounds, session, .None)
+        },
+        "preview_preset" => {
+            stage_preview(mut sounds, session, ctx, sound_args<InputPreset>(args)?)?
+            .Status
+        },
+        "finish_preset_preview" => {
+            finish_preview(mut sounds, mut session, ctx, sound_args<FinishPreset>(args)?)?
+            .Status
+        },
+        "apply_preset" => {
+            let a = sound_args<InputPreset>(args)?
+            apply_or_swap(mut sounds, mut session, ctx, a.input, .Some(a.name.clone()))?
+            .Chain(a.input.clone())
+        },
+        "swap_preset" => {
+            let a = sound_args<mixmodel.InputId>(args)?
+            apply_or_swap(mut sounds, mut session, ctx, a.input, .None)?
+            .Chain(a.input.clone())
+        },
+        _ => fail Error { message: "Unknown profile or preset tool: $name." },
+    }
+}

@@ -1,0 +1,271 @@
+namespace desk
+
+fn profiles(s: State, local: Local, mut v: ui.View<Msg>) {
+    v.row("profiles", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        wf_profiles_list(s, local, mut v)
+        for p in s.profiles {
+            if local.profile != .Some(profile_entry(p)) { continue }
+            wf_profile_review(s, p, mut v)
+            return
+        }
+        wf_profile_overview(mut v)
+    }
+}
+
+priv fn wf_profile_save(s: State, value: str) -> Msg {
+    let fields = arg("name", value)
+    if find_profile_entry(s, value) is .Some(target) {
+        return .Confirm(Confirmation {
+            title: "Overwrite mix profile", detail: "Overwrite \"${target.name}\" with the current mix?", label: "Overwrite",
+            action: sound_action("save_profile", "${arg("name", target.name)},\"replace\":true", .Profile(target.clone()))
+        })
+    }
+    .Send(action("save_profile", fields))
+}
+
+priv fn wf_profile_current(s: mixmodel.Session, saved: mixmodel.Session) -> bool {
+    let clean = s.clone()
+    clean.inputs = s.inputs.filter { ch => !ch.source.id.starts_with("pid:") }
+    clean.broadcast_mix = false
+    for bus in mut clean.outputs {
+        if mixmodel.is_mixer(bus.device) { bus.device = mixmodel.virtual_mic() }
+    }
+    for ch in mut clean.inputs {
+        let fallback = ch.fallback.clone()
+        let app_fallback = if fallback is .Some(d) { d.id.starts_with("pid:") } else { false }
+        if app_fallback { ch.fallback = .None }
+        mixmodel.bypass_plugin(mut ch)
+    }
+    mixmodel.encode(clean) == mixmodel.encode(saved)
+}
+
+priv fn wf_app_count(s: mixmodel.Session) -> u64 {
+    let count: u64 = 0
+    for ch in s.inputs { if ch.source.id.starts_with("pid:") { count += 1 } }
+    count
+}
+
+priv fn wf_profiles_list(s: State, local: Local, mut v: ui.View<Msg>) {
+    let side = panel(mut v, fixed(384.0), .Fill)
+    v.col("profilesSidebar", side) { mut v =>
+        v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            btn(mut v, "profilesBack", "‹  Mixer", INK, .Hug, .Go(.Mixer))
+            heading(mut v, "Mix profiles")
+            if s.profiles_problem.is_none() { wf_value(mut v, "count", "${s.profiles.len()}", MUTED) }
+        }
+        wf_cap(mut v, "saveTitle", "SAVE CURRENT MIX")
+        v.row("saveEditor", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            let style = v.style(ui.Style {
+                bg: .Some(color(BG)), border: .Some(color(EDGE)), border_w: 1.0, radius: 7.0,
+                color: .Some(color(INK)), pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.sized(14.0, FONT_MEDIUM)
+            })
+            v.field("profileName", "Name this mix", local.profile_name, ui.FieldSpec { w: .Fill, h: fixed(34.0), style },
+                |move name| { Msg.ProfileName(move name) })
+            let submit = wf_profile_save(s, local.profile_name)
+            let revision = if find_profile_entry(s, local.profile_name) is .Some(target) { "${target.revision}" } else { "" }
+            v.on_key(.Enter, ui.Mods {}, submit.clone())
+            btn(mut v, "saveProfile|${std.json.encode(local.profile_name)}|$revision", "Save", INK, .Hug, submit)
+        }
+        let apps = wf_app_count(s.session)
+        if apps > 0 {
+            wf_text(mut v, "excludedApps", "$apps session-only ${if apps == 1 { "app channel is" } else { "app channels are" }} excluded when saving.", 12.0, WF_AMBER)
+        }
+        note(mut v, "scope", "Saves chains, gains, sends, output levels, modes and media ducking, fallbacks and hotkeys. Excludes app audio, A/B swaps, active VST3 state and Broadcast.")
+        divider(mut v, "saveRule")
+        wf_cap(mut v, "saved", "SAVED PROFILES")
+        v.scroll("profilesList", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            if s.profiles_problem is .Some(problem) {
+                wf_text(mut v, "profilesProblem", problem, 13.0, CORAL)
+                note(mut v, "profilesRepair", "Repair or remove profiles.json, then reopen Faderbird.")
+            } else if s.profiles.is_empty() {
+                note(mut v, "empty", "No saved profiles yet. Name your current mix above.")
+            } else {
+                for i in 0..s.profiles.len() { wf_saved_profile(s, local, i, mut v) }
+            }
+        }
+    }
+}
+
+priv fn wf_saved_profile(s: State, local: Local, i: u64, mut v: ui.View<Msg>) {
+    let p = s.profiles[i]
+    let target = profile_entry(p)
+    let selected = local.profile == .Some(target.clone())
+    let box = wf_card(mut v, selected, false, 12.0, 8.0)
+    v.col("profile${p.name}|${p.revision}", box) { mut v =>
+        v.row("head", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let matches = wf_profile_current(s.session, p.session)
+            let style = v.style(ui.Style { hover_bg: .Some(color(0x353641)), pressed_bg: .Some(color(0x39222c)), radius: 7.0 })
+            v.row("selectProfile$i", ui.Box { w: .Fill, align: .Center, gap: 6.0, style }) { mut v =>
+                v.on_click(.Profile(.Some(target.clone())))
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Review profile ${p.name}")
+                wf_text(mut v, "name", p.name, 14.0, INK)
+                wf_value(mut v, "badge", if matches { "CURRENT" } else if selected { "REVIEWING" } else { "REVIEW" }, if matches { MINT } else { MUTED })
+            }
+            btn(mut v, "deleteProfile$i", "×", INK, .Hug, .Confirm(Confirmation {
+                title: "Delete mix profile", detail: "Delete \"${p.name}\"?", label: "Delete",
+                action: sound_action("delete_profile", "${arg("name", p.name)},\"confirm\":true", .Profile(target.clone()))
+            }))
+            v.describe(0u8, "Delete ${p.name}")
+        }
+        let inputs = p.session.inputs.len()
+        let outputs = p.session.outputs.len()
+        note(mut v, "count", "$inputs ${if inputs == 1 { "source" } else { "sources" }} · $outputs ${if outputs == 1 { "output" } else { "outputs" }}")
+    }
+}
+
+priv fn wf_profile_overview(mut v: ui.View<Msg>) {
+    let panel_box = panel(mut v, .Fill, .Fill)
+    v.col("profilesOverview", panel_box) { mut v =>
+        heading(mut v, "Review before recall")
+        note(mut v, "intro", "Select a saved profile on the left to inspect its sources, destinations and missing devices before recalling.")
+        divider(mut v, "preservedRule")
+        wf_cap(mut v, "preservedTitle", "PRESERVED IN PROFILES")
+        body(mut v, "preserved", "Microphones, speaker audio loopbacks, effect chains, gains, pan, sync delay, mute, solo, mono, routing sends, output levels, modes and media ducking, fallback mics, echo reference and push keys.")
+        divider(mut v, "excludedRule")
+        wf_cap(mut v, "excludedTitle", "EXCLUDED BY DESIGN")
+        note(mut v, "excluded", "Session-only app audio channels, A/B preset comparisons, live meters, active VST3 insert state (plugins stay bypassed), NVIDIA Broadcast settings and Windows master volume.")
+        divider(mut v, "recallRule")
+        wf_cap(mut v, "recallTitle", "SAFE RECALL")
+        note(mut v, "recall", "Recalling works in Standby only, never starts audio automatically, never substitutes missing devices and rejects feedback loops.")
+    }
+}
+
+priv fn wf_profile_source_ready(s: State, id: str) -> bool {
+    if id.starts_with("loopback:") { return device_present(s.devices.outputs, id[9..]) }
+    device_present(s.devices.inputs, id) || device_present(s.devices.apps, id)
+}
+
+priv fn wf_profile_bus_ready(s: State, d: mixmodel.Device) -> bool {
+    if mixmodel.is_mixer(d) { s.microphone.connected } else { device_present(s.devices.outputs, d.id) }
+}
+
+priv fn wf_profile_missing(s: State, profile: Profile) -> u64 {
+    let count: u64 = 0
+    for ch in profile.session.inputs {
+        if !wf_profile_source_ready(s, ch.source.id) { count += 1 }
+        if ch.fallback is .Some(d) { if !device_present(s.devices.inputs, d.id) { count += 1 } }
+    }
+    for bus in profile.session.outputs {
+        if !wf_profile_bus_ready(s, bus.device) { count += 1 }
+    }
+    if profile.session.reference is .Some(d) { if !device_present(s.devices.outputs, d.id) { count += 1 } }
+    count
+}
+
+priv fn wf_profile_feedback(s: State, profile: Profile) -> bool {
+    if mixmodel.playback_cycle(profile.session) { return true }
+    for device in s.broadcast.devices {
+        if device.kind == "microphone" && device.active { return mixmodel.feedback(profile.session, device.name) }
+    }
+    mixmodel.feedback(profile.session, "")
+}
+
+priv fn wf_profile_review(s: State, p: Profile, mut v: ui.View<Msg>) {
+    let danger = wf_profile_feedback(s, p)
+    let allowed = s.mix is .Standby && !danger
+    let layout = panel(mut v, .Fill, .Fill)
+    v.col("profileReviewPanel", layout) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            heading(mut v, p.name)
+            tool(mut v, "profilesRefresh", "Refresh devices", INK, "list_devices")
+            btn(mut v, "closeProfileReview", "Close", INK, .Hug, .Profile(.None))
+        }
+        divider(mut v, "reviewRule")
+        v.scroll("profileReview", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            if s.mix is .Live { wf_text(mut v, "running", "Mix is live. Stop the mix in the top bar before recalling this profile.", 13.0, WF_AMBER) }
+            else if s.mix is .Stopping { wf_text(mut v, "stopping", "Audio devices are still closing. Wait a moment before recalling.", 13.0, WF_AMBER) }
+            if danger { wf_text(mut v, "feedback", "Feedback risk. Choose a physical mic in NVIDIA Broadcast and refresh devices before recalling.", 13.0, CORAL) }
+            let missing = wf_profile_missing(s, p)
+            if missing > 0 {
+                wf_text(mut v, "missing", "$missing saved ${if missing == 1 { "device" } else { "devices" }} not currently detected. Recalling keeps saved IDs without choosing substitute devices.", 12.0, WF_AMBER)
+            }
+            let plugins = false
+            for ch in p.session.inputs { if ch.plugin.is_some() { plugins = true } }
+            if plugins { note(mut v, "plugin", "VST3 inserts in this profile remain bypassed after recall.") }
+            let apps = wf_app_count(s.session)
+            if apps > 0 { note(mut v, "excludedApps", "Recalling clears $apps active session-only ${if apps == 1 { "app channel" } else { "app channels" }} from the current mix.") }
+            wf_cap(mut v, "sources", "SOURCES")
+            if p.session.inputs.is_empty() { note(mut v, "emptySources", "No sources in this profile.") }
+            for i in 0..p.session.inputs.len() { wf_profile_source(s, p, i, mut v) }
+            divider(mut v, "destinationRule")
+            wf_cap(mut v, "destinations", "DESTINATIONS")
+            if p.session.outputs.is_empty() { note(mut v, "emptyDestinations", "No destinations in this profile.") }
+            for j in 0..p.session.outputs.len() { wf_profile_destination(s, p, j, mut v) }
+            if p.session.reference is .Some(d) {
+                divider(mut v, "referenceRule")
+                wf_cap(mut v, "reference", "ECHO REFERENCE")
+                let available = device_present(s.devices.outputs, d.id)
+                let box = wf_card(mut v, false, false, 11.0)
+                v.row("echoReference", ui.Box { align: .Center, ..box }) { mut v =>
+                    body(mut v, "name", d.name)
+                    wf_value(mut v, "availability", if available { "READY" } else { "MISSING" }, if available { MINT } else { WF_AMBER })
+                }
+            }
+        }
+        divider(mut v, "footerRule")
+        v.row("recallActions${p.name}|${p.revision}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            note(mut v, "manual", "Standby only. Audio will not start automatically.")
+            btn(mut v, "cancelRecallProfile", "Cancel", INK, .Hug, .Profile(.None))
+            if allowed {
+                let recall = sound_action("recall_profile", "${arg("name", p.name)},\"confirm\":true", .Profile(profile_entry(p)))
+                btn(mut v, "confirmRecallProfile", "Recall in Standby", CORAL, .Hug, .Send(recall))
+            }
+            else { wf_text(mut v, "recallUnavailable", "Recall in Standby", 13.0, MUTED, .Hug) }
+        }
+    }
+}
+
+priv fn wf_profile_source(s: State, p: Profile, i: u64, mut v: ui.View<Msg>) {
+    let ch = p.session.inputs[i]
+    let available = wf_profile_source_ready(s, ch.source.id)
+    let effects: u64 = 0
+    for stage in ch.stages { if stage.on { effects += 1 } }
+    let details: Vec<str> = ["Gain ${ch.gain} dB", "$effects effects"]
+    if ch.mute { details.push("Muted") }
+    if ch.solo { details.push("Solo") }
+    if ch.key != 0 { details.push("${mixmodel.key_name(ch.key)} ${if ch.talk { "Hold to talk" } else { "Hold to mute" }}") }
+    if ch.plugin.is_some() { details.push("VST3 bypassed") }
+    let sends: Vec<str> = []
+    for j in 0..p.session.outputs.len() { if routed(ch, j) { sends.push(p.session.outputs[j].device.name.clone()) } }
+    let box = wf_card(mut v, false, false, 11.0, 5.0)
+    v.col("source${ch.source.id}", box) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            wf_value(mut v, "number", wf_index(i), CORAL)
+            body(mut v, "name", ch.source.name)
+            wf_value(mut v, "kind", source_kind(ch.source), MUTED)
+            wf_value(mut v, "available", if available { "READY" } else { "MISSING" }, if available { MINT } else { WF_AMBER })
+        }
+        note(mut v, "settings", std.text.join(details, "  ·  "))
+        note(mut v, "sends", if sends.is_empty() { "No sends" } else { "→ ${std.text.join(sends, ", ")}" })
+        if ch.fallback is .Some(d) {
+            let ready = device_present(s.devices.inputs, d.id)
+            v.row("fallback", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                note(mut v, "name", "Fallback: ${d.name}")
+                wf_value(mut v, "ready", if ready { "READY" } else { "MISSING" }, if ready { MINT } else { WF_AMBER })
+            }
+        }
+    }
+}
+
+priv fn wf_profile_destination(s: State, p: Profile, j: u64, mut v: ui.View<Msg>) {
+    let bus = p.session.outputs[j]
+    let available = wf_profile_bus_ready(s, bus.device)
+    let sends: u64 = 0
+    for ch in p.session.inputs { if routed(ch, j) { sends += 1 } }
+    let duck = if bus.duck_db == 0.0 { "Ducking off" } else { "Duck media ${bus.duck_db} dB" }
+    let details: Vec<str> = ["Output ${bus.gain} dB", mode_label(bus.mode), duck.clone(), "$sends ${if sends == 1 { "send" } else { "sends" }}"]
+    if bus.mute { details.push("Muted") }
+    let box = wf_card(mut v, false, false, 11.0, 5.0)
+    v.col("destination${bus.device.id}", box) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            wf_value(mut v, "number", wf_index(j), CORAL)
+            body(mut v, "name", bus.device.name)
+            wf_value(mut v, "available", if available { "READY" } else if mixmodel.is_mixer(bus.device) { "OFFLINE" } else { "MISSING" }, if available { MINT } else { WF_AMBER })
+        }
+        note(mut v, "settings", std.text.join(details, "  ·  "))
+    }
+}
+
+priv fn wf_index(i: u64) -> str {
+    if i < 9 { "0${i + 1}" } else { "${i + 1}" }
+}

@@ -1,0 +1,83 @@
+namespace winaudio
+
+/// Standalone endpoint diagnostics. `--probe` opens real streams and writes silence.
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { Win, Com, std.sys.Host } {
+            try {
+                let devices = scan()?
+                show_devices("Capture endpoints", devices.inputs)
+                show_devices("Playback endpoints", devices.outputs)
+                show_devices("Active apps", devices.apps)
+                show_devices("Inactive apps", devices.paused_apps)
+                let volumes = devices.volumes.len()
+                let headphones = devices.headphones.len()
+                std.sys.Stdio.eprintln("Read volume for $volumes playback endpoints and identified $headphones headphones/headsets.")
+                if std.os.args().contains("--probe") { probe(devices)? }
+                0u8
+            } catch {
+                Error { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    1u8
+                }
+            }
+        }
+    }
+}
+
+priv fn show_devices(kind: str, devices: Vec<mixmodel.Device>) needs { std.sys.Stdio } {
+    let count = devices.len()
+    std.sys.Stdio.eprintln("$kind ($count)")
+    for device in devices {
+        std.sys.Stdio.eprintln("  ${device.name}  [${device.id}]")
+    }
+}
+
+priv fn probe(devices: mixmodel.Devices) needs { Win, Com, std.Unsafe, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let .Some(output) = devices.outputs.get_view(0) else {
+        fail Error { message: "No active playback endpoint to probe" }
+    }
+    let sink = open_output(output)?
+    defer { close_output(move sink) }
+    let loopback = open_input(mixmodel.loopback(output))?
+    defer { close_input(move loopback) }
+    let pid = Win.current_process()
+    let process = player_handle(pid)
+    if process == 0 { fail win_error("Open the diagnostic process") }
+    defer { let _ = Win.close(process) }
+    let created = player_created(process)
+    let app = open_input(mixmodel.Device { id: "pid:$pid:$created", name: "Diagnostics" })?
+    defer { close_input(move app) }
+    let silence = Vec.filled(BLOCK_SAMPLES, 0.0f32)
+    let samples = Vec.filled(BLOCK_SAMPLES, 0.0f32)
+    let submitted: u32 = 0
+    let mixed_blocks: u32 = 0
+    let app_blocks: u32 = 0
+    for _ in 0..16 {
+        if ready(mut sink)? {
+            let dropped = write(mut sink, silence)?
+            if dropped > 0 { fail Error { message: "WASAPI diagnostic playback dropped $dropped frames" } }
+            submitted += 1
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+        if read(mut loopback, mut samples)? { mixed_blocks += 1 }
+        if read(mut app, mut samples)? { app_blocks += 1 }
+    }
+    let drained = for _ in 0..60 {
+        if pump(mut sink)? { break true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    } else { false }
+    if !drained { fail Error { message: "WASAPI did not finish draining diagnostic playback" } }
+    std.sys.Stdio.eprintln("Submitted $submitted silent render blocks. Endpoint loopback returned $mixed_blocks blocks and process loopback returned $app_blocks blocks.")
+    if devices.inputs.get_view(0) is .Some(input) {
+        let source = open_input(input)?
+        defer { close_input(move source) }
+        let received: u32 = 0
+        for _ in 0..16 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            if read(mut source, mut samples)? { received += 1 }
+        }
+        std.sys.Stdio.eprintln("Capture returned $received blocks.")
+        if received == 0 { fail Error { message: "The capture device returned no blocks during the probe" } }
+    }
+}

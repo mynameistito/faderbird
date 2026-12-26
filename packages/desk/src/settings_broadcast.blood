@@ -1,0 +1,130 @@
+namespace desk
+
+fn settings_broadcast(s: State, local: Local, mut v: ui.View<Msg>) {
+    let data = s.broadcast
+    let kind = local.broadcast_kind
+    let title = broadcast_kind_label(kind)
+    v.row("broadcast", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        let menu = panel(mut v, fixed(254.0), .Fill)
+        v.col("menu", menu) { mut v =>
+            heading(mut v, "NVIDIA Broadcast")
+            divider(mut v, "menu-rule")
+            for section in ["microphone", "speaker", "camera"] {
+                settings_button(mut v, section, broadcast_kind_label(section), kind == section, .Fill, .BroadcastKind(section.clone()))
+            }
+            v.space()
+            settings_caption(mut v, "transport-label", "LOCAL HTTP")
+            let waiting = data.status.starts_with("Waiting") || data.status.starts_with("Connecting")
+            body(mut v, "transport", if waiting { "Connecting…" } else if data.connected { "Connected" } else { "Disconnected" })
+            note(mut v, "address", "127.0.0.1:18100/gateway")
+            settings_button(mut v, "refresh", "Refresh", false, .Fill, .Send(action("get_broadcast", "")))
+            if data.status.starts_with("Broadcast ·") { text_at(mut v, "problem", data.status, 12.0, FONT_MEDIUM, CORAL) }
+        }
+        if !data.connected {
+            let empty = panel(mut v, .Fill, .Fill)
+            v.col("waiting", ui.Box { justify: .Center, align: .Center, ..empty }) { mut v =>
+                desk_line(mut v, "title", "Waiting for NVIDIA Broadcast", 19.0, FONT_BOLD, INK, .Hug)
+                desk_line(mut v, "how", "Open Broadcast, enable the local HTTP gateway and refresh.", 12.0, FONT_MEDIUM, MUTED, .Hug)
+            }
+        } else {
+            let devices = panel(mut v, fixed(342.0), .Fill)
+            v.col("devices", devices) { mut v =>
+                heading(mut v, if kind == "microphone" { "Signal path" } else { "Device" })
+                v.scroll("nv-devices-$kind", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                    broadcast_device_controls(data, kind, s.session.broadcast_mix, mut v)
+                }
+            }
+            let effects = panel(mut v, .Fill, .Fill)
+            v.col("effects", effects) { mut v =>
+                heading(mut v, if kind == "speaker" { "Speaker effects" } else { "$title effects" })
+                v.scroll("nv-$kind", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                    for effect in data.effects {
+                        if effect.kind == kind { settings_broadcast_effect(effect, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn broadcast_kind_label(kind: str) -> str {
+    match kind { "speaker" => "Speakers", "camera" => "Camera", _ => "Microphone" }
+}
+
+priv fn broadcast_device_controls(data: Broadcast, kind: str, saved_mix: bool, mut v: ui.View<Msg>) {
+    if kind == "microphone" {
+        settings_caption(mut v, "mix", "MIX THROUGH BROADCAST")
+        body(mut v, "path", "Faderbird Mic  →  NVIDIA Broadcast")
+        note(mut v, "choose", "Choose Microphone (NVIDIA Broadcast) in Discord for the processed mix. Faderbird restores this path on launch.")
+        settings_button(mut v, "route", if data.through_mix { "✓  Using Faderbird Mic" } else { "Use Faderbird Mic" },
+            data.through_mix, .Fill, .Send(action("route_broadcast_mix", "")))
+        divider(mut v, "direct-rule")
+        settings_caption(mut v, "direct-input", "DIRECT INPUT")
+    }
+    for device in data.devices {
+        if device.kind != kind { continue }
+        let fields = "${arg("kind", kind)},${arg("device_id", device.id)}"
+        let request = if !device.active || (kind == "microphone" && saved_mix) {
+            Msg.Send(action("set_broadcast_device", fields))
+        } else { Msg.BroadcastKind(kind.clone()) }
+        settings_button(mut v, device.id, device.name, device.active, .Fill, move request)
+        if device.active && kind == "camera" {
+            for resolution in data.resolutions {
+                if resolution.device_id == device.id {
+                    let title = "${resolution.width} × ${resolution.height}   ${amount(resolution.frame_rate)} fps"
+                    let fields = "${arg("device_id", device.id)},\"width\":${resolution.width},\"height\":${resolution.height},${num("frame_rate", resolution.frame_rate)}"
+                    settings_button(mut v, "resolution-${device.id}-$title", title, resolution.active, .Fill,
+                        .Send(action("set_broadcast_resolution", fields)))
+                }
+            }
+        }
+    }
+    divider(mut v, "apply-rule")
+    note(mut v, "apply", "Device and effect changes here apply directly to NVIDIA Broadcast.")
+}
+
+priv fn settings_broadcast_effect(effect: BroadcastEffect, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(color(RAISED)), radius: 10.0 })
+    v.col(effect.id, ui.Box { pad: ui.Insets.all(14.0), gap: 10.0, style }) { mut v =>
+        v.row("header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            body(mut v, "name", effect.name)
+            desk_switch(mut v, "effect", effect.name, effect.enabled,
+                .Send(action("set_broadcast_effect", "${arg("effect", effect.id)},${flag("enabled", !effect.enabled)}")))
+        }
+        if !effect.conflict.is_empty() { note(mut v, "conflict", effect.conflict) }
+        for param in effect.parameters { broadcast_param(effect.id, param, mut v) }
+        if !effect.image_path.is_empty() { note(mut v, "imagePath", effect.image_path) }
+    }
+}
+
+fn broadcast_param_request(effect: str, parameter: str, value: std.json.Value) -> Action {
+    action("set_broadcast_effect",
+        "${arg("effect", effect)},\"enabled\":true,\"parameters\":{${std.json.encode(parameter)}:${value.encode()}}")
+}
+
+priv fn broadcast_param(effect: str, parameter: BroadcastParam, mut v: ui.View<Msg>) {
+    if !parameter.choices.is_empty() {
+        v.row(parameter.name, ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            for choice in parameter.choices {
+                settings_button(mut v, choice.label, choice.label, parameter.value == choice.value, .Hug,
+                    .Send(broadcast_param_request(effect, parameter.name, choice.value)))
+            }
+        }
+        return
+    }
+    v.row(parameter.name, ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        note(mut v, "label", parameter.label)
+        if parameter.value.as_bool() is .Some(on) {
+            desk_switch(mut v, "toggle", parameter.label, on, .Send(broadcast_param_request(effect, parameter.name, .Bool { value: !on })))
+        } else {
+            let value = std.f64.round((parameter.value.as_f64() ?? 0.5) * 100.0)
+            let lower = std.num.clamp<f64>(value - 5.0, 0.0, 100.0)
+            let upper = std.num.clamp<f64>(value + 5.0, 0.0, 100.0)
+            settings_button(mut v, "minus", "−", false, .Hug,
+                .Send(broadcast_param_request(effect, parameter.name, std.json.Value.from_f64(lower / 100.0))))
+            settings_mono(mut v, "percent", "${amount(value)}%", INK)
+            settings_button(mut v, "plus", "+", false, .Hug,
+                .Send(broadcast_param_request(effect, parameter.name, std.json.Value.from_f64(upper / 100.0))))
+        }
+    }
+}

@@ -1,0 +1,196 @@
+namespace virtualmic
+
+pub const BUS: str = "1-1"
+priv const MICROFRAME_NS: u64 = 125000
+priv const ISO_PACKET_SIZE: u64 = 16
+priv const SUBMIT_HEADER: u64 = 48
+priv const STALL: i32 = -32
+priv const CANCELLED: i32 = -104
+
+priv fn word(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) |
+        (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+priv fn zero_pad(mut bytes: std.bytes.Bytes, total: u64) {
+    while bytes.len() < total { bytes.push_byte(0) }
+}
+
+priv fn import_reply() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_bytes([1, 0x11, 0, 3, 0, 0, 0, 0])
+    out.push_str("/virtual/faderbird/$BUS")
+    zero_pad(mut out, 264)
+    out.push_str(BUS)
+    zero_pad(mut out, 296)
+    out.push_u32_be(1)
+    out.push_u32_be(1)
+    out.push_u32_be(3)
+    let d = device_descriptor()
+    for at in 4..7 { out.push_u16_be(le16(d, at * 2)) }
+    out.push_bytes([d[4], d[5], d[6], 1, 1, 2])
+    out
+}
+
+priv fn usbip_error(message: str) -> MicError {
+    MicError { message: "USB/IP: $message" }
+}
+
+priv fn packet_count(header: [u8]) -> u64 {
+    let n = word(header, 32)
+    if n == std.u32.MAX { 0 } else { n.to_u64() }
+}
+
+priv fn payload_length(header: [u8]) -> u64 {
+    if word(header, 12) == 0 { word(header, 24).to_u64() } else { 0 }
+}
+
+priv fn reply_header(header: [u8], status: i32, actual: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(SUBMIT_HEADER)
+    out.push_u32_be(word(header, 0) + 2)
+    out.push_u32_be(word(header, 4))
+    zero_pad(mut out, 20)
+    out.push_u32_be(status.cast_unsigned())
+    if word(header, 0) == 1 {
+        out.push_u32_be(actual)
+        out.push_bytes(header[28..36])
+    }
+    zero_pad(mut out, SUBMIT_HEADER)
+    out
+}
+
+priv struct Capture {
+    request: Vec<u8>
+    start: u64
+    end: u64
+}
+
+priv fn Capture.complete(capture: Capture, feed: Feed) -> std.bytes.Bytes {
+    let request = capture.request.view_of()
+    let count = packet_count(request)
+    let data = std.bytes.Bytes.with_capacity(count * PACKET_BYTES)
+    let descriptors = std.bytes.Bytes.with_capacity(count * ISO_PACKET_SIZE)
+    let first = capture.start / MICROFRAME_NS * 12
+    for packet in 0..count {
+        let at = SUBMIT_HEADER + packet * ISO_PACKET_SIZE
+        let capacity = word(request, at + 4).to_u64()
+        let bytes = std.num.min(capacity, PACKET_BYTES) / 8 * 8
+        for i in 0..(bytes / 4) {
+            data.push_u32_le(Feed.sample(feed, first + packet * 12 + i))
+        }
+        descriptors.push_bytes(request[at..(at + 8)])
+        descriptors.push_u32_be(bytes.to_u32())
+        descriptors.push_u32_be(0)
+    }
+    let out = reply_header(request, 0, data.len().to_u32())
+    out.push_bytes(data.view_of())
+    out.push_bytes(descriptors.view_of())
+    out
+}
+
+pub struct Protocol {
+    pub imported: bool = false
+    pub rejected: bool = false
+    controls: Controls = Controls {}
+    captures: Vec<Capture> = []
+    next_frame: Option<u64> = .None
+}
+
+pub fn Protocol.message_size(protocol: Protocol, bytes: [u8]) -> u64 fails { MicError } {
+    if !protocol.imported { return 40 }
+    if bytes.len < SUBMIT_HEADER { return SUBMIT_HEADER }
+    match word(bytes, 0) {
+        1 => {
+            let packets = packet_count(bytes)
+            if word(bytes, 12) > 1 || word(bytes, 24) > 4 * 1024 * 1024 || packets > 1024 {
+                fail usbip_error("invalid transfer size or direction")
+            }
+            SUBMIT_HEADER + payload_length(bytes) + packets * ISO_PACKET_SIZE
+        },
+        2 => SUBMIT_HEADER,
+        _ => fail usbip_error("invalid command"),
+    }
+}
+
+priv fn Protocol.unlink(mut protocol: Protocol, sequence: u32) -> i32 {
+    for i in 0..protocol.captures.len() {
+        if word(protocol.captures[i].request, 4) == sequence {
+            let _ = protocol.captures.remove(i) ?? Capture { request: [], start: 0, end: 0 }
+            let len = protocol.captures.len()
+            protocol.next_frame = if len == 0 { .None } else { .Some(protocol.captures[len - 1].end) }
+            return CANCELLED
+        }
+    }
+    0
+}
+
+priv fn Protocol.schedule(mut protocol: Protocol, bytes: [u8], now: u64) fails { MicError } {
+    if protocol.captures.len() >= 128 { fail usbip_error("too many pending captures") }
+    let count = packet_count(bytes)
+    let length = word(bytes, 24)
+    let previous: u32 = 0
+    for i in 0..count {
+        let at = SUBMIT_HEADER + i * ISO_PACKET_SIZE
+        let offset = word(bytes, at)
+        let capacity = word(bytes, at + 4)
+        if offset < previous || offset > length || capacity > length - offset {
+            fail usbip_error("invalid isochronous packet offsets")
+        }
+        previous = offset + capacity
+    }
+    // After idle, advance to the current microframe instead of replaying old audio.
+    let aligned = now - now % MICROFRAME_NS
+    let next = protocol.next_frame ?? aligned
+    let start = if now > next + 20000000 { aligned } else { next }
+    let end = start + count * MICROFRAME_NS
+    let request = Vec.with_capacity<u8>(bytes.len)
+    for byte in bytes { request.push(byte) }
+    protocol.captures.push(Capture { request: move request, start, end })
+    protocol.next_frame = .Some(end)
+}
+
+pub fn Protocol.message(mut protocol: Protocol, bytes: [u8], now: u64) -> std.bytes.Bytes fails { MicError } {
+    if !protocol.imported {
+        if word(bytes, 0) != 0x01118003 || word(bytes, 4) != 0 || word(bytes, 8) != 0x312d3100 {
+            protocol.rejected = true
+            let out = std.bytes.Bytes.new()
+            out.push_bytes([1, 0x11, 0, 3, 0, 0, 0, 1])
+            return out
+        }
+        protocol.imported = true
+        return import_reply()
+    }
+    if word(bytes, 0) == 2 {
+        let status = protocol.unlink(word(bytes, 20))
+        return reply_header(bytes, status, 0)
+    }
+    let endpoint = word(bytes, 16)
+    let direction = word(bytes, 12)
+    let count = packet_count(bytes)
+    if endpoint == 0 && count == 0 {
+        let payload = bytes[SUBMIT_HEADER..bytes.len]
+        let .Some(data) = Controls.respond(mut protocol.controls, bytes[40..48], payload) else {
+            return reply_header(bytes, STALL, 0)
+        }
+        if direction == 0 { return reply_header(bytes, 0, payload.len.to_u32()) }
+        let actual = std.num.min(data.len(), word(bytes, 24).to_u64())
+        let out = reply_header(bytes, 0, actual.to_u32())
+        out.push_bytes(data.view_of()[0..actual])
+        return out
+    }
+    if direction == 1 && endpoint == (ENDPOINT & 0x7f).to_u32() && count > 0 {
+        protocol.schedule(bytes, now)?
+        return std.bytes.Bytes.new()
+    }
+    reply_header(bytes, STALL, 0)
+}
+
+pub fn Protocol.complete_due(mut protocol: Protocol, feed: Feed, now: u64) -> std.bytes.Bytes {
+    if protocol.captures.is_empty() || protocol.captures[0].end > now {
+        return std.bytes.Bytes.new()
+    }
+    let capture = protocol.captures.remove(0) catch {
+        std.NotFound { .. } => return std.bytes.Bytes.new(),
+    }
+    capture.complete(feed)
+}

@@ -1,0 +1,234 @@
+namespace desk
+
+const TUNE_SCOPE_WIDTH: f32 = 136.0
+const TUNE_SCOPE_HEIGHT: f32 = 82.0
+const TUNE_EQ_LEFT: f32 = 32.0
+const TUNE_EQ_WIDTH: f32 = 272.0
+
+fn tune_level_change(m: StageMeter) -> str {
+    if m.before_db < -80.0 || m.after_db < -80.0 { return "—" }
+    let delta = std.f64.round((m.after_db - m.before_db) * 10.0) / 10.0
+    "${if delta > 0.0 { "+" } else { "" }}${amount(delta)} dB"
+}
+
+fn tune_scope_y(level: f64) -> f32 {
+    if !std.f64.is_finite(level) { return 81.0 }
+    1.0 - std.num.clamp<f64>(level, -80.0, 0.0).to_f32()
+}
+
+fn tune_scope(m: StageMeter, adjustment: Option<ValueTarget>, threshold: f64, key: str, mut v: ui.View<Msg>) {
+    v.col("stageHistory", ui.Box { w: fixed(320.0) }) { mut v =>
+        v.row("historyLegend", ui.Box { gap: 0.0, align: .Center }) { mut v =>
+            v.col("units", ui.Box { w: fixed(36.0) }) { mut v => note(mut v, "unit", "dBFS") }
+            tune_scope_legend("before", "Before", m.before_db, BLUE, mut v)
+            v.spacer("gap", fixed(12.0), fixed(1.0))
+            tune_scope_legend("after", "After", m.after_db, MINT, mut v)
+        }
+        v.row("dynamicsGraph$key", ui.Box { w: fixed(320.0), align: .Center }) { mut v =>
+            v.col("axis", ui.Box { w: fixed(36.0), gap: 4.0 }) { mut v =>
+                for i in 0..5 {
+                    let mark = ["0", "−20", "−40", "−60", "−80"]
+                    let font = v.style(ui.Style { font: ui.Font.sized(12.0, FONT_MONO), color: .Some(color(MUTED)) })
+                    v.text_box("db$i", mark[i], .Hug, fixed(16.0), font)
+                }
+            }
+            tune_scope_plot("before", m.before_history, true, adjustment.is_some(), threshold, mut v)
+            v.spacer("space", fixed(12.0), fixed(1.0))
+            tune_scope_plot("after", m.after_history, false, adjustment.is_some(), threshold, mut v)
+        }
+        if adjustment is .Some(target) {
+            v.on_drag(|ev| {
+                if ev.kind is .Cancel { return .None }
+                let top = ev.rect.y + (ev.rect.h - TUNE_SCOPE_HEIGHT) / 2.0
+                let level = (1.0 - (ev.y - top)).to_f64()
+                let next = std.num.clamp<f64>(std.f64.round(level * 10.0) / 10.0, target.min, target.max)
+                if value_action(target, next) is .Some(request) { .Some(Msg.Send(move request)) } else { .None }
+            })
+        }
+        v.row("historyTimes", ui.Box.row(0.0)) { mut v =>
+            v.spacer("axis", fixed(36.0), fixed(1.0))
+            tune_scope_time("before", mut v)
+            v.spacer("gap", fixed(12.0), fixed(1.0))
+            tune_scope_time("after", mut v)
+        }
+    }
+}
+
+fn tune_scope_legend(key: str, label: str, value: f64, ink: u32, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: fixed(TUNE_SCOPE_WIDTH), align: .Center, gap: 4.0 }) { mut v =>
+        text_at(mut v, "name", label, 13.0, FONT_SEMIBOLD, ink)
+        tune_mono(mut v, "level", tune_level(value), INK)
+    }
+}
+
+fn tune_scope_time(key: str, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: fixed(TUNE_SCOPE_WIDTH), align: .Center }) { mut v =>
+        note(mut v, "start", "−3.2 s")
+        tune_hug(mut v, "end", "Now", 12.0, FONT_REGULAR, MUTED)
+    }
+}
+
+priv fn tune_scope_plot(key: str, history: Vec<f64>, before: bool, adjustable: bool, threshold: f64, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(color(TUNE_CHART)), radius: 5.0 })
+    v.stack(key, ui.Box { w: fixed(TUNE_SCOPE_WIDTH), h: fixed(TUNE_SCOPE_HEIGHT), style }) { mut v =>
+        v.canvas_static("plot", ui.Size { w: TUNE_SCOPE_WIDTH, h: TUNE_SCOPE_HEIGHT }, |mut c| {
+            tune_scope_paint(history, before, adjustable, threshold, mut c)
+        })
+    }
+}
+
+priv fn tune_scope_paint(history: Vec<f64>, before: bool, adjustable: bool, threshold: f64, mut c: ui.canvas.Ctx) {
+    for i in 1..4 {
+        let x = TUNE_SCOPE_WIDTH * i.to_f32() / 4.0
+        tune_line(mut c, x, 1.0, x, 81.0, EDGE)
+    }
+    for i in 0..5 {
+        let y = 1.0 + 20.0 * i.to_f32()
+        tune_line(mut c, 0.0, y, TUNE_SCOPE_WIDTH, y, EDGE)
+    }
+    if !history.is_empty() {
+        let visible = std.num.min<u64>(history.len(), 80u64)
+        let step = TUNE_SCOPE_WIDTH / 80.0
+        let start = (80u64 - visible).to_f32() * step
+        let oldest = history.len() - visible
+        if before && visible > 1u64 {
+            let segments = tune_area_segments(visible)
+            let dx = (TUNE_SCOPE_WIDTH - start) / segments.to_f32()
+            for i in 0..segments {
+                let n = visible - 1u64
+                let y = tune_scope_y(history[oldest + i * n / segments])
+                let ny = tune_scope_y(history[oldest + (i + 1u64) * n / segments])
+                let x = start + i.to_f32() * dx
+                tune_area(mut c, x, y, x + dx, ny, 81.0, color(BLUE).with_alpha(0.72))
+            }
+        } else {
+            for i in 0..visible {
+                let x = start + (i.to_f32() + 0.5) * step
+                let y = tune_scope_y(history[oldest + i])
+                if y < 81.0 { tune_line(mut c, x, y, x, 81.0, if before { BLUE } else { MINT }) }
+            }
+        }
+    }
+    if adjustable {
+        let y = tune_scope_y(threshold)
+        tune_line(mut c, 0.0, y, TUNE_SCOPE_WIDTH, y, AMBER)
+    }
+}
+
+fn tune_line(mut c: ui.canvas.Ctx, x: f32, y: f32, nx: f32, ny: f32, ink: u32) {
+    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(nx, ny), ui.canvas.StrokeStyle.plain(color(ink)))
+}
+
+fn tune_area_segments(samples: u64) -> u64 {
+    if samples < 2u64 { return 0u64 }
+    std.num.min<u64>(samples - 1u64, ui.canvas.CTX_TRIS / 2u64)
+}
+
+fn tune_area(mut c: ui.canvas.Ctx, x: f32, y: f32, nx: f32, ny: f32, base: f32, ink: ui.Color) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(nx, ny)
+    let p = ui.canvas.Pt.new(x, base)
+    let q = ui.canvas.Pt.new(nx, base)
+    c.tri_solid(a, b, p, ink, 0u32)
+    c.tri_solid(b, q, p, ink, 0u32)
+}
+
+fn tune_band_buttons(input: str, stage: mixmodel.Stage, band: u64, mut v: ui.View<Msg>) {
+    v.row("eqBands", ui.Box { w: fixed(320.0), align: .Center, gap: 7.0 }) { mut v =>
+        let names = ["Low", "Mid", "High"]
+        for i in 0..3 {
+            let gain = stage.values.get_cloned(i * 3u64 + 1u64) ?? 0.0
+            let prefix = if gain > 0.0 { "+" } else { "" }
+            btn(mut v, "eq$input|${names[i]}", "${names[i]}  $prefix${amount(gain)}",
+                if band == i { CORAL } else { INK }, fixed(102.0), .EqBand(i))
+        }
+    }
+}
+
+fn tune_eq_graph(stage: mixmodel.Stage, band: u64, compact: bool, mut v: ui.View<Msg>) {
+    let height = if compact { 110.0 } else { 136.0 }
+    let middle = height * 0.5 + 2.0
+    let half = middle - 31.0
+    let focus = stage.values.get_cloned(band * 3u64) ?? 1200.0
+    let at = tune_eq_x(focus)
+    let gain = eq_db_at(stage.values, focus)
+    let peak = std.f64.abs(gain)
+    let points: Vec<f64> = []
+    let segments = tune_area_segments(81u64)
+    for i in 0..(segments + 1u64) {
+        let db = eq_db_at(stage.values, 20.0 * std.f64.pow(1000.0, i.to_f64() / segments.to_f64()))
+        peak = std.num.max<f64>(std.f64.abs(db), peak)
+        points.push(db)
+    }
+    let range = 6.0 * std.num.max<f64>(std.f64.ceil(peak / 6.0), 1.0)
+    let style = v.style(ui.Style { bg: .Some(color(TUNE_CHART)), radius: 8.0 })
+    let ink = if stage.on { MINT } else { MUTED }
+    v.stack("equalizerCurve", ui.Box { w: fixed(320.0), h: fixed(height), style }) { mut v =>
+        v.canvas_static("eqCurve", ui.Size { w: 320.0, h: height }, |mut c| {
+            for y in [middle - half, middle, middle + half] {
+                tune_line(mut c, TUNE_EQ_LEFT, y, TUNE_EQ_LEFT + TUNE_EQ_WIDTH, y, if y == middle { 0x50515c } else { EDGE })
+            }
+            for hz in [20.0f64, 100.0, 1000.0, 10000.0, 20000.0] {
+                let x = tune_eq_x(hz)
+                tune_line(mut c, x, middle - half, x, middle + half, EDGE)
+            }
+            for i in 1..points.len() {
+                let x = TUNE_EQ_LEFT + (i - 1u64).to_f32() * TUNE_EQ_WIDTH / segments.to_f32()
+                let nx = TUNE_EQ_LEFT + i.to_f32() * TUNE_EQ_WIDTH / segments.to_f32()
+                let y = middle - (points[i - 1u64] / range).to_f32() * half
+                let ny = middle - (points[i] / range).to_f32() * half
+                tune_area(mut c, x, y, nx, ny, middle + half, color(ink).with_alpha(0.09))
+                c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(nx, ny), ui.canvas.StrokeStyle { width: 2.0, ink: color(ink) })
+            }
+            tune_line(mut c, at, middle - half, at, middle + half, CORAL)
+            let y = middle - (gain / range).to_f32() * half
+            let a = ui.canvas.Pt.new(at - 0.25, y)
+            let b = ui.canvas.Pt.new(at + 0.25, y)
+            c.line(a, b, ui.canvas.StrokeStyle { width: 8.0, caps: ui.CAP_ROUND, ink: color(INK) })
+            c.line(a, b, ui.canvas.StrokeStyle { width: 4.0, caps: ui.CAP_ROUND, ink: color(CORAL) })
+        })
+        v.col("eqLabels", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets.xy(7.0, 5.0) }) { mut v =>
+            v.row("summary", ui.Box.row(4.0)) { mut v =>
+                note(mut v, "title", if stage.on { "Combined EQ · dB" } else { "Preview · bypassed" })
+                tune_mono(mut v, "gain", "${amount(focus)} Hz   ${amount(gain)} dB", ink)
+            }
+            v.spacer("beforeRange", .Fill, fixed(2.0))
+            tune_mono(mut v, "upper", "+${range.to_u64()}", MUTED)
+            v.spacer("upperToZero", .Fill, fixed(std.num.max<f32>(half - 13.0, 0.0)))
+            tune_mono(mut v, "zero", "0", MUTED)
+            v.spacer("zeroToLower", .Fill, fixed(std.num.max<f32>(half - 13.0, 0.0)))
+            tune_mono(mut v, "lower", "−${range.to_u64()}", MUTED)
+            v.spacer("beforeFrequency", .Fill, .Fill)
+            v.stack("frequency", ui.Box { w: .Fill, h: fixed(16.0) }) { mut v =>
+                let labels = ["20", "100", "1k", "10k", "20k"]
+                let hz = [20.0f64, 100.0, 1000.0, 10000.0, 20000.0]
+                for i in 0..labels.len() {
+                    let x = tune_eq_x(hz[i]) - 7.0 - labels[i].len().to_f32() * 3.6
+                    v.row("freq$i", ui.Box { h: .Fill, pad: ui.Insets { left: x }, align: .Center }) { mut v =>
+                        tune_mono(mut v, "label", labels[i], MUTED)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tune_eq_x(hz: f64) -> f32 {
+    TUNE_EQ_LEFT + (std.f64.log10(std.num.clamp<f64>(hz, 20.0, 20000.0) / 20.0) / 3.0).to_f32() * TUNE_EQ_WIDTH
+}
+
+fn eq_db_at(values: Vec<f64>, hz: f64) -> f64 {
+    let angle = 6.283185307179586 * hz / 48000.0
+    let sine = std.f64.sin(angle)
+    let cosine = std.f64.cos(angle)
+    let total = 0.0
+    for band in 0..(values.len() / 3u64) {
+        let center = 6.283185307179586 * values[band * 3u64] / 48000.0
+        let gain = std.f64.pow(10.0, values[band * 3u64 + 1u64] / 40.0)
+        let q = std.num.max<f64>(values[band * 3u64 + 2u64], 0.01)
+        let x = cosine - std.f64.cos(center)
+        let y = std.f64.sin(center) / (2.0 * q) * sine
+        total += 10.0 * std.f64.log10((x * x + y * y * gain * gain) / (x * x + y * y / (gain * gain)))
+    }
+    total
+}

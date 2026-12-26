@@ -1,0 +1,222 @@
+namespace desk
+
+fn observe_compare(s: State, mut local: Local) {
+    let .Some(kind) = local.compare_stage else { return }
+    if selected_input(s, local.input) is .Some(i) {
+        for stage in s.session.inputs[i].stages {
+            if stage.kind == kind && mixmodel.comparable(stage) { return }
+        }
+    }
+    // The engine already rerenders the whole chain when a stage disappears.
+    local.compare_stage = .None
+}
+
+fn compare(s: State, local: Local, mut v: ui.View<Msg>) {
+    let selected = selected_input(s, local.input)
+    let .Some(i) = selected else {
+        let layout = panel(mut v, .Fill, .Fill)
+        v.col("voiceComparison", layout) { mut v => btn(mut v, "compareExit", "Back to Tune", INK, .Hug, .Go(.Tune)) }
+        return
+    }
+    let ch = s.session.inputs[i]
+    if !wf_compare_eligible(ch.source) {
+        let layout = panel(mut v, .Fill, .Fill)
+        v.col("voiceComparison", layout) { mut v =>
+            heading(mut v, "Voice comparison")
+            note(mut v, "choose", "Choose a local microphone to compare a recorded voice take.")
+            btn(mut v, "compareExit", "Back to Tune", INK, .Hug, .Go(.Tune))
+        }
+        return
+    }
+    v.row("voiceComparison", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        wf_compare_choices(s, local, ch, mut v)
+        wf_compare_body(s, local, ch, mut v)
+    }
+}
+
+priv fn wf_compare_eligible(d: mixmodel.Device) -> bool {
+    let id = std.text.ascii_lower_str(d.id).trim()
+    if id.is_empty() || id.starts_with("pid:") || id.starts_with("loopback:") || id == "voxarc:mic" || id == "blood:mic" { return false }
+    let name = std.text.ascii_lower_str(d.name)
+    for excluded in ["faderbird mic", "voxarc mic", "bloodmixer", "cable", "loopback", "monitor", "stereo mix"] {
+        if name.contains(excluded) { return false }
+    }
+    true
+}
+
+priv fn wf_compare_headphones(s: State, d: mixmodel.Device) -> bool {
+    s.devices.headphones.contains(d.id) && wf_compare_eligible(d) && !std.text.ascii_lower_str(d.name).contains("nvidia broadcast")
+}
+
+priv fn wf_compare_choices(s: State, local: Local, ch: mixmodel.Channel, mut v: ui.View<Msg>) {
+    let layout = panel(mut v, fixed(296.0), .Fill)
+    v.col("compareControls", ui.Box { gap: 10.0, ..layout }) { mut v =>
+        wf_cap(mut v, "title", "COMPARE")
+        v.scroll("compareStages", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            wf_compare_stage(s.comparison, local, ch.source.id, "Whole chain", .None, mut v)
+            for stage in ch.stages {
+                if mixmodel.comparable(stage) {
+                    wf_compare_stage(s.comparison, local, ch.source.id, mixmodel.label(stage.kind), .Some(stage.kind), mut v)
+                }
+            }
+        }
+        note(mut v, "effects", "Only enabled effects appear. Echo cancellation and VST3 are skipped.")
+        divider(mut v, "listenRule")
+        v.row("listen", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            wf_cap(mut v, "heading", "LISTEN ON")
+            tool(mut v, "compareRefresh", "Refresh", INK, "list_devices")
+        }
+        v.scroll("compareOutputs", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            let found = false
+            for d in s.devices.outputs {
+                if !wf_compare_headphones(s, d) { continue }
+                found = true
+                if compare_busy(s.comparison) { body(mut v, "compareOut${d.id}", d.name) }
+                else { wf_full_button(mut v, "compareOut${d.id}", d.name, local.compare_output == d.id, .CompareOutput(d.id.clone())) }
+            }
+            if !found { note(mut v, "none", "No headphones detected. Connect a headset and refresh.") }
+        }
+        note(mut v, "outputHint", "Only detected headphones and headsets appear. Check the output before playing.")
+    }
+}
+
+priv fn wf_compare_stage(comparison: Comparison, local: Local, input: str, label: str, effect: Option<mixmodel.Fx>, mut v: ui.View<Msg>) {
+    let key = if effect is .Some(fx) { "compareStage${std.json.encode(fx)}" } else { "compareStageNone" }
+    if compare_busy(comparison) {
+        body(mut v, key, label)
+        return
+    }
+    wf_full_button(mut v, key, label, local.compare_stage == effect,
+        .CompareStage(effect, compare_render_request(comparison, input, effect)))
+}
+
+fn compare_render_request(comparison: Comparison, input: str, effect: Option<mixmodel.Fx>) -> Option<Action> {
+    if compare_busy(comparison) || !compare_has_take(comparison) { return .None }
+    if !comparison.input.is_empty() && comparison.input != input { return .None }
+    .Some(action("ui_compare_render", "${arg("input", input)},\"effect\":${std.json.encode(effect)}"))
+}
+
+priv fn wf_compare_body(s: State, local: Local, ch: mixmodel.Channel, mut v: ui.View<Msg>) {
+    let take = if s.comparison.input.is_empty() || s.comparison.input == ch.source.id { s.comparison.clone() } else { Comparison {} }
+    let layout = panel(mut v, .Fill, .Fill)
+    let width = std.num.max<f32>(200.0, local.width - 390.0)
+    let height = std.num.clamp<f32>((local.height - 520.0) * 0.5, 68.0, 310.0)
+    v.col("comparePanel", ui.Box { gap: 10.0, ..layout }) { mut v =>
+        v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            heading(mut v, "Voice comparison")
+            wf_text(mut v, "source", "Record from: ${ch.source.name}", 14.0, INK, .Hug)
+        }
+        wf_compare_transport(s, local, ch, take, mut v)
+        note(mut v, "privacy", if take.ready { "Recording again or leaving clears this take. Apps capturing system audio may hear playback." }
+            else if s.mix is .Live { "Live mix stays on. Records this mic even when muted. Leaving clears the take." }
+            else { "Records this mic even when muted. Your take stays in memory and clears when you leave." })
+        if !take.status.is_empty() && !take.status.starts_with("Record up to") && !take.status.starts_with("Ready ·") &&
+            !take.status.starts_with("Recording ·") && !take.status.starts_with("Rendering ·") && !take.status.starts_with("Playing ·") {
+            wf_text(mut v, "compareError", take.status, 13.0, CORAL)
+        }
+        divider(mut v, "traceRule")
+        v.scroll("compareBody", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            let scope = if local.compare_stage is .Some(fx) { "${mixmodel.label(fx)} · Same input up to this stage, then through it." }
+                else { "Whole chain · Raw mic compared with the processed channel before sends." }
+            let before = wf_compare_peak(take.dry)
+            let after = wf_compare_peak(take.wet)
+            let details = if take.ready && before > 0.0 && after > 0.0 {
+                let change = wf_compare_db(after) - wf_compare_db(before)
+                "$scope   Peak change ${if change >= 0.0 { "+" } else { "" }}${wf_decimal(change)} dB"
+            } else { scope.clone() }
+            wf_text(mut v, "scope", details, 13.0, INK)
+            wf_compare_trace(take, false, width, height, mut v)
+            wf_compare_trace(take, true, width, height, mut v)
+            v.row("axis", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                wf_value(mut v, "start", "0 s", WF_DIM)
+                wf_space(mut v, "left")
+                wf_text(mut v, "scale", "Peak envelope · −72 to 0 dBFS", 12.0, MUTED, .Hug)
+                wf_space(mut v, "right")
+                wf_value(mut v, "end", "${wf_decimal(take.duration)} s", WF_DIM)
+            }
+        }
+    }
+}
+
+priv fn wf_compare_transport(s: State, local: Local, ch: mixmodel.Channel, take: Comparison, mut v: ui.View<Msg>) {
+    let input = arg("input", ch.source.id)
+    let effect = "\"effect\":${std.json.encode(local.compare_stage)}"
+    let output = arg("output", local.compare_output)
+    let mic_ready = for d in s.devices.inputs {
+        if d.id == ch.source.id && wf_compare_eligible(d) { break true }
+    } else { false }
+    v.row("transport", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if take.recording { tool(mut v, "compareStop", "Stop recording", CORAL, "ui_compare_stop") }
+        else if take.playing { tool(mut v, "compareStop", "Stop playback", CORAL, "ui_compare_stop") }
+        else if compare_busy(take) { wf_value(mut v, "rendering", "Processing…", MUTED) }
+        else if compare_has_take(take) {
+            if take.ready {
+                tool(mut v, "playBefore", "Play Before", INK, "ui_compare_play", "$input,$output,$effect,\"after\":false")
+                tool(mut v, "playAfter", "Play After", CORAL, "ui_compare_play", "$input,$output,$effect,\"after\":true")
+            }
+            tool(mut v, "recordAgain", "Record again", INK, "ui_compare_record", "$input,$effect")
+            tool(mut v, "discardTake", "Discard take", INK, "ui_compare_discard")
+        } else if !mic_ready {
+            wf_text(mut v, "offline", "Mic offline. Reconnect it, then refresh.", 12.0, MUTED, .Hug)
+            tool(mut v, "compareReconnect", "Refresh", INK, "list_devices")
+        } else if s.mix is .Starting || s.mix is .Stopping {
+            wf_value(mut v, "unavailable", "Waiting for audio devices…", MUTED)
+        } else { tool(mut v, "recordTake", "Record take", CORAL, "ui_compare_record", "$input,$effect") }
+        wf_value(mut v, "duration", if take.ready { "${wf_decimal(take.duration)} s" } else { "${wf_decimal(take.duration)} s / 10 s" }, if take.recording { CORAL } else { MUTED })
+        wf_space(mut v, "remaining")
+        btn(mut v, "compareExit", "Back to Tune", INK, .Hug, .Go(.Tune))
+    }
+}
+
+priv fn wf_compare_trace(take: Comparison, after: bool, width: f32, height: f32, mut v: ui.View<Msg>) {
+    let samples = if after { take.wet.clone() } else { take.dry.clone() }
+    let tone = if after { MINT } else { BLUE }
+    let name = if after { "After" } else { "Before" }
+    let peak = wf_compare_peak(samples)
+    v.col("compareTrace$name", ui.Box.col(4.0)) { mut v =>
+        v.row("head", ui.Box { h: fixed(32.0), gap: 10.0, align: .Center }) { mut v =>
+            wf_text(mut v, "name", name, 15.0, tone)
+            if take.recording {
+                if after { wf_text(mut v, "recording", "Processed when recording stops", 12.0, MUTED, .Hug) }
+                else { wf_value(mut v, "recording", "RECORDING", CORAL) }
+            } else if take.ready || take.playing {
+                wf_value(mut v, "peak", "Peak ${wf_db(wf_compare_db(peak))}FS", tone)
+                if take.playing_after == .Some(after) { wf_value(mut v, "playing", "PLAYING", MINT) }
+            }
+        }
+        let style = v.style(ui.Style { bg: .Some(color(BG)), radius: 6.0, clip_children: true })
+        v.stack("chart", ui.Box { w: fixed(width), h: fixed(height), style }) { mut v =>
+          v.canvas_static("wave", ui.Size { w: width, h: height }, |mut c| {
+            for tick in 1..10 {
+                let x = width * tick.to_f32() / 10.0
+                c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, height), ui.canvas.StrokeStyle.plain(color(0x23242d)))
+            }
+            c.line(ui.canvas.Pt.new(0.0, height / 2.0), ui.canvas.Pt.new(width, height / 2.0), ui.canvas.StrokeStyle.plain(color(EDGE)))
+            if !samples.is_empty() {
+                let dx = width / samples.len().to_f32()
+                let pen = ui.canvas.StrokeStyle { width: std.num.max<f32>(1.0, dx - 1.0), ink: color(tone) }
+                for i in 0..samples.len() {
+                    let amplitude = std.num.clamp<f64>((wf_compare_db(samples[i]) + 72.0) / 72.0, 0.0, 1.0).to_f32() * (height / 2.0 - 2.0)
+                    if amplitude <= 0.0 { continue }
+                    let x = (i.to_f32() + 0.5) * dx
+                    c.line(ui.canvas.Pt.new(x, height / 2.0 - amplitude), ui.canvas.Pt.new(x, height / 2.0 + amplitude), pen)
+                }
+            }
+            if take.playing {
+                let x = std.num.clamp<f64>(take.position / std.num.max<f64>(take.duration, 0.01), 0.0, 1.0).to_f32() * (width - 2.0)
+                c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, height), ui.canvas.StrokeStyle { width: 2.0, ink: color(INK) })
+            }
+          })
+        }
+    }
+}
+
+priv fn wf_compare_db(peak: f64) -> f64 {
+    if !std.f64.is_finite(peak) || peak < 0.00001 { -100.0 } else { 20.0 * std.f64.log10(peak) }
+}
+
+priv fn wf_compare_peak(samples: Vec<f64>) -> f64 {
+    let peak: f64 = 0.0
+    for sample in samples { peak = std.num.max<f64>(peak, sample) }
+    peak
+}

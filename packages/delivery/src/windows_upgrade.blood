@@ -1,0 +1,232 @@
+namespace delivery
+
+priv const RUN_KEY: str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+
+priv fn setup_flags() -> Vec<str> {
+    ["/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"]
+}
+
+priv fn install_test_copy(setup: str, folder: str, upgrade: bool)
+    needs { std.sys.Process, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let flags = setup_flags()
+    flags.push("/SP-")
+    flags.push("/NOICONS")
+    if !upgrade { flags.push("/DIR=$folder") }
+    let _ = invoke(command_at(setup, move flags, "", 90))?
+    for name in ["Faderbird.exe", "faderbird-cli.exe", "faderbird-uninstall.exe", "THIRD-PARTY-NOTICES.txt", "README.md"] {
+        let from = if name.ends_with(".exe") { "$BUILD_DIR/$name" } else { name.clone() }
+        let actual = std.sys.Fs.read(windows_path(folder, name))?
+        if actual != std.sys.Fs.read(from)? { fail problem("Installed content differs for $name") }
+    }
+}
+
+priv fn uninstall_test_copy(folder: str) needs { std.sys.Process, std.sys.Fs }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let _ = invoke(command_at(windows_path(folder, "unins000.exe"), setup_flags(), "", 90))?
+    for name in ["Faderbird.exe", "faderbird-cli.exe", "faderbird-uninstall.exe"] {
+        if std.sys.Fs.exists(windows_path(folder, name))? { fail problem("Silent uninstallation left $name installed") }
+    }
+}
+
+priv fn isolated_call(exe: str, move args: Vec<str>, home: str, local: str) -> std.sys.Command needs { std.sys.Env } {
+    let command = command_at(exe, move args, "", 30)
+    command.env = .Some(environment([("USERPROFILE", home.clone()), ("LOCALAPPDATA", local.clone()),
+        ("APPDATA", windows_path(home, r"AppData\Roaming"))]))
+    command
+}
+
+@derive(std.Json)
+priv struct CliTool {
+    tool: str
+    command: str
+}
+
+priv fn test_cli_install(folder: str, home: str, version: str) -> Set<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let local = windows_path(home, r"AppData\Local")
+    let desktop = windows_path(folder, "Faderbird.exe")
+    let cli = windows_path(home, r".local\bin\faderbird.exe")
+    let bundled = windows_path(folder, "faderbird-cli.exe")
+    let other = windows_path(home, "Other Local")
+    let wrong_desktop = isolated_call(desktop, ["--install-cli"], home, other)
+    let failed = captured(wrong_desktop)?
+    if failed.status is .Code { code: 0 } || std.sys.Fs.exists(cli)? {
+        fail problem("A nonstandard installation published a command for another desktop")
+    }
+    let self_test = invoke(isolated_call(bundled, ["self-test"], home, other))?
+    if !self_test.contains("Faderbird native audio self-test: PASS") {
+        fail problem("The bundled CLI did not use its sibling desktop")
+    }
+    let install = isolated_call(desktop, ["--install-cli"], home, local)
+    for _ in 0..2 {
+        let _ = invoke(install)?
+        let report = invoke(isolated_call(cli, ["--version"], home, local))?
+        if report.trim() != "faderbird $version" { fail problem("The installed CLI version does not match") }
+    }
+    let help = invoke(isolated_call(cli, ["ui", "--help"], home, local))?
+    if !help.contains("faderbird ui open") { fail problem("The installed CLI is missing UI help") }
+    let report = invoke(isolated_call(cli, ["self-test"], home, local))?
+    if !report.contains("Faderbird native audio self-test: PASS") { fail problem("The installed CLI self-test failed") }
+    let listing = invoke(isolated_call(cli, ["tools", "--json"], home, local))?
+    let catalog: Vec<CliTool> = std.json.decode(listing)?
+    let commands: Set<str> = Set.new()
+    let names: Set<str> = Set.new()
+    for tool in catalog {
+        if tool.command.is_empty() || tool.command == tool.tool || !commands.insert(tool.command.clone()) ||
+            !names.insert(tool.tool.clone()) {
+            fail problem("Missing or duplicate bundled CLI command for ${tool.tool}")
+        }
+    }
+    if !names.contains("get_status") { fail problem("Missing get_status in the installed CLI") }
+    std.sys.Fs.remove(cli)?
+    std.sys.write_text(cli, "Foreign command")?
+    let conflict = captured(install)?
+    if conflict.status is .Code { code: 0 } || std.sys.Fs.read_text(cli)? != "Foreign command" {
+        fail problem("CLI installation must preserve unrelated commands")
+    }
+    names
+}
+
+@derive(std.Json)
+priv struct ToolName {
+    name: str
+}
+
+@derive(std.Json)
+priv struct Tools {
+    tools: Vec<ToolName>
+}
+
+@derive(std.Json)
+priv struct ToolsResponse {
+    id: u64
+    result: Tools
+}
+
+priv fn probe_proxy(mut client: std.sys.IoChild, id: u64, names: Set<str>)
+    needs { std.sys.Clock } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/list\"}\n"
+    client.write_all(std.bytes.of_str(request))?
+    let buffer = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline || buffer.len() > 256 * 1024 { fail problem("The stdio proxy did not return a bounded tool list") }
+        if client.read_stdout_within(mut buffer, deadline - now)? == 0 { fail problem("The stdio proxy closed before its response") }
+        if buffer.view_of()[buffer.len() - 1] == 10 { break }
+    }
+    let response: ToolsResponse = std.json.decode(buffer.to_str()?)?
+    let seen: Set<str> = Set.new()
+    for tool in response.result.tools {
+        if !seen.insert(tool.name.clone()) || !names.contains(tool.name) {
+            fail problem("The installed CLI must expose one command for every MCP tool")
+        }
+    }
+    if response.id != id || seen.len() != names.len() { fail problem("The stdio proxy lost its tool list") }
+}
+
+priv fn login_value() -> str needs { std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    let query = command_at("reg.exe", ["query", RUN_KEY.clone(), "/v", "Faderbird"], "", 10)
+    let response = captured(query)?
+    if response.status is .Code { code: 1 } { return "" }
+    for row in output(query, response)?.lines() {
+        let line_text = row.trim()
+        if !line_text.starts_with("Faderbird ") { continue }
+        let start = line_text.find("REG_SZ") ?? 0
+        if start > 0 { return line_text[start+6..line_text.len()].trim() }
+        return line_text
+    }
+    fail problem("Could not read the sign-in registry entry")
+}
+
+priv fn register_login(exe: str) -> str needs { std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    let value = "\"$exe\" --login"
+    let _ = run("reg.exe", ["add", RUN_KEY.clone(), "/v", "Faderbird", "/t", "REG_SZ", "/d", value.clone(), "/f"])?
+    value
+}
+
+priv fn clear_test_login(command: str) needs { std.sys.Process, std.sys.Stdio } {
+    if (login_value() ?? "") == command {
+        try {
+            let _ = run("reg.exe", ["delete", RUN_KEY.clone(), "/v", "Faderbird", "/f"])?
+        } catch {
+            _ => std.sys.Stdio.eprintln("Could not remove the upgrade test sign-in entry"),
+        }
+    }
+}
+
+priv fn test_running_upgrade(setup: str, folder: str, version: str, names: Set<str>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let desktop = windows_path(folder, "Faderbird.exe")
+    let current = register_login(desktop)?
+    defer clear_test_login(current)
+    let command = command_at(desktop, ["--mcp-stdio"], "", 0)
+    let client = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move client)
+    probe_proxy(mut client, 1, names)?
+    std.sys.write_text(windows_path(folder, "README.md"), "Previous installation")?
+    let legacy = windows_path(folder, "voxarcctl.exe")
+    let cli = windows_path(folder, "faderbird-cli.exe")
+    let _ = std.sys.Fs.copy_file(cli, legacy)?
+    install_test_copy(setup, folder, true)?
+    if std.sys.Fs.exists(legacy)? { fail problem("Upgrade left the old bundled CLI installed") }
+    if login_value()? != current { fail problem("Upgrade lost the sign-in opt-in") }
+    if client.try_wait()?.is_some() { fail problem("Upgrading interrupted the stdio proxy") }
+    probe_proxy(mut client, 2, names)?
+    if run(cli, ["--version"])?.trim() != "faderbird $version" { fail problem("The upgraded CLI version does not match") }
+    client.close_stdin()
+    let exit = client.wait_within(10_000_000_000)?
+    if !exit.is_some() { fail problem("The stdio proxy did not exit on EOF") }
+    uninstall_test_copy(folder)?
+    if !login_value()?.is_empty() { fail problem("Uninstall left an orphaned sign-in registration") }
+}
+
+priv fn test_junction_uninstall(setup: str, work: str, missing: bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, brand.Windows } fails { Error, std.sys.IoError, std.Malformed } {
+    let case_name = if missing { "missing image" } else { "existing image" }
+    let real = windows_path(work, "$case_name physical")
+    let junction = windows_path(work, "$case_name junction")
+    std.sys.Fs.make_dir_all(real)?
+    brand.create_junction(junction, real) catch { brand.Error { message } => fail problem(message) }
+    install_test_copy(setup, junction, false)?
+    let desktop = windows_path(real, "Faderbird.exe")
+    let current = register_login(desktop)?
+    defer clear_test_login(current)
+    if missing {
+        std.sys.Fs.remove(desktop)?
+        std.sys.Fs.remove(windows_path(real, "faderbird-cli.exe"))?
+    }
+    uninstall_test_copy(junction)?
+    if !login_value()?.is_empty() { fail problem("Junction uninstall left a sign-in registration ($case_name)") }
+}
+
+pub fn test_upgrade(version: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, brand.Windows }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.os.windows() || (std.sys.Env.var("GITHUB_ACTIONS") ?? "") != "true" ||
+        (std.sys.Env.var("RUNNER_ENVIRONMENT") ?? "") != "github-hosted" {
+        fail problem("The upgrade test requires a disposable GitHub-hosted Windows runner")
+    }
+    if !login_value()?.is_empty() { fail problem("Unexpected preexisting Faderbird sign-in registration") }
+    let stage = std.test.TempDir.new_in(required_env("RUNNER_TEMP")?, "Faderbird upgrade")?
+    defer std.test.TempDir.close_quiet(move stage)
+    let work = std.sys.Fs.resolve(stage.path())?
+    let local = windows_path(work, r"AppData\Local")
+    let folder = windows_path(local, r"Programs\Faderbird")
+    let setup = std.sys.Fs.resolve("dist/${installer_name(version, .Windows)}")?
+    verified_installer(setup, .Windows)?
+    install_test_copy(setup, folder, false)?
+    if !login_value()?.is_empty() { fail problem("Installer registered Faderbird for sign-in without opt-in") }
+    let names = test_cli_install(folder, work, version)?
+    test_running_upgrade(setup, folder, version, names)?
+    test_junction_uninstall(setup, work, false)?
+    test_junction_uninstall(setup, work, true)?
+    let separate = windows_path(work, "separate")
+    let foreign = register_login(windows_path(separate, r"Other\Faderbird.exe"))?
+    defer clear_test_login(foreign)
+    install_test_copy(setup, separate, false)?
+    uninstall_test_copy(separate)?
+    if login_value()? != foreign { fail problem("A different installation lost its sign-in registration") }
+    line("Windows installer, in-place upgrade, and uninstall passed")?
+}

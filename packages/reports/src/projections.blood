@@ -1,0 +1,279 @@
+namespace reports
+
+@derive(Copy, std.Json)
+pub struct Stereo {
+    left_db: Option<f32> = .None
+    right_db: Option<f32> = .None
+    left_hold_db: Option<f32> = .None
+    right_hold_db: Option<f32> = .None
+}
+
+pub fn stereo(m: dsp.StereoMeter) -> Stereo {
+    Stereo {
+        left_db: dsp.readout_db(m.level[0]), right_db: dsp.readout_db(m.level[1]),
+        left_hold_db: dsp.readout_db(m.held[0]), right_hold_db: dsp.readout_db(m.held[1])
+    }
+}
+
+// Duck reduction belongs to the route and output fields, outside the loudness object.
+@derive(Copy, std.Json)
+priv struct Loudness {
+    momentary_lufs: Option<f32>
+    short_term_lufs: Option<f32>
+    true_peak_dbtp: Option<f32>
+    protection_db: f32
+}
+
+priv struct MixReadings {
+    stereo: Stereo
+    peak: Option<f32>
+    loudness: Option<Loudness>
+}
+
+priv fn mix_readings(meters: Option<dsp.Meters>, j: u64) -> MixReadings {
+    let levels = Stereo {}
+    let peak: f32 = 0.0
+    let loudness: Option<Loudness> = .None
+    if meters is .Some(m) {
+        if m.stereo_outputs.get_cloned(j) is .Some(stereo_meter) { levels = stereo(stereo_meter) }
+        peak = m.outputs.get_cloned(j) ?? 0.0
+        if m.loudness.get_cloned(j) is .Some(l) {
+            loudness = .Some(Loudness {
+                momentary_lufs: l.momentary_lufs, short_term_lufs: l.short_term_lufs,
+                true_peak_dbtp: l.true_peak_dbtp, protection_db: l.protection_db
+            })
+        }
+    }
+    MixReadings { stereo: levels, peak: dsp.readout_db(peak), loudness }
+}
+
+@derive(std.Json)
+priv struct InputStatus {
+    id: str
+    name: str
+    gain_db: f64
+    mute: bool
+    solo: bool
+    active_source: Option<mixmodel.Device>
+    capture_review: Option<mixmodel.CaptureReview>
+    why_silent: Diagnosis
+    first_quiet_effect: Option<mixmodel.Fx>
+    mono: bool
+    pan: f64
+    delay_ms: f64
+    fallback: Option<mixmodel.Device>
+    using_fallback: bool
+    offline: bool
+    capture_error: Option<str>
+    key: str
+    hold_to_talk: bool
+    plugin_meter_dry: bool
+    processed_stereo: Stereo
+    replacement_candidate: Option<mixmodel.Device>
+    gate_open: bool
+    peak_db: Option<f32>
+    sends: Vec<str>
+    send_gain_db: Map<str, f64>
+}
+
+priv fn input_status(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64) -> InputStatus {
+    let ch = s.inputs[i]
+    let live = live_input(s, meters, meta, i)
+    let m = live ?? dsp.InputMeter {}
+    let gains: Map<str, f64> = Map.new()
+    for j in 0..std.num.min(s.outputs.len(), ch.send_gain.len()) {
+        gains.insert(s.outputs[j].device.id.clone(), ch.send_gain[j])
+    }
+    InputStatus {
+        id: ch.source.id.clone(), name: ch.source.name.clone(), gain_db: ch.gain, mute: ch.mute, solo: ch.solo,
+        active_source: active_source(ch, live), capture_review: capture_review(s, meters, meta, i),
+        why_silent: main_diagnosis(s, meters, meta, i), first_quiet_effect: first_quiet_effect(s, meters, meta, i),
+        mono: ch.mono, pan: ch.pan, delay_ms: ch.delay, fallback: ch.fallback.clone(),
+        using_fallback: m.backup, offline: m.offline, capture_error: if live.is_some() { meta.capture_errors.lookup(ch.source.id) } else { .None },
+        key: mixmodel.key_name(ch.key), hold_to_talk: ch.talk, plugin_meter_dry: m.plugin_meter_dry,
+        processed_stereo: stereo(m.stereo), replacement_candidate: meta.replacements.lookup(ch.source.id),
+        gate_open: m.gate_open, peak_db: dsp.readout_db(m.peak), sends: mixmodel.active_sends(s, i),
+        send_gain_db: move gains
+    }
+}
+
+@derive(std.Json)
+priv struct OutputStatus {
+    id: str
+    name: str
+    gain_db: f64
+    mute: bool
+    mode: mixmodel.OutputMode
+    duck_db: f64
+    duck_reduction_db: f32
+    offline: bool
+    output_error: Option<str>
+    stereo: Stereo
+    loudness: Option<Loudness>
+    peak_db: Option<f32>
+}
+
+@derive(std.Json)
+priv struct Status {
+    running: bool
+    stopping: bool
+    microphone: MicrophoneStatus
+    autosave: AutosaveStatus
+    preset_preview: Option<PresetPreview>
+    frames: u64
+    inputs: Vec<InputStatus>
+    outputs: Vec<OutputStatus>
+    echo_reference: Option<mixmodel.Device>
+    echo_reference_error: Option<str>
+    error: str
+    broadcast: str
+    broadcast_detected: bool
+    broadcast_mix: bool
+    mcp_url: str
+}
+
+pub fn get_status(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata) -> str {
+    let inputs: Vec<InputStatus> = []
+    for i in 0..s.inputs.len() { inputs.push(input_status(s, meters, meta, i)) }
+    let outputs: Vec<OutputStatus> = []
+    for j in 0..s.outputs.len() {
+        let bus = s.outputs[j]
+        let error = meta.output_errors.lookup(bus.device.id)
+        let readings = mix_readings(meters, j)
+        outputs.push(OutputStatus {
+            id: bus.device.id.clone(), name: bus.device.name.clone(), gain_db: bus.gain, mute: bus.mute,
+            mode: bus.mode, duck_db: bus.duck_db, duck_reduction_db: duck_reduction_db(s, meters, meta, j),
+            offline: error.is_some(), output_error: move error,
+            stereo: readings.stereo, loudness: readings.loudness, peak_db: readings.peak
+        })
+    }
+    std.json.encode(Status {
+        running: meta.context.running, stopping: meta.context.stopping, microphone: microphone_status(s, meta),
+        autosave: meta.autosave.clone(), preset_preview: meta.preview.clone(), frames: frames(meters),
+        inputs: move inputs, outputs: move outputs, echo_reference: s.reference.clone(),
+        echo_reference_error: meta.reference_error.clone(), error: meta.error.clone(), broadcast: meta.broadcast.clone(),
+        broadcast_detected: meta.broadcast_detected, broadcast_mix: meta.broadcast_mix ?? s.broadcast_mix,
+        mcp_url: meta.mcp_url.clone()
+    })
+}
+
+@derive(std.Json)
+priv struct SignalPath {
+    output: str
+    name: str
+    send: bool
+    mute: bool
+    mode: mixmodel.OutputMode
+    why_silent: Diagnosis
+    duck_db: f64
+    duck_reduction_db: f32
+    output_error: Option<str>
+    send_gain_db: f64
+    output_gain_db: f64
+    passing: bool
+    status: str
+    signal_present: bool
+    contribution_peak_db: Option<f32>
+    mix_stereo: Stereo
+    mix_peak_db: Option<f32>
+    mix: Option<Loudness>
+}
+
+@derive(std.Json)
+priv struct SignalReport {
+    running: bool
+    stopping: bool
+    microphone: MicrophoneStatus
+    autosave: AutosaveStatus
+    input: str
+    name: str
+    active_source: Option<mixmodel.Device>
+    raw_peak_db: Option<f32>
+    why_silent: Diagnosis
+    first_quiet_effect: Option<mixmodel.Fx>
+    plugin_meter_dry: bool
+    processed_stereo: Stereo
+    processed_peak_db: Option<f32>
+    post_mute_peak_db: Option<f32>
+    audible: bool
+    echo_reference_error: Option<str>
+    offline: bool
+    capture_error: Option<str>
+    using_fallback: bool
+    compression_db: f32
+    limiting_db: f32
+    notes: Vec<str>
+    routes: Vec<SignalPath>
+}
+
+pub fn check_signal(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, id: str) -> str fails { mixmodel.Error } {
+    let i = mixmodel.input_index(s, id)?
+    std.json.encode(signal_report(s, meters, meta, i))
+}
+
+priv fn signal_report(s: mixmodel.Session, meters: Option<dsp.Meters>, meta: Metadata, i: u64) -> SignalReport {
+    let ch = s.inputs[i]
+    let live = live_input(s, meters, meta, i)
+    let m = live ?? dsp.InputMeter {}
+    let source = active_source(ch, live)
+    let notes = route_notes(s, meters, meta, i)
+    if m.backup {
+        if source is .Some(device) { notes.push("Live levels come from ${device.name}.") }
+    }
+    let paths: Vec<SignalPath> = []
+    for j in 0..s.outputs.len() {
+        let bus = s.outputs[j]
+        let path = route(s, meters, meta, i, j)
+        let diagnosis = route_diagnosis(s, meters, meta, i, j, path)
+        let readings = mix_readings(meters, j)
+        paths.push(SignalPath {
+            output: bus.device.id.clone(), name: bus.device.name.clone(), send: enabled(s, i, j),
+            mute: bus.mute, mode: bus.mode, why_silent: move diagnosis, duck_db: bus.duck_db,
+            duck_reduction_db: path.duck_reduction_db, output_error: meta.output_errors.lookup(bus.device.id),
+            send_gain_db: send_gain(s, i, j), output_gain_db: bus.gain, passing: path.passing,
+            status: move path.label, signal_present: path.signal_present, contribution_peak_db: dsp.readout_db(path.contribution),
+            mix_stereo: readings.stereo, mix_peak_db: readings.peak, mix: readings.loudness
+        })
+    }
+    let diagnosis = if mixmodel.main_output(s) is .Some(j) { paths[j].why_silent.clone() }
+        else { why_silent(s, meters, meta, i, .None) }
+    SignalReport {
+        running: meta.context.running, stopping: meta.context.stopping, microphone: microphone_status(s, meta),
+        autosave: meta.autosave.clone(), input: ch.source.id.clone(), name: ch.source.name.clone(),
+        active_source: move source, raw_peak_db: dsp.readout_db(m.raw), why_silent: move diagnosis,
+        first_quiet_effect: first_quiet_effect(s, meters, meta, i), plugin_meter_dry: m.plugin_meter_dry,
+        processed_stereo: stereo(m.stereo), processed_peak_db: dsp.readout_db(m.processed),
+        post_mute_peak_db: dsp.readout_db(m.peak), audible: m.audible, echo_reference_error: meta.reference_error.clone(),
+        offline: m.offline, capture_error: if live.is_some() { meta.capture_errors.lookup(ch.source.id) } else { .None },
+        using_fallback: m.backup, compression_db: reduction(m, .Compress), limiting_db: reduction(m, .Limit),
+        notes: move notes, routes: move paths
+    }
+}
+
+@derive(std.Json)
+priv struct DeviceList {
+    microphones: Vec<mixmodel.Device>
+    applications: Vec<mixmodel.Device>
+    paused_applications: Vec<mixmodel.Device>
+    playback: Vec<mixmodel.Device>
+    loopbacks: Vec<mixmodel.Device>
+    volumes: Map<str, mixmodel.Volume>
+    virtual_microphone: Option<mixmodel.Device>
+    plugins: Vec<str>
+}
+
+pub fn list_devices(devices: mixmodel.Devices, meta: Metadata) -> str {
+    let playback: Vec<mixmodel.Device> = []
+    let loopbacks: Vec<mixmodel.Device> = []
+    for d in devices.outputs {
+        // Keep all playback endpoints in volume name resolution, including 16ch.
+        if !mixmodel.is_mixer(d) { playback.push(d.clone()) }
+        if meta.loopback_supported && mixmodel.playback(d) && !mixmodel.cable(d) { loopbacks.push(mixmodel.loopback(d)) }
+    }
+    std.json.encode(DeviceList {
+        microphones: devices.inputs.clone(), applications: devices.apps.clone(),
+        paused_applications: devices.paused_apps.clone(), playback: move playback, loopbacks: move loopbacks,
+        volumes: devices.volumes.clone(), virtual_microphone: if meta.context.windows { .Some(mixmodel.virtual_mic()) } else { .None },
+        plugins: meta.context.plugins.clone()
+    })
+}

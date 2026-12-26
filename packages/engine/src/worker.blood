@@ -1,0 +1,345 @@
+namespace engine
+
+@derive(Copy, Eq)
+pub struct CaptureIdentity {
+    generation: u64
+    changes: u64
+    path: dsp.CapturePath
+}
+
+pub fn capture_identity(generation: u64, meter: dsp.InputMeter) -> CaptureIdentity {
+    let path: dsp.CapturePath = if meter.offline { .Offline } else if meter.backup { .Backup } else { .Primary }
+    CaptureIdentity { generation, changes: meter.capture_changes, path }
+}
+
+pub struct SendGuard {
+    input: str
+    capture: CaptureIdentity
+}
+
+@derive(Copy)
+pub struct SendReceipt {
+    revision: u64
+    accepted: bool
+}
+
+pub enum Command {
+    Apply { revision: u64, session: mixmodel.Session, audition: Option<Audition> }
+    ApplySends { revision: u64, session: mixmodel.Session, audition: Option<Audition>, guards: Vec<SendGuard> }
+    Stop { revision: u64 }
+    Connect
+    Disconnect
+    Compare { op: Take, session: mixmodel.Session, devices: mixmodel.Devices }
+}
+
+pub struct Snapshot {
+    comparison: Comparison = Comparison {}
+    revision: u64 = 0
+    capture_generation: u64 = 0
+    send_receipt: Option<SendReceipt> = .None
+    meters: Option<dsp.Meters> = .None
+    capture_errors: Vec<Option<str>> = []
+    output_errors: Vec<Option<str>> = []
+    output_last_missed_frames: Vec<u64> = []
+    controls: Vec<Vec<inserts.Control>> = []
+    reference_error: Option<str> = .None
+    mic: virtualmic.Status = .Stopped
+    error: Option<str> = .None
+}
+
+pub fn submit(commands: std.sync.Channel<Command>, move cmd: Command) -> bool {
+    commands.try_send(move cmd).is_ok()
+}
+
+pub fn drain(reports: std.sync.Channel<Snapshot>) -> Option<Snapshot> {
+    let last: Option<Snapshot> = .None
+    loop {
+        match move reports.try_recv() {
+            .Ok(next) => last = .Some(move next),
+            .Err(_) => break,
+        }
+    }
+    last
+}
+
+/// Start the audio worker for the duration of the UI. Explicitly close the
+/// command queue before joining, even if the window fails to open.
+@inline
+pub fn with_worker(power: virtualmic.PowerSignal = virtualmic.PowerSignal {},
+    body: |std.sync.Channel<Command>, std.sync.Channel<Snapshot>| -> u8) -> u8
+    needs { Runtime, std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    let commands = std.sync.Channel.new<Command>(0)
+    let reports = std.sync.Channel.new<Snapshot>(2)
+    defer { std.sync.Channel.release(move commands) }
+    defer { std.sync.Channel.release(move reports) }
+    scope {
+        let worker = fork { run_with_transport(commands, reports, power) }
+        let code = body(commands, reports)
+        commands.close()
+        std.tasks.Task.join_ok(move worker)
+        code
+    }
+}
+
+priv fn run_with_transport(commands: std.sync.Channel<Command>, reports: std.sync.Channel<Snapshot>, power: virtualmic.PowerSignal)
+    needs { Runtime, std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    virtualmic.with_transport(power) { mic => run(commands, reports, mic) }
+}
+
+priv fn snapshot(graph: Graph, revision: u64, mic: virtualmic.Status, error: Option<str>) -> Snapshot {
+    let report = Snapshot { revision, capture_generation: graph.generation, mic: mic.clone(), error: error.clone() }
+    if graph.session.inputs.is_empty() { return report }
+    report.meters = .Some(graph.mixer.meters.clone())
+    report.reference_error = graph.reference.health.error.clone()
+    for i in 0..graph.session.inputs.len() {
+        report.capture_errors.push(capture_error(graph.sources[i]))
+        if graph.plugins[i].plugin is .Some(p) {
+            report.controls.push(inserts.controls(p))
+        } else { report.controls.push([]) }
+    }
+    for i in 0..graph.session.outputs.len() {
+        report.output_errors.push(graph.destinations[i].health.error.clone())
+        report.output_last_missed_frames.push(graph.destinations[i].last_missed_frame)
+    }
+    report
+}
+
+priv fn primary_error(graph: Graph) -> Option<str> {
+    let .Some(j) = mixmodel.main_output(graph.session) else { return .None }
+    if graph.destinations[j].health.error is .Some(message) {
+        return .Some("${graph.session.outputs[j].device.name}: $message")
+    }
+    for i in 0..graph.session.inputs.len() {
+        if graph.plugins[i].error is .Some(message) {
+            return .Some("${graph.session.inputs[i].source.name}: $message")
+        }
+    }
+    .None
+}
+
+priv struct PendingMix {
+    session: mixmodel.Session
+    audition: Option<Audition>
+}
+
+priv struct GuardedMix {
+    session: mixmodel.Session
+    audition: Option<Audition>
+    guards: Vec<SendGuard>
+}
+
+priv fn guards_current(graph: Graph, guards: Vec<SendGuard>) -> bool {
+    if graph.mixer.meters.frames == 0 { return false }
+    for guard in guards {
+        let .Ok(i) = try mixmodel.input_index(graph.session, guard.input) else { return false }
+        if capture_identity(graph.generation, graph.mixer.meters.inputs[i]) != guard.capture ||
+            graph.paths[i] != guard.capture.path { return false }
+    }
+    true
+}
+
+priv fn needs_silence(g: Graph, session: mixmodel.Session, audition: Option<Audition>) -> bool {
+    if !can_extend(g.session, session) || g.session.inputs.len() != session.inputs.len() ||
+        g.audition != audition { return true }
+    for i in 0..g.session.inputs.len() {
+        let before = g.session.inputs[i]
+        let after = session.inputs[i]
+        if before.plugin != after.plugin || mixmodel.active(before, .Plugin) != mixmodel.active(after, .Plugin) ||
+            before.mute != after.mute || before.solo != after.solo { return true }
+    }
+    for j in 0..g.session.outputs.len() {
+        if mixmodel.is_mixer(session.outputs[j].device) && session.outputs[j].mute != g.session.outputs[j].mute {
+            return true
+        }
+    }
+    false
+}
+
+// Close the old graph immediately. A pending edit may have removed a route
+// or muted a source, so it cannot safely continue through a headphone drain.
+priv fn apply_mix(mut graph: Graph, mut studio: Studio, mic: virtualmic.Transport,
+    move session: mixmodel.Session, move audition: Option<Audition>) -> Option<PendingMix>
+    needs { Runtime, std.Unsafe, std.sys.Fs } {
+    tune_studio(mut studio, session, true)
+    if studio_blocks_capture(studio, session) {
+        mic.silence()
+        configure_graph(mut graph, mixmodel.Session {}, .None)
+        return .Some(PendingMix { session, audition })
+    }
+    if needs_silence(graph, session, audition) { mic.silence() }
+    configure_graph(mut graph, move session, move audition)
+    .None
+}
+
+priv fn activate_pending(mut graph: Graph, studio: Studio, mut pending: Option<PendingMix>) -> bool
+    needs { Runtime, std.Unsafe, std.sys.Fs } {
+    if pending is .Some(edit) && studio_blocks_capture(studio, edit.session) { return false }
+    let .Some(edit) = std.mem.replace(mut pending, .None) else { return false }
+    let PendingMix { session, audition } = move edit
+    configure_graph(mut graph, move session, move audition)
+    true
+}
+
+@derive(Copy)
+priv struct MixClock {
+    deadline: u64 = 0
+    fragment_until: Option<u64> = .None
+}
+
+fn MixClock.advance(mut clock: MixClock, now: u64, buffered: Option<u64>) -> bool {
+    if buffered is .Some(frames) && frames < portable.FRAMES {
+        // Start at the first short read. Keep the expired deadline through an outage
+        // so silence stays on cadence even after playback backpressure.
+        let until = clock.fragment_until ?? (now + PERIOD)
+        if now < until {
+            clock.fragment_until = .Some(until)
+            return false
+        }
+    } else {
+        clock.fragment_until = .None
+    }
+    // Keep phase only across short stalls with another fresh block waiting.
+    // Every tick still checks commands, gates and playback capacity.
+    let refill = clock.deadline != 0 && now < clock.deadline + 3 * PERIOD &&
+        (buffered ?? 0) >= 2 * portable.FRAMES
+    let next = clock.deadline + PERIOD
+    clock.deadline = if now > next && !refill { now + PERIOD } else { next }
+    true
+}
+
+/// Own capture, render and insert handles on one native thread. USB/IP has
+/// an independent service loop so a slow endpoint open cannot block it.
+priv fn run(commands: std.sync.Channel<Command>, reports: std.sync.Channel<Snapshot>, mic: virtualmic.Transport)
+    needs { Runtime, std.Unsafe, std.sys.Clock, std.sys.Fs } {
+    let graph = new_graph(mixmodel.Session {})
+    defer { close_graph(move graph) }
+    let studio = new_studio()
+    defer { close_studio(move studio) }
+    let revision: u64 = 0
+    let clock = MixClock {}
+    let next_studio: u64 = 0
+    let next_report: u64 = 0
+    let error: Option<str> = .None
+    let pending: Option<PendingMix> = .None
+    let guarded: Option<GuardedMix> = .None
+    let send_receipt: Option<SendReceipt> = .None
+    let send_receipt_dirty = false
+    let last_mic: virtualmic.Status = .Stopped
+    let was_busy = false
+    let awaiting_block = false
+    while !commands.is_closed() {
+        let now = std.sys.Clock.now()
+        loop {
+            let result = commands.try_recv()
+            match move result {
+                .Err(_) => break,
+                .Ok(cmd) => {
+                    next_report = 0
+                    match move cmd {
+                        .Apply { revision: rev, session, audition } => {
+                            guarded = .None
+                            error = .None
+                            revision = rev
+                            pending = apply_mix(mut graph, mut studio, mic, move session, move audition)
+                            awaiting_block = pending.is_none()
+                        },
+                        .ApplySends { revision: rev, session, audition, guards } => {
+                            guarded = if rev == revision + 1 && !awaiting_block && pending.is_none() &&
+                                can_extend(graph.session, session) && guards_current(graph, guards) {
+                                .Some(GuardedMix { session, audition, guards })
+                            } else { .None }
+                            send_receipt = .Some(SendReceipt { revision: rev, accepted: false })
+                            send_receipt_dirty = true
+                            revision = std.num.max(revision, rev)
+                        },
+                        .Stop { revision: rev } => {
+                            guarded = .None
+                            revision = rev
+                            error = .None
+                            pending = .None
+                            awaiting_block = false
+                            if studio.lab.recording() { stop_studio(mut studio) }
+                            mic.silence()
+                            configure_graph(mut graph, mixmodel.Session {}, .None)
+                        },
+                        .Connect => {
+                            mic.start() catch { virtualmic.MicError { message } => error = .Some(move message) }
+                        },
+                        .Disconnect => mic.stop(),
+                        .Compare { op, session, devices } => request_take(mut studio, op, session, devices,
+                            !graph.session.inputs.is_empty() || pending.is_some(), now / 1000000),
+                    }
+                },
+            }
+        }
+        let live = !graph.session.inputs.is_empty()
+        let due = live && now >= clock.deadline
+        let render = if due && master_ready(mut graph, now) {
+            let buffered: Option<u64> = if awaiting_block { .None } else { bridge_frames(graph) }
+            clock.advance(now, buffered)
+        } else { false }
+        if render {
+            capture_inputs(mut graph, now)
+            awaiting_block = false
+        } else if due {
+            observe_gates(mut graph)
+            // A stalled output must not keep a guarded edit pending indefinitely.
+            if guarded.is_some() && now >= clock.deadline + PERIOD * 4 {
+                guarded = .None
+                next_report = 0
+            }
+        }
+        if render && std.mem.take(mut guarded) is .Some(edit) {
+            // Check the just-read path before the first block can use the new sends.
+            if guards_current(graph, edit.guards) && !studio_blocks_capture(studio, edit.session) {
+                let GuardedMix { session, audition, .. } = move edit
+                pending = apply_mix(mut graph, mut studio, mic, move session, move audition)
+                error = .None
+                send_receipt = .Some(SendReceipt { revision, accepted: true })
+            }
+            next_report = 0
+        }
+        let recording_live = live && studio.lab.recording()
+        if (recording_live && render) || (!recording_live && now >= next_studio) {
+            next_studio = if now > next_studio + PERIOD { now + PERIOD } else { next_studio + PERIOD }
+            if tick_studio(mut studio, graph, now / 1000000) { next_report = 0 }
+        }
+        if render {
+            process_inputs(mut graph)
+            render_outputs(mut graph, now, mic)
+        }
+        if due {
+            if primary_error(graph) is .Some(message) {
+                guarded = .None
+                error = .Some(message.clone())
+                mic.silence()
+                configure_graph(mut graph, mixmodel.Session {}, .None)
+                awaiting_block = false
+                next_report = 0
+            }
+        }
+        if pending.is_some() && activate_pending(mut graph, studio, mut pending) {
+            awaiting_block = true
+            clock = MixClock {}
+            next_report = 0
+        }
+        let busy = studio_busy(studio)
+        if guarded.is_none() && (!awaiting_block || send_receipt_dirty) && now >= next_report && reports.len() < 2 {
+            let status = mic.status()
+            if live || busy || was_busy || next_report == 0 || status != last_mic {
+                let report = snapshot(graph, revision, status, error)
+                if awaiting_block { report.meters = .None }
+                // Keep the receipt in later snapshots because the UI drains to the latest one.
+                report.send_receipt = send_receipt
+                report.comparison = comparison(studio)
+                if reports.try_send(move report).is_ok() {
+                    send_receipt_dirty = false
+                    was_busy = busy
+                    last_mic = move status
+                    next_report = now + PERIOD * 4
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(if live || busy || awaiting_block { 1 } else { 10 }))
+    }
+}

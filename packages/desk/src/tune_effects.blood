@@ -1,0 +1,193 @@
+namespace desk
+
+fn tune_effect(s: State, local: Local, ch: mixmodel.Channel, input: u64, mut v: ui.View<Msg>) {
+    for i in 0..ch.stages.len() {
+        let stage = ch.stages[i]
+        if stage.kind == local.fx {
+            tune_effect_inspector(s, local, ch, input, stage, i, mut v)
+            return
+        }
+    }
+    heading(mut v, "Select an effect")
+}
+
+fn tune_fx_key(kind: mixmodel.Fx) -> str {
+    let encoded = std.json.encode(kind)
+    "${encoded[1u64..(encoded.len() - 1u64)]}"
+}
+
+fn tune_effect_inspector(s: State, local: Local, ch: mixmodel.Channel, input: u64, stage: mixmodel.Stage,
+    index: u64, mut v: ui.View<Msg>) {
+    let kind = stage.kind
+    let key = "${ch.source.id}|${tune_fx_key(kind)}"
+    let identity = effect_fields(ch.source.id, kind)
+    let meter = tune_stage_meter(s, ch.source.id, kind)
+    let warning = tune_effect_warning(s, ch, stage, index)
+    let target = mixmodel.params(kind)
+    let dynamic = kind == .Gate || kind == .Expand || kind == .Compress || kind == .Limit
+    v.row("effectHeader", ui.Box.row(8.0)) { mut v =>
+        heading(mut v, mixmodel.label(kind))
+        desk_switch(mut v, "effectEnable$key", "Enable", stage.on,
+            .Send(action("set_effect", "$identity,${flag("enabled", !stage.on)}")))
+    }
+    v.row("effectChannel", ui.Box.row(10.0)) { mut v =>
+        tune_mono(mut v, "channelNumber", "CH ${tune_channel_number(input)}", CORAL)
+        body(mut v, "source", tune_name(ch.source.name))
+        tune_hug(mut v, "effectState", tune_effect_state(s, stage, meter), 12.0, FONT_MEDIUM, MUTED)
+        tool(mut v, "effectReset$key", "Reset", INK, "set_effect", "$identity,\"reset\":true")
+    }
+    divider(mut v, "effectRule")
+    let compact = local.height < 710.0
+    let gap = if kind == .Eq { if compact { 6.0 } else { 10.0 } } else { 16.0 }
+    v.scroll("params$key", ui.Box { h: .Fill, gap }) { mut v =>
+        let hint = if dynamic { "Drag the gold line or click a value to type." } else { "Click a value to type. Enter saves it." }
+        text_at(mut v, "effectHint", if warning.is_empty() { hint } else { warning.clone() }, 13.0, FONT_MEDIUM,
+            if warning.is_empty() { MUTED } else { AMBER })
+        for caption in input_meter(s, ch.source.id).notes {
+            if caption.starts_with("VST3 receives silence") { note(mut v, "dryInsert", caption) }
+        }
+        let band = std.num.min<u64>(local.eq_band, 2u64)
+        if kind == .Eq && !local.eq_levels {
+            v.row("eqSummary", ui.Box.row(8.0)) { mut v =>
+                tune_mono(mut v, "inputLevel", "IN  ${tune_level(meter.before_db)}", CORAL)
+                v.spacer("gap", .Fill, fixed(1.0))
+                tune_mono(mut v, "outputLevel", "OUT  ${tune_level(meter.after_db)}", MINT)
+                btn(mut v, "eqView${ch.source.id}", "Levels", INK, .Hug, .EqLevels(true))
+            }
+            tune_eq_graph(stage, band, compact, mut v)
+        } else {
+            v.col("scope", ui.Box.col(6.0)) { mut v =>
+                v.row("scopeSummary", ui.Box { w: fixed(320.0), align: .Center, gap: 8.0 }) { mut v =>
+                    tune_hug(mut v, "levelChangeTitle", "Change (After − Before)", 12.0, FONT_MEDIUM, MUTED)
+                    tune_mono(mut v, "levelChange", tune_level_change(meter), INK)
+                    v.spacer("gap", .Fill, fixed(1.0))
+                    if kind == .Eq { btn(mut v, "eqView${ch.source.id}", "Curve", INK, .Hug, .EqLevels(false)) }
+                }
+                let threshold: Option<ValueTarget> = if dynamic && !target.is_empty() {
+                    .Some(tune_value_target(identity, target[0]))
+                } else { .None }
+                tune_scope(meter, threshold, stage.values.get_cloned(0u64) ?? 0.0, key, mut v)
+            }
+        }
+        if kind == .Eq { tune_band_buttons(ch.source.id, stage, band, mut v) }
+        if stage.on && (kind == .Expand || kind == .Compress || kind == .Limit) {
+            v.row("gainReduction", ui.Box.row(8.0)) { mut v =>
+                note(mut v, "label", "Gain reduction")
+                tune_mono(mut v, "reduction", "${amount(meter.reduction_db)} dB", INK)
+            }
+        }
+        for j in 0..target.len() {
+            if kind != .Eq || j / 3u64 == band {
+                let param = target[j]
+                slider(mut v, local, "param$key|$j", param.name, stage.values.get_cloned(j) ?? param.initial,
+                    param.unit, tune_value_target(identity, param), 320.0)
+            }
+        }
+        let help = tune_effect_note(kind)
+        if !help.is_empty() { note(mut v, "effectNote", help) }
+        if kind == .Plugin { tune_plugin(s, local, ch, mut v) }
+    }
+}
+
+fn tune_stage_meter(s: State, input: str, fx: mixmodel.Fx) -> StageMeter {
+    for meter in s.stage_meters {
+        if meter.input == input && meter.effect == fx { return meter.clone() }
+    }
+    StageMeter { input: input.clone(), effect: fx }
+}
+
+fn tune_value_target(identity: str, param: mixmodel.Param) -> ValueTarget {
+    ValueTarget {
+        tool: "set_effect", identity: identity.clone(), field: param.name.clone(), object: "parameters",
+        min: param.min, max: param.max, step: if param.max - param.min >= 30.0 || param.unit == "st" { 1.0 } else { 0.1 }
+    }
+}
+
+fn tune_effect_state(s: State, stage: mixmodel.Stage, level: StageMeter) -> str {
+    if !stage.on { return "Bypassed" }
+    if !(s.mix is .Live) { return "Standby" }
+    if stage.kind == .Gate { return if level.after_db < -80.0 { "Closed" } else { "Open" } }
+    if level.before_db < -80.0 { "No signal" } else { "Enabled" }
+}
+
+fn tune_effect_warning(s: State, ch: mixmodel.Channel, stage: mixmodel.Stage, index: u64) -> str {
+    let capture = input_meter(s, ch.source.id)
+    if capture.capture == "Offline" {
+        if ch.source.id.starts_with("pid:") { return "App stopped. Re-add it in Mixer." }
+        if ch.source.id.starts_with("loopback:") { return "Playback offline. Retrying automatically." }
+        return "Mic unavailable. Retrying the saved device ID."
+    }
+    if tune_mic_missing(s, ch) && ch.fallback.is_none() { return "Mic offline. Faderbird will retry while the mix is live." }
+    if !(s.mix is .Live) { return "Standby. Start the mix to measure levels." }
+    if s.stage_meters.is_empty() { return "Waiting for the first audio readings." }
+    let mic = tune_virtual_output(s)
+    if ch.mute {
+        if mic is .Some(j) { if !routed(ch, j) { return "Muted · Faderbird Mic send off" } }
+        return "Input muted"
+    }
+    if !ch.solo {
+        for other in s.session.inputs { if other.solo { return "Another input is soloed" } }
+    }
+    for route in s.route_meters {
+        if route.input == ch.source.id {
+            if route.label == "Echo offline" { return "Echo reference offline. Check Routing." }
+            if route.label == "Push key" { return "Push key is blocking audio" }
+        }
+    }
+    if mic is .Some(j) {
+        if !routed(ch, j) { return "Faderbird Mic send off" }
+        if s.session.outputs[j].mute { return "Faderbird Mic muted" }
+    }
+    if !ch.sends.contains(true) { return "No output selected" }
+    if stage.kind != .Gate && capture.first_quiet_effect == "Noise gate" {
+        for i in 0..index {
+            if ch.stages[i].kind == .Gate && ch.stages[i].on { return "Noise gate closed before this effect" }
+        }
+    }
+    ""
+}
+
+fn tune_virtual_output(s: State) -> Option<u64> {
+    for j in 0..s.session.outputs.len() { if mixmodel.is_mixer(s.session.outputs[j].device) { return .Some(j) } }
+    .None
+}
+
+fn tune_effect_note(kind: mixmodel.Fx) -> str {
+    match kind {
+        .Eq => "The curve previews all three bands together. Click a band to edit its frequency, gain and Q."
+        .Expand => "The gold line marks the threshold. Quieter sounds are reduced by the ratio. Release controls how quickly the reduction takes effect."
+        .Echo => "Select the speaker or headphone playing the far end in Routing."
+        .Suppression => "WebRTC noise suppression works on this input only. Avoid stacking it with NVIDIA noise removal."
+        .Dereverb => "Attenuates decaying room tails. For NVIDIA Room Echo Removal, open Broadcast."
+        .Plugin => "Choose a trusted stereo effect, then enable the insert. VST3 code runs inside Faderbird."
+        .Gate => "Below threshold, hold keeps the gate open through short pauses. Hysteresis prevents rapid switching."
+        .Normalize => "Tracks recent peaks. Use auto gain instead for a consistent speech level."
+        _ => ""
+    }
+}
+
+fn tune_plugin(s: State, local: Local, ch: mixmodel.Channel, mut v: ui.View<Msg>) {
+    let identity = arg("input", ch.source.id)
+    let path = ch.plugin ?? ""
+    for control in s.plugin_controls {
+        if control.input == ch.source.id {
+            let value = ch.controls.lookup(control.id) ?? control.value
+            body(mut v, "pluginLabel${control.id}", control.label)
+            slider(mut v, local, "vst${ch.source.id}|$path|${control.id}", "Value", value * 100.0, "%",
+                ValueTarget { tool: "set_plugin", identity: identity.clone(), field: control.id.clone(), object: "controls",
+                    min: 0.0, max: 100.0, scale: 0.01, step: 1.0 }, 320.0)
+        }
+    }
+    tool(mut v, "rescanPlugins", "Rescan VST3 folders", INK, "list_devices")
+    if s.plugin_paths.is_empty() { note(mut v, "noPlugins", "No VST3 effects found in the standard folders.") }
+    for candidate in s.plugin_paths {
+        tool(mut v, candidate, tune_plugin_name(candidate), if path == candidate { CORAL } else { INK },
+            "set_plugin", "$identity,${arg("path", candidate)}")
+    }
+}
+
+fn tune_plugin_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    let name = parts.get_cloned(parts.len() - 1u64) ?? ""
+    if name.ends_with(".vst3") { "${name[..(name.len() - 5u64)]}" } else { name.clone() }
+}

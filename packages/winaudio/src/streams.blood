@@ -1,0 +1,418 @@
+namespace winaudio
+
+pub const BLOCK_SAMPLES: u64 = 960
+priv const BLOCK_FRAMES: u64 = BLOCK_SAMPLES / 2
+priv const CAPTURE_RESERVE: u64 = 2 * BLOCK_FRAMES
+priv const CAPTURE_LIMIT: u64 = 5 * BLOCK_FRAMES
+priv const PLAYBACK_LIMIT: u64 = 5 * BLOCK_FRAMES
+priv const PLAYBACK_STALL_MS: u64 = 500
+priv const BUFFER_SILENT: u32 = 2
+priv const BUFFER_DISCONTINUITY: u32 = 1
+priv const LOOPBACK: u32 = 0x20000
+priv const CONVERT_FORMAT: u32 = 0x88000000
+priv const BUFFER_EMPTY: i32 = 0x08890001
+
+// Packed WAVEFORMATEXTENSIBLE: stereo float, 48 kHz, front left/right.
+priv const FLOAT_STEREO: [u32; 10] = [
+    0x0002fffe, 48000, 384000, 0x00200008, 0x00200016, 3,
+    3, 0x00100000, 0xaa000080, 0x719b3800,
+]
+
+@derive(Copy)
+priv struct Stream {
+    client: u64
+    service: u64
+    thread: u32
+    com_owned: bool
+}
+
+pub linear struct Source {
+    priv stream: Stream
+    priv player: u64
+    priv queue: SampleQueue
+    priv last_packet: Option<u64>
+    priv phase: f32
+    priv primed: bool
+    priv reopening: bool
+}
+
+pub linear struct Sink {
+    priv stream: Stream
+    priv capacity: u32
+    priv queue: SampleQueue
+    priv progress: PlaybackProgress
+}
+
+@derive(Copy)
+priv struct PlaybackProgress {
+    padding: u32
+    consumed_at: u64
+}
+
+priv struct SampleQueue {
+    samples: Vec<f32>
+    head: u64
+    length: u64
+}
+
+priv fn sample_queue(frames: u64) -> SampleQueue {
+    SampleQueue { samples: Vec.filled(frames * 2, 0.0f32), head: 0, length: 0 }
+}
+
+priv fn queue_clear(mut queue: SampleQueue) {
+    queue.head = 0
+    queue.length = 0
+}
+
+priv fn queue_discard(mut queue: SampleQueue, frames: u64) {
+    queue.head = (queue.head + frames * 2) % queue.samples.len()
+    queue.length -= frames
+}
+
+priv fn queue_push(mut queue: SampleQueue, left: f32, right: f32) {
+    let capacity = queue.samples.len()
+    if queue.length * 2 == capacity { queue_discard(mut queue, 1) }
+    let tail = (queue.head + queue.length * 2) % capacity
+    queue.samples[tail] = left
+    queue.samples[tail + 1] = right
+    queue.length += 1
+}
+
+priv fn queue_sample(queue: SampleQueue, offset: u64) -> f32 {
+    queue.samples[(queue.head + offset) % queue.samples.len()]
+}
+
+priv fn device_client(id: str, flow: u32) -> u64 needs { Win, Com, std.Unsafe } fails { Error } {
+    let ids = enumerator()?
+    defer { release(ids) }
+    let device = endpoint(ids, id, flow)?
+    defer { release(device) }
+    activate(device, AUDIO_IID, "Activate Windows audio client")?
+}
+
+priv fn initialize_stream(client: u64, loopback: bool, duration: i64) needs { Com, std.Unsafe } fails { Error } {
+    let flags = if loopback { CONVERT_FORMAT | LOOPBACK } else { CONVERT_FORMAT }
+    check(Com.initialize(slot(client, 3), client, 0, flags, duration, 0, FLOAT_STEREO, 0), "Initialize 48 kHz stereo WASAPI stream")?
+}
+
+priv fn stream_service(client: u64, iid: [u32]) -> u64 needs { Com, std.Unsafe } fails { Error } {
+    let service: u64 = 0
+    check(Com.query(slot(client, 14), client, iid, mut service), "Get WASAPI stream service")?
+    service
+}
+
+priv fn open_player(id: str) -> u64 needs { Win } fails { Error } {
+    let app = parse_app(id)?
+    let handle = player_handle(app.pid)
+    if handle == 0 { fail Error { message: "Player closed. Re-add the app to resume capture." } }
+    if player_created(handle) != app.created || !player_running(handle) {
+        let _ = Win.close(handle)
+        fail Error { message: "Player changed. Refresh and re-add the app." }
+    }
+    handle
+}
+
+/// Validate a process-loopback ID without opening an audio stream.
+pub fn check_app(id: str) needs { Win } fails { Error } {
+    if !(std.os.target() is .Windows) { fail Error { message: "WASAPI application capture requires Windows" } }
+    let handle = open_player(id)?
+    let _ = Win.close(handle)
+}
+
+/// Open a microphone, a `loopback:<render endpoint ID>`, or a `pid:<PID>:<creation time>` source.
+/// Open, use, and close each stream on the same native thread.
+pub fn open_input(d: mixmodel.Device) -> Source needs { Win, Com, std.Unsafe } fails { Error } {
+    let owned = enter_com()?
+    errdefer { leave_com(owned) }
+    let app = d.id.starts_with("pid:")
+    let playback = d.id.starts_with("loopback:")
+    let player = if app { open_player(d.id)? } else { 0u64 }
+    errdefer { if player != 0 { let _ = Win.close(player) } }
+    let client = if app {
+        let identity = parse_app(d.id)?
+        activate_player(identity.pid)?
+    } else if playback {
+        let id = d.id[9..d.id.len()]
+        device_client(id, RENDER)?
+    } else {
+        device_client(d.id, CAPTURE)?
+    }
+    errdefer { release(client) }
+    if player != 0 && !player_running(player) {
+        fail Error { message: "Player closed during loopback activation. Refresh and re-add the app." }
+    }
+    initialize_stream(client, app || playback, 800000)?
+    let capture = stream_service(client, CAPTURE_IID)?
+    errdefer { release(capture) }
+    check(Com.status(slot(client, 10), client), "Start WASAPI capture")?
+    Source {
+        stream: Stream { client, service: capture, thread: Win.current_thread(), com_owned: owned }
+        player
+        queue: sample_queue(9600)
+        last_packet: .None
+        phase: 0.0
+        primed: false
+        reopening: false
+    }
+}
+
+priv fn reset_capture(mut src: Source) {
+    queue_clear(mut src.queue)
+    src.phase = 0.0
+    src.primed = false
+    src.last_packet = .None
+}
+
+priv fn receive_capture(mut src: Source, now: u64) needs { Com, std.Unsafe } fails { Error } {
+    let capture = src.stream.service
+    // Cap the work per call even when a driver supplies many tiny packets.
+    for _ in 0..64 {
+        let next: u32 = 0
+        check(Com.out_number(slot(capture, 5), capture, mut next), "Check WASAPI capture packet")?
+        if next == 0 { return }
+        let frames: u32 = 0
+        let flags: u32 = 0
+        let data: u64 = 0
+        let status = Com.capture_buffer(slot(capture, 3), capture, mut data, mut frames, mut flags, 0, 0)
+        check(status, "Read WASAPI capture packet")?
+        if status == BUFFER_EMPTY { return }
+        if (flags & BUFFER_DISCONTINUITY) != 0 { reset_capture(mut src) }
+        let silent = (flags & BUFFER_SILENT) != 0
+        if data == 0 && !silent && frames != 0 {
+            check(Com.capture_release(slot(capture, 4), capture, frames), "Release invalid WASAPI capture packet")?
+            fail Error { message: "WASAPI capture returned a null sample buffer" }
+        }
+        let first = frames.to_u64() - std.num.min(frames.to_u64(), 9600u64)
+        let packet = std.ffi.Ptr.from_raw<f32>(data)
+        for frame in first..frames.to_u64() {
+            let index = frame * 2
+            let left = if silent { 0.0f32 } else { packet.read_at(index) }
+            let right = if silent { 0.0f32 } else { packet.read_at(index + 1) }
+            queue_push(mut src.queue, left, right)
+        }
+        check(Com.capture_release(slot(capture, 4), capture, frames), "Release WASAPI capture packet")?
+        if frames == 0 { return }
+        src.last_packet = .Some(now)
+    }
+}
+
+priv fn trim_capture(mut queue: SampleQueue) {
+    if queue.length > CAPTURE_LIMIT {
+        let discard = queue.length - CAPTURE_RESERVE
+        queue_discard(mut queue, discard)
+    }
+}
+
+priv fn copy_capture(mut queue: SampleQueue, mut phase: f32, mut primed: bool, mut samples: Vec<f32>) -> bool {
+    trim_capture(mut queue)
+    if queue.length < BLOCK_FRAMES + 2 || (!primed && queue.length < CAPTURE_RESERVE) {
+        primed = false
+        return false
+    }
+    primed = true
+    // Keep one block in reserve while compensating for independent device clocks.
+    let delta = (queue.length.to_f32() - CAPTURE_RESERVE.to_f32()) * 0.000001
+    let step = 1.0 + std.num.clamp(delta, -0.001, 0.001)
+    for frame in 0..BLOCK_FRAMES {
+        let left = queue_sample(queue, 0)
+        let right = queue_sample(queue, 1)
+        samples[frame * 2] = left + (queue_sample(queue, 2) - left) * phase
+        samples[frame * 2 + 1] = right + (queue_sample(queue, 3) - right) * phase
+        phase += step
+        let consumed = phase.to_u64()
+        phase -= consumed.to_f32()
+        queue_discard(mut queue, consumed)
+    }
+    true
+}
+
+/// Poll without waiting. A false return leaves the caller's 960-sample buffer untouched.
+pub fn read(mut src: Source, mut samples: Vec<f32>) -> bool needs { Win, Com, std.Unsafe } fails { Error } {
+    if !(std.os.target() is .Windows) { fail Error { message: "WASAPI capture requires Windows" } }
+    validate_capture(src)?
+    validate_block(samples.len())?
+    if src.reopening { fail Error { message: "WASAPI capture could not reopen after mute" } }
+    let now = Win.ticks()
+    if src.last_packet is .Some(last) {
+        if now - last >= 100 { reset_capture(mut src) }
+    }
+    receive_capture(mut src, now)?
+    copy_capture(mut src.queue, mut src.phase, mut src.primed, mut samples)
+}
+
+priv fn validate_block(length: u64) fails { Error } {
+    if length != BLOCK_SAMPLES { fail Error { message: "Expected a 960-sample interleaved stereo block" } }
+}
+
+priv fn validate_thread(thread: u32) needs { Win } fails { Error } {
+    if thread != Win.current_thread() { fail Error { message: "Use the WASAPI stream on the thread that opened it" } }
+}
+
+priv fn validate_capture(src: Source) needs { Win } fails { Error } {
+    validate_thread(src.stream.thread)?
+    if src.player != 0 && !player_running(src.player) {
+        fail Error { message: "Player closed. Re-add the app to resume capture." }
+    }
+}
+
+priv fn blocked_frames(queued: u64) -> u64 {
+    // The interpolator advances by at least 0.999 input frames per output
+    // frame. Allow for rounding and keep the whole old prefix out of DSP.
+    (queued * 1000 + 997) / 998
+}
+
+/// Flush unread WASAPI data before reopening the gate. Mask this many frames
+/// of successful reads before sending the raw capture to DSP.
+pub fn blocked_on_reopen(mut src: Source) -> u64 needs { Win, Com, std.Unsafe } fails { Error } {
+    if !(std.os.target() is .Windows) { fail Error { message: "WASAPI capture requires Windows" } }
+    validate_capture(src)?
+    src.reopening = true
+    receive_capture(mut src, Win.ticks())?
+    let client = src.stream.client
+    // Keep the copied prefix available to meters while flushing any packets
+    // that arrived during the final capture poll.
+    check(Com.status(slot(client, 11), client), "Stop WASAPI capture for gate reopen")?
+    check(Com.status(slot(client, 12), client), "Flush WASAPI capture for gate reopen")?
+    check(Com.status(slot(client, 10), client), "Restart WASAPI capture after gate reopen")?
+    src.reopening = false
+    trim_capture(mut src.queue)
+    blocked_frames(src.queue.length)
+}
+
+priv fn prime_playback(render: u64, frames: u32) needs { Com, std.Unsafe } fails { Error } {
+    let buffer: u64 = 0
+    check(Com.indexed(slot(render, 3), render, frames, mut buffer), "Get initial WASAPI render buffer")?
+    check(Com.render_release(slot(render, 4), render, frames, BUFFER_SILENT), "Prime WASAPI render with silence")?
+}
+
+/// Open a Windows render endpoint. The output is silent until a caller supplies samples.
+pub fn open_output(d: mixmodel.Device) -> Sink needs { Win, Com, std.Unsafe } fails { Error } {
+    let owned = enter_com()?
+    errdefer { leave_com(owned) }
+    let client = device_client(d.id, RENDER)?
+    errdefer { release(client) }
+    initialize_stream(client, false, 400000)?
+    let capacity: u32 = 0
+    check(Com.out_number(slot(client, 4), client, mut capacity), "Get WASAPI render capacity")?
+    if capacity == 0 { fail Error { message: "WASAPI playback endpoint has no buffer capacity" } }
+    let render = stream_service(client, RENDER_IID)?
+    errdefer { release(render) }
+    let initial = std.num.min(capacity, BLOCK_FRAMES.to_u32())
+    prime_playback(render, initial)?
+    check(Com.status(slot(client, 10), client), "Start WASAPI playback")?
+    Sink {
+        stream: Stream { client, service: render, thread: Win.current_thread(), com_owned: owned }
+        capacity
+        queue: sample_queue(PLAYBACK_LIMIT)
+        progress: PlaybackProgress { padding: initial, consumed_at: Win.ticks() }
+    }
+}
+
+priv fn enqueue_playback(mut queue: SampleQueue, samples: Vec<f32>) -> u64 {
+    let frames = std.num.min(BLOCK_FRAMES, PLAYBACK_LIMIT - queue.length)
+    for frame in 0..frames {
+        queue_push(mut queue, samples[frame * 2], samples[frame * 2 + 1])
+    }
+    BLOCK_FRAMES - frames
+}
+
+priv fn observe_padding(mut progress: PlaybackProgress, capacity: u32, padding: u32, now: u64) fails { Error } {
+    if padding > capacity { fail Error { message: "WASAPI reported invalid playback padding" } }
+    if padding == 0 || padding < progress.padding {
+        progress.consumed_at = now
+    } else if now - progress.consumed_at >= PLAYBACK_STALL_MS {
+        fail Error { message: "WASAPI output stalled for $PLAYBACK_STALL_MS ms without consuming frames" }
+    }
+    progress.padding = padding
+}
+
+priv fn poll_playback(mut sink: Sink) needs { Win, Com, std.Unsafe } fails { Error } {
+    validate_thread(sink.stream.thread)?
+    let client = sink.stream.client
+    let padding: u32 = 0
+    check(Com.out_number(slot(client, 6), client, mut padding), "Get WASAPI playback padding")?
+    observe_padding(mut sink.progress, sink.capacity, padding, Win.ticks())?
+}
+
+priv fn submit_playback(mut sink: Sink) needs { Com, std.Unsafe } fails { Error } {
+    let padding = sink.progress.padding
+    let frames = std.num.min((sink.capacity - padding).to_u64(), sink.queue.length)
+    if frames == 0 { return }
+    let render = sink.stream.service
+    let data: u64 = 0
+    check(Com.indexed(slot(render, 3), render, frames.to_u32(), mut data), "Get WASAPI playback buffer")?
+    if data == 0 {
+        check(Com.render_release(slot(render, 4), render, frames.to_u32(), BUFFER_SILENT), "Release invalid WASAPI playback buffer")?
+        fail Error { message: "WASAPI playback returned a null sample buffer" }
+    }
+    let buffer = std.ffi.MutPtr.from_raw<f32>(data)
+    for i in 0..frames * 2 {
+        buffer.write_at(i, queue_sample(sink.queue, i))
+    }
+    check(Com.render_release(slot(render, 4), render, frames.to_u32(), 0), "Submit WASAPI playback samples")?
+    queue_discard(mut sink.queue, frames)
+    // Submitting more data is not progress. Only the device can lower padding.
+    sink.progress.padding += frames.to_u32()
+}
+
+priv fn playback_ready(queued: u64, capacity: u32, padding: u32) -> bool {
+    let period = BLOCK_FRAMES.to_u32()
+    queued == 0 && padding < 2 * period && capacity - padding >= std.num.min(period, capacity)
+}
+
+/// Submit pending data without waiting. Return true when the local queue and
+/// the WASAPI buffer are drained.
+pub fn pump(mut sink: Sink) -> bool needs { Win, Com, std.Unsafe } fails { Error } {
+    if !(std.os.target() is .Windows) { fail Error { message: "WASAPI playback requires Windows" } }
+    poll_playback(mut sink)?
+    submit_playback(mut sink)?
+    sink.queue.length == 0 && sink.progress.padding == 0
+}
+
+/// Check whether the endpoint can accept the next master block without
+/// building a backlog. This poll also submits previously queued frames.
+pub fn ready(mut sink: Sink) -> bool needs { Win, Com, std.Unsafe } fails { Error } {
+    if !(std.os.target() is .Windows) { fail Error { message: "WASAPI playback requires Windows" } }
+    poll_playback(mut sink)?
+    submit_playback(mut sink)?
+    playback_ready(sink.queue.length, sink.capacity, sink.progress.padding)
+}
+
+/// Submit what fits from an interleaved stereo block and return the count of dropped frames.
+pub fn write(mut sink: Sink, samples: Vec<f32>) -> u64 needs { Win, Com, std.Unsafe } fails { Error } {
+    if !(std.os.target() is .Windows) { fail Error { message: "WASAPI playback requires Windows" } }
+    validate_block(samples.len())?
+    poll_playback(mut sink)?
+    if sink.queue.length + BLOCK_FRAMES > PLAYBACK_LIMIT {
+        submit_playback(mut sink)?
+    }
+    let dropped = enqueue_playback(mut sink.queue, samples)
+    submit_playback(mut sink)?
+    dropped
+}
+
+priv fn close_stream(stream: Stream) needs { Win, Com, std.Unsafe } {
+    let _ = Com.status(slot(stream.client, 11), stream.client)
+    release(stream.service)
+    release(stream.client)
+    leave_com(stream.com_owned)
+}
+
+/// Stop capture and release the native handles on the opening thread.
+pub fn close_input(move src: Source) needs { Win, Com, std.Unsafe } {
+    let Source { stream, player, .. } = move src
+    if std.os.target() is .Windows {
+        assert stream.thread == Win.current_thread()
+        close_stream(stream)
+        if player != 0 { let _ = Win.close(player) }
+    }
+}
+
+/// Stop playback and release the native handles on the opening thread.
+pub fn close_output(move sink: Sink) needs { Win, Com, std.Unsafe } {
+    let Sink { stream, .. } = move sink
+    if std.os.target() is .Windows {
+        assert stream.thread == Win.current_thread()
+        close_stream(stream)
+    }
+}

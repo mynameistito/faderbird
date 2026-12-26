@@ -1,0 +1,13 @@
+namespace engine
+
+pub bundle Audio = { winaudio.Win, winaudio.Com, portable.Alsa, portable.CoreAudio }
+pub bundle Runtime = { Audio, inserts.Native, virtualmic.Windows }
+
+pub struct Error { message: str }
+
+pub fn scan() -> mixmodel.Devices needs { Audio, std.Unsafe, std.sys.Env } fails { Error } {
+    if std.os.target() is .Windows {
+        return winaudio.scan() catch { winaudio.Error { message } => fail Error { message } }
+    }
+    portable.scan() catch { portable.Error { message } => fail Error { message } }
+}

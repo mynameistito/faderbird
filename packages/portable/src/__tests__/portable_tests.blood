@@ -1,0 +1,278 @@
+namespace portable
+
+test "capture preserves caller samples until a complete stereo block" {
+    let src = Source { handle: 0, block: silent_block(), filled: 0 }
+    let block = silent_block()
+    block[0] = 0.75
+    block[1] = -0.125
+    src.block[0] = 0.25
+    src.block[1] = -0.5
+    src.block[SAMPLES - 2] = -0.25
+    src.block[SAMPLES - 1] = 0.5
+    assert !capture_complete(mut src, mut block, FRAMES - 1)
+    assert block[0] == 0.75
+    assert block[1] == -0.125
+    assert capture_complete(mut src, mut block, 1)
+    assert block[0] == 0.25
+    assert block[1] == -0.5
+    assert block[SAMPLES - 2] == -0.25
+    assert block[SAMPLES - 1] == 0.5
+    assert src.filled == 0
+    let Source { handle, .. } = move src
+    assert handle == 0
+}
+
+@target(os: "linux")
+test "PipeWire starts with one spare capture block and primes again after recovery" {
+    provide { Alsa } {
+        let src = Source { handle: 0, block: silent_block(), filled: 0, bridge: .Priming }
+        defer { let Source { .. } = move src }
+        assert !prime_bridge(mut src, ALSA_AGAIN)?
+        assert !prime_bridge(mut src, 256)?
+        assert src.bridge is .Priming
+        assert !prime_bridge(mut src, 480)?
+        assert src.bridge is .Live
+        reset_capture(mut src)
+        assert src.bridge is .Priming
+        assert prime_bridge(mut src, 960)?
+        assert src.bridge is .Live
+    }
+}
+
+@target(os: "linux")
+test "ALSA assembles 256 and 224 available frames in one render tick" {
+    provide { Alsa } {
+        let src = Source { handle: 0, block: silent_block(), filled: 0 }
+        defer { let Source { .. } = move src }
+        let block = silent_block()
+        let complete = alsa_read_block(mut src, mut block, { mut target, frames =>
+            if frames == FRAMES {
+                target[0] = 0.25
+                target[511] = -0.25
+                256
+            } else if frames == 224 {
+                target[0] = 0.5
+                target[447] = -0.5
+                224
+            } else { ALSA_AGAIN }
+        })?
+        assert complete
+        assert block[0] == 0.25 && block[511] == -0.25
+        assert block[512] == 0.5 && block[SAMPLES - 1] == -0.5
+        assert src.filled == 0
+    }
+}
+
+@target(os: "linux")
+test "ALSA stops on EAGAIN and retains partial capture without publishing it" {
+    provide { Alsa } {
+        let src = Source { handle: 0, block: silent_block(), filled: 0 }
+        defer { let Source { .. } = move src }
+        let block = silent_block()
+        let reads: u64 = 0
+        let complete = alsa_read_block(mut src, mut block, { mut target, frames =>
+            reads += 1
+            if frames == FRAMES {
+                target[0] = 0.25
+                256
+            } else { ALSA_AGAIN }
+        })?
+        assert !complete && reads == 2 && src.filled == 512 && block[0] == 0.0
+        assert alsa_read_block(mut src, mut block, { mut target, frames =>
+            target[0] = 0.5
+            frames.to_i64()
+        })?
+        assert block[0] == 0.25 && block[512] == 0.5
+        assert src.filled == 0
+    }
+}
+
+test "a callback larger than the Core Audio ring discards complete old frames" {
+    let state = MacState {
+        queue: 0, run_loop: 0, mode: 0, data: 0, head: MAC_RING - 4, count: 6, status: 0
+    }
+    assert mac_reserve(mut state, MAC_RING + 8) == 8
+    assert state.head == 2
+    assert state.count == 0
+}
+
+test "Core Audio ring wraps and evicts only the deficit" {
+    let state = MacState {
+        queue: 0, run_loop: 0, mode: 0, data: 0, head: MAC_RING - 2, count: MAC_RING - 4, status: 0
+    }
+    assert mac_reserve(mut state, 8) == 0
+    assert state.head == 2
+    assert state.count == MAC_RING - 8
+}
+
+test "stereo block size is fixed and virtual output labels cannot imply headphones" {
+    assert RATE == 48000
+    assert FRAMES * 2 == SAMPLES
+    assert (try check_block(SAMPLES)).is_ok()
+    assert (try check_block(SAMPLES - 1)).is_err()
+    assert (try check_block(SAMPLES + 1)).is_err()
+    assert headphone("USB HEADSET")
+    assert headphone("Bluetooth Earbuds")
+    assert !headphone("Virtual Headphones")
+    assert !headphone("Headphone Monitor")
+    assert !pressed(0x76)
+}
+
+test "ALSA directions and descriptions preserve discoverable endpoint identity" {
+    let devices = mixmodel.Devices {}
+    add_device(mut devices, mixmodel.Device { id: "alsa:capture", name: "Sound Card" }, true, false)
+    add_device(mut devices, mixmodel.Device { id: "alsa:playback", name: "USB Headphones" }, false, true)
+    assert devices.inputs.len() == 1
+    assert devices.outputs.len() == 1
+    assert devices.headphones[0] == "alsa:playback"
+    assert alsa_label("USB Audio\nDigital output", "hw:test") == "USB Audio · Digital output"
+    assert alsa_label("", "default") == "default"
+}
+
+test "ALSA numeric aliases supplement hints once in each supported direction" {
+    let devices = mixmodel.Devices {}
+    add_device(mut devices, mixmodel.Device { id: "alsa:plughw:CARD=0,DEV=0", name: "Hint name" }, false, true)
+    alsa_add_numeric(mut devices, 0, 0, "USB Headset", "USB Audio", true, true)
+    alsa_add_numeric(mut devices, 0, 0, "USB Headset", "USB Audio", true, true)
+    alsa_add_numeric(mut devices, 2, 7, "", "", true, false)
+    assert devices.inputs.len() == 4
+    assert devices.outputs.len() == 2
+    assert devices.inputs[0].id == "alsa:hw:CARD=0,DEV=0"
+    assert devices.inputs[1].id == "alsa:plughw:CARD=0,DEV=0"
+    assert devices.inputs[3].id == "alsa:plughw:CARD=2,DEV=7"
+    assert devices.outputs[0].id == "alsa:plughw:CARD=0,DEV=0"
+    assert devices.outputs[0].name == "Hint name"
+    assert devices.outputs[1].id == "alsa:hw:CARD=0,DEV=0"
+    assert devices.headphones.len() == 1
+    assert alsa_open_name("hw:CARD=0,DEV=0") == "plug:\"hw:CARD=0,DEV=0\""
+    assert alsa_open_name("plughw:CARD=0,DEV=0") == "plughw:CARD=0,DEV=0"
+}
+
+priv fn stereo_packet(left: f32, right: f32) -> Vec<f32> {
+    let block = silent_block()
+    for frame in 0..FRAMES {
+        block[frame * 2] = left
+        block[frame * 2 + 1] = right
+    }
+    block
+}
+
+test "PipeWire output keeps three silent blocks ahead of the first mix across short writes" {
+    let queue = playback_queue("alsa:faderbird_mix")
+    assert enqueue_samples(mut queue, stereo_packet(0.25, -0.5)) == 0
+    assert queued_samples(queue) == 4 * SAMPLES
+    for i in 0..(3 * SAMPLES) { assert queue.samples[i] == 0.0 }
+    assert alsa_commit(mut queue, 256)? == 256
+    let remainder = 3 * FRAMES - 256
+    assert alsa_commit(mut queue, remainder.to_i64())? == remainder
+    assert queued_samples(queue) == SAMPLES
+    assert queue.samples[queue.head] == 0.25 && queue.samples[queue.head + 1] == -0.5
+}
+
+test "ALSA short writes and EAGAIN retain distinct stereo packets in order" {
+    let queue = playback_queue("alsa:default")
+    assert enqueue_samples(mut queue, stereo_packet(0.25, -0.5)) == 0
+    assert alsa_commit(mut queue, 137)? == 137
+    assert alsa_commit(mut queue, ALSA_AGAIN)? == 0
+    assert enqueue_samples(mut queue, stereo_packet(-0.125, 0.75)) == 0
+    assert alsa_commit(mut queue, ALSA_AGAIN)? == 0
+    assert queued_samples(queue) == (FRAMES * 2 - 137) * 2
+    for i in queue.head..(queue.head + (FRAMES - 137) * 2) {
+        assert queue.samples[i] == (if i % 2 == 0 { 0.25 } else { -0.5 })
+    }
+    assert alsa_commit(mut queue, (FRAMES - 137 + 17).to_i64())? == FRAMES - 137 + 17
+    for i in queue.head..queue.end {
+        assert queue.samples[i] == (if i % 2 == 0 { -0.125 } else { 0.75 })
+    }
+    assert alsa_commit(mut queue, (FRAMES - 17).to_i64())? == FRAMES - 17
+    assert queued_samples(queue) == 0
+}
+
+test "ALSA backpressure compacts the queue, preserves partial writes and reports only missing frames" {
+    let queue = playback_queue("alsa:default")
+    assert enqueue_samples(mut queue, stereo_packet(0.25, -0.5)) == 0
+    for _ in 0..7 { assert enqueue_samples(mut queue, stereo_packet(-0.125, 0.75)) == 0 }
+    assert enqueue_samples(mut queue, stereo_packet(1.0, -1.0)) == FRAMES
+    assert queue.samples[0] == 0.25 && queue.samples[1] == -0.5
+    assert alsa_commit(mut queue, 137)? == 137
+    assert enqueue_samples(mut queue, stereo_packet(1.0, -1.0)) == FRAMES - 137
+    assert queued_samples(queue) == PLAYBACK_SAMPLES
+    assert queue.samples[queue.head] == 0.25 && queue.samples[queue.head + 1] == -0.5
+    assert queue.samples[queue.end - 137 * 2 - 2] == -0.125 && queue.samples[queue.end - 137 * 2 - 1] == 0.75
+    assert alsa_commit(mut queue, (FRAMES - 137).to_i64())? == FRAMES - 137
+    assert queue.samples[queue.head] == -0.125 && queue.samples[queue.head + 1] == 0.75
+    assert queue.samples[queue.end - 2] == 1.0 && queue.samples[queue.end - 1] == -1.0
+}
+
+test "Core Audio backpressure accepts whole stereo frames into the remaining ring space" {
+    assert playback_prefix(MAC_RING, MAC_RING) == 0
+    assert playback_prefix(MAC_RING - 137 * 2, MAC_RING) == 137 * 2
+    assert playback_prefix(MAC_RING - 2 * SAMPLES, MAC_RING) == SAMPLES
+}
+
+test "playback stall deadline follows progress and resets after draining" {
+    let watch = PlaybackWatch {}
+    watch_playback(mut watch, 1, false, 10)?
+    watch_playback(mut watch, 1, false, PLAYBACK_STALL_NS)?
+    assert (try watch_playback(mut watch, 1, false, PLAYBACK_STALL_NS + 10)).is_err()
+    watch_playback(mut watch, 2, false, PLAYBACK_STALL_NS + 10)?
+    watch_playback(mut watch, 3, true, PLAYBACK_STALL_NS + 12)?
+    watch_playback(mut watch, 3, false, PLAYBACK_STALL_NS * 4)?
+}
+
+test "Core Audio output drains only after the last native buffer returns" {
+    let playback = MacPlayback {}
+    mac_refill(mut playback, 0, SAMPLES)
+    mac_refill(mut playback, 1, SAMPLES / 2)
+    assert mac_output_status(0, playback).ready
+    assert !mac_output_status(0, playback).drained
+    mac_refill(mut playback, 1, 0)
+    assert !mac_output_status(0, playback).drained
+    assert mac_output_status(0, playback).progress == FRAMES / 2
+    mac_refill(mut playback, 0, 0)
+    assert mac_output_status(0, playback).drained
+    assert mac_output_status(0, playback).progress == FRAMES + FRAMES / 2
+}
+
+test "Linux ALSA null PCM opens, transfers a block, and closes without speakers" {
+    if std.os.target() is .Linux {
+        provide { Alsa, CoreAudio, std.Unsafe, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+            let devices = scan()?
+            for input in devices.inputs { assert input.id != "alsa:null" }
+            for output in devices.outputs { assert output.id != "alsa:null" }
+            let device = mixmodel.Device { id: "alsa:null", name: "Discard" }
+            let sink = open_output(device)?
+            defer { close_output(move sink) }
+            let src = open_input(device)?
+            defer { close_input(move src) }
+            let samples = silent_block()
+            assert ready(mut sink)?
+            assert pump(mut sink)?
+            assert write(mut sink, samples)? == 0
+            assert pump(mut sink)?
+            assert enqueue_samples(mut sink.queue, stereo_packet(0.25, -0.5)) == 0
+            assert alsa_commit(mut sink.queue, 137)? == 137
+            assert alsa_recover(sink.handle, ALSA_XRUN, false)?
+            assert queued_samples(sink.queue) == (FRAMES - 137) * 2
+            assert pump(mut sink)?
+            src.filled = 2
+            src.block[0] = 0.25
+            src.block[1] = -0.5
+            let available = Alsa.pcm_available(src.handle)
+            assert available >= 0
+            assert blocked_on_reopen(mut src)? == available.to_u64() + 1
+            assert read(mut src, mut samples)?
+            assert samples[0] == 0.25 && samples[1] == -0.5
+            src.filled = 512
+            assert !alsa_read_block(mut src, mut samples, { mut _, _ => ALSA_XRUN })?
+            assert src.filled == 0
+            assert src.bridge is .Direct
+            assert samples[0] == 0.25 && samples[1] == -0.5
+            assert (try write(mut sink, [])).is_err()
+            let short: Vec<f32> = []
+            assert (try read(mut src, mut short)).is_err()
+        }
+    } else {
+        assert std.os.target() is .Windows || std.os.target() is .MacOs || std.os.target() is .Wasm
+    }
+}

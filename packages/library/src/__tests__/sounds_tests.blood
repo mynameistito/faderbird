@@ -1,0 +1,251 @@
+namespace library
+
+priv fn sound_session() -> mixmodel.Session {
+    let session = session_fixture()
+    session.inputs.push(mixmodel.channel(device("second"), 1))
+    session
+}
+
+priv fn sound_call(mut sounds: Sounds, mut session: mixmodel.Session, name: str, args: str) -> Reply
+    needs { std.sys.Fs } fails { Error }
+{
+    sounds.dispatch(mut session, mixmodel.Devices {}, mixmodel.Context {}, name, args)?
+}
+
+priv fn reply_json(reply: Reply) -> str {
+    let .Data(json) = reply else { assert false; return "" }
+    json.clone()
+}
+
+test "dispatch previews only the effective mix and commits with reversible tuning" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-sounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = SettingsPaths.in_dir(temp.path())
+        let sounds = Sounds.open(paths)
+        let s = sound_session()
+        let original = mixmodel.encode(s)
+        let preview = r#"{"input":"mic","name":" warm voice "}"#
+        assert sound_call(mut sounds, mut s, "preview_preset", preview)? is .Status
+        assert sounds.preview.is_some()
+        assert sounds.alternates.is_empty()
+        assert mixmodel.encode(s) == original
+        assert sounds.presets.current(sounds.effective(s).inputs[0]) == .Some("Warm voice")
+        assert same_stages(sounds.effective(s).inputs[1].stages, s.inputs[1].stages)
+        assert mixmodel.active(sounds.effective(s).inputs[0], .Plugin)
+        assert !std.sys.Fs.exists(paths.session)?
+        assert !std.sys.Fs.exists(paths.presets)?
+        let saved = sound_call(mut sounds, mut s, "save_preset", r#"{"input":"mic","name":"Studio"}"#)?
+        let report = std.json.Cursor.new(reply_json(saved))
+        assert report.field("current")?.as_str()? == "Studio"
+        assert sounds.preview.is_some()
+        assert sounds.presets.current(sounds.effective(s).inputs[0]) == .Some("Warm voice")
+        let finish = r#"{"input":"mic","name":"WARM VOICE","keep":true}"#
+        assert sound_call(mut sounds, mut s, "finish_preset_preview", finish)? is .Status
+        assert sounds.preview.is_none()
+        assert sounds.presets.current(s.inputs[0]) == .Some("Warm voice")
+        assert sounds.alternates.contains("mic")
+        assert mixmodel.encode(s) != original
+        let swap = r#"{"input":"mic"}"#
+        assert sound_call(mut sounds, mut s, "swap_preset", swap)? is .Chain("mic")
+        assert mixmodel.encode(s) == original
+        assert sound_call(mut sounds, mut s, "swap_preset", swap)? is .Chain("mic")
+        assert sounds.presets.current(s.inputs[0]) == .Some("Warm voice")
+        assert !std.sys.Fs.exists(paths.session)?
+    }
+}
+
+test "dispatch preserves valid auditions on another input and rolls back failed edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-sounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let sounds = Sounds.open(SettingsPaths.in_dir(temp.path()))
+        let s = sound_session()
+        let apply = r#"{"input":"mic","name":"Clear speech"}"#
+        let other = r#"{"input":"second","name":"Clear speech"}"#
+        let _ = sound_call(mut sounds, mut s, "apply_preset", apply)?
+        let _ = sound_call(mut sounds, mut s, "preview_preset", r#"{"input":"mic","name":"Warm voice"}"#)?
+        let _ = sound_call(mut sounds, mut s, "apply_preset", other)?
+        let committed = mixmodel.encode(s)
+        let _ = sound_call(mut sounds, mut s, "apply_preset", other)?
+        assert mixmodel.encode(s) == committed
+        assert sounds.preview.is_some()
+        s.inputs[1].stages[1].on = true
+        let invalid = mixmodel.encode(s)
+        let alternate = sounds.alternates.lookup("mic").unwrap_or([])
+        let wrong = r#"{"input":"mic","name":"Busy room","keep":false}"#
+        assert (try sound_call(mut sounds, mut s, "finish_preset_preview", wrong)).is_err()
+        assert (try sound_call(mut sounds, mut s, "apply_preset", apply)).is_err()
+        let keep = r#"{"input":"mic","name":"Warm voice","keep":true}"#
+        assert (try sound_call(mut sounds, mut s, "finish_preset_preview", keep)).is_err()
+        assert sounds.preview.is_some()
+        assert same_stages(sounds.alternates.lookup("mic").unwrap_or([]), alternate)
+        assert mixmodel.encode(s) == invalid
+        s.inputs[1].stages[1].on = false
+        let _ = sound_call(mut sounds, mut s, "apply_preset", apply)?
+        assert sounds.preview.is_none()
+        assert mixmodel.encode(s) == committed
+        assert same_stages(sounds.alternates.lookup("mic").unwrap_or([]), alternate)
+    }
+}
+
+test "dispatch clears previews on explicit cancel, source edits, and saved tuning replacement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-sounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let sounds = Sounds.open(SettingsPaths.in_dir(temp.path()))
+        let s = sound_session()
+        let _ = sound_call(mut sounds, mut s, "apply_preset", r#"{"input":"second","name":"Busy room"}"#)?
+        let save = r#"{"input":"second","name":"Studio","replace":true}"#
+        let start = r#"{"input":"mic","name":"Studio"}"#
+        let _ = sound_call(mut sounds, mut s, "save_preset", save)?
+        let _ = sound_call(mut sounds, mut s, "preview_preset", start)?
+        let committed = mixmodel.encode(s)
+        assert sound_call(mut sounds, mut s, "finish_preset_preview", r#"{"input":"mic","name":"studio","keep":false}"#)? is .Status
+        assert mixmodel.encode(s) == committed
+        assert sounds.preview.is_none()
+        let _ = sound_call(mut sounds, mut s, "preview_preset", start)?
+        s.inputs[0].mute = true
+        assert !sounds.revalidate(s)
+        s.inputs[0].stages[0].values[0] = 135.0
+        assert sounds.revalidate(s)
+        assert sounds.preview.is_none()
+        let _ = sound_call(mut sounds, mut s, "preview_preset", start)?
+        let _ = sound_call(mut sounds, mut s, "apply_preset", r#"{"input":"second","name":"Warm voice"}"#)?
+        let _ = sound_call(mut sounds, mut s, "save_preset", save)?
+        assert sounds.preview.is_none()
+        let _ = sound_call(mut sounds, mut s, "preview_preset", start)?
+        assert sounds.preview.is_some()
+        let _ = sound_call(mut sounds, mut s, "delete_preset", r#"{"name":"studio","confirm":true}"#)?
+        assert sounds.preview.is_none()
+        assert sounds.alternates.contains("second")
+        let _ = s.inputs.try_remove(1)
+        let _ = sounds.revalidate(s)
+        assert !sounds.alternates.contains("second")
+    }
+}
+
+test "profile dispatch emits the legacy review and recalls only after confirmed standby" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-sounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let sounds = Sounds.open(SettingsPaths.in_dir(temp.path()))
+        let s = sound_session()
+        s.inputs[0].fallback = .Some(device("backup"))
+        let saved = sound_call(mut sounds, mut s, "save_profile", r#"{"name":"Desk"}"#)?
+        assert std.json.Cursor.new(reply_json(saved)).field("bypassed_plugins")?.as_u64()? == 1
+        let devices = mixmodel.Devices { inputs: [device("mic"), device("backup")] }
+        let review_ctx = mixmodel.Context { windows: true, mic_connected: true }
+        let list = sounds.dispatch(mut s, devices, review_ctx, "list_profiles", r#"{"name":"desk"}"#)?
+        let json = std.json.Cursor.new(reply_json(list))
+        assert json.field("profiles")?.index(0)?.as_str()? == "Desk"
+        assert json.field("error")?.kind()? is .Null
+        let review = json.field("review")?
+        let fallback = review.field("sources")?.index(0)?.field("fallback")?
+        assert fallback.index(0)?.as_str()? == "backup"
+        assert fallback.index(1)?.as_bool()?
+        let destination = review.field("destinations")?.index(0)?
+        assert destination.field("available")?.as_bool()?
+        assert destination.field("mode")?.as_str()? == "mono"
+        let _ = sound_call(mut sounds, mut s, "apply_preset", r#"{"input":"mic","name":"Clear speech"}"#)?
+        let _ = sound_call(mut sounds, mut s, "preview_preset", r#"{"input":"mic","name":"Warm voice"}"#)?
+        s.inputs.push(mixmodel.channel(device("pid:42:123"), 1))
+        let recall = r#"{"name":"Desk","confirm":true}"#
+        for ctx in [mixmodel.Context { running: true }, mixmodel.Context { stopping: true }] {
+            assert (try sounds.dispatch(mut s, devices, ctx, "recall_profile", recall)).is_err()
+            assert sounds.preview.is_some()
+            assert sounds.alternates.contains("mic")
+            assert s.inputs.len() == 3
+        }
+        assert (try sound_call(mut sounds, mut s, "recall_profile", r#"{"name":"Desk","confirm":false}"#)).is_err()
+        assert sound_call(mut sounds, mut s, "recall_profile", recall)? is .Status
+        assert s.broadcast_mix
+        assert s.inputs.len() == 2
+        assert !mixmodel.active(s.inputs[0], .Plugin)
+        assert sounds.preview.is_none()
+        assert sounds.alternates.is_empty()
+        let deleted = sound_call(mut sounds, mut s, "delete_profile", r#"{"name":"DESK","confirm":true}"#)?
+        assert std.json.Cursor.new(reply_json(deleted)).field("deleted")?.as_str()? == "DESK"
+        assert sounds.profiles.is_empty()
+    }
+}
+
+test "dispatch strictly validates argument schemas and failures preserve stores and preview" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-sounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = SettingsPaths.in_dir(temp.path())
+        let sounds = Sounds.open(paths)
+        let s = sound_session()
+        let _ = sound_call(mut sounds, mut s, "preview_preset", r#"{"input":"mic","name":"Warm voice"}"#)?
+        let committed = mixmodel.encode(s)
+        let invalid = [
+            ("list_profiles", r#"{"profile":"Desk"}"#),
+            ("list_presets", r#"["mic"]"#),
+            ("save_profile", r#"{"name":"Desk","replace":"true"}"#),
+            ("save_preset", r#"{"input":"mic","name":"Desk","extra":true}"#),
+            ("recall_profile", r#"{"name":"Desk"}"#),
+            ("preview_preset", r#"{"input":"mic","name":"Busy room","keep":true}"#),
+            ("finish_preset_preview", r#"{"input":"mic","name":"Warm voice"}"#),
+            ("delete_preset", r#"{"name":"Clear speech","confirm":true}"#),
+            ("swap_preset", r#"{"input":"second"}"#),
+        ]
+        for (name, args) in invalid {
+            assert (try sound_call(mut sounds, mut s, name, args)).is_err()
+            assert mixmodel.encode(s) == committed
+            assert sounds.preview.is_some()
+            assert sounds.alternates.is_empty()
+        }
+        std.sys.Fs.make_dir_all(paths.presets)?
+        assert (try sound_call(mut sounds, mut s, "save_preset", r#"{"input":"mic","name":"Studio"}"#)).is_err()
+        assert sounds.presets.items().len() == 3
+        assert sounds.profiles.is_empty()
+        assert sounds.preview.is_some()
+        let report = sound_call(mut sounds, mut s, "list_presets", "{}")?
+        let json = std.json.Cursor.new(reply_json(report))
+        assert json.field("current")?.kind()? is .Null
+        assert json.field("presets")?.index(0)?.field("matches")?.kind()? is .Null
+    }
+}
+
+test "profile revisions change only on successful writes to the same entry and stay out of JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-sounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = SettingsPaths.in_dir(temp.path())
+        let sounds = Sounds.open(paths)
+        let s = sound_session()
+        let _ = sound_call(mut sounds, mut s, "save_profile", r#"{"name":"Desk"}"#)?
+        let .Some(original) = sounds.profiles.find("desk") else { assert false; return }
+        assert (try sound_call(mut sounds, mut s, "save_profile", r#"{"name":"DESK"}"#)).is_err()
+        let _ = sound_call(mut sounds, mut s, "save_profile", r#"{"name":"Other"}"#)?
+        assert sounds.profiles.find("desk") is .Some(p) && p.revision == original.revision
+        let _ = sound_call(mut sounds, mut s, "save_profile", r#"{"name":"  DESK  ","replace":true}"#)?
+        let .Some(next) = sounds.profiles.find("desk") else { assert false; return }
+        assert next.revision != original.revision
+        let _ = sound_call(mut sounds, mut s, "delete_profile", r#"{"name":"desk","confirm":true}"#)?
+        let _ = sound_call(mut sounds, mut s, "save_profile", r#"{"name":"Desk"}"#)?
+        assert sounds.profiles.find("desk") is .Some(p) && p.revision != next.revision
+        assert !std.sys.Fs.read_text(paths.profiles)?.contains("\"revision\"")
+    }
+}
+
+test "restarting an audition changes its generation and replacing the entry ends it even with identical tuning" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-sounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let sounds = Sounds.open(SettingsPaths.in_dir(temp.path()))
+        let s = sound_session()
+        let _ = sound_call(mut sounds, mut s, "apply_preset", r#"{"input":"second","name":"Busy room"}"#)?
+        let save = r#"{"input":"second","name":"Studio","replace":true}"#
+        let preview = r#"{"input":"mic","name":"Studio"}"#
+        let _ = sound_call(mut sounds, mut s, "save_preset", save)?
+        let _ = sound_call(mut sounds, mut s, "preview_preset", preview)?
+        let before = sounds.preview_generation
+        let _ = sound_call(mut sounds, mut s, "preview_preset", preview)?
+        assert sounds.preview_generation != before && sounds.preview.is_some()
+        let _ = sound_call(mut sounds, mut s, "save_preset", save)?
+        assert sounds.preview.is_none()
+        assert s.inputs[0].stages[0].values[0] == 80.0
+    }
+}

@@ -1,0 +1,152 @@
+namespace delivery
+
+@derive(std.Eq, Copy)
+pub enum Platform {
+    Windows,
+    Mac,
+    Linux,
+}
+
+pub const MIN_INSTALLER: u64 = 1024
+pub const MAX_INSTALLER: u64 = 512 * 1024 * 1024
+
+pub fn platforms() -> Vec<Platform> {
+    [.Windows, .Mac, .Linux]
+}
+
+pub fn installer_name(version: str, platform: Platform) -> str {
+    let suffix = match platform {
+        .Windows => "windows-x64-setup.exe",
+        .Mac => "macos-arm64.pkg",
+        .Linux => "linux-amd64.deb",
+    }
+    "Faderbird-$version-$suffix"
+}
+
+pub fn select_platform(p: str) -> Vec<Platform> fails { Error } {
+    match p {
+        "Windows" => [.Windows],
+        "macOS" => [.Mac],
+        "Linux" => [.Linux],
+        "all" => platforms(),
+        _ => fail problem("Expected Windows, macOS, Linux or all"),
+    }
+}
+
+priv fn big_endian(bytes: [u8], at: u64, width: u64) -> u64 {
+    let value: u64 = 0
+    for i in at..at+width {
+        value = (value << 8) | bytes[i].to_u64()
+    }
+    value
+}
+
+pub fn pe_offset(header: [u8]) -> u64 {
+    if header.len() < 64 { return 0 }
+    header[60].to_u64() | (header[61].to_u64() << 8) |
+        (header[62].to_u64() << 16) | (header[63].to_u64() << 24)
+}
+
+pub fn is_installer_header(platform: Platform, bytes: [u8], size: u64, pe: [u8]) -> bool {
+    if bytes.len() < 72 || size < MIN_INSTALLER || size > MAX_INSTALLER { return false }
+    match platform {
+        .Windows => {
+            let at = pe_offset(bytes)
+            bytes[0] == 77 && bytes[1] == 90 && at >= 64 && at <= size - 24 &&
+                pe.len() == 4 && pe[0] == 80 && pe[1] == 69 && pe[2] == 0 && pe[3] == 0
+        },
+        .Mac => {
+            let magic = std.text.from_utf8_slice(bytes[0..4]) ?? ""
+            let length = big_endian(bytes, 4, 2)
+            let compressed = big_endian(bytes, 8, 8)
+            magic == "xar!" && big_endian(bytes, 6, 2) == 1 && length >= 28 &&
+                length < size && compressed > 0 && compressed < size - length && big_endian(bytes, 16, 8) > 0
+        },
+        .Linux => {
+            let magic = std.text.from_utf8_slice(bytes[0..8]) ?? ""
+            let member = (std.text.from_utf8_slice(bytes[8..24]) ?? "").trim()
+            let size_field = (std.text.from_utf8_slice(bytes[56..66]) ?? "").trim()
+            let marker = std.text.from_utf8_slice(bytes[66..72]) ?? ""
+            magic == "!<arch>\n" && (member == "debian-binary" || member == "debian-binary/") &&
+                size_field == "4" && marker == "`\n2.0\n"
+        },
+    }
+}
+
+pub fn verified_installer(path: str, platform: Platform) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let metadata = std.sys.Fs.stat_fd(fd)?
+    if metadata.kind != .File || metadata.len < MIN_INSTALLER || metadata.len > MAX_INSTALLER {
+        fail problem("Unexpected installer file type or size in $path")
+    }
+    let header = std.sys.Fs.read_exact_at(fd, 0, 72)?
+    let pe: Vec<u8> = []
+    if platform == .Windows {
+        let offset = pe_offset(header)
+        if offset >= 64 && offset <= metadata.len - 24 {
+            pe = std.sys.Fs.read_exact_at(fd, offset, 4)?
+        }
+    }
+    if !is_installer_header(platform, header, metadata.len, pe) {
+        fail problem("Missing or invalid installer header in $path")
+    }
+}
+
+pub fn check_notices(inventory: str, notices: str, lock: str) fails { Error } {
+    let entries: Map<str, str> = Map.new()
+    if inventory.trim().is_empty() || notices.trim().is_empty() {
+        fail problem("Missing dependency inventory or notices")
+    }
+    let notice_rows: Set<str> = Set.new()
+    for row in notices.lines() {
+        if row.contains("\t") { let _ = notice_rows.insert(row.trim()) }
+    }
+    for row in inventory.lines() {
+        let fields = row.trim().split("\t")
+        if fields.len() != 4 || fields[0].is_empty() || fields[1].is_empty() || fields[2].is_empty() ||
+            !fields[3].starts_with("https://") {
+            fail problem("Invalid assets/dependencies.tsv row '$row'")
+        }
+        let key = "${fields[0]}\t${fields[1]}"
+        if entries.contains(key) {
+            fail problem("Duplicate dependency in assets/dependencies.tsv: ${fields[0]}")
+        }
+        entries.insert(move key, fields[3].clone())
+        if !notice_rows.contains(row.trim()) {
+            fail problem("Missing or stale inventory row for ${fields[0]} in THIRD-PARTY-NOTICES.txt")
+        }
+    }
+    if !lock.trim().starts_with("Lock {") { fail problem("Invalid package.lock") }
+    let deps = lock.split("LockedDep {")
+    for i in 1..deps.len() {
+        let name = quoted_value(deps[i], "name: \"")?
+        let version = quoted_value(deps[i], "version: \"")?
+        let .Some(source) = entries.get_view("$name\t$version") else {
+            fail problem("Missing $name $version in assets/dependencies.tsv")
+        }
+        let url = quoted_value(deps[i], "url: \"")?
+        if url.starts_with("https://github.com/") {
+            let repo = if url.ends_with(".git") { url[0..url.len() - 4].clone() } else { url.clone() }
+            let commit = quoted_value(deps[i], "commit: \"")?
+            let path = quoted_value(deps[i], "path: \"") ?? ""
+            let expected = if path.is_empty() { "$repo/tree/$commit" } else { "$repo/tree/$commit/$path" }
+            if source != expected {
+                fail problem("Wrong source revision or path for $name $version in assets/dependencies.tsv")
+            }
+        }
+    }
+}
+
+pub fn check_local_notices() needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let notices = std.sys.Fs.read_text("THIRD-PARTY-NOTICES.txt")?
+    check_notices(std.sys.Fs.read_text("assets/dependencies.tsv")?,
+        notices, std.sys.Fs.read_text("package.lock")?)?
+    let normalized = notices.replace("\r\n", "\n")
+    for filename in ["wgpu-native-third-party.txt", "Inter-LICENSE.txt", "IBMPlexMono-LICENSE.txt"] {
+        let license = std.sys.Fs.read_text("licenses/$filename")?.replace("\r\n", "\n").trim()
+        if license.is_empty() || !normalized.contains(license) {
+            fail problem("Missing or stale $filename in THIRD-PARTY-NOTICES.txt")
+        }
+    }
+}

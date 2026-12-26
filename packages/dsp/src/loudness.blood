@@ -1,0 +1,116 @@
+namespace dsp;
+
+@derive(Copy, std.Json)
+pub struct Loudness {
+    pub momentary_lufs: Option<f32> = .None
+    pub short_term_lufs: Option<f32> = .None
+    pub true_peak_dbtp: Option<f32> = .None
+    pub protection_db: f32 = 0.0
+    pub duck_reduction_db: f32 = 0.0
+}
+
+priv const SHELF: [f64; 5] = [1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585]
+priv const RLB: [f64; 5] = [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621]
+
+@derive(Copy)
+priv struct Weighting {
+    shelf: [f64; 2] = [0.0; 2]
+    rlb: [f64; 2] = [0.0; 2]
+}
+
+priv fn weight_sample(mut state: [f64; 2], coefficients: [f64; 5], x: f64) -> f64 {
+    let y = x * coefficients[0] + state[0]
+    state[0] = x * coefficients[1] - y * coefficients[3] + state[1]
+    state[1] = x * coefficients[2] - y * coefficients[4]
+    y
+}
+
+priv fn weight_frame(mut state: Weighting, sample: f32) -> f64 {
+    let shelf = weight_sample(mut state.shelf, SHELF, sample.to_f64())
+    weight_sample(mut state.rlb, RLB, shelf)
+}
+
+pub struct Analyzer {
+    priv weighting: [Weighting; 2] = [Weighting {}; 2]
+    priv history: [[f32; 2]; 24] = [[0.0; 2]; 24]
+    priv head: u64 = 0
+    priv true_peak_coefficients: [[f32; 4]; 12]
+    priv peaks: [f32; 300] = [0.0; 300]
+    priv energies: [f64; 75] = [0.0; 75]
+    priv energy: [f64; 2] = [0.0; 2]
+    priv blocks: u64 = 0
+    pub value: Loudness = Loudness {}
+}
+
+pub fn new_analyzer() -> Analyzer {
+    let taps: [[f32; 4]; 12] = [[0.0; 4]; 12]
+    // Four phases of a Hann-windowed, 48-tap sinc, matching the ebur128 meter.
+    // See the ebur128 MIT notice in THIRD-PARTY-NOTICES.txt.
+    for i in 0..48 {
+        let j = i.to_f64()
+        let window = 0.5 * (1.0 - (std.f64.TAU * j / 48.0).cos())
+        let t = (j - 24.0) * std.f64.PI / 4.0
+        taps[i / 4][i % 4] = (if i == 24 { window } else { window * t.sin() / t }).to_f32()
+    }
+    Analyzer { true_peak_coefficients: taps }
+}
+
+// Write the ring twice so each phase can read 12 contiguous frames.
+priv fn Analyzer.interpolate(mut a: Analyzer, l: f32, r: f32) -> f32 {
+    a.head = if a.head == 0 { 11 } else { a.head - 1 }
+    a.history[a.head] = [l, r]
+    a.history[a.head + 12] = [l, r]
+    let left: [f32; 4] = [0.0; 4]
+    let right: [f32; 4] = [0.0; 4]
+    for tap in 0..12 {
+        let lr = a.history[a.head + tap]
+        let coeffs = a.true_peak_coefficients[tap]
+        for phase in 0..4 {
+            left[phase] += lr[0] * coeffs[phase]
+            right[phase] += lr[1] * coeffs[phase]
+        }
+    }
+    let value = frame_level(l, r)
+    for phase in 0..4 { value = value.max(frame_level(left[phase], right[phase])) }
+    value
+}
+
+priv fn Analyzer.window_lufs(a: Analyzer, reports: u64, count: u64) -> Option<f32> {
+    if reports < count { return .None }
+    let total: f64 = 0.0
+    for i in (reports - count)..reports { total += a.energies[i % 75] }
+    let mean = total / count.to_f64()
+    if mean > 0.0 && mean.is_finite() { .Some((10.0 * mean.log10() - 0.691).to_f32()) } else { .None }
+}
+
+pub fn Analyzer.push(mut a: Analyzer, b: [f32], protection: f32) -> Loudness {
+    if b.len() != BLOCK_SAMPLES { return a.value }
+    let maximum: f32 = 0.0
+    for i in 0..BLOCK_FRAMES {
+        let l = finite(b[2 * i])
+        let r = finite(b[2 * i + 1])
+        let k_l = weight_frame(mut a.weighting[0], l)
+        let k_r = weight_frame(mut a.weighting[1], r)
+        a.energy[0] += k_l * k_l
+        a.energy[1] += k_r * k_r
+        maximum = maximum.max(a.interpolate(l, r))
+    }
+    for ch in 0..2 {
+        for i in 0..2 {
+            if a.weighting[ch].shelf[i].abs() < 1e-145 { a.weighting[ch].shelf[i] = 0.0 }
+            if a.weighting[ch].rlb[i].abs() < 1e-145 { a.weighting[ch].rlb[i] = 0.0 }
+        }
+    }
+    a.peaks[a.blocks % 300] = maximum
+    a.blocks += 1
+    a.value.protection_db = (-db(protection)).max(a.value.protection_db * 0.96)
+    if a.blocks % 4 == 0 {
+        let reports = a.blocks / 4
+        a.energies[(reports - 1) % 75] = (a.energy[0] + a.energy[1]) / 1920.0
+        a.energy = [0.0; 2]
+        a.value.true_peak_dbtp = readout_db(peak(a.peaks))
+        a.value.momentary_lufs = a.window_lufs(reports, 10)
+        a.value.short_term_lufs = a.window_lufs(reports, 75)
+    }
+    a.value
+}

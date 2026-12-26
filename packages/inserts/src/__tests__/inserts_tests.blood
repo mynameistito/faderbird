@@ -1,0 +1,110 @@
+namespace inserts
+
+test "discovery finds sorted effects, ignores missing roots and stops at bundles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/plugins/Bundle.VST3/Contents")?
+        std.sys.Fs.make_dir_all("/plugins/Sub")?
+        std.sys.Fs.make_dir_all("/plugins/1/2/3/4/5")?
+        std.sys.Fs.write("/plugins/Bundle.VST3/Contents/Hidden.vst3", [])?
+        std.sys.Fs.write("/plugins/Sub/Alpha.vst3", [])?
+        std.sys.Fs.write("/plugins/1/2/3/4/AtLimit.vst3", [])?
+        std.sys.Fs.write("/plugins/1/2/3/4/5/TooDeep.vst3", [])?
+        std.sys.Fs.write("/plugins/ordinary.txt", [])?
+        let paths = discover_in(["/plugins", "/plugins/Sub", "/missing"])?
+        assert paths.len() == 3
+        assert paths[0] == std.path.join("/plugins", "1/2/3/4/AtLimit.vst3")
+        assert paths[1] == std.path.join("/plugins", "Bundle.VST3")
+        assert paths[2] == std.path.join("/plugins/Sub", "Alpha.vst3")
+        let error: Result<Vec<str>, Error> = try discover_in(["/plugins/ordinary.txt"])
+        assert error is .Err(.Discovery { .. })
+    }
+}
+
+test "VST3 native records have the expected 64-bit SDK size and alignment" {
+    assert std.mem.size_of<ClassInfo>() == 116
+    assert std.mem.size_of<BusInfo>() == 276
+    assert std.mem.size_of<ParameterInfo>() == 792
+    assert std.mem.size_of<ProcessSetup>() == 24
+    assert std.mem.size_of<AudioBusBuffers>() == 24
+    assert std.mem.size_of<ContextClock>() == 40
+    assert std.mem.size_of<ProcessContext>() == 112
+    assert std.mem.size_of<ProcessData>() == 80
+    assert std.mem.align_of<ProcessData>() == 8
+    assert std.mem.size_of<Changes>() == 24
+    assert std.mem.size_of<Queue>() == 24
+}
+
+test "open reports invalid and missing VST3 paths" {
+    provide { std.Unsafe } {
+        provide { Native, std.sys.MemFs } {
+            let invalid: Result<Plugin, Error> = try open("preset.json")
+            assert invalid is .Err(.InvalidPath)
+            let missing: Result<Plugin, Error> = try open("/missing.vst3")
+            assert missing is .Err(.Load { .. })
+        }
+    }
+}
+
+priv fn stereo_block() -> Vec<f32> {
+    let block: Vec<f32> = Vec.with_capacity(SAMPLES)
+    for _ in 0..FRAMES {
+        block.push(0.4)
+        block.push(-0.8)
+    }
+    block
+}
+
+// Opt in only after placing the locked vst3-rs 0.3.0 gain example at this fixture path.
+test "trusted gain fixture receives parameter queues and processes independent stereo instances" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Native } {
+            if !(std.sys.Env.var("FADERBIRD_TEST_GAIN") is .Some("1")) { return }
+            let path = "test-fixtures/gain.vst3"
+            let plugin = open(path) catch {
+                error => {
+                    dbg(diagnostic(error))
+                    fail error
+                }
+            }
+            defer { close(mut plugin) }
+            let other = open(path)?
+            defer { close(mut other) }
+            let params = controls(plugin)
+            assert params.len() == 1 && params[0].id == "0" && params[0].name == "Gain"
+
+            let empty: Map<str, f64> = Map.new()
+            let values: Map<str, f64> = Map.new()
+            values.insert("0", 0.5)
+            let block = stereo_block()
+            assert process(mut plugin, mut block, values)
+            for frame in 0..FRAMES {
+                assert std.f32.abs(block[frame * 2] - 0.2) < 0.0001
+                assert std.f32.abs(block[frame * 2 + 1] + 0.4) < 0.0001
+            }
+            assert controls(plugin)[0].value == 0.5
+            assert last_error(plugin).is_none()
+
+            let next = stereo_block()
+            assert process(mut plugin, mut next, values)
+            assert std.f32.abs(next[0] - 0.2) < 0.0001
+            assert std.f32.abs(next[1] + 0.4) < 0.0001
+
+            let dry = stereo_block()
+            assert process(mut other, mut dry, empty)
+            assert dry[0] == 0.4 && dry[1] == -0.8
+
+            let short: Vec<f32> = [0.25, -0.5]
+            assert !process(mut plugin, mut short, empty)
+            assert short[0] == 0.25 && short[1] == -0.5
+            assert last_error(plugin) is .Some(.BlockSize { samples: 2 })
+            close(mut plugin)
+            assert !process(mut plugin, mut next, empty)
+            assert controls(plugin).len() == 0
+            assert last_error(plugin) is .Some(.Closed)
+
+            values.insert("0", -1.0)
+            assert process(mut other, mut dry, values)
+            assert dry[0] == 0.0 && dry[1] == 0.0
+        }
+    }
+}

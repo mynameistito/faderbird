@@ -1,0 +1,135 @@
+namespace inserts
+
+@derive(Copy)
+priv struct Module {
+    handle: u64 = 0,
+    exit: u64 = 0
+}
+
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn binary_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => fail .Load { path: path.clone(), detail: "Path is inaccessible" }
+    }
+    if meta.kind is std.sys.FileKind.File && std.os.target_os() != 1 { return path.clone() }
+    if !(meta.kind is std.sys.FileKind.Dir) {
+        fail .Load { path: path.clone(), detail: "Expected a VST3 bundle or module file" }
+    }
+    if std.os.target_os() == 1 { return path.clone() }
+    let flavor: std.path.PathFlavor = if std.os.target_os() == 2 { .Windows } else { .Posix }
+    let leaf = std.path.file_name_in(flavor, path) catch {
+        NotFound { .. } => fail .InvalidPath
+    }
+    if std.os.target_os() == 2 {
+        let x64 = std.path.join(path, "Contents/x86_64-win/$leaf")
+        if path_exists(x64) { return x64 }
+        let arm64 = std.path.join(path, "Contents/arm64-win/$leaf")
+        if path_exists(arm64) { return arm64 }
+    } else {
+        let stem = leaf[0..leaf.len() - 5]
+        let x64 = std.path.join(path, "Contents/x86_64-linux/$stem.so")
+        if path_exists(x64) { return x64 }
+        let arm64 = std.path.join(path, "Contents/aarch64-linux/$stem.so")
+        if path_exists(arm64) { return arm64 }
+    }
+    fail .Load { path: path.clone(), detail: "Bundle contains no supported native VST3 module" }
+}
+
+priv fn module_symbol(module: Module, name: std.ffi.CStr) -> u64 needs { Native } {
+    if std.os.target_os() == 2u8 {
+        return Native.symbol_windows(module.handle, name)
+    }
+    if std.os.target_os() == 0u8 {
+        return Native.symbol_linux(module.handle, name)
+    }
+    if std.os.target_os() == 1u8 {
+        let key = Native.cf_string(0, name, 0x08000100)
+        if key == 0 { return 0 }
+        defer { Native.cf_release(key) }
+        return Native.bundle_symbol(module.handle, key)
+    }
+    0
+}
+
+priv fn unload_module(module: Module) needs { Native } {
+    if module.handle == 0 { return }
+    if module.exit != 0 { Native.entry(module.exit) }
+    if std.os.target_os() == 2u8 { Native.unload_windows(module.handle) }
+    if std.os.target_os() == 0u8 { Native.unload_linux(module.handle) }
+    // Releasing our reference lets CoreFoundation manage the shared executable.
+    if std.os.target_os() == 1u8 { Native.cf_release(module.handle) }
+}
+
+priv fn load_handle(path: str) -> u64 needs { Native } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        let wide = std.utf16.utf8_to_utf16(path)
+        wide.push(0)
+        let full: [u16; 32768] = [0; 32768]
+        let length = Native.full_path(wide, 32768, mut full, 0)
+        if length == 0 || length >= 32768 {
+            fail .Load { path: path.clone(), detail: "Could not resolve the full Windows path" }
+        }
+        // Search the module directory and Windows' default safe directories for dependencies.
+        let handle = Native.load_windows(full, 0, 0x1100)
+        if handle != 0 { return handle }
+        let code = Native.windows_error()
+        fail .Load { path: path.clone(), detail: "LoadLibraryExW error $code" }
+    }
+    if std.os.target_os() == 0u8 {
+        let c_path = provide { std.mem.Arena } {
+            let native = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .InvalidPath }
+            // Include a directory component so dlopen does not search the process library path.
+            if path.contains("/") { Native.load_linux(native, 2) }
+            else {
+                let local = std.ffi.CStr.from_str("./$path") catch { std.Malformed { .. } => fail .InvalidPath }
+                Native.load_linux(local, 2)
+            }
+        }
+        if c_path != 0 { return c_path }
+        let detail = if Native.linux_error() is .Some(message) {
+            message.to_str() ?? "dlopen failed"
+        } else { "dlopen failed" }
+        fail .Load { path: path.clone(), detail }
+    }
+    if std.os.target_os() == 1u8 {
+        let bytes = std.bytes.of_str(path)
+        let url = Native.url(0, bytes, bytes.len().to_i64(), 1)
+        if url != 0 {
+            defer { Native.cf_release(url) }
+            let handle = Native.bundle(0, url)
+            if handle != 0 {
+                if Native.load_bundle(handle) != 0 { return handle }
+                Native.cf_release(handle)
+            }
+        }
+        fail .Load { path: path.clone(), detail: "Could not load the CoreFoundation bundle executable" }
+    }
+    fail .UnsupportedPlatform
+}
+
+priv fn load_module(path: str) -> Module needs { Native, std.sys.Fs } fails { Error } {
+    let binary = binary_path(path)?
+    let module = Module { handle: load_handle(binary)? }
+    errdefer { unload_module(module) }
+    let entry_name = if std.os.target_os() == 2 { c"InitDll" }
+        else if std.os.target_os() == 1 { c"bundleEntry" }
+        else { c"ModuleEntry" }
+    let exit_name = if std.os.target_os() == 2 { c"ExitDll" }
+        else if std.os.target_os() == 1 { c"bundleExit" }
+        else { c"ModuleExit" }
+    let entry = module_symbol(module, entry_name)
+    let exit = module_symbol(module, exit_name)
+    if entry == 0 {
+        if std.os.target_os() == 2 { return module }
+        fail .MissingExport { symbol: entry_name.to_str() ?? "module entry point" }
+    }
+    if exit == 0 { fail .MissingExport { symbol: exit_name.to_str() ?? "module exit point" } }
+    let ok = if std.os.target_os() == 2 { Native.entry(entry) } else { Native.entry_module(entry, module.handle) }
+    if ok == 0 { fail .Load { path: path.clone(), detail: "Module initialization returned false" } }
+    module.exit = exit
+    module
+}

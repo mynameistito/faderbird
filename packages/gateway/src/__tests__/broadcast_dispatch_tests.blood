@@ -1,0 +1,40 @@
+namespace gateway
+
+priv fn test_snapshot() -> Broadcast fails { std.json.Bad } {
+    let devices = std.json.Value.parse(r#"{"microphones":[{"id":"default","name":"System Default < USB mic >","active":true},{"id":"mix","name":"Faderbird Mic","active":false}],"cameras":[{"id":"camera","name":"Camera","active":true,"availableResolutions":[{"width":1920,"height":1080,"frameRate":30}]}]}"#)?
+    let state = std.json.Value.parse(r#"{"microphone":{"noise_removal":{"enabled":false,"strength":0.5}}}"#)?
+    Broadcast { devices, state, transport: "HTTP" }
+}
+
+test "MCP reads match the existing JSON shape and mix targets the explicit mic" {
+    let snapshot = test_snapshot()?
+    let read = action(snapshot, "get_broadcast", "{}")?
+    assert read is .Refresh
+    let change = action(snapshot, "route_broadcast_mix", "{}")?
+    assert change is .Device { kind, id } && kind == .Microphone && id == "mix"
+    assert mic_name(snapshot) == "System Default < USB mic >"
+    assert pending_mic_name(snapshot, change) == .Some("Faderbird Mic")
+    assert pending_mic_name(snapshot, read).is_none()
+    assert mic_name(Broadcast.empty()) == ""
+    let wire = std.json.Value.parse(broadcast_json(snapshot))?
+    assert json_string(wire, "transport") == "HTTP"
+    assert field(wire, "mix_input").as_bool() == .Some(false)
+    assert field(wire, "devices") == snapshot.devices
+    assert field(wire, "effects") == snapshot.state
+}
+
+test "MCP rejects unknown and duplicate arguments and unadvertised device changes" {
+    let snapshot = test_snapshot()?
+    assert (try action(snapshot, "get_broadcast", r#"{"other":0}"#)).is_err()
+    assert (try action(snapshot, "route_broadcast_mix", "[]")).is_err()
+    assert (try action(snapshot, "set_broadcast_device", r#"{"kind":"camera","kind":"speaker"}"#)).is_err()
+    assert (try action(snapshot, "set_broadcast_device", r#"{"kind":"speaker","device_id":"missing"}"#)).is_err()
+    assert (try action(snapshot, "set_broadcast_effect", r#"{"effect":"noise_removal","enabled":"true"}"#)).is_err()
+    assert (try action(snapshot, "set_broadcast_effect", r#"{"effect":"noise_removal","enabled":true,"parameters":{"imagePath":"a.png"}}"#)).is_err()
+    assert (try action(snapshot, "set_broadcast_resolution", r#"{"device_id":"camera","width":1920,"height":1080,"frame_rate":60}"#)).is_err()
+
+    let resolution = action(snapshot, "set_broadcast_resolution", r#"{"device_id":"camera","width":1920,"height":1080,"frame_rate":30.0}"#)?
+    assert resolution is .Resolution { id, size } && id == "camera" && field(size, "frameRate").as_u64() == .Some(30)
+    let effect = action(snapshot, "set_broadcast_effect", r#"{"effect":"noise_removal","enabled":true,"parameters":{"strength":0.7}}"#)?
+    assert effect is .Effect { id, enabled, params } && id == "noise_removal" && enabled && field(params, "strength").as_f64() == .Some(0.7)
+}

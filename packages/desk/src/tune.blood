@@ -1,0 +1,228 @@
+namespace desk
+
+fn tune(s: State, local: Local, mut v: ui.View<Msg>) {
+    v.row("tune", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        let inputs = panel(mut v, fixed(304.0), .Fill)
+        v.col("tuneInputs", inputs) { mut v => tune_inputs(s, local, mut v) }
+        if selected_input(s, local.input) is .Some(i) {
+            let ch = s.session.inputs[i]
+            let chain = panel(mut v, .Fill, .Fill)
+            v.col("signalChain", chain) { mut v => tune_chain(local, ch, mut v) }
+            v.col("inspectorColumn", ui.Box { w: fixed(362.0), h: .Fill, gap: 10.0 }) { mut v =>
+                if local.removal is .Some(target) { removal_review(s, target, mut v) }
+                let inspector = panel(mut v, .Fill, .Fill)
+                v.col("tuneInspector", inspector) { mut v =>
+                    match local.tune {
+                        .Input => tune_input_settings(s, local, ch, mut v)
+                        .Effects => tune_effect(s, local, ch, i, mut v)
+                        .Presets => tune_presets(s, local, ch, i, mut v)
+                    }
+                }
+            }
+        } else {
+            let style = panel(mut v, .Fill, .Fill)
+            v.col("tuneEmpty", ui.Box { align: .Center, justify: .Center, ..style }) { mut v =>
+                tune_hug(mut v, "heading", "Select a microphone to begin", 19.0, FONT_BOLD, INK)
+                btn(mut v, "openMixer", "Open Mixer", CORAL, .Hug, .Go(.Mixer))
+            }
+        }
+    }
+}
+
+// Signal check and Compare share the simple picker. Tune uses its mixer cards.
+fn inputs_menu(s: State, local: Local, mut v: ui.View<Msg>) {
+    v.scroll("inputs", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        let selected = selected_input(s, local.input)
+        for i in 0..s.session.inputs.len() {
+            let source = s.session.inputs[i].source
+            btn(mut v, source.id, source.name, if selected == .Some(i) { CORAL } else { INK }, .Fill, .Input(source.id.clone()))
+        }
+    }
+}
+
+fn tune_inputs(s: State, local: Local, mut v: ui.View<Msg>) {
+    if local.picker == .Microphone {
+        v.row("micPickerHeader", ui.Box.row(6.0)) { mut v =>
+            heading(mut v, "Add a mic")
+            tool(mut v, "refresh", "Refresh", INK, "list_devices")
+            btn(mut v, "done", "Done", INK, .Hug, .Picker(.None))
+        }
+        v.scroll("microphones", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            for d in s.devices.inputs {
+                if !mixmodel.is_mixer(d) { input_choice(s, d, false, mut v) }
+            }
+            if s.devices.inputs.is_empty() { note(mut v, "empty", "No microphones found.") }
+        }
+        return
+    }
+    v.row("tuneInputsHeader", ui.Box.row(8.0)) { mut v =>
+        heading(mut v, "Inputs")
+        btn(mut v, "tuneAddMic", "+ Mic", INK, .Hug, .Picker(.Microphone))
+    }
+    v.scroll("inputs", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        for i in 0..s.session.inputs.len() { tune_card(s, local, i, mut v) }
+    }
+}
+
+fn tune_card(s: State, local: Local, i: u64, mut v: ui.View<Msg>) {
+    let ch = s.session.inputs[i]
+    let source = ch.source.id
+    let input = arg("input", source)
+    let selected = selected_input(s, local.input) == .Some(i)
+    let levels = input_meter(s, source)
+    let card = tune_fill(mut v, if selected { 0x272027 } else { RAISED }, if selected { 0x994353 } else { EDGE }, 10.0)
+    v.col("channel$source", ui.Box { gap: 12.0, pad: ui.Insets.all(14.0), style: card }) { mut v =>
+        v.row("head", ui.Box.row(10.0)) { mut v =>
+            tune_mono(mut v, "inputNumber", tune_channel_number(i), if selected { CORAL } else { DIM })
+            v.stack("selectInput", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.col("name", ui.Box { max_w: 117.0, gap: 3.0 }) { mut v =>
+                    v.decorative()
+                    text_at(mut v, "source", tune_name(ch.source.name), 15.0, FONT_BOLD, INK)
+                    if levels.capture.starts_with("Backup") {
+                        tune_mono(mut v, "backup", "BACKUP", CORAL)
+                    } else if levels.capture == "Offline" || tune_mic_missing(s, ch) {
+                        tune_mono(mut v, "offline", "OFFLINE", AMBER)
+                    }
+                }
+                let action = v.style(ui.Style { font: ui.Font.sized(1.0, FONT_REGULAR),
+                    color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+                v.button_box("nameAction", tune_name(ch.source.name), .Fill, .Fill, action, .TuneInput(source.clone()))
+            }
+            tune_remove(ch, "inputRemove$source", "Remove", mut v)
+        }
+        v.row("inputPeak", ui.Box.row(8.0)) { mut v =>
+            tune_input_meter(mut v, levels.post_db)
+            v.spacer("split", .Fill, fixed(1.0))
+            tune_mono(mut v, "peak", tune_level(levels.post_db), MUTED)
+        }
+        v.on_click(.TuneInput(source.clone()))
+        slider(mut v, local, "inputGain$source", "Gain", ch.gain, "dB",
+            ValueTarget { tool: "set_input", identity: input.clone(), field: "gain_db", min: -36.0, max: 24.0, step: 1.0 }, 232.0)
+        v.row("inputActions", ui.Box.row(6.0)) { mut v =>
+            tool(mut v, "inputMute$source", "Mute", if ch.mute { CORAL } else { INK }, "set_input", "$input,${flag("mute", !ch.mute)}")
+            tool(mut v, "inputSolo$source", "Solo", if ch.solo { CORAL } else { INK }, "set_input", "$input,${flag("solo", !ch.solo)}")
+            v.spacer("split", .Fill, fixed(1.0))
+            btn(mut v, "inputTune$source", "Tune", if selected && local.tune == .Effects { CORAL } else { INK },
+                .Hug, .TuneInput(source.clone()))
+            btn(mut v, "inputEdit$source", "Edit", if selected && local.tune == .Input { CORAL } else { INK },
+                .Hug, .EditInput(source.clone()))
+        }
+        if tune_virtual_output(s) is .Some(j) { tune_mic_send(s, ch, j, mut v) }
+    }
+}
+
+fn tune_input_meter(mut v: ui.View<Msg>, value: f64) {
+    let style = v.style(ui.Style { bg: .Some(color(0x353641)), radius: 3.5 })
+    let width = meter_ratio_tune(value) * 160.0
+    v.row("meter", ui.Box { w: fixed(160.0), h: fixed(7.0), style }) { mut v =>
+        if width > 0.0 {
+            let bar = v.style(ui.Style { bg: .Some(color(if value > -0.63 { CORAL } else { MINT })), radius: 3.5 })
+            v.rect("level", ui.Box { w: fixed(width), h: fixed(7.0), style: bar })
+        }
+    }
+}
+
+fn meter_ratio_tune(level: f64) -> f32 {
+    if !std.f64.is_finite(level) { return 0.0 }
+    std.num.clamp<f64>((level + 60.0) / 60.0, 0.0, 1.0).to_f32()
+}
+
+fn tune_mic_send(s: State, ch: mixmodel.Channel, j: u64, mut v: ui.View<Msg>) {
+    let enabled = routed(ch, j)
+    let patch = send_patch(s, ch, j, !enabled)
+    v.row("micSendRow", ui.Box.row(10.0)) { mut v =>
+        text_at(mut v, "sendName", "Send to Faderbird Mic", 13.0, FONT_MEDIUM, if enabled { INK } else { MUTED })
+        tune_mono(mut v, "sendState", if enabled { "ON" } else { "OFF" }, if enabled { MINT } else { MUTED })
+        if !enabled && ch.fallback.is_some() && patch.expected_capture.is_none() {
+            tune_hug(mut v, "review", "Check", 12.0, FONT_MEDIUM, AMBER)
+        } else {
+            let request = send_batch([patch.clone()])
+            let msg = if !enabled && (s.mix is .Live || ch.fallback.is_some()) {
+                Msg.Confirm(Confirmation { title: "Enable send", label: "Enable send",
+                    detail: "${capture_description(s, ch)} → Faderbird Mic.",
+                    action: move request })
+            } else { Msg.Send(move request) }
+            desk_switch(mut v, "micSend${ch.source.id}", "Send to Faderbird Mic", enabled, move msg)
+        }
+    }
+}
+
+fn tune_remove(ch: mixmodel.Channel, key: str, label: str, mut v: ui.View<Msg>) {
+    btn(mut v, key, label, INK, .Hug, remove_input(ch.source))
+    v.describe(0u8, "Remove ${ch.source.name}")
+}
+
+fn tune_mic_missing(s: State, ch: mixmodel.Channel) -> bool {
+    !mixmodel.media(ch.source) && !s.devices.inputs.is_empty() && !device_present(s.devices.inputs, ch.source.id)
+}
+
+fn tune_chain(local: Local, ch: mixmodel.Channel, mut v: ui.View<Msg>) {
+    v.row("chainHeader", ui.Box.row(6.0)) { mut v =>
+        heading(mut v, "Signal chain")
+        if !mixmodel.media(ch.source) && !mixmodel.cable(ch.source) {
+            btn(mut v, "openCompare", "Compare", INK, .Hug, .Go(.Compare))
+        } else {
+            let active = 0u64
+            for fx in ch.stages { if fx.on { active += 1u64 } }
+            tune_hug(mut v, "activeEffects", "$active active", 12.0, FONT_REGULAR, MUTED)
+        }
+        btn(mut v, "openPresets", "Presets", if local.tune == .Presets { CORAL } else { INK },
+            .Hug, .Tune(if local.tune == .Presets { .Effects } else { .Presets }))
+    }
+    v.scroll("effects${ch.source.id}", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+        for i in 0..ch.stages.len() { tune_chain_row(local, ch, i, mut v) }
+    }
+    note(mut v, "chainHelp", "Tuning ${ch.source.name} · Drag to reorder")
+}
+
+fn tune_chain_row(local: Local, ch: mixmodel.Channel, i: u64, mut v: ui.View<Msg>) {
+    let fx = ch.stages[i]
+    let key = "${ch.source.id}|${tune_fx_key(fx.kind)}"
+    let selected = local.tune == .Effects && local.fx == fx.kind
+    let drop = if local.chain_drag is .Some(drag) { drag.input == ch.source.id && drag.target == i && drag.from != i } else { false }
+    let bg = if drop { 0x583543 } else if selected { RED_BG } else { RAISED }
+    let style = tune_fill(mut v, bg, if selected { 0x854152 } else { bg }, 8.0)
+    let identity = effect_fields(ch.source.id, fx.kind)
+    v.row("stage$key", ui.Box { h: fixed(44.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
+        tune_clear_button(mut v, "grip$key", "⠿", DIM, 16.0, FONT_MEDIUM, fixed(26.0), 32.0, .Effect(fx.kind), "Drag to reorder")
+        v.on_drag(|ev| { chain_drag(local, ch, i, ev) })
+        if i > 0 {
+            v.on_key(.Up, ui.Mods {}, .FinishChainDrag(fx.kind,
+                .Some(action("move_effect", "$identity,\"position\":$i"))))
+        }
+        if i + 1u64 < ch.stages.len() {
+            v.on_key(.Down, ui.Mods {}, .FinishChainDrag(fx.kind,
+                .Some(action("move_effect", "$identity,\"position\":${i + 2u64}"))))
+        }
+        tune_mono(mut v, "number", tune_channel_number(i), if selected { CORAL } else { DIM })
+        tune_clear_button(mut v, "focus$key", mixmodel.label(fx.kind), if fx.on || selected { INK } else { MUTED },
+            14.0, FONT_SEMIBOLD, .Fill, 42.0, .Effect(fx.kind))
+        desk_switch(mut v, "stageToggle$key", mixmodel.label(fx.kind), fx.on,
+            .FinishChainDrag(fx.kind, .Some(action("set_effect", "$identity,${flag("enabled", !fx.on)}"))))
+    }
+}
+
+fn stage_target(from: u64, len: u64, distance: f32) -> u64 {
+    let offset = std.f32.round(distance / 49.0).to_i64()
+    std.num.clamp<i64>(from.to_i64() + offset, 0i64, (len - 1u64).to_i64()).to_u64()
+}
+
+fn chain_drag(local: Local, ch: mixmodel.Channel, index: u64, event: ui.DragEvent) -> Option<Msg> {
+    if event.kind is .Cancel { return .Some(.CancelChainDrag) }
+    let order: Vec<mixmodel.Fx> = []
+    for stage in ch.stages { order.push(stage.kind) }
+    if event.kind is .Start {
+        return .Some(.BeginChainDrag(ChainDrag { input: ch.source.id.clone(), order: move order, from: index, target: index }))
+    }
+    let .Some(drag) = local.chain_drag else { return .None }
+    if drag.input != ch.source.id || drag.order != order || drag.from != index { return .Some(.CancelChainDrag) }
+    let target = stage_target(index, order.len(), event.dy)
+    if event.kind is .Move {
+        return if target == drag.target { .None } else { .Some(.AimChainDrag(target)) }
+    }
+    let fx = order[index]
+    let request: Option<Action> = if target == index { .None } else {
+        .Some(action("move_effect", "${effect_fields(ch.source.id, fx)},\"position\":${target + 1u64}"))
+    }
+    .Some(.FinishChainDrag(fx, move request))
+}

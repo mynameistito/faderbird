@@ -1,0 +1,157 @@
+namespace faderbird
+
+@derive(Copy)
+pub enum ScanJob { Devices, Plugins, Install, Repair, OpenCli }
+
+pub enum ScanEvent {
+    Devices { result: Result<mixmodel.Devices, str>, driver_installed: bool, broadcast_detected: bool },
+    Plugins { result: Result<Vec<str>, str> },
+    Install { result: Result<(), str> },
+    Repair { result: Result<(), str> },
+    OpenCli { result: Result<(), str> },
+}
+
+priv linear struct ScanQueue {
+    jobs: std.sync.Channel<ScanJob>,
+    events: std.sync.Channel<ScanEvent>,
+}
+
+pub linear struct Discovery {
+    priv devices: ScanQueue,
+    priv plugins: ScanQueue,
+    priv drivers: ScanQueue,
+    priv cli: ScanQueue,
+}
+
+priv fn ScanQueue.new() -> ScanQueue {
+    ScanQueue { jobs: std.sync.Channel.new<ScanJob>(1), events: std.sync.Channel.new<ScanEvent>(2) }
+}
+
+priv fn ScanQueue.close(queue: ScanQueue) {
+    queue.jobs.close()
+    queue.events.close()
+}
+
+priv fn ScanQueue.release(move queue: ScanQueue) {
+    let ScanQueue { jobs, events } = move queue
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move events)
+}
+
+priv fn new_discovery() -> Discovery {
+    Discovery { devices: ScanQueue.new(), plugins: ScanQueue.new(), drivers: ScanQueue.new(), cli: ScanQueue.new() }
+}
+
+priv fn release_discovery(move worker: Discovery) {
+    let Discovery { devices, plugins, drivers, cli } = move worker
+    ScanQueue.release(move devices)
+    ScanQueue.release(move plugins)
+    ScanQueue.release(move drivers)
+    ScanQueue.release(move cli)
+}
+
+/// Enqueue without waiting. False means this queue is full or closed.
+pub fn Discovery.submit(worker: Discovery, move job: ScanJob) -> bool {
+    match job {
+        .Devices => worker.devices.jobs.try_send(move job).is_ok(),
+        .Plugins => worker.plugins.jobs.try_send(move job).is_ok(),
+        .Install | .Repair => worker.drivers.jobs.try_send(move job).is_ok(),
+        .OpenCli => worker.cli.jobs.try_send(move job).is_ok(),
+    }
+}
+
+priv fn ScanQueue.poll(queue: ScanQueue) -> Option<ScanEvent> {
+    match move queue.events.try_recv() {
+        .Ok(event) => .Some(move event),
+        .Err(_) => .None,
+    }
+}
+
+/// Return one completion without waiting.
+pub fn Discovery.poll(worker: Discovery) -> Option<ScanEvent> {
+    let devices = worker.devices.poll()
+    if devices.is_some() { return devices }
+    let drivers = worker.drivers.poll()
+    if drivers.is_some() { return drivers }
+    let cli = worker.cli.poll()
+    if cli.is_some() { return cli }
+    worker.plugins.poll()
+}
+
+priv layer DiscoveryEnv(move env: std.sys.EnvMap): std.sys.Env {
+    fn var(name: str) -> Option<str> { env.get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { env.get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { env.entries_bytes() }
+    fn arg(_index: u64) -> Option<str> { .None }
+    fn arg_bytes(_index: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotFound, path: "" } }
+}
+
+/// Keep device discovery, plug-ins, driver setup and Terminal consent independent.
+@inline
+pub fn with_discovery<R: ?Discard>(body: |Discovery| -> R from { body }) -> R from { body }
+    needs { std.tasks.Tasks, engine.Audio, virtualmic.Windows, platform.WinFiles, platform.MacDesktop,
+        std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let environment = std.sys.Env.snapshot()
+    let worker = new_discovery()
+    defer release_discovery(move worker)
+    scope {
+        let device_jobs: view std.sync.Channel<ScanJob> = worker.devices.jobs
+        let device_events: view std.sync.Channel<ScanEvent> = worker.devices.events
+        let plugin_jobs: view std.sync.Channel<ScanJob> = worker.plugins.jobs
+        let plugin_events: view std.sync.Channel<ScanEvent> = worker.plugins.events
+        let driver_jobs: view std.sync.Channel<ScanJob> = worker.drivers.jobs
+        let driver_events: view std.sync.Channel<ScanEvent> = worker.drivers.events
+        let cli_jobs: view std.sync.Channel<ScanJob> = worker.cli.jobs
+        let cli_events: view std.sync.Channel<ScanEvent> = worker.cli.events
+        let device_task = fork { provide { DiscoveryEnv(environment.clone()) } { run_scan_queue(device_jobs, device_events) } }
+        let plugin_task = fork { provide { DiscoveryEnv(environment.clone()) } { run_scan_queue(plugin_jobs, plugin_events) } }
+        let driver_task = fork { provide { DiscoveryEnv(environment.clone()) } { run_scan_queue(driver_jobs, driver_events) } }
+        let cli_task = fork { provide { DiscoveryEnv(environment.clone()) } { run_scan_queue(cli_jobs, cli_events) } }
+        let result = body(worker)
+        worker.devices.close()
+        worker.plugins.close()
+        worker.drivers.close()
+        worker.cli.close()
+        std.tasks.Task.cancel(move device_task)
+        std.tasks.Task.cancel(move plugin_task)
+        std.tasks.Task.cancel(move driver_task)
+        std.tasks.Task.cancel(move cli_task)
+        result
+    }
+}
+
+priv fn run_scan_queue(jobs: std.sync.Channel<ScanJob>, events: std.sync.Channel<ScanEvent>)
+    needs { engine.Audio, virtualmic.Windows, platform.WinFiles, platform.MacDesktop,
+        std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    while !jobs.is_closed() {
+        let received = try jobs.recv()
+        let .Ok(job) = received else { return }
+        if jobs.is_closed() || std.tasks.scope_cancelled() { return }
+        let event = run_scan(job)
+        if events.send(move event).is_err() { return }
+    }
+}
+
+priv fn run_scan(job: ScanJob) -> ScanEvent
+    needs { engine.Audio, virtualmic.Windows, platform.WinFiles, platform.MacDesktop,
+        std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    match job {
+        .Devices => .Devices {
+            result: (try engine.scan()).map_err { move error => error.message.clone() },
+            driver_installed: virtualmic.installed(),
+            broadcast_detected: gateway.broadcast_detected(),
+        },
+        .Plugins => .Plugins {
+            result: (try inserts.discover()).map_err { move error =>
+                match error {
+                    .Discovery { path } => "Could not scan for VST3 plug-ins in $path.",
+                    _ => "Could not discover VST3 plug-ins.",
+                }
+            },
+        },
+        .Install => .Install { result: (try virtualmic.setup(false)).map_err { move error => error.message.clone() } },
+        .Repair => .Repair { result: (try virtualmic.repair()).map_err { move error => error.message.clone() } },
+        .OpenCli => .OpenCli { result: (try platform.open_cli()).map_err { move error => error.message.clone() } },
+    }
+}

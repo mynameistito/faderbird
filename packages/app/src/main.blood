@@ -1,0 +1,78 @@
+namespace faderbird
+
+fn self_test() -> u8 needs { std.sys.Stdio } {
+    let report = dsp.self_test()
+    let output = report.format_text().replace("\nMode: ", "\nDesktop version: $VERSION\nMode: ")
+    std.sys.Stdio.write_out(output) catch { std.sys.IoError { .. } => return 1u8 }
+    if report.passed() { 0u8 } else { 1u8 }
+}
+
+priv bundle Application = { engine.Runtime, Desktop, Automation, platform.PosixCli, gateway.InstallerWindows,
+    std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Poll, brand.Console }
+
+priv fn open_desktop(flags: Launch) -> u8 needs { Application }
+    fails { platform.Error, library.Error, bridge.Error, gateway.UpdateError } {
+    let .Some(owner) = platform.claim_desktop()? else { return 0u8 }
+    defer platform.DesktopClaim.close(move owner)
+    let lock = gateway.DesktopUpdateLock.acquire()?
+    defer gateway.DesktopUpdateLock.release(move lock)
+    let paths = library.SettingsPaths.platform_default()?
+    let config = bridge.Config.path()?
+    let cache = gateway.update_cache_dir() ?? ""
+    let power = virtualmic.Power.open() catch {
+        virtualmic.MicError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1u8
+        },
+    }
+    defer virtualmic.Power.close(move power)
+    let signal = power.signal()
+    engine.with_worker(signal) { commands, reports_in =>
+        with_discovery { scans =>
+            gateway.with_worker(VERSION, cache) { remote =>
+                run_window(flags, paths, config, commands, reports_in, scans, remote, signal)
+            }
+        }
+    }
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { Application } {
+    try {
+        platform.dispatch_cli(args)?
+        if args.get_cloned(0) == .Some("--install-cli") {
+            brand.attach_console()
+            let detail = platform.install_cli()?
+            std.sys.Stdio.write_out("$detail\n")?
+            return 0u8
+        }
+        if args.contains("--mcp-stdio") { return bridge.stdio(bridge.Config.path()?) }
+        if args.contains("--self-test") {
+            brand.attach_console()
+            return self_test()
+        }
+        open_desktop(launch_options(args))?
+    } catch {
+        platform.Error { message } => {
+            if std.os.windows() && !args.contains("--install-cli") {
+                platform.show_launch_error(platform.Error { message })
+            } else { std.sys.Stdio.eprintln(message) }
+            1u8
+        },
+        library.Error { message } => { std.sys.Stdio.eprintln(message); 1u8 },
+        bridge.Error { message } => { std.sys.Stdio.eprintln(message); 1u8 },
+        gateway.UpdateError.LaunchFailed { message } => { std.sys.Stdio.eprintln(message); 1u8 },
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Faderbird I/O error ($kind)"); 1u8 },
+        _ => { std.sys.Stdio.eprintln("Faderbird could not open its desktop update lock."); 1u8 },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, winaudio.Win, winaudio.Com, portable.Alsa, portable.CoreAudio,
+            virtualmic.Windows, inserts.Native, gateway.InstallerWindows, bridge.ProtectData, brand.Console,
+            platform.WinFiles, platform.WinTray, platform.Registry, platform.PosixCli, platform.MacDesktop, platform.LinuxUi, platform.DarwinUi, platform.WindowsUi,
+            desk.WindowsHandle, ui.WindowHost } {
+            dispatch(std.os.args())
+        }
+    }
+}

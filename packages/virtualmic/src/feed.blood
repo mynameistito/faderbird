@@ -1,0 +1,76 @@
+namespace virtualmic
+
+pub const BLOCK_SAMPLES: u64 = 960
+pub const BLOCK_NS: u64 = 10000000
+priv const FEED_SLOTS: u64 = 16
+priv const FEED_LEAD: u64 = 2
+
+priv struct Slot {
+    stamp: Option<u64> = .None
+    data: Vec<u32> = []
+}
+
+pub struct Feed {
+    slots: Vec<Slot>
+    next: Option<u64> = .None
+}
+
+pub fn Feed.new() -> Feed {
+    let slots = Vec.with_capacity<Slot>(FEED_SLOTS)
+    for _ in 0..FEED_SLOTS { slots.push(Slot { data: Vec.with_capacity(BLOCK_SAMPLES) }) }
+    Feed { slots: move slots }
+}
+
+priv fn pcm24(value: f32) -> u32 {
+    if value.is_nan() { return 0 }
+    if value >= 1.0 { return 0x7fffff00 }
+    if value <= -1.0 { return 0x80000000 }
+    (value * 2147483648.0).to_i32().cast_unsigned() & 0xffffff00
+}
+
+pub fn Feed.clear(mut feed: Feed) {
+    feed.next = .None
+    for slot in mut feed.slots { slot.stamp = .None }
+}
+
+pub fn Feed.write(mut feed: Feed, samples: [f32], now: u64) fails { MicError } {
+    if samples.len != BLOCK_SAMPLES {
+        fail MicError { message: "Expected $BLOCK_SAMPLES interleaved samples, received ${samples.len}." }
+    }
+    let current = now / BLOCK_NS
+    let queued = feed.next ?? current
+    let next = if current > queued + 1 { current } else { queued }
+    let index = next + FEED_LEAD
+    if index >= current + FEED_SLOTS {
+        fail MicError { message: "Virtual microphone feed is full. Write one block per 10 ms." }
+    }
+    store_block(mut feed, samples, index)
+}
+
+priv fn write_recent(mut feed: Feed, samples: [f32], published: u64, now: u64) {
+    let source = published / BLOCK_NS
+    let current = now / BLOCK_NS
+    // Keep phase across short delays. A catch-up write can own the next slot
+    // even after its nominal slot has started.
+    let queued = feed.next ?? source
+    let next = if queued + FEED_LEAD <= current { source } else { queued }
+    if next > source + 1 || current >= next + FEED_LEAD { return }
+    store_block(mut feed, samples, next + FEED_LEAD)
+}
+
+priv fn store_block(mut feed: Feed, samples: [f32], index: u64) {
+    let at = index % FEED_SLOTS
+    feed.slots[at].data.clear()
+    for sample in samples { feed.slots[at].data.push(pcm24(sample)) }
+    feed.slots[at].stamp = .Some(index)
+    feed.next = .Some(index - FEED_LEAD + 1)
+}
+
+pub fn Feed.sample(feed: Feed, sample: u64) -> u32 {
+    let index = sample / BLOCK_SAMPLES
+    let slot = index % FEED_SLOTS
+    if feed.slots[slot].stamp is .Some(stamp) && stamp == index {
+        return feed.slots[slot].data[sample % BLOCK_SAMPLES]
+    }
+    0
+}

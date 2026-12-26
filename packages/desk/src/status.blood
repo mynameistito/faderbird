@@ -1,0 +1,85 @@
+namespace desk
+
+struct OutputBadge {
+    text: str
+    ink: u32
+    meter: Stereo = Stereo {}
+    signal: bool = false
+}
+
+fn mic_label(mic: Microphone) -> str {
+    if !mic.supported { return "Unavailable" }
+    if mic.busy { return if mic.installed { "Connecting…" } else { "Setting up…" } }
+    if !mic.installed { return "Setup needed" }
+    if mic.connected { "Connected" } else { "Offline" }
+}
+
+fn bus_badge(s: State, bus: mixmodel.Bus) -> OutputBadge {
+    let mic = mixmodel.is_mixer(bus.device)
+    let meter = output_meter(s, bus.device.id)
+    if s.mix is .Stopping { return OutputBadge { text: "Stopping…", ink: MUTED } }
+    if s.mix is .Live && meter.offline { return OutputBadge { text: "Offline", ink: AMBER } }
+    if mic && !s.microphone.connected { return OutputBadge { text: mic_label(s.microphone), ink: AMBER } }
+    if bus.mute { return OutputBadge { text: "Muted", ink: CORAL } }
+    if s.mix is .Live {
+        let high = std.num.max<f64>(meter.level.left_db, meter.level.right_db)
+        if high <= -90.0 { return OutputBadge { text: "Live · Quiet", ink: MUTED, meter: meter.level } }
+        return OutputBadge { text: level_db(high), ink: if high >= -0.63 { CORAL } else { MINT },
+            meter: meter.level, signal: true }
+    }
+    if s.mix is .Starting { return OutputBadge { text: "Starting…", ink: MUTED } }
+    if mic { OutputBadge { text: "Connected · Standby", ink: MINT } }
+    else { OutputBadge { text: "Standby", ink: MUTED } }
+}
+
+fn draw_badge(mut v: ui.View<Msg>, badge: OutputBadge) {
+    desk_line(mut v, "status", badge.text, 12.0, if badge.signal { FONT_MONO } else { FONT_SEMIBOLD }, badge.ink, .Hug)
+}
+
+@derive(Copy, Eq)
+enum HeaderAction { Start, Stop, Routing, Disabled }
+
+struct Header {
+    status: str
+    dot: u32
+    ink: u32 = MUTED
+    label: str
+    action: HeaderAction
+}
+
+fn header_status(s: State) -> Header {
+    let main = mixmodel.main_output(s.session)
+    let badge = if main is .Some(j) { bus_badge(s, s.session.outputs[j]) }
+        else { OutputBadge { text: "No output", ink: MUTED } }
+    if s.mix is .Live {
+        if badge.text == "Offline" {
+            return Header { status: "Live · Offline", dot: AMBER, ink: AMBER, label: "Stop mix", action: .Stop }
+        }
+        if badge.text == "Muted" {
+            return Header { status: "Live · Muted", dot: CORAL, ink: CORAL, label: "Stop mix", action: .Stop }
+        }
+        return Header { status: "Live", dot: MINT, label: "Stop mix", action: .Stop }
+    }
+    if s.mix is .Stopping || s.mix is .Starting || s.loading {
+        let label = if s.loading { "Loading…" } else if s.mix is .Stopping { "Stopping…" } else { "Starting…" }
+        return Header { status: label.clone(), dot: DIM, label, action: .Disabled }
+    }
+    let .Some(j) = main else {
+        return Header { status: "No output", dot: DIM, label: "Choose output", action: .Routing }
+    }
+    let mic = mixmodel.is_mixer(s.session.outputs[j].device)
+    if mic && !s.microphone.connected {
+        let status = mic_label(s.microphone)
+        let cta = if !s.microphone.supported { "Choose output" }
+            else if s.microphone.busy { status.clone() }
+            else if !s.microphone.installed { "Set up mic" }
+            else if std.text.ascii_lower_str(s.microphone.status).contains("repair") { "Repair mic" }
+            else { "Connect mic" }
+        return Header { status, dot: AMBER, ink: AMBER, label: cta, action: .Routing }
+    }
+    if s.session.outputs[j].mute {
+        return Header { status: if mic { "Connected · Muted" } else { "Standby · Muted" },
+            dot: CORAL, ink: CORAL, label: "Start mix", action: .Start }
+    }
+    Header { status: badge.text, dot: if mic { MINT } else { DIM }, label: "Start mix", action: .Start }
+}

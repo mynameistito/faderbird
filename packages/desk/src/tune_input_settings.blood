@@ -1,0 +1,127 @@
+namespace desk
+
+fn tune_input_settings(s: State, local: Local, ch: mixmodel.Channel, mut v: ui.View<Msg>) {
+    let source = ch.source.id
+    let input = arg("input", source)
+    v.row("inputEditorHeader", ui.Box.row(10.0)) { mut v =>
+        heading(mut v, "Input settings")
+        btn(mut v, "inputDone", "Done", INK, .Hug, .Tune(.Effects))
+    }
+    v.scroll("input-editor$source", ui.Box { h: .Fill, gap: 15.0 }) { mut v =>
+        body(mut v, "name", ch.source.name)
+        if local.mic_review is .Some(review) && review.source.id == source {
+            mic_replacement_review(s, ch, review, mut v)
+            divider(mut v, "replaceRule")
+        } else if !ch.source.id.starts_with("loopback:") && !mixmodel.cable(ch.source) {
+            tune_replace(s, local, ch, mut v)
+            divider(mut v, "replaceRule")
+        }
+        slider(mut v, local, "pan$source", "Balance", ch.pan * 100.0, "%",
+            ValueTarget { tool: "set_input", identity: input.clone(), field: "pan", min: -100.0, max: 100.0,
+                scale: 0.01, step: 1.0 }, 320.0)
+        slider(mut v, local, "delay$source", "Sync delay", ch.delay, "ms",
+            ValueTarget { tool: "set_input", identity: input.clone(), field: "delay_ms", min: 0.0, max: 1000.0,
+                step: 1.0 }, 320.0)
+        v.row("monoRow", ui.Box.row(10.0)) { mut v =>
+            body(mut v, "monoLabel", "Convert to mono")
+            desk_switch(mut v, "inputMono$source", "Mono", ch.mono,
+                .Send(action("set_input", "$input,${flag("mono", !ch.mono)}")))
+        }
+        divider(mut v, "monoRule")
+        if std.os.target_os() == 2u8 {
+            tune_cap(mut v, "pushKey", "PUSH KEY")
+            v.row("pushMode", ui.Box.row(10.0)) { mut v =>
+                tool(mut v, "holdTalk", "Hold to talk", if ch.talk { CORAL } else { INK }, "set_input", "$input,\"hold_to_talk\":true")
+                tool(mut v, "holdMute", "Hold to mute", if ch.talk { INK } else { CORAL }, "set_input", "$input,\"hold_to_talk\":false")
+            }
+            v.row("pushButtons", ui.Box.row(5.0)) { mut v =>
+                let names: [str; 5] = ["Off", "F7", "F8", "F9", "F10"]
+                let keys: [u8; 5] = [0, 118, 119, 120, 121]
+                for i in 0..5 {
+                    let label = names[i]
+                    tool(mut v, label, label, if ch.key == keys[i] { CORAL } else { INK }, "set_input", "$input,${arg("key", label)}")
+                }
+            }
+            divider(mut v, "pushRule")
+        }
+        tune_cap(mut v, "fallback", "FALLBACK MIC")
+        tool(mut v, "noFallback", "None", if ch.fallback.is_none() { CORAL } else { INK }, "set_input",
+            "$input,\"fallback_id\":\"none\"")
+        for device in s.devices.inputs {
+            if device.id != source && !mixmodel.cable(device) && !mixmodel.is_mixer(device) {
+                let current = if ch.fallback is .Some(d) { d.id == device.id } else { false }
+                tool(mut v, "fallback${device.id}", device.name, if current { CORAL } else { INK }, "set_input",
+                    "$input,${arg("fallback_id", device.id)}")
+            }
+        }
+        divider(mut v, "removeRule")
+        if s.mix is .Live && s.session.inputs.len() <= 1 {
+            note(mut v, "inputRemovalLiveHint", "Stop the mix before removing the last input.")
+        }
+        tune_remove(ch, "removeInput", "Remove input", mut v)
+    }
+}
+
+fn tune_replace(s: State, local: Local, ch: mixmodel.Channel, mut v: ui.View<Msg>) {
+    v.col("replaceSourceSection", ui.Box.col(8.0)) { mut v =>
+        tune_cap(mut v, "replace", "REPLACE SOURCE")
+        let is_app = mixmodel.media(ch.source)
+        if local.picker != .Replace {
+            note(mut v, "replaceHint", if is_app {
+                "Swap to another app instance while keeping this channel's tuning and mix settings."
+            } else {
+                "Swap to another microphone while keeping this channel's tuning and mix settings."
+            })
+            if s.mix is .Standby {
+                btn(mut v, "replaceSource", "Replace source", INK, .Hug, .Picker(.Replace))
+            } else {
+                note(mut v, "replaceLiveHint", "Stop the mix before replacing this source.")
+            }
+        } else {
+            note(mut v, "replaceHint", "The new source keeps tuning and mute. Review any sends before keeping them.")
+            v.row("pickerActions", ui.Box.row(6.0)) { mut v =>
+                tool(mut v, "refresh", "Refresh", INK, "list_devices")
+                btn(mut v, "cancelReplacement", "Cancel", INK, .Hug, .Picker(.None))
+            }
+            if is_app {
+                for d in s.devices.apps { tune_replace_choice(s, ch, d, mut v) }
+                for d in s.devices.paused_apps {
+                    if !device_present(s.devices.apps, d.id) { tune_replace_choice(s, ch, d, mut v) }
+                }
+            } else {
+                for d in s.devices.inputs { tune_replace_choice(s, ch, d, mut v) }
+            }
+        }
+    }
+}
+
+fn tune_replace_choice(s: State, ch: mixmodel.Channel, d: mixmodel.Device, mut v: ui.View<Msg>) {
+    if input_index(s, d.id).is_some() || mixmodel.is_mixer(d) || mixmodel.cable(d) { return }
+    let base = "${arg("input", ch.source.id)},${arg("replacement", d.id)}"
+    let names: Vec<str> = []
+    let ids: Vec<str> = []
+    for j in 0..s.session.outputs.len() {
+        if routed(ch, j) {
+            ids.push(s.session.outputs[j].device.id.clone())
+            names.push(s.session.outputs[j].device.name.clone())
+        }
+    }
+    let card = tune_fill(mut v, BG, EDGE, 9.0)
+    v.col(d.id, ui.Box { gap: 6.0, pad: ui.Insets.all(9.0), style: card }) { mut v =>
+        body(mut v, "proposed", d.name)
+        if d.name == ch.source.name { note(mut v, "id", d.id) }
+        v.row("replaceChoices", ui.Box.row(6.0)) { mut v =>
+            btn(mut v, "off", "Leave sends off", INK, .Hug, .Confirm(Confirmation {
+                title: "Replace source", label: "Replace source", detail: "${ch.source.name} → ${d.name}. All sends will be off.",
+                action: action("replace_input", base)
+            }))
+            if !ids.is_empty() {
+                btn(mut v, "keep", "Restore sends", CORAL, .Hug, .Confirm(Confirmation {
+                    title: "Replace source and restore sends", label: "Replace and restore",
+                    detail: "${d.name} will be routed to ${std.text.join(names, ", ")}.",
+                    action: action("replace_input", "$base,\"restore_sends\":true,\"expected_sends\":${std.json.encode(ids)}")
+                }))
+            }
+        }
+    }
+}

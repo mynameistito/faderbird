@@ -1,0 +1,201 @@
+namespace faderbird.pipewire
+
+priv const NAME: str = "faderbird-pipewire"
+priv const USAGE: str = "faderbird-pipewire [-h] {list,volume,run} ..."
+priv const LIST_USAGE: str = "faderbird-pipewire list [-h]"
+priv const VOLUME_USAGE: str = "faderbird-pipewire volume [-h] stream 0-100"
+priv const RUN_USAGE: str = "faderbird-pipewire run [-h] [streams ...]"
+priv const VOLUME_ERROR: str = "choose an active stream ID and a volume from 0 to 100"
+
+priv const HELP: str = """
+Opt-in Linux bridge between PipeWire-Pulse and Faderbird's ALSA mixer.
+
+positional arguments:
+  {list,volume,run}
+    list             show current playback stream IDs and volumes
+    volume           change a stream's system volume
+    run              launch with a virtual mic and optional app streams
+
+options:
+  -h, --help         show this help message and exit
+"""
+
+priv const OPTIONS: str = """
+options:
+  -h, --help  show this help message and exit
+"""
+
+priv const VOLUME_POSITIONAL: str = """
+positional arguments:
+  stream
+  0-100
+"""
+
+priv const RUN_POSITIONAL: str = """
+positional arguments:
+  streams
+"""
+
+priv enum Request {
+    Help { usage: str, text: str }
+    List
+    Volume { index: u32, percent: u32 }
+    Run { streams: Vec<u32> }
+}
+
+priv struct UsageError {
+    usage: str = USAGE
+    program: str = NAME
+    message: str
+}
+
+priv struct IntegerArgument {
+    label: str
+    usage: str
+    program: str
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    provide { std.sys.Signals.Live } {
+        execute(std.os.args())
+    }
+}
+
+priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals } {
+    try {
+        match parse(args)? {
+            .Help { usage, text } => stdout("usage: $usage\n\n$text\n")?,
+            .List => list_streams()?,
+            .Volume { index, percent } => portable.pipewire_volume(index, percent)?,
+            .Run { streams } => return portable.pipewire_run(sibling()?, [], streams)?
+        }
+        0
+    } catch {
+        UsageError { usage, program, message } => usage_error(usage, program, message),
+        portable.InvalidVolume {} => usage_error(USAGE, NAME, VOLUME_ERROR),
+        portable.Error { message } => {
+            std.sys.Stdio.eprintln("$NAME: $message")
+            1
+        }
+    }
+}
+
+priv fn usage_error(usage: str, program: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: $usage")
+    std.sys.Stdio.eprintln("$program: error: $message")
+    2
+}
+
+priv fn stdout(text: str) needs { std.sys.Stdio } fails { portable.Error } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail portable.Error { message: "Could not write to stdout" }
+    }
+}
+
+priv fn list_streams() needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { portable.Error } {
+    for stream in portable.pipewire_list()? {
+        let levels = std.text.join(stream.levels(), ",")
+        let app = stream.properties.lookup("application.name") ?? "?"
+        let media = stream.properties.lookup("media.name") ?? ""
+        stdout("${stream.index} $levels $app $media\n")?
+    }
+}
+
+priv fn sibling() -> str needs { std.sys.Process } fails { portable.Error } {
+    let executable = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => fail portable.Error { message: "Could not locate the faderbird-pipewire executable" }
+    }
+    let directory = std.path.parent(executable) catch {
+        std.NotFound { .. } => fail portable.Error { message: "Could not locate the faderbird-pipewire directory" }
+    }
+    std.path.join(directory, "faderbird")
+}
+
+priv fn help_flag(arg: str) -> bool {
+    arg == "-h" || (arg.starts_with("--h") && "--help".starts_with(arg))
+}
+
+priv fn parse(args: Vec<str>) -> Request fails { UsageError, portable.InvalidVolume } {
+    if args.is_empty() { fail UsageError { message: "the following arguments are required: command" } }
+    let command = args[0]
+    if help_flag(command) { return .Help { usage: USAGE, text: HELP } }
+    let usage = match command {
+        "list" => LIST_USAGE,
+        "volume" => VOLUME_USAGE,
+        "run" => RUN_USAGE,
+        _ => fail UsageError { message: "argument command: invalid choice: '${command}' (choose from 'list', 'volume', 'run')" }
+    }
+    let operands: Vec<str> = []
+    let extras: Vec<str> = []
+    let positional = false
+    for i in 1..args.len() {
+        let arg = args[i]
+        if !positional && arg == "--" && command != "list" {
+            positional = true
+            continue
+        }
+        if !positional && help_flag(arg) { return command_help(command, usage) }
+        if command == "list" || (!positional && option_flag(arg)) {
+            extras.push(arg.clone())
+        } else {
+            operands.push(arg.clone())
+        }
+    }
+    if command == "list" {
+        no_extras(extras)?
+        return .List
+    }
+    if command == "run" {
+        let ids = Vec.with_capacity<u32>(operands.len())
+        let stream = IntegerArgument { label: "streams", usage: RUN_USAGE, program: "$NAME run" }
+        for arg in operands { ids.push(number(arg, stream)?) }
+        no_extras(extras)?
+        return .Run { streams: ids }
+    }
+    if operands.is_empty() {
+        fail UsageError { usage: usage, program: "$NAME volume", message: "the following arguments are required: stream, 0-100" }
+    }
+    let stream = IntegerArgument { label: "stream", usage: VOLUME_USAGE, program: "$NAME volume" }
+    let index = number(operands[0], stream)?
+    if operands.len() < 2 {
+        fail UsageError { usage: usage, program: "$NAME volume", message: "the following arguments are required: 0-100" }
+    }
+    let level = IntegerArgument { label: "0-100", usage: VOLUME_USAGE, program: "$NAME volume" }
+    let percent = number(operands[1], level)?
+    for i in 2..operands.len() { extras.push(operands[i].clone()) }
+    no_extras(extras)?
+    if percent > 100 { fail portable.InvalidVolume {} }
+    .Volume { index: index, percent: percent }
+}
+
+priv fn command_help(command: str, usage: str) -> Request {
+    let text = match command {
+        "volume" => "$VOLUME_POSITIONAL\n\n$OPTIONS",
+        "run" => "$RUN_POSITIONAL\n\n$OPTIONS",
+        _ => OPTIONS
+    }
+    .Help { usage: usage.clone(), text: text }
+}
+
+priv fn option_flag(arg: str) -> bool {
+    arg.len() > 1 && arg.starts_with("-") && !std.text.is_ascii_digit(arg.byte(1))
+}
+
+priv fn no_extras(extras: Vec<str>) fails { UsageError } {
+    if !extras.is_empty() {
+        fail UsageError { message: "unrecognized arguments: ${std.text.join(extras, " ")}" }
+    }
+}
+
+priv fn number(arg: str, argument: IntegerArgument) -> u32 fails { UsageError } {
+    let value = std.num.parse_i64(arg.trim()) catch {
+        std.Malformed { .. } => fail UsageError {
+            usage: argument.usage.clone(), program: argument.program.clone(),
+            message: "argument ${argument.label}: invalid int value: '$arg'"
+        },
+        std.Overflow { .. } => return std.u32.MAX
+    }
+    // The reserved Pulse index represents integers outside the stream ID range.
+    if value < 0 || value > std.u32.MAX.to_i64() { return std.u32.MAX }
+    value.to_u32()
+}

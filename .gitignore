@@ -1,4 +1,7 @@
 /target
+/test-fixtures/
+**/.blood/
+**/blood-out/
 /dist
 .env
 .env.*

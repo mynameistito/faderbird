@@ -1,0 +1,40 @@
+namespace faderbird
+
+test "reconnect waits for a fresh Broadcast device list before restoring a saved microphone route" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-broadcast-reconnect")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = lifecycle_app(library.SettingsPaths.in_dir(temp.path()))
+        app.screen.session.outputs = [mixmodel.Bus { device: mixmodel.virtual_mic() }]
+        app.screen.session.broadcast_mix = true
+        app.meta.context.mic_connected = true
+        app.restore_nv = true
+        app.reads_mic = true
+        app.nv.transport = "HTTP"
+        app.nv.devices = std.json.Value.parse(r#"{"microphones":[{"id":"desk","name":"Desk mic","active":true}]}"#)?
+        assert broadcast_restore(mut app, false).is_none()
+        assert app.restore_nv
+
+        app.nv.devices = std.json.Value.parse(r#"{"microphones":[
+            {"id":"desk","name":"Desk mic","active":true},
+            {"id":"mix","name":"Microphone (Faderbird Mic)","active":false}
+        ]}"#)?
+        app.refresh_nv = true
+        assert broadcast_restore(mut app, false).is_none()
+        app.refresh_nv = false
+        app.reads_mic = false
+        assert broadcast_restore(mut app, false).is_none()
+        app.reads_mic = true
+        assert broadcast_restore(mut app, true).is_none()
+        app.meta.context.mic_connected = false
+        assert broadcast_restore(mut app, false).is_none()
+        app.meta.context.mic_connected = true
+        assert app.restore_nv
+        assert broadcast_restore(mut app, false) is .Some(.Device { kind: .Microphone, id }) && id == "mix"
+        // The intent is consumed only after the worker accepts the job, or the route is confirmed.
+        assert app.restore_nv
+        app.nv = network_broadcast_fixture()?
+        assert broadcast_restore(mut app, true).is_none()
+        assert !app.restore_nv
+    }
+}

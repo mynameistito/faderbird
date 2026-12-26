@@ -1,0 +1,168 @@
+namespace desk
+
+test "profile overwrite and deletion confirmations expire after a same-name replacement" {
+    for overwrite in [false, true] {
+        for redraw in [false, true] {
+            let s = demo_state()
+            s.profiles[0].name = "Écho"
+            let local = Local { page: .Profiles, profile_name: "  éCHO  " }
+            let target = profile_entry(s.profiles[0])
+            if overwrite {
+                let submit = wf_profile_save(s, local.profile_name)
+                dispatch(s, mut local, submit)
+            } else {
+                dispatch(s, mut local, .Confirm(Confirmation {
+                    title: "Delete mix profile", detail: "Delete Écho?", label: "Delete",
+                    action: sound_action("delete_profile", "\"name\":\"Écho\",\"confirm\":true", .Profile(target.clone())),
+                }))
+            }
+            let .Some(draft) = local.confirm.clone() else { assert false; return }
+            let scene = ui.Scene.new<Msg>(local.width, local.height)
+            scene.prefer(.Instant)
+            desk_test_draw(s, local, mut scene)
+            let key = ui.Id.root().child("faderbird").child("confirmation").child("confirm").child("decision")
+                .child(profile_commit_key(draft.action).unwrap_or(""))
+            let .Some(box) = scene.rect_of(key) else { assert false; return }
+            let x = box.x + box.w / 2.0
+            let y = box.y + box.h / 2.0
+            desk_test_input(s, mut local, mut scene, .Down { x, y })
+            s.profiles[0].revision = 1
+            if redraw {
+                observe_sounds(s, mut local)
+                desk_test_draw(s, local, mut scene)
+            }
+            desk_test_input(s, mut local, mut scene, .Up { x, y })
+            assert local.confirm.is_none()
+            assert local.actions.is_empty()
+            assert local.error.contains("profile changed")
+        }
+    }
+}
+
+test "a queued Commit from a replaced profile modal cannot authorize the new modal" {
+    let s = demo_state()
+    let local = Local { page: .Profiles, profile_name: s.profiles[0].name.clone() }
+    let submit = wf_profile_save(s, local.profile_name)
+    dispatch(s, mut local, submit)
+    let .Some(old) = local.confirm.clone() else { assert false; return }
+    let .Some(old_key) = profile_commit_key(old.action) else { assert false; return }
+    s.profiles[0].revision = 1
+    observe_sounds(s, mut local)
+    let submit = wf_profile_save(s, local.profile_name)
+    dispatch(s, mut local, submit)
+    let .Some(current) = local.confirm.clone() else { assert false; return }
+    let .Some(current_key) = profile_commit_key(current.action) else { assert false; return }
+    assert current_key != old_key
+    dispatch(s, mut local, .CommitProfile(old_key))
+    dispatch(s, mut local, .Commit)
+    assert local.actions.is_empty() && local.confirm.is_some()
+    dispatch(s, mut local, .CommitProfile(current_key))
+    assert local.actions.len() == 1 && local.confirm.is_none()
+    assert sound_action_current(s, local.actions[0])
+}
+
+test "profile recall requires the reviewed revision both in the UI and when it leaves the queue" {
+    let s = demo_state()
+    let target = profile_entry(s.profiles[0])
+    let local = Local { page: .Profiles }
+    dispatch(s, mut local, .Profile(.Some(target.clone())))
+    let recall = sound_action("recall_profile", "${arg("name", target.name)},\"confirm\":true", .Profile(target.clone()))
+    dispatch(s, mut local, .Send(recall.clone()))
+    assert local.actions.len() == 1
+    s.profiles.push(Profile { name: "Other", session: s.session.clone(), revision: 1 })
+    assert sound_action_current(s, local.actions[0])
+    s.profiles[0].revision = 2
+    assert !sound_action_current(s, local.actions[0])
+    dispatch(s, mut local, .Send(recall))
+    assert local.actions.len() == 1
+    observe_sounds(s, mut local)
+    assert local.profile.is_none()
+    assert local.error.contains("review")
+}
+
+test "preset deletion and overwrite check the saved target, selected input, draft and tuning" {
+    let s = demo_state()
+    let target = preset_entry(s.presets[1])
+    let id = s.session.inputs[0].source.id
+    let local = Local { page: .Tune, tune: .Presets, input: id.clone(), preset_name: "  CLOSE MIC  " }
+    let save = sound_action("save_preset", "\"name\":\"CLOSE MIC\",\"replace\":true", .SavePreset(PresetSave {
+        draft: local.preset_name.clone(), input: id.clone(), target: .Some(target.clone()),
+        tuning: library.tuning(s.session.inputs[0]),
+    }))
+    let remove = sound_action("delete_preset", "\"name\":\"Close Mic\",\"confirm\":true",
+        .Preset { target: target.clone(), input: .None })
+    dispatch(s, mut local, .RemovePreset(.Some(target.clone())))
+    assert sound_action_local_current(s, local, remove)
+    assert sound_action_local_current(s, local, save)
+    local.preset_name = "close mic"
+    assert !sound_action_local_current(s, local, save)
+    local.preset_name = "  CLOSE MIC  "
+    local.input = s.session.inputs[1].source.id.clone()
+    assert !sound_action_local_current(s, local, save)
+    local.input = id.clone()
+    s.session.inputs[0].gain = -12.0
+    s.presets.push(Preset { name: "Other", revision: 1 })
+    assert sound_action_local_current(s, local, save)
+    s.session.inputs[0].stages[0].values[0] = 120.0
+    assert !sound_action_current(s, save)
+    assert sound_action_local_current(s, local, remove)
+    dispatch(s, mut local, .Send(remove.clone()))
+    assert local.actions.len() == 1
+    s.presets[1].name = "CLOSE MIC"
+    s.presets[1].revision = 2
+    assert !sound_action_current(s, local.actions[0])
+    dispatch(s, mut local, .Send(remove))
+    assert local.actions.len() == 1
+    assert local.error.contains("preset changed")
+}
+
+test "MCP preset focus selects Tune and exposes actions for the exact audition generation" {
+    let s = demo_state()
+    let id = s.session.inputs[1].source.id.clone()
+    let local = Local { page: .Settings }
+    request_preset_focus(mut s, id)
+    s.preview = .Some(Preview { input: id.clone(), name: "Broadcast Voice", generation: 7 })
+    observe_sounds(s, mut local)
+    assert local.input == id && local.page == .Tune && local.tune == .Presets
+    let scene = ui.Scene.new<Msg>(local.width, local.height)
+    scene.prefer(.Instant)
+    desk_test_draw(s, local, mut scene)
+    let controls = ui.Id.root().child("faderbird").child("tune").child("inspectorColumn").child("tuneInspector")
+        .child("presetPreviewCard").child("previewActions7")
+    assert scene.rect_of(controls.child("keepPresetPreview")).is_some()
+    assert scene.rect_of(controls.child("revertPresetPreview")).is_some()
+    let shown = s.preview.clone().unwrap_or(Preview { input: "", name: "" })
+    dispatch(s, mut local, .Tune(.Effects))
+    assert local.actions.len() == 1
+    assert local.actions[0].args.contains("\"keep\":false")
+    assert sound_action_current(s, local.actions[0])
+    s.preview = .Some(Preview { generation: 8, ..shown.clone() })
+    assert !sound_action_current(s, local.actions[0])
+    assert sound_action_stale_message(local.actions[0]).is_empty()
+    observe_sounds(s, mut local)
+    assert local.tune == .Effects
+    request_preset_focus(mut s, id)
+    observe_sounds(s, mut local)
+    assert local.tune == .Presets
+    let old_keep = finish_preview_action(shown, .Keep)
+    dispatch(s, mut local, .Send(old_keep))
+    assert local.actions.len() == 1
+    assert local.error.contains("audition changed")
+}
+
+test "leaving Tune cancels a local preview request before it is sent" {
+    let s = demo_state()
+    let id = s.session.inputs[0].source.id.clone()
+    let local = Local { page: .Tune, tune: .Presets, input: id.clone() }
+    let p = preset_entry(s.presets[0])
+    let preview = sound_action("preview_preset", "${arg("input", id)},${arg("name", p.name)}",
+        .Preset { target: p.clone(), input: .Some(id.clone()) })
+    dispatch(s, mut local, .Send(preview))
+    assert local.actions.len() == 1
+    dispatch(s, mut local, .Go(.Settings))
+    assert local.actions.len() == 1
+    assert local.actions[0].name == "list_devices"
+    request_preset_focus(mut s, id)
+    observe_sounds(s, mut local)
+    assert local.input == id && local.tune == .Presets
+}

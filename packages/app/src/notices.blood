@@ -1,0 +1,191 @@
+namespace faderbird
+
+priv const NOTICES_FILENAME: str = "THIRD-PARTY-NOTICES.txt"
+priv const SECTION_RULE: str = "\n========================================================================\n"
+priv const PROJECT: str = "https://github.com/mynameistito/faderbird"
+priv const NOTICE_LIMIT: u64 = 512 * 1024
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProjectRequest {
+    item: str
+    url: Option<str> = .None
+}
+
+priv fn safe_source_url(value: str) -> bool {
+    if !value.starts_with("https://") || value.len() > 4096 { return false }
+    // Keep OS openers and the URL parser on the same interpretation of the raw argument.
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte <= 32 || byte >= 127 || byte == 34 || byte == 39 || byte == 60 ||
+            byte == 62 || byte == 64 || byte == 92 || byte == 96 { return false }
+    }
+    let url = std.url.parse(value) catch { std.Malformed { .. } => return false }
+    if url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() { return false }
+    let canonical = url.href()
+    canonical == value || canonical == "$value/"
+}
+
+fn project_url(args: str, entries: Vec<desk.LicenseEntry>) -> str fails { mixmodel.Error } {
+    let request = mixmodel.arguments<ProjectRequest>(args)?
+    if request.item == "source" {
+        let source = request.url ?? ""
+        if safe_source_url(source) {
+            for entry in entries {
+                if entry.source == source { return source }
+            }
+        }
+        fail mixmodel.Error { message: "Choose a source in the license catalog." }
+    }
+    require(request.url.is_none(), "Choose a Faderbird project link.")?
+    match request.item {
+        "github" => PROJECT.clone(),
+        "guide" => "$PROJECT#readme",
+        "cli" => "$PROJECT#use-the-command-line",
+        _ => fail mixmodel.Error { message: "Choose a Faderbird project link." },
+    }
+}
+
+priv struct NoticeSection {
+    heading: str
+    sources: Vec<str>
+    text: str
+}
+
+priv fn notice_sections(parts: Vec<str>) -> Vec<NoticeSection> {
+    let sections: Vec<NoticeSection> = []
+    for i in 1..parts.len() {
+        let section = parts[i].trim()
+        let split = section.find("\n\n") catch { std.NotFound { .. } => continue }
+        let headings = section[0..split].lines()
+        let heading = headings.get_cloned(0) ?? ""
+        let sources: Vec<str> = []
+        for j in 1..headings.len() {
+            let url = headings[j].trim()
+            if safe_source_url(url) { sources.push(move url) }
+        }
+        let body = section[split + 2..section.len()].trim()
+        if !heading.is_empty() && !body.is_empty() {
+            sections.push(NoticeSection { heading: move heading, sources: move sources, text: move body })
+        }
+    }
+    sections
+}
+
+priv fn notice_subsection(text: str, heading: str) -> str {
+    let start = text.find(heading) catch { std.NotFound { .. } => return "" }
+    let end = text.find_from("\n## ", start + heading.len()) ?? text.len()
+    text[start..end].trim()
+}
+
+priv fn shared_notice(entry: desk.LicenseEntry, section: NoticeSection) -> str {
+    match entry.name {
+        "unicode-data" if section.heading.starts_with("Unicode character data") => section.text.clone(),
+        "wlr-protocols" if section.heading.starts_with("wlr-layer-shell protocol") => section.text.clone(),
+        "lzma-sdk" if section.heading == "Inno Setup LZMA2 decoder attribution" &&
+            section.text.lines().contains(entry.source) => section.text.clone(),
+        "wayland-protocols" if section.heading == "Blood upstream third-party notices" => {
+            let credit = notice_subsection(section.text, "## wayland-protocols")
+            let license = notice_subsection(section.text, "## MIT License")
+            if credit.is_empty() || license.is_empty() { return "" }
+            "$credit\n\n$license"
+        },
+        _ => {
+            if section.heading.contains("and the locked Blood packages") && entry.license == "MIT" {
+                for repository in section.sources {
+                    if entry.source.starts_with("$repository/") { return section.text.clone() }
+                }
+            }
+            ""
+        },
+    }
+}
+
+priv fn license_text(entry: desk.LicenseEntry, sections: Vec<NoticeSection>) -> str {
+    let texts: Vec<str> = []
+    for section in sections {
+        let exact = !entry.source.is_empty() && section.sources.contains(entry.source)
+        let text = if exact || section.heading.split(", ").contains(entry.id) { section.text.clone() }
+            else { shared_notice(entry, section) }
+        if !text.is_empty() && !texts.contains(text) { texts.push(move text) }
+    }
+    std.text.join(texts, "\n\n")
+}
+
+fn notice_catalog(notice_file: str, version: str, project_license: str) -> Vec<desk.LicenseEntry> {
+    let entries: Vec<desk.LicenseEntry> = []
+    let seen: Set<str> = Set.new()
+    if !project_license.trim().is_empty() {
+        let label = "Faderbird $version"
+        let _ = seen.insert(label.clone())
+        entries.push(desk.LicenseEntry {
+            id: move label, name: "Faderbird", version: version.clone(), license: "MIT",
+            source: PROJECT.clone(), text: project_license.trim(),
+        })
+    }
+    let parts = notice_file.replace("\r\n", "\n").split(SECTION_RULE)
+    let sections = notice_sections(parts)
+    let inventory = parts.get_cloned(0) ?? ""
+    let rows = false
+    for line in inventory.lines() {
+        if !rows {
+            if line.starts_with("Package | Version") { rows = true }
+            continue
+        }
+        if line.trim().is_empty() { continue }
+        let fields = line.split("\t")
+        if fields.len() != 4 || fields[0].is_empty() || fields[1].is_empty() || fields[2].is_empty() { continue }
+        let id = "${fields[0]} ${fields[1]}"
+        if !seen.insert(id.clone()) { continue }
+        let entry = desk.LicenseEntry {
+            id: move id, name: fields[0].clone(), version: fields[1].clone(), license: fields[2].clone(),
+            source: if safe_source_url(fields[3]) { fields[3].clone() } else { "" }, text: "",
+        }
+        entry.text = license_text(entry, sections)
+        entries.push(move entry)
+    }
+    entries
+}
+
+fn notice_locations(executable: str, target: std.os.Os) -> Vec<str> {
+    let flavor = if target is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let dir = std.path.parent_in(flavor, executable) ?? ""
+    let relative = match target {
+        .MacOs => "../Resources/$NOTICES_FILENAME",
+        .Linux => "../share/doc/faderbird/$NOTICES_FILENAME",
+        _ => NOTICES_FILENAME.clone(),
+    }
+    let locations: Vec<str> = []
+    if !dir.is_empty() {
+        locations.push(std.path.join_in(flavor, dir, relative))
+        if !(target is .Windows) { locations.push(std.path.join_in(flavor, dir, NOTICES_FILENAME)) }
+        locations.push(std.path.join_in(flavor, dir, "../../$NOTICES_FILENAME"))
+    }
+    locations.push(NOTICES_FILENAME.clone())
+    if target is .Linux { locations.push("/usr/share/doc/faderbird/$NOTICES_FILENAME") }
+    locations
+}
+
+fn notice_path() -> str needs { std.sys.Fs, std.sys.Process } {
+    let executable = std.sys.Process.self_path() ?? ""
+    for path in notice_locations(executable, std.os.target()) {
+        let stat = try std.sys.Fs.stat(path)
+        if stat is .Ok(info) && info.kind is .File { return path.clone() }
+    }
+    ""
+}
+
+priv fn read_notice(path: str) -> str needs { std.sys.Fs } {
+    let result = try std.sys.Fs.read_regular_bounded_nofollow(path, NOTICE_LIMIT)
+    let .Ok(bytes) = result else { return "" }
+    bytes.to_str() ?? ""
+}
+
+fn load_licenses(mut app: App) needs { std.sys.Process, std.sys.Fs } {
+    let path = notice_path()
+    if path.is_empty() { return }
+    let flavor = std.path.host_flavor()
+    let folder = std.path.parent_in(flavor, path) ?? ""
+    let project_license = read_notice(std.path.join_in(flavor, folder, "LICENSE"))
+    app.screen.licenses = notice_catalog(read_notice(path), VERSION, project_license)
+}

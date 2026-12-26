@@ -1,0 +1,68 @@
+namespace brand
+
+test "junction reparse data records UTF-16 lengths and preserves local drive spelling" {
+    let target = r"C:\Temporary Folder\Māia"
+    let data = junction_buffer(target)?
+    let substitute = wide(r"\??\C:\Temporary Folder\Māia")
+    let display = wide(target)
+    assert dword(data, 0) == MOUNT_POINT
+    assert word(data, 4).to_u64() == data.len() - 8
+    assert word(data, 8) == 0
+    assert word(data, 10).to_u64() == (substitute.len() - 1) * 2
+    assert word(data, 12).to_u64() == substitute.len() * 2
+    assert word(data, 14).to_u64() == (display.len() - 1) * 2
+    for index in 0..substitute.len() {
+        assert word(data, 16 + index * 2) == substitute[index]
+    }
+    for index in 0..display.len() {
+        assert word(data, 16 + substitute.len() * 2 + index * 2) == display[index]
+    }
+    assert (try junction_buffer(r"\\remote\share\folder")).is_err()
+    assert (try junction_buffer("relative/path")).is_err()
+}
+
+test "native junction redirects reads and leaves a preexisting entry intact" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { Windows } {
+            if std.os.target() is .Windows {
+                let temp = std.r#test.TempDir.with_prefix("faderbird junction proof")?
+                defer std.r#test.TempDir.close_quiet(move temp)
+                let real = std.path.join_in(.Windows, temp.path(), "Māia physical")
+                let junction = std.path.join_in(.Windows, temp.path(), "Māia junction")
+                std.sys.Fs.make_dir_all(real)?
+                std.sys.write_text(std.path.join_in(.Windows, real, "fixture.txt"), "junction fixture")?
+                assert (try create_junction(junction, "$real-missing")).is_err()
+                assert !std.sys.Fs.exists(junction)?
+                create_junction(junction, real)?
+                defer { let _ = Windows.remove_directory(native_path(junction)) }
+                assert std.sys.Fs.read_text(std.path.join_in(.Windows, junction, "fixture.txt"))? == "junction fixture"
+                assert (try create_junction(junction, real)).is_err()
+                assert std.sys.Fs.read_text(std.path.join_in(.Windows, junction, "fixture.txt"))? == "junction fixture"
+            } else {
+                assert (try create_junction("", "")).is_err()
+            }
+        }
+    }
+}
+
+test "native shell link writes a shortcut to an explicit temporary destination" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { Windows } {
+            if std.os.target() is .Windows {
+                let temp = std.r#test.TempDir.with_prefix("faderbird shortcut proof")?
+                defer std.r#test.TempDir.close_quiet(move temp)
+                let target = std.path.join_in(.Windows, temp.path(), "Faderbird Māia.exe")
+                let shortcut = std.path.join_in(.Windows, temp.path(), "Faderbird.lnk")
+                std.sys.write_text(target, "shortcut reference fixture")?
+                save_shortcut(shortcut, target, temp.path())?
+                let link = std.sys.Fs.read(shortcut)?
+                assert link.len() >= 76
+                assert dword(link, 0) == 76 && dword(link, 4) == SHELL_LINK[0]
+                save_shortcut(shortcut, target, temp.path())?
+                assert std.sys.Fs.read_text(target)? == "shortcut reference fixture"
+            } else {
+                assert (try save_shortcut("", "", "")).is_err()
+            }
+        }
+    }
+}

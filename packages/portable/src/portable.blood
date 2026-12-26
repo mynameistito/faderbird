@@ -1,0 +1,239 @@
+namespace portable
+
+pub const RATE: u32 = 48000
+pub const FRAMES: u64 = 480
+pub const SAMPLES: u64 = 960
+
+pub struct Error {
+    message: str
+}
+
+pub linear struct Source {
+    priv handle: u64
+    priv block: Vec<f32>
+    priv filled: u64
+    priv bridge: BridgeCapture = .Direct
+}
+
+pub linear struct Sink {
+    priv handle: u64
+    priv queue: PlaybackQueue
+    priv submitted: u64 = 0
+    priv watch: PlaybackWatch = PlaybackWatch {}
+}
+
+priv const PLAYBACK_SAMPLES: u64 = SAMPLES * 8
+priv const PLAYBACK_STALL_NS: u64 = 1000000000
+
+priv struct PlaybackQueue {
+    samples: Vec<f32> = []
+    head: u64 = 0
+    end: u64 = 0
+}
+
+@derive(Copy)
+priv struct PlaybackWatch {
+    progress: u64 = 0
+    since: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct PlaybackPoll {
+    ready: bool = false
+    drained: bool = false
+    progress: u64 = 0
+}
+
+pub fn scan() -> mixmodel.Devices needs { Alsa, CoreAudio, std.Unsafe, std.sys.Env } fails { Error } {
+    if std.os.target() is .Linux { return alsa_scan() }
+    if std.os.target() is .MacOs { return mac_scan()? }
+    mixmodel.Devices {}
+}
+
+/// Use the same native thread for opening, processing, and closing a Core Audio stream.
+pub fn open_input(d: mixmodel.Device) -> Source needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    let handle = open_device(d, true)?
+    let bridge: BridgeCapture = if d.id == "alsa:$APPS_PCM" { .Priming } else { .Direct }
+    Source { handle, block: silent_block(), filled: 0, bridge }
+}
+
+pub fn open_output(d: mixmodel.Device) -> Sink needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    let handle = open_device(d, false)?
+    let queue = if std.os.target() is .Linux { playback_queue(d.id) } else { PlaybackQueue {} }
+    Sink { handle: handle, queue: queue }
+}
+
+/// Leave samples intact until a complete stereo block is available.
+pub fn read(mut src: Source, mut samples: Vec<f32>) -> bool needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    check_block(samples.len())?
+    if std.os.target() is .Linux {
+        return alsa_read(mut src, mut samples)?
+    }
+    if std.os.target() is .MacOs {
+        return mac_read(src.handle, mut samples)?
+    }
+    false
+}
+
+/// Count complete and partial frames on a live private Apps-to-Mix route.
+pub fn bridge_frames(src: Source, output: mixmodel.Device) -> Option<u64> needs { Alsa, std.Unsafe } {
+    if std.os.target() is .Linux && src.bridge is .Live && output.id == "alsa:$MIX_PCM" {
+        provide { Alsa } {
+            // Let the normal capture path handle errors and recovery.
+            let available = Alsa.pcm_available(src.handle)
+            if available >= 0 { return .Some(src.filled / 2 + available.to_u64()) }
+        }
+    }
+    .None
+}
+
+/// Count capture frames already buffered when a muted input is reopened.
+pub fn blocked_on_reopen(mut src: Source) -> u64 needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    if std.os.target() is .Linux { return alsa_capture_pending(mut src)? }
+    if std.os.target() is .MacOs { return mac_capture_pending(src.handle)? }
+    0
+}
+
+/// Submit what fits from a stereo block and return the count of dropped frames.
+pub fn write(mut sink: Sink, samples: Vec<f32>) -> u64
+    needs { Alsa, CoreAudio, std.Unsafe, std.sys.Clock } fails { Error } {
+    check_block(samples.len())?
+    let dropped = if std.os.target() is .Linux {
+        alsa_write(mut sink, samples)?
+    } else if std.os.target() is .MacOs {
+        mac_write(sink.handle, samples)?
+    } else {
+        fail Error { message: "Portable audio is available on Linux and macOS" }
+    }
+    if dropped > 0 { let _ = playback_poll(mut sink, false)? }
+    dropped
+}
+
+/// Service pending playback and report capacity for one more stereo block.
+pub fn ready(mut sink: Sink) -> bool needs { Alsa, CoreAudio, std.Unsafe, std.sys.Clock } fails { Error } {
+    playback_poll(mut sink, false)?.ready
+}
+
+/// Service pending playback and return true once the submitted audio has drained.
+pub fn pump(mut sink: Sink) -> bool needs { Alsa, CoreAudio, std.Unsafe, std.sys.Clock } fails { Error } {
+    playback_poll(mut sink, true)?.drained
+}
+
+priv fn playback_poll(mut sink: Sink, drain: bool) -> PlaybackPoll
+    needs { Alsa, CoreAudio, std.Unsafe, std.sys.Clock } fails { Error } {
+    let status = if std.os.target() is .Linux {
+        alsa_playback_poll(mut sink, drain)?
+    } else if std.os.target() is .MacOs {
+        mac_playback_poll(sink.handle)?
+    } else {
+        fail Error { message: "Portable audio is available on Linux and macOS" }
+    }
+    let idle = status.drained && (drain || status.ready)
+    watch_playback(mut sink.watch, status.progress, idle, std.sys.Clock.now())?
+    status
+}
+
+priv fn watch_playback(mut watch: PlaybackWatch, progress: u64, idle: bool, now: u64) fails { Error } {
+    if idle {
+        watch.since = .None
+    } else if progress > watch.progress || watch.since.is_none() {
+        watch.since = .Some(now)
+    } else if now >= (watch.since ?? now) + PLAYBACK_STALL_NS {
+        fail Error { message: "Playback stalled" }
+    }
+    watch.progress = std.num.max(watch.progress, progress)
+}
+
+pub fn close_input(move src: Source) needs { Alsa, CoreAudio, std.Unsafe } {
+    let Source { handle, .. } = move src
+    close_device(handle)
+}
+
+pub fn close_output(move sink: Sink) needs { Alsa, CoreAudio, std.Unsafe } {
+    let Sink { handle, .. } = move sink
+    close_device(handle)
+}
+
+/// Global push keys are unavailable on the portable backend.
+pub fn pressed(_key: u8) -> bool {
+    false
+}
+
+priv fn open_device(d: mixmodel.Device, input: bool) -> u64 needs { Alsa, CoreAudio, std.Unsafe } fails { Error } {
+    if std.os.target() is .Linux { return alsa_open(d, input)? }
+    if std.os.target() is .MacOs { return mac_open(d, input)? }
+    fail Error { message: "Portable audio is available on Linux and macOS" }
+}
+
+priv fn close_device(handle: u64) needs { Alsa, CoreAudio, std.Unsafe } {
+    if std.os.target() is .Linux {
+        alsa_close(handle)
+    } else if std.os.target() is .MacOs {
+        mac_close(handle)
+    }
+}
+
+priv fn silent_block() -> Vec<f32> {
+    let samples = Vec.with_capacity<f32>(SAMPLES)
+    for _ in 0..SAMPLES { samples.push(0.0) }
+    samples
+}
+
+priv fn playback_queue(id: str) -> PlaybackQueue {
+    let samples = Vec.with_capacity<f32>(PLAYBACK_SAMPLES)
+    for _ in 0..PLAYBACK_SAMPLES { samples.push(0.0) }
+    // Leave 30 ms ahead of the first mix so PipeWire can play through a late worker wakeup.
+    let end = if id == "alsa:$MIX_PCM" { 3 * SAMPLES } else { 0 }
+    PlaybackQueue { samples, end }
+}
+
+priv fn queued_samples(queue: PlaybackQueue) -> u64 {
+    queue.end - queue.head
+}
+
+priv fn playback_prefix(pending: u64, limit: u64) -> u64 {
+    std.num.min(SAMPLES, limit - pending)
+}
+
+priv fn enqueue_samples(mut queue: PlaybackQueue, samples: Vec<f32>) -> u64 {
+    let pending = queued_samples(queue)
+    let count = playback_prefix(pending, PLAYBACK_SAMPLES)
+    if queue.end + count > PLAYBACK_SAMPLES {
+        for i in 0..pending { queue.samples[i] = queue.samples[queue.head + i] }
+        queue.head = 0
+        queue.end = pending
+    }
+    for i in 0..count { queue.samples[queue.end + i] = samples[i] }
+    queue.end += count
+    (SAMPLES - count) / 2
+}
+
+priv fn consume_samples(mut queue: PlaybackQueue, samples: u64) {
+    queue.head += samples
+    if queue.head == queue.end {
+        queue.head = 0
+        queue.end = 0
+    }
+}
+
+priv fn check_block(n: u64) fails { Error } {
+    if n != SAMPLES { fail Error { message: "Expected 960 interleaved stereo samples" } }
+}
+
+priv fn headphone(name: str) -> bool {
+    let s = std.text.lower(name)
+    (s.contains("headphone") || s.contains("headset") || s.contains("earbud")) &&
+        !(s.contains("virtual") || s.contains("monitor") || s.contains("sink"))
+}
+
+priv fn add_device(mut devices: mixmodel.Devices, d: mixmodel.Device, input: bool, output: bool) {
+    if input && !has_device(devices.inputs, d.id) { devices.inputs.push(d.clone()) }
+    if output && !has_device(devices.outputs, d.id) {
+        if headphone(d.name) { devices.headphones.push(d.id.clone()) }
+        devices.outputs.push(d.clone())
+    }
+}
+
+priv fn has_device(devices: Vec<mixmodel.Device>, id: str) -> bool {
+    for device in devices { if device.id == id { break true } } else { false }
+}

@@ -1,0 +1,336 @@
+namespace library
+
+pub const PROFILE_FORMAT_VERSION: u64 = 1
+
+pub struct Profile {
+    name: str
+    session: mixmodel.Session
+    revision: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ProfileRecord {
+    name: str
+    session: std.json.Value
+}
+
+@derive(std.Json)
+priv struct ProfileDocument {
+    version: u64
+    profiles: Vec<ProfileRecord>
+}
+
+@derive(std.Json)
+pub struct SaveSummary {
+    name: str
+    replaced: bool
+    excluded_apps: u64
+    bypassed_plugins: u64
+}
+
+pub fn Profile.validate_name(name: str) fails { Error } {
+    if !name_valid(name) { fail Error { message: "Enter a profile name of 1–32 characters." } }
+}
+
+priv fn validate_snapshot(session: mixmodel.Session) fails { Error } {
+    try { mixmodel.validate_snapshot(session)? } catch {
+        mixmodel.Error { message } => fail Error { message },
+    }
+}
+
+priv fn sanitize_profile(session: mixmodel.Session) -> (mixmodel.Session, u64, u64) {
+    let saved = session.clone()
+    saved.inputs = session.inputs.filter { ch => !app_source(ch.source) }
+    let excluded_apps = session.inputs.len() - saved.inputs.len()
+    saved.broadcast_mix = false
+    for bus in mut saved.outputs {
+        if mixmodel.is_mixer(bus.device) { bus.device = mixmodel.virtual_mic() }
+    }
+    let bypassed: u64 = 0
+    for ch in mut saved.inputs {
+        if ch.fallback is .Some(device) {
+            if app_source(device) { ch.fallback = .None }
+        }
+        if mixmodel.active(ch, .Plugin) { bypassed += 1 }
+        mixmodel.bypass_plugin(mut ch)
+    }
+    (saved, excluded_apps, bypassed)
+}
+
+pub fn Profile.snapshot(session: mixmodel.Session) -> (mixmodel.Session, u64, u64) fails { Error } {
+    let (saved, excluded_apps, bypassed) = sanitize_profile(session)
+    if saved.inputs.is_empty() && saved.outputs.is_empty() {
+        fail Error { message: "Add at least one persistent source or destination before saving a profile. App audio is session-only." }
+    }
+    validate_snapshot(saved)?
+    (saved, excluded_apps, bypassed)
+}
+
+pub fn Profile.matches_session(profile: Profile, session: mixmodel.Session) -> bool {
+    let (clean, _, _) = sanitize_profile(session)
+    let saved = profile.session
+    if saved.reference != clean.reference || saved.broadcast_mix != clean.broadcast_mix ||
+        saved.outputs.len() != clean.outputs.len() || saved.inputs.len() != clean.inputs.len()
+    {
+        return false
+    }
+    for i in 0..saved.outputs.len() {
+        let a = saved.outputs[i]
+        let b = clean.outputs[i]
+        if a.device != b.device || a.gain != b.gain || a.mute != b.mute ||
+            a.mode != b.mode || a.duck_db != b.duck_db
+        {
+            return false
+        }
+    }
+    for i in 0..saved.inputs.len() {
+        if !same_channel(saved.inputs[i], clean.inputs[i]) { return false }
+    }
+    true
+}
+
+priv fn same_channel(a: mixmodel.Channel, b: mixmodel.Channel) -> bool {
+    a.source == b.source && a.fallback == b.fallback && a.gain == b.gain &&
+        a.pan == b.pan && a.delay == b.delay && a.mute == b.mute && a.solo == b.solo &&
+        a.mono == b.mono && same_stages(a.stages, b.stages) &&
+        a.sends == b.sends && a.send_gain == b.send_gain && a.plugin == b.plugin &&
+        a.controls == b.controls && a.key == b.key && a.talk == b.talk
+}
+
+pub struct Profiles {
+    priv path: str
+    priv saved: Vec<Profile> = []
+    priv warning: Option<str> = .None
+    priv last_revision: u64 = 0
+}
+
+priv fn read_profiles(path: str) -> Vec<Profile> needs { std.sys.Fs } fails { Error } {
+    let .Some(json) = read_optional_text(path)? else { return [] }
+    let doc = try { std.json.decode<ProfileDocument>(json)? } catch {
+        std.json.Bad { .. } => fail Error { message: "Invalid profile JSON." },
+    }
+    if doc.version != PROFILE_FORMAT_VERSION {
+        fail Error { message: "Unsupported profiles.json version ${doc.version} (expected $PROFILE_FORMAT_VERSION)." }
+    }
+    let saved: Vec<Profile> = []
+    let names: Set<str> = Set.new()
+    for entry in doc.profiles {
+        Profile.validate_name(entry.name)?
+        if !names.insert(name_key(entry.name)) {
+            fail Error { message: "Duplicate profile name: ${entry.name}" }
+        }
+        let session = try { mixmodel.decode_snapshot(std.json.encode(entry.session))? } catch {
+            mixmodel.Error { message } => fail Error { message },
+        }
+        session.broadcast_mix = false
+        saved.push(Profile { name: entry.name.clone(), session })
+    }
+    saved
+}
+
+pub fn Profiles.open(path: str) -> Profiles needs { std.sys.Fs } {
+    let library = Profiles { path: path.clone() }
+    try { library.saved = read_profiles(path)? } catch {
+        Error { message } => library.warning = .Some("Cannot read profiles.json. $message"),
+    }
+    library
+}
+
+pub fn Profiles.problem(library: Profiles) -> Option<str> { library.warning.clone() }
+pub fn Profiles.items(library: Profiles) -> Vec<Profile> { library.saved.clone() }
+pub fn Profiles.len(library: Profiles) -> u64 { library.saved.len() }
+pub fn Profiles.is_empty(library: Profiles) -> bool { library.saved.is_empty() }
+
+pub fn Profiles.find(library: Profiles, name: str) -> Option<Profile> {
+    let key = name_key(name)
+    for profile in library.saved {
+        if name_key(profile.name) == key { return .Some(profile.clone()) }
+    }
+    .None
+}
+
+priv fn encode_profiles(profiles: Vec<Profile>) -> str {
+    let json = "{\"version\":$PROFILE_FORMAT_VERSION,\"profiles\":["
+    for i in 0..profiles.len() {
+        if i > 0 { json.push(",") }
+        let entry = profiles[i]
+        json.push("{\"name\":${std.json.encode(entry.name)},\"session\":${mixmodel.encode(entry.session)}}")
+    }
+    json.push("]}")
+    json
+}
+
+priv fn commit_profiles(mut library: Profiles, move profiles: Vec<Profile>) needs { std.sys.Fs } fails { Error } {
+    if library.warning.is_some() {
+        fail Error { message: "Repair or remove profiles.json and reopen Faderbird before saving profiles." }
+    }
+    write_json(library.path, encode_profiles(profiles))?
+    library.saved = move profiles
+}
+
+pub fn Profiles.save(mut library: Profiles, session: mixmodel.Session, name: str, replace: bool) -> SaveSummary
+    needs { std.sys.Fs } fails { Error }
+{
+    let trimmed = trim_name(name)
+    Profile.validate_name(trimmed)?
+    let existing = library.find(trimmed)
+    if existing is .Some(profile) && !replace {
+        fail Error { message: "A profile named \"${profile.name}\" already exists. Confirm overwrite or choose another name." }
+    }
+    let (snapshot, excluded_apps, bypassed_plugins) = Profile.snapshot(session)?
+    let revision = std.u64.wrapping_add(library.last_revision, 1)
+    let next: Vec<Profile> = [Profile { name: trimmed.clone(), session: snapshot, revision }]
+    let key = name_key(trimmed)
+    for profile in library.saved {
+        if name_key(profile.name) != key { next.push(profile.clone()) }
+    }
+    commit_profiles(mut library, move next)?
+    library.last_revision = revision
+    SaveSummary { name: trimmed, replaced: existing.is_some(), excluded_apps, bypassed_plugins }
+}
+
+pub fn Profiles.remove(mut library: Profiles, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(old) = library.find(name) else { fail Error { message: "Unknown profile." } }
+    let remaining = library.saved.filter { profile => profile.name != old.name }
+    commit_profiles(mut library, move remaining)?
+    old.name
+}
+
+pub fn Profiles.prepare_recall(library: Profiles, name: str) -> mixmodel.Session fails { Error } {
+    let .Some(profile) = library.find(name) else { fail Error { message: "Unknown profile." } }
+    let next = profile.session.clone()
+    next.broadcast_mix = false
+    for ch in mut next.inputs { mixmodel.bypass_plugin(mut ch) }
+    validate_snapshot(next)?
+    next
+}
+
+pub struct ProfileSourceReview {
+    name: str
+    kind: str
+    available: bool
+    gain: f64
+    mute: bool
+    solo: bool
+    active_effects: u64
+    hotkey: Option<str>
+    fallback: Option<(str, bool)>
+    sends: Vec<str>
+    has_plugin: bool
+}
+
+@derive(std.Json)
+pub struct ProfileDestinationReview {
+    name: str
+    is_mixer: bool
+    available: bool
+    gain: f64
+    duck_db: f64
+    mute: bool
+    mode: mixmodel.OutputMode
+    send_count: u64
+}
+
+@derive(std.Json)
+pub struct ProfileReferenceReview {
+    name: str
+    available: bool
+}
+
+pub struct ProfileReview {
+    sources: Vec<ProfileSourceReview> = []
+    destinations: Vec<ProfileDestinationReview> = []
+    reference: Option<ProfileReferenceReview> = .None
+    missing_sources: u64 = 0
+    missing_fallbacks: u64 = 0
+    missing_destinations: u64 = 0
+    missing_reference: bool = false
+    bypassed_plugins: u64 = 0
+}
+
+pub fn ProfileReview.missing_count(review: ProfileReview) -> u64 {
+    review.missing_sources + review.missing_fallbacks + review.missing_destinations +
+        (if review.missing_reference { 1 } else { 0 })
+}
+
+priv fn has_device(devices: Vec<mixmodel.Device>, id: str) -> bool {
+    for device in devices {
+        if device.id == id { return true }
+    }
+    false
+}
+
+priv fn push_key(ch: mixmodel.Channel) -> Option<str> {
+    let key = match ch.key {
+        118 => "F7",
+        119 => "F8",
+        120 => "F9",
+        121 => "F10",
+        _ => return .None,
+    }
+    .Some(if ch.talk { "Hold $key to talk" } else { "Hold $key to mute" })
+}
+
+@derive(Copy)
+pub struct ProfileReviewOptions {
+    virtual_mic_available: bool = false
+    native_playback_capture: bool = false
+}
+
+/// The backend supplies support for system loopback/echo-reference capture and virtual mic availability.
+pub fn Profile.review(profile: Profile, devices: mixmodel.Devices, options: ProfileReviewOptions) -> ProfileReview {
+    let review = ProfileReview {}
+    let loopbacks: Set<str> = Set.new()
+    if options.native_playback_capture {
+        for device in devices.outputs {
+            if mixmodel.playback(device) && !mixmodel.cable(device) {
+                let _ = loopbacks.insert("loopback:${device.id}")
+            }
+        }
+    }
+    for ch in profile.session.inputs {
+        let playback = ch.source.id.starts_with("loopback:")
+        let available = if playback { loopbacks.contains(ch.source.id) } else { has_device(devices.inputs, ch.source.id) }
+        if !available { review.missing_sources += 1 }
+        let fallback: Option<(str, bool)> = if ch.fallback is .Some(device) {
+            let online = has_device(devices.inputs, device.id)
+            if !online { review.missing_fallbacks += 1 }
+            .Some((device.name.clone(), online))
+        } else { .None }
+        let sends: Vec<str> = []
+        for i in 0..std.num.min(profile.session.outputs.len(), ch.sends.len()) {
+            if ch.sends[i] { sends.push(profile.session.outputs[i].device.name.clone()) }
+        }
+        let active_effects: u64 = 0
+        for stage in ch.stages {
+            if stage.on { active_effects += 1 }
+        }
+        let has_plugin = ch.plugin.is_some()
+        if has_plugin { review.bypassed_plugins += 1 }
+        review.sources.push(ProfileSourceReview {
+            name: ch.source.name.clone(), kind: if playback { "PLAYBACK" } else { "MIC" },
+            available, gain: ch.gain, mute: ch.mute, solo: ch.solo, active_effects,
+            hotkey: push_key(ch), fallback, sends, has_plugin,
+        })
+    }
+    for i in 0..profile.session.outputs.len() {
+        let bus = profile.session.outputs[i]
+        let is_mixer = mixmodel.is_mixer(bus.device)
+        let available = if is_mixer { options.virtual_mic_available } else { has_device(devices.outputs, bus.device.id) }
+        if !available { review.missing_destinations += 1 }
+        let send_count: u64 = 0
+        for ch in profile.session.inputs {
+            if i < ch.sends.len() && ch.sends[i] { send_count += 1 }
+        }
+        review.destinations.push(ProfileDestinationReview {
+            name: bus.device.name.clone(), is_mixer, available,
+            gain: bus.gain, duck_db: bus.duck_db, mute: bus.mute, mode: bus.mode, send_count,
+        })
+    }
+    if profile.session.reference is .Some(device) {
+        let available = options.native_playback_capture && has_device(devices.outputs, device.id)
+        review.missing_reference = !available
+        review.reference = .Some(ProfileReferenceReview { name: device.name.clone(), available })
+    }
+    review
+}

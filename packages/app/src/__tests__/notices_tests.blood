@@ -1,0 +1,108 @@
+namespace faderbird
+
+priv const FIXTURE_ROOT: str = "https://github.com/anomalyco/blood/tree/example"
+priv const FIXTURE_PACKAGE: str = "https://github.com/anomalyco/blood/tree/example/pkg/ui"
+priv const FIXTURE_SOURCE: str = "https://example.test/a"
+
+priv fn sample_notices() -> str {
+    let rows = "Faderbird third-party notices\n\nPackage | Version | License expression | Corresponding source\n\n"
+    rows.push("ui\t0.1.0\tMIT\t$FIXTURE_PACKAGE\n")
+    rows.push("wayland-protocols\tsnapshot\tMIT\t$FIXTURE_ROOT/pkg/ui/linux/third_party\n")
+    rows.push("example\t1.0\tMIT\t$FIXTURE_SOURCE\n")
+    rows.push("example\t2.0\tZlib\thttps://example.test/b\n")
+    rows.push("malformed\t1.0\tMIT\thttps://example.test@redirect.test/\n")
+    rows.push("unicode-data\tsnapshot\tUnicode-3.0\t$FIXTURE_ROOT/std\n")
+    rows.push(SECTION_RULE)
+    rows.push("Blood 0.0.22 and the locked Blood packages (MIT)\n$FIXTURE_ROOT\n\nBlood MIT text")
+    rows.push(SECTION_RULE)
+    rows.push("Blood upstream third-party notices\n\n## wayland-protocols — MIT License\nWayland copyright\n\n## MIT License\nWayland MIT text\n\n## Other License\nUnrelated text")
+    rows.push(SECTION_RULE)
+    rows.push("Example release 1\n$FIXTURE_SOURCE\n\nText for version one")
+    rows.push(SECTION_RULE)
+    rows.push("example 2.0, other 1.0\n\nText for version two")
+    rows.push(SECTION_RULE)
+    rows.push("Unicode character data and IDNA tables (Unicode License V3)\n\nUnicode terms")
+    rows
+}
+
+test "Offline license catalog keeps exact versions, grouped texts and the app license" {
+    let entries = notice_catalog(sample_notices().replace("\n", "\r\n"), "0.9.2", "Faderbird MIT text")
+    assert entries.len() == 7
+    assert entries[0].id == "Faderbird 0.9.2"
+    assert entries[0].text == "Faderbird MIT text"
+    assert entries[1].name == "ui" && entries[1].text == "Blood MIT text"
+    assert entries[2].text.contains("Wayland copyright")
+    assert entries[2].text.contains("Wayland MIT text")
+    assert !entries[2].text.contains("Unrelated text")
+    assert entries[3].id == "example 1.0" && entries[3].text == "Text for version one"
+    assert entries[4].id == "example 2.0" && entries[4].text == "Text for version two"
+    assert entries[5].source.is_empty()
+    assert entries[6].text == "Unicode terms"
+}
+
+test "The project action resolves fixed Faderbird links and exact catalog HTTPS sources" {
+    let entries = notice_catalog(sample_notices(), "0.9.2", "")
+    assert project_url(r#"{"item":"github"}"#, entries)? == "https://github.com/mynameistito/faderbird"
+    assert project_url(r#"{"item":"guide"}"#, entries)?.ends_with("#readme")
+    assert project_url(r#"{"item":"cli"}"#, entries)?.ends_with("#use-the-command-line")
+    assert project_url(r#"{"item":"source","url":"https://example.test/a"}"#, entries)? == FIXTURE_SOURCE
+    for invalid in [
+        r#"{"item":"github","url":"https://example.test/a"}"#,
+        r#"{"item":"source","url":"https://example.test/a/"}"#,
+        r#"{"item":"source","url":"https://another.test/"}"#,
+        r#"{"item":"source","url":"https://example.test@redirect.test/"}"#,
+        r#"{"item":"source","url":"file:///C:/Windows/notepad.exe"}"#,
+        r#"{"item":"source","url":"javascript:alert(1)"}"#,
+        r#"{"item":"source","url":"https://example.test/a\n"}"#,
+        r#"{"item":"source","url":"https://example.test/a","command":"bad"}"#,
+        r#"{"item":"source"}"#,
+        r#"{"item":"unknown"}"#,
+    ] {
+        assert (try project_url(invalid, entries)).is_err()
+    }
+}
+
+test "Installed notices take precedence and source checkouts keep a fallback" {
+    let linux = notice_locations("/usr/bin/faderbird", .Linux)
+    assert linux[0] == "/usr/bin/../share/doc/faderbird/THIRD-PARTY-NOTICES.txt"
+    let mac = notice_locations("/Applications/Faderbird.app/Contents/MacOS/faderbird", .MacOs)
+    assert mac[0] == "/Applications/Faderbird.app/Contents/MacOS/../Resources/THIRD-PARTY-NOTICES.txt"
+    let windows = notice_locations(r"C:\checkout\target\release\faderbird.exe", .Windows)
+    assert windows[0].ends_with(r"release\THIRD-PARTY-NOTICES.txt")
+    assert windows[1].contains("..")
+    assert windows[2] == "THIRD-PARTY-NOTICES.txt"
+}
+
+test "The packaged notices retain renderer provenance, font notices and offline terms for every inventory row" {
+    provide { std.sys.Host } {
+        let inventory = std.sys.Fs.read_text("assets/dependencies.tsv")?
+        let project = std.sys.Fs.read_text("LICENSE")?
+        let entries = notice_catalog(read_notice(NOTICES_FILENAME), VERSION, project)
+        assert entries.len() == inventory.trim().lines().len() + 1
+        let renderer = false
+        let inter = false
+        let plex = false
+        for entry in entries {
+            assert !entry.text.is_empty()
+            assert !entry.source.is_empty()
+            if entry.name == "wgpu-native" {
+                assert entry.text.contains("wgpu-linux-x86_64-release.zip")
+                assert entry.text.contains("Archive SHA-256:")
+                assert entry.text.contains("MIT License")
+                assert entry.text.contains("Apache License")
+                renderer = true
+            }
+            if entry.name == "Inter" {
+                assert entry.license == "OFL-1.1"
+                assert entry.text.contains("The Inter Project Authors")
+                inter = true
+            }
+            if entry.name == "IBM Plex Mono" {
+                assert entry.license == "OFL-1.1"
+                assert entry.text.contains("Reserved Font Name \"Plex\"")
+                plex = true
+            }
+        }
+        assert renderer && inter && plex
+    }
+}

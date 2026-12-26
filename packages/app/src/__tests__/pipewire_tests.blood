@@ -1,0 +1,83 @@
+namespace faderbird.pipewire
+
+priv const PLAYBACK: str = """
+[
+  {
+    "index": 42, "sink": 5, "client": "16",
+    "volume": {"front-left":{"value_percent":"50%"},"front-right":{"value_percent":"25%"}},
+    "properties": {"application.name":"Music Player","media.name":"Preview"}
+  },
+  {"index": 7, "sink": 5, "client": null, "volume": {}, "properties": {}}
+]
+"""
+
+priv layer PulseFixture: std.sys.Process needs { std.sys.Process } {
+    fn self_path() -> str { "/opt/faderbird/faderbird-pipewire" }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        if cmd.program == "pactl" && cmd.args == ["-f", "json", "list", "sink-inputs"] {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: PLAYBACK, stderr: "" }
+        }
+        if cmd.program == "pactl" && cmd.args == ["set-sink-input-volume", "42", "65%"] {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        }
+        std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "unexpected command" }
+    }
+    ..
+}
+
+test "PipeWire list preserves column order, channel order and missing name defaults" {
+    provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        provide { PulseFixture } {
+            assert execute(["list"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "42 50%,25% Music Player Preview\n7  ? \n"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "PipeWire volume writes no output and rejects invalid choices as usage errors" {
+    provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        provide { PulseFixture } {
+            assert execute(["volume", "42", "65"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert execute(["volume", "8", "65"]) == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "usage: $USAGE\n$NAME: error: $VOLUME_ERROR\n"
+            std.sys.Stdio.Capture.clear_stderr()
+            assert execute(["volume", "42", "-1"]) == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "usage: $USAGE\n$NAME: error: $VOLUME_ERROR\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}
+
+test "PipeWire help and parse errors use the expected stream and exit code" {
+    provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        assert execute(["--help"]) == 0
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.starts_with("usage: $USAGE\n\n")
+        assert help.contains("show current playback stream IDs and volumes")
+        assert help.contains("change a stream's system volume")
+        assert help.contains("launch with a virtual mic and optional app streams")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+        assert execute(["run", "-h"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "usage: $RUN_USAGE\n\n$RUN_POSITIONAL\n\n$OPTIONS\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert execute(["run", "bad"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "usage: $RUN_USAGE\n$NAME run: error: argument streams: invalid int value: 'bad'\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "PipeWire run supports mic-only and selected streams and locates the sibling binary" {
+    let mic_only = parse(["run"])?
+    let selected = parse(["run", "56", "61", "56"])?
+    assert mic_only is .Run { streams } && streams.is_empty()
+    assert selected is .Run { streams } && streams == [56, 61, 56]
+    provide { std.sys.Process.Test } {
+        provide { PulseFixture } {
+            assert sibling()? == "/opt/faderbird/faderbird"
+        }
+    }
+}

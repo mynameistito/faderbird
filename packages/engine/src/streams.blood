@@ -1,0 +1,158 @@
+namespace engine
+
+priv linear enum Source {
+    Win(winaudio.Source)
+    Other(portable.Source)
+}
+
+priv linear enum Sink {
+    Win(winaudio.Sink)
+    Other(portable.Sink)
+}
+
+priv fn open_input(d: mixmodel.Device) -> Source needs { Audio, std.Unsafe } fails { Error } {
+    if std.os.target() is .Windows {
+        let stream = winaudio.open_input(d) catch { winaudio.Error { message } => fail Error { message } }
+        return .Win(move stream)
+    }
+    let stream = portable.open_input(d) catch { portable.Error { message } => fail Error { message } }
+    .Other(move stream)
+}
+
+priv fn open_output(d: mixmodel.Device) -> Sink needs { Audio, std.Unsafe } fails { Error } {
+    if std.os.target() is .Windows {
+        let stream = winaudio.open_output(d) catch { winaudio.Error { message } => fail Error { message } }
+        return .Win(move stream)
+    }
+    let stream = portable.open_output(d) catch { portable.Error { message } => fail Error { message } }
+    .Other(move stream)
+}
+
+priv fn close_input(move src: Option<Source>) needs { Audio, std.Unsafe } {
+    match move src {
+        .Some(.Win(stream)) => winaudio.close_input(move stream),
+        .Some(.Other(stream)) => portable.close_input(move stream),
+        .None => (),
+    }
+}
+
+priv fn close_output(move dest: Option<Sink>) needs { Audio, std.Unsafe } {
+    match move dest {
+        .Some(.Win(stream)) => winaudio.close_output(move stream),
+        .Some(.Other(stream)) => portable.close_output(move stream),
+        .None => (),
+    }
+}
+
+priv fn read(mut src: Option<Source>, mut samples: Vec<f32>) -> bool needs { Audio, std.Unsafe } fails { Error } {
+    let current = std.mem.replace(mut src, .None)
+    match move current {
+        .Some(.Win(stream)) => {
+            let result = try winaudio.read(mut stream, mut samples)
+            close_input(std.mem.replace(mut src, .Some(.Win(move stream))))
+            match move result {
+                .Ok(v) => v,
+                .Err(e) => fail Error { message: e.message },
+            }
+        },
+        .Some(.Other(stream)) => {
+            let result = try portable.read(mut stream, mut samples)
+            close_input(std.mem.replace(mut src, .Some(.Other(move stream))))
+            match move result {
+                .Ok(v) => v,
+                .Err(e) => fail Error { message: e.message },
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn blocked_on_reopen(mut src: Option<Source>) -> u64 needs { Audio, std.Unsafe } fails { Error } {
+    let current = std.mem.replace(mut src, .None)
+    match move current {
+        .Some(.Win(stream)) => {
+            let result = try winaudio.blocked_on_reopen(mut stream)
+            close_input(std.mem.replace(mut src, .Some(.Win(move stream))))
+            match move result {
+                .Ok(v) => v,
+                .Err(e) => fail Error { message: e.message },
+            }
+        },
+        .Some(.Other(stream)) => {
+            let result = try portable.blocked_on_reopen(mut stream)
+            close_input(std.mem.replace(mut src, .Some(.Other(move stream))))
+            match move result {
+                .Ok(v) => v,
+                .Err(e) => fail Error { message: e.message },
+            }
+        },
+        .None => 0,
+    }
+}
+
+@derive(Copy)
+priv enum OutputPoll { Capacity, Drain }
+
+priv fn poll_output(mut dest: Option<Sink>, mode: OutputPoll) -> bool
+    needs { Audio, std.Unsafe, std.sys.Clock } fails { Error } {
+    let current = std.mem.replace(mut dest, .None)
+    match move current {
+        .Some(.Win(stream)) => {
+            let result = match mode {
+                .Capacity => try winaudio.ready(mut stream),
+                .Drain => try winaudio.pump(mut stream),
+            }
+            close_output(std.mem.replace(mut dest, .Some(.Win(move stream))))
+            match move result {
+                .Ok(v) => v,
+                .Err(e) => fail Error { message: e.message },
+            }
+        },
+        .Some(.Other(stream)) => {
+            let result = match mode {
+                .Capacity => try portable.ready(mut stream),
+                .Drain => try portable.pump(mut stream),
+            }
+            close_output(std.mem.replace(mut dest, .Some(.Other(move stream))))
+            match move result {
+                .Ok(v) => v,
+                .Err(e) => fail Error { message: e.message },
+            }
+        },
+        .None => true,
+    }
+}
+
+priv fn pump_output(mut dest: Option<Sink>) -> bool needs { Audio, std.Unsafe, std.sys.Clock } fails { Error } {
+    poll_output(mut dest, .Drain)?
+}
+
+priv fn write_delivery(mut dest: Option<Sink>, samples: Vec<f32>) -> u64
+    needs { Audio, std.Unsafe, std.sys.Clock } fails { Error } {
+    let current = std.mem.replace(mut dest, .None)
+    match move current {
+        .Some(.Win(stream)) => {
+            let result = try winaudio.write(mut stream, samples)
+            close_output(std.mem.replace(mut dest, .Some(.Win(move stream))))
+            match move result {
+                .Ok(v) => v,
+                .Err(e) => fail Error { message: e.message },
+            }
+        },
+        .Some(.Other(stream)) => {
+            let result = try portable.write(mut stream, samples)
+            close_output(std.mem.replace(mut dest, .Some(.Other(move stream))))
+            match move result {
+                .Ok(v) => v,
+                .Err(e) => fail Error { message: e.message },
+            }
+        },
+        .None => fail Error { message: "Output is offline." },
+    }
+}
+
+priv fn write(mut dest: Option<Sink>, samples: Vec<f32>)
+    needs { Audio, std.Unsafe, std.sys.Clock } fails { Error } {
+    let dropped = write_delivery(mut dest, samples)?
+    if dropped > 0 { fail Error { message: "Headphone playback dropped $dropped frames." } }
+}

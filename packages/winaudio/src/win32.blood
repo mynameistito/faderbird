@@ -1,0 +1,181 @@
+namespace winaudio
+
+pub struct Error {
+    message: str
+}
+
+// GUIDs are passed as four little-endian words on Win64.
+priv const ENUMERATOR_CLASS: [u32; 4] = [0xbcde0395, 0x467ce52f, 0x57c43d8e, 0x2e699192]
+priv const ENUMERATOR_IID: [u32; 4] = [0xa95664d2, 0x4f359614, 0x8dde46a7, 0xe61736b6]
+priv const ENDPOINT_IID: [u32; 4] = [0x1be09788, 0x40896894, 0x2a9a8685, 0xc55a266c]
+priv const VOLUME_IID: [u32; 4] = [0x5cdf2c82, 0x4546841e, 0xf70c2297, 0x9a227840]
+priv const AUDIO_IID: [u32; 4] = [0x1cb9ad4c, 0x4c32dbfa, 0xf5c278b1, 0xb203a768]
+priv const CAPTURE_IID: [u32; 4] = [0xc8adbd64, 0x48a0e71e, 0x5c18dea4, 0x17d35c39]
+priv const RENDER_IID: [u32; 4] = [0xf294acfc, 0x44833146, 0xdcadbfa7, 0xe260c2a7]
+priv const SESSION_MANAGER_IID: [u32; 4] = [0x77aa99a0, 0x484f1bd6, 0x652cc78b, 0x6f9b9a4c]
+priv const SESSION_CONTROL_IID: [u32; 4] = [0xbfb7ff88, 0x4fc97239, 0xc907a28f, 0x6d9cbe50]
+priv const FRIENDLY_NAME: [u32; 5] = [0xa45c254e, 0x4efddf1c, 0xd1672080, 0xe050a846, 14]
+priv const FORM_FACTOR: [u32; 5] = [0x1da5d803, 0x4eddd492, 0xc0e0238c, 0x0e7feeff, 0]
+
+priv const ACTIVE: u32 = 1
+priv const RENDER: u32 = 0
+priv const CAPTURE: u32 = 1
+priv const WAIT_TIMEOUT: u32 = 258
+
+pub shareable extern service Win {
+    fn initialize(reserved: u64, flags: u32) -> i32 = "CoInitializeEx";
+    fn uninitialize() = "CoUninitialize";
+    fn create_com(@ptr clsid: [u32], outer: u64, context: u32, @ptr iid: [u32], mut object: u64) -> i32 = "CoCreateInstance";
+    fn alloc(size: u64) -> u64 = "CoTaskMemAlloc";
+    fn free(address: u64) = "CoTaskMemFree";
+    fn clear_variant(@ptr mut value: [u64]) -> i32 = "PropVariantClear";
+    fn activate_async(@ptr path: [u16], @ptr iid: [u32], @ptr parameters: [u64], handler: u64, mut operation: u64) -> i32 = "ActivateAudioInterfaceAsync";
+    fn from_wide(code_page: u32, flags: u32, text: u64, length: i32, @ptr mut dest: [u8], capacity: i32, default_char: u64, used_default: u64) -> i32 = "WideCharToMultiByte";
+    fn wide_compare(@ptr left: [u16], len_left: i32, @ptr right: [u16], len_right: i32, ignore_case: i32) -> i32 = "CompareStringOrdinal";
+    fn last_error() -> u32 = "GetLastError";
+    fn ticks() -> u64 = "GetTickCount64";
+    fn current_process() -> u32 = "GetCurrentProcessId";
+    fn current_thread() -> u32 = "GetCurrentThreadId";
+    fn key_state(key: i32) -> i16 = "GetAsyncKeyState";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn process_times(handle: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    fn image_name(handle: u64, flags: u32, @ptr mut path: [u16], mut length: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn wait(handle: u64, timeout: u32) -> u32 = "WaitForSingleObject";
+    fn process_snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn process_first(snapshot: u64, @ptr mut entry: [u64]) -> i32 = "Process32FirstW";
+    fn process_next(snapshot: u64, @ptr mut entry: [u64]) -> i32 = "Process32NextW";
+    fn create_event(attributes: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW";
+    fn signal(event: u64) -> i32 = "SetEvent";
+    fn lock(address: u64) = "AcquireSRWLockExclusive";
+    fn unlock(address: u64) = "ReleaseSRWLockExclusive";
+    @c_symbol("faderbird_activation_query") fn activation_query() -> std.ffi.CFn<u64>;
+    @c_symbol("faderbird_activation_add") fn activation_add() -> std.ffi.CFn<u64>;
+    @c_symbol("faderbird_activation_release") fn activation_release() -> std.ffi.CFn<u64>;
+    @c_symbol("faderbird_activation_signal") fn activation_signal() -> std.ffi.CFn<u64>;
+}
+
+// Win64 COM vtable calls put the interface pointer first, after Blood's indirect target.
+pub shareable extern service Com {
+    @indirect fn release(fp: u64, object: u64) -> u32;
+    @indirect fn status(fp: u64, object: u64) -> i32;
+    @indirect fn out_pointer(fp: u64, object: u64, mut out: u64) -> i32;
+    @indirect fn out_number(fp: u64, object: u64, mut out: u32) -> i32;
+    @indirect fn out_float(fp: u64, object: u64, mut out: f32) -> i32;
+    @indirect fn indexed(fp: u64, object: u64, index: u32, mut out: u64) -> i32;
+    @indirect fn get_device(fp: u64, object: u64, @ptr name: [u16], mut out: u64) -> i32;
+    @indirect fn enumerate(fp: u64, object: u64, flow: u32, state: u32, mut out: u64) -> i32;
+    @indirect fn query(fp: u64, object: u64, @ptr iid: [u32], mut out: u64) -> i32;
+    @indirect fn activate(fp: u64, object: u64, @ptr iid: [u32], context: u32, parameters: u64, mut out: u64) -> i32;
+    @indirect fn property(fp: u64, object: u64, @ptr key: [u32], @ptr mut value: [u64]) -> i32;
+    @indirect fn set_level(fp: u64, object: u64, level: f32, context: u64) -> i32;
+    @indirect fn set_mute(fp: u64, object: u64, mute: i32, context: u64) -> i32;
+    @indirect fn initialize(fp: u64, object: u64, share: u32, flags: u32, duration: i64, period: i64, @ptr format: [u32], session: u64) -> i32;
+    @indirect fn capture_buffer(fp: u64, object: u64, mut data: u64, mut frames: u32, mut flags: u32, device_pos: u64, qpc: u64) -> i32;
+    @indirect fn capture_release(fp: u64, object: u64, frames: u32) -> i32;
+    @indirect fn render_release(fp: u64, object: u64, frames: u32, flags: u32) -> i32;
+    @indirect fn activation_result(fp: u64, object: u64, mut result: i32, mut out: u64) -> i32;
+}
+
+priv fn slot(object: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}
+
+priv fn release(object: u64) needs { Com, std.Unsafe } {
+    let _ = Com.release(slot(object, 2), object)
+}
+
+priv fn check(status: i32, operation: str) fails { Error } {
+    if status < 0 {
+        fail Error { message: "$operation failed (HRESULT $status)" }
+    }
+}
+
+priv fn win_error(operation: str) -> Error needs { Win } {
+    let code = Win.last_error()
+    Error { message: "$operation failed (Win32 error $code)" }
+}
+
+priv fn enter_com() -> bool needs { Win } fails { Error } {
+    let status = Win.initialize(0, 0)
+    // The UI can already have initialized this thread as STA.
+    if status == -2147417850 { return false }
+    check(status, "CoInitializeEx")?
+    true
+}
+
+priv fn leave_com(owned: bool) needs { Win } {
+    if owned { Win.uninitialize() }
+}
+
+priv fn enumerator() -> u64 needs { Win } fails { Error } {
+    let object: u64 = 0
+    check(Win.create_com(ENUMERATOR_CLASS, 0, 23, ENUMERATOR_IID, mut object), "Create MMDeviceEnumerator")?
+    object
+}
+
+priv fn try_activate(device: u64, iid: [u32]) -> u64 needs { Com, std.Unsafe } {
+    let object: u64 = 0
+    if Com.activate(slot(device, 3), device, iid, 23, 0, mut object) < 0 { return 0 }
+    object
+}
+
+priv fn activate(device: u64, iid: [u32], operation: str) -> u64 needs { Com, std.Unsafe } fails { Error } {
+    let object: u64 = 0
+    check(Com.activate(slot(device, 3), device, iid, 23, 0, mut object), operation)?
+    object
+}
+
+priv fn endpoint(ids: u64, id: str, flow: u32) -> u64 needs { Win, Com, std.Unsafe } fails { Error } {
+    let wide = to_wide(id)?
+    let device: u64 = 0
+    check(Com.get_device(slot(ids, 5), ids, wide, mut device), "Find Windows audio endpoint $id")?
+    errdefer { release(device) }
+    let kind: u64 = 0
+    check(Com.query(slot(device, 0), device, ENDPOINT_IID, mut kind), "Query IMMEndpoint")?
+    defer { release(kind) }
+    let actual: u32 = 0
+    check(Com.out_number(slot(kind, 3), kind, mut actual), "Get endpoint direction")?
+    if actual != flow {
+        fail Error { message: "Endpoint has the wrong direction: $id" }
+    }
+    let state: u32 = 0
+    check(Com.out_number(slot(device, 6), device, mut state), "Get endpoint state")?
+    if state != ACTIVE { fail Error { message: "Device disconnected: $id" } }
+    device
+}
+
+priv fn to_wide(text: str) -> Vec<u16> fails { Error } {
+    if text.is_empty() || text.contains("\0") {
+        fail Error { message: "Expected a nonempty string without NUL characters" }
+    }
+    let wide = std.utf16.utf8_to_utf16(text)
+    wide.push(0)
+    wide
+}
+
+priv fn from_wide(address: u64) -> str needs { Win } {
+    if address == 0 { return "" }
+    let empty: [u8; 0] = []
+    let cap = Win.from_wide(65001, 0, address, -1, mut empty, 0, 0, 0)
+    if cap <= 0 { return "" }
+    let bytes = std.bytes.Bytes.with_capacity(cap.to_u64())
+    for _ in 0..cap.to_u64() { bytes.push_byte(0) }
+    let written = Win.from_wide(65001, 0, address, -1, mut bytes.slice_mut(0, cap.to_u64()), cap, 0, 0)
+    if written != cap { return "" }
+    std.text.from_utf8_slice(bytes.view_of()[0..cap.to_u64() - 1]) ?? ""
+}
+
+priv fn com_string(object: u64, index: u64) -> str needs { Win, Com, std.Unsafe } {
+    let address: u64 = 0
+    if Com.out_pointer(slot(object, index), object, mut address) < 0 || address == 0 { return "" }
+    defer { Win.free(address) }
+    from_wide(address)
+}
+
+/// The high bit reports the current state of a Windows virtual-key code.
+pub fn pressed(key: u8) -> bool needs { Win } {
+    if std.os.target() is .Windows { return key != 0 && Win.key_state(key.to_i32()) < 0 }
+    false
+}

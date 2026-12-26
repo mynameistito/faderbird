@@ -1,0 +1,186 @@
+namespace inserts
+
+// VST 3 uses COM-style vtables and a 16-byte interface or class ID.
+// These records target the 64-bit native ABIs.
+@repr(C)
+priv struct ClassInfo {
+    id: [u8; 16],
+    cardinality: i32,
+    category: [u8; 32],
+    name: [u8; 64]
+}
+
+@repr(C)
+priv struct BusInfo {
+    media: i32,
+    direction: i32,
+    channels: i32,
+    name: [u16; 128],
+    kind: i32,
+    flags: u32
+}
+
+@repr(C)
+priv struct ParameterInfo {
+    id: u32,
+    title: [u16; 128],
+    short_title: [u16; 128],
+    units: [u16; 128],
+    steps: i32,
+    default_value: f64,
+    unit_id: i32,
+    flags: i32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct ProcessSetup {
+    mode: i32,
+    sample_size: i32,
+    max_frames: i32,
+    sample_rate: f64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct AudioBusBuffers {
+    channels: i32,
+    silence: u64,
+    buffers: u64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct ContextClock {
+    state: u32,
+    sample_rate: f64,
+    project_samples: i64,
+    system_time: i64,
+    continuous_samples: i64
+}
+
+@repr(C)
+priv struct ProcessContext {
+    clock: ContextClock,
+    project_music: f64,
+    bar_position: f64,
+    cycle_start: f64,
+    cycle_end: f64,
+    tempo: f64,
+    meter_numerator: i32,
+    meter_denominator: i32,
+    chord: u32,
+    smpte_offset: i32,
+    frame_rate: u32,
+    frame_rate_flags: u32,
+    samples_to_next_clock: i32
+}
+
+@repr(C)
+priv struct ProcessData {
+    mode: i32,
+    sample_size: i32,
+    frames: i32,
+    inputs_count: i32,
+    outputs_count: i32,
+    inputs: u64,
+    outputs: u64,
+    input_parameters: u64,
+    output_parameters: u64,
+    input_events: u64,
+    output_events: u64,
+    context: u64
+}
+
+pub shareable extern service Native {
+    priv fn alloc(count: u64, size: u64) -> u64 = "calloc";
+    priv fn free(address: u64) = "free";
+    @target(os: "windows") priv fn full_path(@ptr path: [u16], length: u32, @ptr mut full: [u16], file_part: u64) -> u32 = "GetFullPathNameW";
+    @target(os: "windows") priv fn load_windows(@ptr full: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    @target(os: "windows") priv fn symbol_windows(handle: u64, symbol: std.ffi.CStr) -> u64 = "GetProcAddress";
+    @target(os: "windows") priv fn unload_windows(handle: u64) -> i32 = "FreeLibrary";
+    @target(os: "windows") priv fn windows_error() -> u32 = "GetLastError";
+    @target(os: "linux") priv fn load_linux(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    @target(os: "linux") priv fn symbol_linux(handle: u64, symbol: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "linux") priv fn unload_linux(handle: u64) -> i32 = "dlclose";
+    @target(os: "linux") priv fn linux_error() -> Option<std.ffi.CStr> = "dlerror";
+    @target(os: "macos") priv fn url(allocator: u64, @ptr path: [u8], length: i64, is_dir: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation";
+    @target(os: "macos") priv fn bundle(allocator: u64, url: u64) -> u64 = "CFBundleCreate";
+    @target(os: "macos") priv fn load_bundle(bundle: u64) -> u8 = "CFBundleLoadExecutable";
+    @target(os: "macos") priv fn bundle_symbol(bundle: u64, name: u64) -> u64 = "CFBundleGetFunctionPointerForName";
+    @target(os: "macos") priv fn cf_string(allocator: u64, name: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    @target(os: "macos") priv fn cf_release(object: u64) = "CFRelease";
+    @c_symbol("faderbird_vst3_ref") priv fn reference() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("faderbird_vst3_host_query") priv fn host_q() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("faderbird_vst3_host_name") priv fn host_n() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("faderbird_vst3_host_create") priv fn host_c() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("faderbird_vst3_changes_query") priv fn changes_q() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("faderbird_vst3_changes_count") priv fn changes_n() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("faderbird_vst3_changes_data") priv fn changes_d() -> std.ffi.CFn<fn(u64, i32) -> u64>;
+    @c_symbol("faderbird_vst3_changes_add") priv fn changes_a() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+    @c_symbol("faderbird_vst3_queue_query") priv fn queue_q() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("faderbird_vst3_queue_id") priv fn queue_i() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("faderbird_vst3_queue_count") priv fn queue_n() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("faderbird_vst3_queue_point") priv fn queue_p() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> i32>;
+    @c_symbol("faderbird_vst3_queue_add") priv fn queue_a() -> std.ffi.CFn<fn(u64, i32, f64, u64) -> i32>;
+    @indirect priv fn factory(fp: u64) -> u64;
+    @indirect priv fn entry(fp: u64) -> u8;
+    @indirect priv fn entry_module(fp: u64, handle: u64) -> u8;
+    @indirect priv fn status(fp: u64, object: u64) -> i32;
+    @indirect priv fn release(fp: u64, object: u64) -> u32;
+    @indirect priv fn initialize(fp: u64, object: u64, context: u64) -> i32;
+    @indirect priv fn class_info(fp: u64, object: u64, index: i32, mut info: ClassInfo) -> i32;
+    @indirect priv fn query(fp: u64, object: u64, @ptr iid: [u8], mut out: u64) -> i32;
+    @indirect priv fn create(fp: u64, object: u64, @ptr cid: [u8], @ptr iid: [u8], mut out: u64) -> i32;
+    @indirect priv fn controller_id(fp: u64, object: u64, @ptr mut id: [u8]) -> i32;
+    @indirect priv fn bus_count(fp: u64, object: u64, media: i32, direction: i32) -> i32;
+    @indirect priv fn bus_info(fp: u64, object: u64, media: i32, direction: i32, index: i32, mut info: BusInfo) -> i32;
+    @indirect priv fn activate_bus(fp: u64, object: u64, media: i32, direction: i32, index: i32, active: u8) -> i32;
+    @indirect priv fn toggle(fp: u64, object: u64, state: u8) -> i32;
+    @indirect priv fn sample_size(fp: u64, object: u64, size: i32) -> i32;
+    @indirect priv fn arrangement(fp: u64, object: u64, mut inputs: u64, in_count: i32, mut outputs: u64, out_count: i32) -> i32;
+    @indirect priv fn setup(fp: u64, object: u64, mut setup: ProcessSetup) -> i32;
+    @indirect priv fn process(fp: u64, object: u64, mut data: ProcessData) -> i32;
+    @indirect priv fn param_info(fp: u64, object: u64, index: i32, mut info: ParameterInfo) -> i32;
+    @indirect priv fn get_normalized(fp: u64, object: u64, id: u32) -> f64;
+}
+
+priv fn slot(object: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}
+
+priv fn release(object: u64) needs { Native, std.Unsafe } {
+    if object != 0 { let _ = Native.release(slot(object, 2), object) }
+}
+
+priv fn query(object: u64, id: [u8]) -> u64 needs { Native, std.Unsafe } {
+    let result: u64 = 0
+    let code = Native.query(slot(object, 0), object, id, mut result)
+    if code == 0 { result } else { 0 }
+}
+
+priv fn create(factory: u64, class: [u8], interface: [u8]) -> u64 needs { Native, std.Unsafe } {
+    let result: u64 = 0
+    let code = Native.create(slot(factory, 6), factory, class, interface, mut result)
+    if code == 0 { result } else { 0 }
+}
+
+priv fn iid(a: u32, b: u32, c: u32, d: u32) -> [u8; 16] {
+    // Windows interprets the first 8 bytes as the GUID's Data1, Data2 and Data3.
+    if std.os.target_os() == 2 {
+        [
+            a.to_u8(), (a >> 8).to_u8(), (a >> 16).to_u8(), (a >> 24).to_u8(),
+            (b >> 16).to_u8(), (b >> 24).to_u8(), b.to_u8(), (b >> 8).to_u8(),
+            (c >> 24).to_u8(), (c >> 16).to_u8(), (c >> 8).to_u8(), c.to_u8(),
+            (d >> 24).to_u8(), (d >> 16).to_u8(), (d >> 8).to_u8(), d.to_u8()
+        ]
+    } else {
+        [
+            (a >> 24).to_u8(), (a >> 16).to_u8(), (a >> 8).to_u8(), a.to_u8(),
+            (b >> 24).to_u8(), (b >> 16).to_u8(), (b >> 8).to_u8(), b.to_u8(),
+            (c >> 24).to_u8(), (c >> 16).to_u8(), (c >> 8).to_u8(), c.to_u8(),
+            (d >> 24).to_u8(), (d >> 16).to_u8(), (d >> 8).to_u8(), d.to_u8()
+        ]
+    }
+}

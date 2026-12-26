@@ -1,0 +1,237 @@
+namespace faderbird
+
+priv fn meter_fixture() -> desk.State {
+    let ch = mixmodel.channel(mixmodel.Device { id: "mic", name: "Desk mic" }, 1)
+    ch.sends = [true]
+    ch.fallback = .Some(mixmodel.Device { id: "backup", name: "Headset" })
+    desk.State {
+        session: mixmodel.Session {
+            inputs: [move ch],
+            outputs: [mixmodel.Bus { device: mixmodel.Device { id: "phones", name: "Headphones" }, duck_db: 12.0 }]
+        }
+    }
+}
+
+priv fn meter_report(s: mixmodel.Session) -> dsp.Meters {
+    let e = dsp.new_engine(s)
+    e.meters.frames = 1920
+    e.meters.edit = 3
+    e.meters.inputs[0] = dsp.InputMeter {
+        raw: 0.5, processed: 0.25, peak: 0.125, mono_peak: 0.125, audible: true, capture_changes: 2
+    }
+    e.meters.inputs[0].stereo.level = [0.25, 0.125]
+    e.meters.inputs[0].stereo.held = [0.5, 0.25]
+    let hp = dsp.stage_index(.HighPass)
+    e.meters.inputs[0].levels[hp] = dsp.StageLevel { before: 0.5, after: 0.25, reduction_db: 2.0 }
+    e.meters.stereo_outputs[0].level = [0.5, 0.125]
+    e.meters.stereo_outputs[0].held = [0.5, 0.25]
+    e.meters.loudness[0] = dsp.Loudness {
+        momentary_lufs: .Some(-19.0), short_term_lufs: .Some(-24.0), true_peak_dbtp: .Some(-2.0),
+        protection_db: 1.5, duck_reduction_db: 4.0
+    }
+    move e.meters
+}
+
+priv fn meter_metadata() -> reports.Metadata {
+    let meta = reports.Metadata {
+        context: mixmodel.Context { running: true }, topology_current: true, current_edit: .Some(3)
+    }
+    meta.capture_changes.insert("mic", 2)
+    meta.capture_revisions.insert("mic", 11)
+    meta
+}
+
+test "meter projection reads stereo holds, loudness and source contribution from the same report" {
+    let state = meter_fixture()
+    let history = History {}
+    let m = meter_report(state.session)
+    let meta = meter_metadata()
+    project_meters(mut state, .Some(move m), meta, mut history)
+
+    assert state.input_meters[0].capture == "Primary"
+    assert state.input_meters[0].raw.left_db == meter_db(0.5)
+    assert state.input_meters[0].raw.right_db == meter_db(0.5)
+    assert state.input_meters[0].processed.right_peak_db == meter_db(0.25)
+    assert state.input_meters[0].post_db == meter_db(0.125)
+    assert state.output_meters[0].id == "phones" && state.output_meters[0].level.left_db == meter_db(0.5)
+    assert state.output_meters[0].loudness == .Some(-19.0)
+    assert state.output_meters[0].short_loudness == .Some(-24.0)
+    assert state.output_meters[0].true_peak == .Some(-2.0)
+    assert state.output_meters[0].duck_reduction == 4.0 && state.output_meters[0].protection_reduction == 1.5
+    assert state.route_meters[0].passing && state.route_meters[0].diagnosis == "Route open"
+    assert state.route_meters[0].contribution_db == meter_db(0.125)
+    assert state.stage_meters[0].effect == .HighPass
+    assert state.stage_meters[0].reduction_db == 2.0
+    assert state.stage_meters[0].before_history == [meter_db(0.5)]
+    assert state.stage_meters[0].after_history == [meter_db(0.25)]
+}
+
+test "meter projection rejects old edits, late captures and a newer missed delivery" {
+    let state = meter_fixture()
+    let history = History {}
+    let m: Option<dsp.Meters> = .Some(meter_report(state.session))
+    let meta = meter_metadata()
+    project_meters(mut state, m, meta, mut history)
+    assert state.route_meters[0].passing && !state.stage_meters.is_empty()
+    meta.current_edit = .Some(4)
+    project_meters(mut state, m, meta, mut history)
+    assert state.input_meters[0].capture == "Updating meters"
+    assert state.input_meters[0].processed.left_db == SILENCE_DB
+    assert state.input_meters[0].backup_review ==
+        .Some(mixmodel.CaptureReview { fallback_id: "backup", state: .Starting, revision: 11 })
+    assert state.output_meters[0].loudness.is_none() && state.stage_meters.is_empty()
+    assert !state.route_meters[0].passing && state.route_meters[0].diagnosis == "Updating meters"
+
+    meta.current_edit = .Some(3)
+    meta.capture_changes.insert("mic", 3)
+    project_meters(mut state, m, meta, mut history)
+    assert state.input_meters[0].raw.left_db == SILENCE_DB
+    assert state.output_meters[0].level.left_db == SILENCE_DB
+    assert !state.route_meters[0].passing
+
+    meta.capture_changes.insert("mic", 2)
+    meta.last_missed_frames.insert("phones", 1921)
+    project_meters(mut state, m, meta, mut history)
+    assert state.input_meters[0].capture == "Primary" && !state.stage_meters.is_empty()
+    assert state.output_meters[0].loudness.is_none() && !state.route_meters[0].passing
+}
+
+test "meter projection does not redisplay an older frame from the same edit" {
+    let state = meter_fixture()
+    let history = History {}
+    let m = meter_report(state.session)
+    let meta = meter_metadata()
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    m.frames -= 480
+    project_meters(mut state, .Some(move m), meta, mut history)
+    assert state.input_meters[0].capture == "Updating meters"
+    assert state.output_meters[0].loudness.is_none() && state.stage_meters.is_empty()
+    assert !state.route_meters[0].passing
+}
+
+test "meter projection only verifies a primary capture on a delivered first call window" {
+    let state = meter_fixture()
+    let history = History {}
+    let m = meter_report(state.session)
+    m.window_start = 960
+    m.inputs[0].window = dsp.WindowPeaks { raw: 0.5, stereo: 0.25, mono: 0.25 }
+    let meta = meter_metadata()
+    meta.last_missed_frames.insert("phones", 0)
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    let route = state.route_meters[0]
+    let .Some(reading) = route.guide_reading else { assert false; return }
+    assert route.first_call_raw && route.first_call_signal
+    assert reading.frame == m.frames && reading.capture_revision == 11 && reading.passing
+
+    m.inputs[0].backup = true
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    assert state.route_meters[0].guide_reading.is_none()
+    assert !state.route_meters[0].first_call_raw && !state.route_meters[0].first_call_signal
+
+    meta.output_errors.insert("phones", "Endpoint offline")
+    meta.topology_current = false
+    project_meters(mut state, .Some(move m), meta, mut history)
+    assert state.output_meters[0].offline && state.output_meters[0].loudness.is_none()
+}
+
+test "meter projection accepts a graph restart after the endpoint changes" {
+    let state = meter_fixture()
+    let history = History {}
+    let m = meter_report(state.session)
+    let meta = meter_metadata()
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+
+    state.session.outputs[0].device = mixmodel.Device { id: "dock", name: "Dock" }
+    m.frames = 480
+    project_meters(mut state, .Some(move m), meta, mut history)
+    assert state.input_meters[0].capture == "Primary"
+    assert state.output_meters[0].id == "dock" && state.output_meters[0].loudness.is_some()
+    assert state.stage_meters[0].before_history.len() == 1
+}
+
+test "meter projection keeps the active backup and saved plug-in control overrides by exact ID" {
+    let state = meter_fixture()
+    let history = History {}
+    let m = meter_report(state.session)
+    m.inputs[0].backup = true
+    m.inputs[0].plugin_meter_dry = true
+    let plugin = mixmodel.stage_index(state.session.inputs[0], .Plugin)?
+    state.session.inputs[0].stages[plugin].on = true
+    state.session.inputs[0].plugin = .Some("Insert.vst3")
+    state.session.inputs[0].controls.insert("4", 0.75)
+    let meta = meter_metadata()
+    meta.plugin_controls.insert("mic", [
+        reports.PluginControl { id: "4", name: "Mix", initial: 0.3 },
+        reports.PluginControl { id: "7", name: "Drive", initial: 0.2 }
+    ])
+    let live: Option<dsp.Meters> = .Some(move m)
+    project_meters(mut state, live, meta, mut history)
+    assert state.input_meters[0].capture == "Backup · Headset"
+    assert state.input_meters[0].backup_review ==
+        .Some(mixmodel.CaptureReview { fallback_id: "backup", state: .Backup, revision: 11 })
+    assert state.plugin_controls[0].input == "mic" && state.plugin_controls[0].id == "4"
+    assert state.plugin_controls[0].label == "Mix" && state.plugin_controls[0].value == 0.75
+    assert state.plugin_controls[1].value == 0.2
+    meta.topology_current = false
+    project_meters(mut state, live, meta, mut history)
+    assert state.plugin_controls.is_empty()
+    assert state.input_meters[0].capture == "Updating meters"
+}
+
+test "meter projection rolls 80 distinct stage samples in order and ignores UI redraws" {
+    let state = meter_fixture()
+    let history = History {}
+    let base = meter_report(state.session)
+    let meta = meter_metadata()
+    let effect = dsp.stage_index(.HighPass)
+    for i in 1..82 {
+        let m = base.clone()
+        m.frames = i * 1920
+        m.inputs[0].levels[effect] = dsp.StageLevel { before: i.to_f32() * 0.01, after: i.to_f32() * 0.005 }
+        let report: Option<dsp.Meters> = .Some(move m)
+        project_meters(mut state, report, meta, mut history)
+        project_meters(mut state, report, meta, mut history)
+    }
+    let stage = state.stage_meters[0]
+    assert stage.before_history.len() == 80 && stage.after_history.len() == 80
+    assert stage.before_history[0] == meter_db(0.02)
+    assert stage.after_history[79] == stage.after_db
+    assert stage.after_db == meter_db(81.0f32 * 0.005)
+    assert state.stage_meters[1].before_history[79] == SILENCE_DB
+}
+
+test "meter projection clears stage traces when the capture, preview or insert changes" {
+    let state = meter_fixture()
+    let history = History {}
+    let meta = meter_metadata()
+    let m = meter_report(state.session)
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    m.frames += 1920
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    assert state.stage_meters[0].before_history.len() == 2
+
+    m.frames += 1920
+    m.inputs[0].capture_changes = 3
+    m.inputs[0].backup = true
+    meta.capture_changes.insert("mic", 3)
+    meta.capture_revisions.insert("mic", 12)
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    assert state.stage_meters[0].before_history.len() == 1
+    m.frames += 1920
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    assert state.stage_meters[0].before_history.len() == 2
+
+    m.frames += 1920
+    m.inputs[0].plugin_meter_dry = true
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    assert state.stage_meters[0].before_history.len() == 1
+    m.frames += 1920
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    meta.preview = .Some(reports.PresetPreview { input: "mic", name: "Quiet preview" })
+    project_meters(mut state, .Some(m.clone()), meta, mut history)
+    assert state.stage_meters.is_empty()
+    meta.meter_preview_input = .Some("mic")
+    m.frames += 1920
+    project_meters(mut state, .Some(move m), meta, mut history)
+    assert state.stage_meters[0].before_history.len() == 1
+}

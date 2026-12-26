@@ -1,0 +1,123 @@
+namespace desk
+
+pub extern service WindowsHandle {
+    fn hwnd(host: u64) -> std.ffi.Ptr<u8> = "ui_win_hwnd_for_host"
+}
+
+/// Native shell and UI-local interaction state. Call every method on the window's owner thread.
+pub struct View {
+    priv window: ui.Window
+    priv scene: ui.Scene<Msg>
+    priv local: Local = Local {}
+    priv visible: bool = true
+}
+
+pub fn View.open() -> Option<View> needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let w = 1220.0
+    let h = 810.0
+    let window = ui.Window.open(w, h, "Faderbird", .Dark, .Standard {})
+    if !window.is_open() { return .None }
+    let _ = window.set_min_size(1070.0, 650.0)
+    let local = Local { mark: load_artwork(mut window) }
+    let scene = ui.Scene.new_in<Msg>(window.host_handle(), w, h)
+    .Some(View { window: move window, scene: move scene, local: move local })
+}
+
+/// Pumps input with a bounded wait and returns actions in event order. A close
+/// request leaves the window alive so the application can hide it or exit.
+pub fn View.tick(mut view: View, state: State, repaint: bool = true, wait_ms: u64 = 0) -> Frame needs { ui.WindowHost } {
+    view.poll(state, wait_ms, repaint)
+}
+
+fn View.poll(mut view: View, state: State, wait: u64, repaint: bool = true) -> Frame needs { ui.WindowHost } {
+    if !view.window.is_open() { return Frame { open: false, close_requested: false, actions: [] } }
+    let close = false
+    if repaint {
+        observe_matrix(state, mut view.local)
+        observe_guide(state, mut view.local)
+        observe_sounds(state, mut view.local)
+        observe_compare(state, mut view.local)
+        view.scene.invalidate()
+    }
+    let events = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 64]
+    let count = view.window.poll_window(wait, mut events, mut view.scene, ui.OutlineText {})
+    for i in 0..count {
+        if events[i].kind == ui.engine.EV_QUIT {
+            close = true
+        } else {
+            let _ = view.window.route_event_with(events[i], mut view.scene, mut view.local,
+                |local, mut v| { draw(state, local, mut v) },
+                |mut local, move msg, move cmds| {
+                    dispatch(state, mut local, move msg)
+                    move cmds
+                })
+        }
+    }
+    if view.visible {
+        let bounds = view.scene.vp()
+        if view.local.width != bounds.w || view.local.height != bounds.h {
+            view.local.width = bounds.w
+            view.local.height = bounds.h
+            view.scene.invalidate()
+        }
+        let kind = view.scene.step_host_with(view.local, mut view.window, |local, mut v| { draw(state, local, mut v) })
+        let _ = view.window.present(mut view.scene, kind, false)
+        focus_mounted(mut view.scene, state, mut view.local)
+    }
+    let actions = std.mem.take(mut view.local.actions)
+    Frame { open: view.window.is_open(), close_requested: close, actions: move actions }
+}
+
+// Newly opened fields and Cancel buttons only accept focus after their first frame.
+fn focus_mounted(mut scene: ui.Scene<Msg>, state: State, mut local: Local) {
+    let id = local.focus_after
+    if id.is_none() { return }
+    local.focus_after = ui.NO_KEY
+    control_input(mut scene, state, mut local, .Focus { id })
+    if scene.focused() == id && local.numeric is .Some(edit) && edit.field == id {
+        control_input(mut scene, state, mut local, .Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } })
+    }
+}
+
+fn control_input(mut scene: ui.Scene<Msg>, state: State, mut local: Local, event: ui.Input) {
+    scene.input_with(mut local, event, |model, mut v| { draw(state, model, mut v) },
+        |mut model, move msg, move cmds| {
+            dispatch(state, mut model, move msg)
+            move cmds
+        })
+}
+
+/// Raw Windows HWND for the tray owner. Returns zero on other hosts or after close.
+pub fn View.native_handle(view: View) -> u64 needs { WindowsHandle } {
+    if std.os.target_os() != 2u8 || !view.window.is_open() { return 0u64 }
+    WindowsHandle.hwnd(view.window.host_handle()).raw()
+}
+
+pub fn View.hide(mut view: View) needs { ui.WindowHost } {
+    view.window.set_visible(false)
+    view.visible = false
+}
+
+pub fn View.show(mut view: View) needs { ui.WindowHost } {
+    view.window.set_visible(true)
+    view.visible = true
+    view.scene.invalidate()
+}
+
+/// Writes text supplied by the application through the native window clipboard.
+pub fn View.copy_text(view: View, text: str) -> bool needs { ui.WindowHost } {
+    view.window.clipboard_write(text)
+}
+
+/// Opens First call at its first step, for launches that request setup.
+pub fn View.start_setup(mut view: View) {
+    handle(mut view.local, .Go(.Setup))
+    view.local.guide_step = 0
+    view.scene.invalidate()
+}
+
+pub fn View.close(mut view: View) needs { ui.WindowHost } {
+    if view.local.mark != ui.ImageId.none() { view.window.release_image(view.local.mark) }
+    view.window.close()
+    view.visible = false
+}

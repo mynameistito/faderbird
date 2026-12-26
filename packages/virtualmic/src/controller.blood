@@ -1,0 +1,84 @@
+namespace virtualmic
+
+priv const ATTACH_ONCE: u32 = 0x0022e018
+priv const ATTACH_SIZE: u64 = 1124
+priv const RESULT_OFFSET: u64 = 32
+priv const REQUEST_OFFSET: u64 = 40
+priv const ERROR_IO_INCOMPLETE: u32 = 996
+priv const ERROR_IO_PENDING: u32 = 997
+
+pub linear struct Attachment {
+    priv controller: u64
+    priv buffer: u64
+    priv pending: bool
+}
+
+pub fn attach_request(port: u16) -> std.bytes.Bytes {
+    let request = std.bytes.Bytes.with_capacity(ATTACH_SIZE)
+    request.push_u32_le(ATTACH_SIZE.to_u32())
+    while request.len() < 12 { request.push_byte(0) }
+    request.push_str(BUS)
+    while request.len() < 44 { request.push_byte(0) }
+    request.push_u64(port.to_u64())
+    while request.len() < 76 { request.push_byte(0) }
+    request.push_str("127.0.0.1")
+    while request.len() < ATTACH_SIZE { request.push_byte(0) }
+    request
+}
+
+priv fn validate_attach(buffer: u64, transferred: u32) needs { Windows } fails { MicError } {
+    let port: [u8; 4] = [0, 0, 0, 0]
+    Windows.copy_from(mut port, buffer + RESULT_OFFSET + 4, 4)
+    if transferred != 8 || port[3] >= 128 || (port[0] | port[1] | port[2] | port[3]) == 0 {
+        fail MicError { message: "Windows returned an invalid USB/IP attachment." }
+    }
+}
+
+pub fn Attachment.start(path: [u16], port: u16) -> Attachment needs { Windows } fails { MicError } {
+    let controller = Windows.open(path, 0xc0000000, 3, 0, 3, 0x40000000, 0)
+    if controller == INVALID_HANDLE { fail windows_error("Opening the USB/IP controller", Windows.last_error()) }
+    errdefer close_handle(controller)
+
+    // OVERLAPPED (32 bytes), response (8 bytes), then the request. Windows
+    // retains these addresses until the operation succeeds or is cancelled.
+    let buffer = Windows.allocate(0x40, REQUEST_OFFSET + ATTACH_SIZE)
+    if buffer == 0 { fail windows_error("Allocating the USB/IP request", Windows.last_error()) }
+    errdefer free_buffer(buffer)
+    let request = attach_request(port)
+    Windows.copy_to(buffer + REQUEST_OFFSET, request.view_of(), ATTACH_SIZE)
+    let count: u32 = 0
+    let result = Windows.ioctl(controller, ATTACH_ONCE, buffer + REQUEST_OFFSET, ATTACH_SIZE.to_u32(), buffer + RESULT_OFFSET, 8, mut count, buffer)
+    if result != 0 {
+        validate_attach(buffer, count)?
+        return Attachment { controller, buffer, pending: false }
+    }
+    let code = Windows.last_error()
+    if code != ERROR_IO_PENDING { fail windows_error("Attaching Faderbird Mic to USB/IP", code) }
+    Attachment { controller, buffer, pending: true }
+}
+
+pub fn Attachment.poll(mut attachment: Attachment) -> bool needs { Windows } fails { MicError } {
+    if !attachment.pending { return true }
+    let count: u32 = 0
+    if Windows.ioctl_result(attachment.controller, attachment.buffer, mut count, 0) == 0 {
+        let code = Windows.last_error()
+        if code == ERROR_IO_INCOMPLETE { return false }
+        attachment.pending = false
+        fail windows_error("Attaching Faderbird Mic to USB/IP", code)
+    }
+    attachment.pending = false
+    validate_attach(attachment.buffer, count)?
+    true
+}
+
+pub fn Attachment.close(move attachment: Attachment) needs { Windows } {
+    let Attachment { controller, buffer, pending } = move attachment
+    if !(std.os.target() is .Windows) { return }
+    if pending {
+        let _ = Windows.cancel_ioctl(controller, buffer)
+        let transferred: u32 = 0
+        let _ = Windows.ioctl_result(controller, buffer, mut transferred, 1)
+    }
+    close_handle(controller)
+    free_buffer(buffer)
+}

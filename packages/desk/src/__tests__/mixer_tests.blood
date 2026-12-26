@@ -1,0 +1,132 @@
+namespace desk
+
+fn desk_test_draw(s: State, local: Local, mut scene: ui.Scene<Msg>) {
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_outline_with(local, mut shell, ui.OutlineText {}, |state, mut v| { draw(s, state, mut v) })
+}
+
+fn desk_test_input(s: State, mut local: Local, mut scene: ui.Scene<Msg>, input: ui.Input) {
+    control_input(mut scene, s, mut local, input)
+}
+
+fn desk_test_click(s: State, mut local: Local, mut scene: ui.Scene<Msg>, target: ui.Id) {
+    let .Some(box) = scene.rect_of(target) else {
+        assert false
+        return
+    }
+    let x = box.x + box.w / 2.0
+    let y = box.y + box.h / 2.0
+    desk_test_input(s, mut local, mut scene, .Down { x, y })
+    desk_test_input(s, mut local, mut scene, .Up { x, y })
+    desk_test_draw(s, local, mut scene)
+}
+
+fn desk_controls(input: str) -> ui.Id {
+    ui.Id.root().child("faderbird").child("desk").child("channels").child("deskChannels")
+        .child("deskChannel$input").child("controls")
+}
+
+test "mixer keeps both panels, channel controls and output faders aligned at both desktop sizes" {
+    let s = demo_state()
+    for size in [ui.Size { w: 1220.0, h: 810.0 }, ui.Size { w: 1070.0, h: 650.0 }] {
+        let local = Local { width: size.w, height: size.h }
+        let scene = ui.Scene.new<Msg>(size.w, size.h)
+        scene.prefer(.Instant)
+        desk_test_draw(s, local, mut scene)
+        let root = ui.Id.root().child("faderbird")
+        let mixer = root.child("desk")
+        assert scene.rect_of(mixer.child("channels")) is .Some(p) && p.x == 20.0 && p.y == 74.0 && p.w == size.w - 314.0 && p.h == size.h - 130.0
+        assert scene.rect_of(mixer.child("outputs")) is .Some(p) && p.x == size.w - 280.0 && p.w == 260.0
+        let row = desk_controls("fixture:mic")
+        assert scene.rect_of(row) is .Some(r) && r.x == 50.0 && r.y == 192.0 && r.h == 56.0
+        let gain = row.child("deskGainfixture:mic")
+        let send = row.child("deskLevelfixture:mic|fixture:phones")
+        assert scene.rect_of(gain) is .Some(a) && scene.rect_of(send) is .Some(b) && a.w == b.w && a.y == b.y && b.x - a.x == a.w + 164.0
+        assert scene.rect_of(row.child("edit").child("deskTunefixture:mic")) is .Some(r) && r.x + r.w <= size.w - 326.0
+        assert scene.rect_of(root.child("monitor")) is .Some(r) && r.y + r.h == size.h
+    }
+}
+
+test "a mixer readout focuses its own field, keeps full precision, accepts Enter and cancels with Escape" {
+    let s = demo_state()
+    let local = Local {}
+    let scene = ui.Scene.new<Msg>(local.width, local.height)
+    scene.prefer(.Instant)
+    desk_test_draw(s, local, mut scene)
+    let label = desk_controls("fixture:mic").child("deskGainfixture:mic").child("label")
+    let edit = label.child("number").child("edit")
+    desk_test_click(s, mut local, mut scene, edit)
+    focus_mounted(mut scene, s, mut local)
+    assert scene.focused() == label.child("entry").child("value")
+    desk_test_input(s, mut local, mut scene, .Commit { text: "-8.25" })
+    desk_test_draw(s, local, mut scene)
+    assert local.numeric is .Some(e) && e.value == "-8.25"
+    desk_test_input(s, mut local, mut scene, .Key { key: .Enter })
+    assert local.actions.len() == 1 && local.numeric.is_none()
+    let request = local.actions[0]
+    let updated = mixmodel.edit(s.session, s.devices, mixmodel.Context {}, request.name, request.args)?
+    assert updated.inputs[0].gain == -8.25 && updated.inputs[1].gain == s.session.inputs[1].gain
+    desk_test_draw(s, local, mut scene)
+    desk_test_click(s, mut local, mut scene, edit)
+    focus_mounted(mut scene, s, mut local)
+    desk_test_input(s, mut local, mut scene, .Key { key: .Escape })
+    assert local.numeric.is_none() && local.actions.len() == 1
+    assert number_text(-18.0) == "-18" && number_text(0.0035) == "0.0035"
+}
+
+test "mixer removal stays inline with focus on Cancel and rejects stale or last live targets" {
+    let s = demo_state()
+    let scene = ui.Scene.new<Msg>(1070.0, 650.0)
+    scene.prefer(.Instant)
+    let local = Local { width: 1070.0, height: 650.0 }
+    desk_test_draw(s, local, mut scene)
+    let root = ui.Id.root().child("faderbird").child("desk")
+    let button = desk_controls("fixture:mic").child("edit").child("deskRemovefixture:mic")
+    desk_test_click(s, mut local, mut scene, button)
+    focus_mounted(mut scene, s, mut local)
+    let .Some(target) = local.removal.clone() else { assert false; return }
+    let actions = root.child("channels").child(removal_key(target)).child("actions")
+    assert scene.focused() == actions.child("cancelRemoveInput")
+    assert scene.rect_of(root.child("outputs")).is_some() && local.actions.is_empty()
+    desk_test_input(s, mut local, mut scene, .Key { key: .Escape })
+    assert local.removal.is_none() && local.actions.is_empty()
+    dispatch(s, mut local, remove_input(s.session.inputs[1].source))
+    dispatch(s, mut local, .Removal(.Commit(target.clone())))
+    assert local.removal.is_some() && local.actions.is_empty()
+    dispatch(s, mut local, remove_input(s.session.inputs[0].source))
+    let _ = s.session.inputs.try_remove(1)
+    s.mix = .Live
+    dispatch(s, mut local, .Removal(.Commit(target.clone())))
+    assert local.actions.is_empty() && local.error.contains("last input")
+    s.mix = .Standby
+    dispatch(s, mut local, remove_input(s.session.inputs[0].source))
+    dispatch(s, mut local, .Removal(.Commit(move target)))
+    assert local.actions.len() == 1 && local.actions[0].name == "remove_input"
+}
+
+test "output review keeps actions in reach with many senders and affects only the reviewed destination" {
+    let s = matrix_test_state()
+    for i in 0..s.session.inputs.len() { s.session.inputs[i].sends[0] = true }
+    let scene = ui.Scene.new<Msg>(1070.0, 650.0)
+    scene.prefer(.Instant)
+    let local = Local { width: 1070.0, height: 650.0 }
+    desk_test_draw(s, local, mut scene)
+    let root = ui.Id.root().child("faderbird").child("desk")
+    let card = root.child("outputs").child("deskOutputs").child("deskOutputfixture:phones")
+    desk_test_click(s, mut local, mut scene, card.child("label").child("removeOutputfixture:phones"))
+    let .Some(target) = local.removal.clone() else { assert false; return }
+    let node = root.child("channels").child(removal_key(target))
+    let apply = node.child("actions").child("confirmRemoveOutputfixture:phones")
+    let .Some(before) = scene.rect_of(apply) else { assert false; return }
+    let list = node.child("impact").child("senders")
+    let .Some(rect) = scene.rect_of(list) else { assert false; return }
+    assert before.y >= rect.y + rect.h && before.y + before.h < 594.0
+    desk_test_input(s, mut local, mut scene, .Wheel { x: rect.x + 5.0, y: rect.y + 8.0, dy: 340.0 })
+    desk_test_draw(s, local, mut scene)
+    assert scene.scroll_of(list) > 0.0
+    assert scene.rect_of(apply) is .Some(after) && after.y == before.y
+    desk_test_click(s, mut local, mut scene, apply)
+    assert local.actions.len() == 1 && local.actions[0].name == "remove_output"
+    assert local.actions[0].args == r#"{"output":"fixture:phones"}"#
+}

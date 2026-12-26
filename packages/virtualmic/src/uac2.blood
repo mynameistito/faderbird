@@ -1,0 +1,88 @@
+namespace virtualmic
+
+pub const NAME: str = "Faderbird Mic"
+pub const RATE: u32 = 48000
+pub const SERIAL: str = "FaderbirdMic01"
+pub const ENDPOINT: u8 = 0x82
+pub const PACKET_BYTES: u64 = 48
+
+pub fn device_descriptor() -> Vec<u8> {
+    [18, 1, 0, 2, 0xef, 2, 1, 64, 9, 0x12, 1, 0, 1, 1, 1, 2, 3, 1]
+}
+
+// Capture-only profile adapted from usbip-audio. See THIRD_PARTY.md.
+priv fn configuration_descriptor() -> Vec<u8> {
+    [
+        9, 2, 127, 0, 2, 1, 0, 0x80, 50,
+        8, 11, 0, 2, 1, 0, 0x20, 2,
+        9, 4, 0, 0, 0, 1, 1, 0x20, 0,
+        9, 0x24, 1, 0, 2, 8, 46, 0, 0,
+        8, 0x24, 10, 1, 1, 5, 0, 0,
+        17, 0x24, 2, 4, 1, 2, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0,
+        12, 0x24, 3, 5, 1, 1, 0, 4, 1, 0, 0, 0,
+        9, 4, 1, 0, 0, 1, 2, 0x20, 0,
+        9, 4, 1, 1, 1, 1, 2, 0x20, 0,
+        16, 0x24, 1, 5, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0,
+        6, 0x24, 2, 1, 4, 24,
+        7, 5, ENDPOINT, 0x0d, PACKET_BYTES.to_u8(), 0, 1,
+        8, 0x25, 1, 0, 0, 0, 0, 0,
+    ]
+}
+
+priv fn string_descriptor(index: u8) -> Option<Vec<u8>> {
+    let text = match index {
+        0 => return .Some([4, 3, 9, 4]),
+        1 => "Faderbird",
+        2 => NAME,
+        3 => SERIAL,
+        _ => return .None,
+    }
+    let units = std.utf16.utf8_to_utf16(text)
+    let out = std.bytes.Bytes.new()
+    out.push_byte((2 + units.len() * 2).to_u8())
+    out.push_byte(3)
+    for unit in units { out.push_u16_le(unit) }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+@derive(Copy)
+pub struct Controls {
+    configuration: u8 = 0
+    alternate: u8 = 0
+}
+
+pub fn le16(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+pub fn Controls.respond(mut controls: Controls, setup: [u8], payload: [u8]) -> Option<Vec<u8>> {
+    let value = le16(setup, 2)
+    let index = le16(setup, 4)
+    let length = le16(setup, 6).to_u64()
+    let reply: Vec<u8> = match (setup[0], setup[1], value, index) {
+        (0x80, 6, 0x100, _) => device_descriptor(),
+        (0x80, 6, 0x200, _) => configuration_descriptor(),
+        (0x80, 6, v, _) if v >= 0x300 && v <= 0x3ff => string_descriptor((v - 0x300).to_u8())?,
+        (0x80, 6, 0x600, _) => [10, 6, 0, 2, 0xef, 2, 1, 64, 1, 0],
+        (t, 0, _, _) if t >= 0x80 && t <= 0x82 => [0, 0],
+        (0, 5, _, _) | (2, 1, 0, _) | (1, 11, 0, 0) => [],
+        (0, 9, v, _) if v <= 1 => {
+            controls.configuration = v.to_u8()
+            controls.alternate = 0
+            []
+        },
+        (0x80, 8, _, _) => [controls.configuration],
+        (1, 11, v, 1) if v <= 1 => {
+            controls.alternate = v.to_u8()
+            []
+        },
+        (0x81, 10, _, 0) => [0],
+        (0x81, 10, _, 1) => [controls.alternate],
+        (0xa1, 1, 0x100, 0x100) => [0x80, 0xbb, 0, 0],
+        (0xa1, 2, 0x100, 0x100) => [1, 0, 0x80, 0xbb, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0, 0],
+        (0xa1, 1, 0x200, 0x100) => [1],
+        (0x21, 1, 0x100, 0x100) if payload.len == 4 && payload[0] == 0x80 && payload[1] == 0xbb && payload[2] == 0 && payload[3] == 0 => [],
+        _ => return .None,
+    }
+    if length < reply.len() { .Some(reply.slice(0, length)) } else { .Some(move reply) }
+}

@@ -1,0 +1,162 @@
+namespace faderbird
+
+priv fn network_broadcast_fixture() -> gateway.Broadcast fails { std.json.Bad } {
+    let devices = std.json.Value.parse(r#"{
+        "microphones":[
+            {"id":"default","name":" System Default < Faderbird Mic > ","active":false},
+            {"id":"mix","name":"Microphone (Faderbird Mic)","active":true},
+            {"id":"desk","name":"  Desk  Mic (USB ) ","active":false},
+            {}
+        ],
+        "speakers":[{"id":"speaker","name":"Speakers","active":true}],
+        "cameras":[
+            {"id":"inactive","name":"Old camera","active":false,"availableResolutions":[{"width":640,"height":480,"frameRate":30}]},
+            {"id":"camera","name":"Desk camera","active":true,
+             "currentResolution":{"height":1080,"frameRate":29.97,"width":1920},
+             "availableResolutions":[
+                {"width":1920,"height":1080,"frameRate":29.970},
+                {"width":1280,"height":720,"frameRate":60},
+                {"width":4294967296,"height":720,"frameRate":60},
+                {"width":1280,"height":720}
+             ]}
+        ]
+    }"#)?
+    let state = std.json.Value.parse(r#"{
+        "microphone":{
+            "noise_removal":{"enabled":true,"strength":0.65,"unsupported":123},
+            "studio_voice":{"enabled":false,"micProfile":"warm"},
+            "metadata":{"enabled":"false"}
+        },
+        "camera":{
+            "background_blur":{"enabled":true,"imagePath":"background.png","mode":"quality"},
+            "video_super_resolution":{"enabled":true,"outputHeight":1080},
+            "video_frame_generation":{"enabled":true,"multiplier":4,"model":"quality"},
+            "vignette":{"enabled":true,"faceTracking":true}
+        },
+        "speaker":{"speaker_noise_removal":{"enabled":true,"strength":null}}
+    }"#)?
+    gateway.Broadcast { devices, state, transport: "HTTP" }
+}
+
+test "Broadcast projects selectable devices and modes for the active camera" {
+    let data = network_broadcast_fixture()?
+    let snapshot = broadcast_view(data, true, "Refreshing…")
+    assert snapshot.detected
+    assert snapshot.status == "Refreshing…"
+    assert snapshot.devices.len() == 5
+    assert snapshot.devices[0].id == "default"
+    assert snapshot.devices[0].kind == "microphone"
+    assert snapshot.devices[1].id == "desk"
+    assert snapshot.devices[1].name == "Desk Mic (USB)"
+    assert !snapshot.devices[1].active
+    assert snapshot.devices[2].active
+    assert snapshot.resolutions.len() == 2
+    assert snapshot.resolutions[0].device_id == "camera"
+    assert snapshot.resolutions[0].width == 1920
+    assert snapshot.resolutions[0].height == 1080
+    assert snapshot.resolutions[0].frame_rate == 29.97
+    assert snapshot.resolutions[0].active
+    assert !snapshot.resolutions[1].active
+    assert broadcast_view(data, true, "").status == "Connected"
+}
+
+test "Broadcast exposes supported typed controls for enabled effects" {
+    let data = network_broadcast_fixture()?
+    let snapshot = broadcast_view(data, true, "")
+    assert snapshot.effects.len() == 7
+    let removal = snapshot.effects[0]
+    assert removal.name == "Noise removal"
+    assert removal.enabled
+    assert removal.parameters.len() == 1
+    assert removal.parameters[0].value.as_f64() == .Some(0.65)
+    let studio = snapshot.effects[1]
+    assert !studio.enabled
+    assert studio.parameters.is_empty()
+    assert snapshot.effects[2].parameters[0].value.as_f64() == .Some(0.5)
+    let blur = snapshot.effects[3]
+    assert blur.parameters.len() == 1
+    assert blur.parameters[0].name == "mode"
+    assert blur.parameters[0].choices[1].value.as_str() == .Some("quality")
+    let resolution = snapshot.effects[4]
+    assert resolution.parameters[0].label == "Output height"
+    assert resolution.parameters[0].choices[3].label == "2160p"
+    assert resolution.parameters[0].choices[3].value.as_u64() == .Some(2160)
+    let generation = snapshot.effects[5]
+    assert generation.parameters[0].choices[1].label == "Balanced"
+    assert generation.parameters[1].choices[0].label == "2×"
+    assert snapshot.effects[6].parameters[0].value.as_bool() == .Some(true)
+}
+
+test "disconnected Broadcast hides stale controls and clears the confirmed reporting source" {
+    let data = network_broadcast_fixture()?
+    let meta = reports.Metadata {}
+    meta.context.running = true
+    meta.context.pending_source = .Some("Pending microphone")
+    sync_broadcast(mut meta, data, true)
+    assert meta.context.broadcast_source == "Microphone (Faderbird Mic)"
+    assert meta.context.pending_source == .Some("Pending microphone")
+    assert meta.context.running
+    assert meta.broadcast == "HTTP"
+    assert meta.broadcast_detected
+    assert meta.broadcast_mix == .Some(true)
+    assert meta.broadcast_noise_removal
+
+    data.transport = ""
+    let snapshot = broadcast_view(data, true, "")
+    assert snapshot.status.contains("enable its local HTTP gateway")
+    assert snapshot.devices.is_empty()
+    assert snapshot.effects.is_empty()
+    assert snapshot.resolutions.is_empty()
+    sync_broadcast(mut meta, data, true)
+    assert meta.context.broadcast_source.is_empty()
+    assert meta.broadcast.is_empty()
+    assert meta.broadcast_mix == .Some(true)
+
+    sync_broadcast(mut meta, gateway.Broadcast.empty(), false)
+    assert !meta.broadcast_detected
+    assert meta.broadcast_mix == .Some(false)
+    assert !meta.broadcast_noise_removal
+}
+
+test "updater maps every gateway phase and preserves offer details" {
+    let phases: [(gateway.UpdatePhase, desk.UpdatePhase); 10] = [
+        (.Idle, .Idle), (.Checking, .Checking), (.Current, .Current), (.Available, .Available),
+        (.Downloading, .Downloading), (.Ready, .Verified), (.Verifying, .Installing),
+        (.AwaitingSave, .Installing), (.Started, .InstallerOpened), (.Error, .Error),
+    ]
+    for (phase, desk_phase) in phases {
+        let status = update_view(gateway.UpdateStatus {
+            phase, detail: "Gateway details", version: "0.9.2",
+            filename: "setup.exe", bytes: 17205204, notes: "- One change",
+        })
+        assert status.phase == desk_phase
+        assert status.status == "Gateway details"
+        assert status.version == "0.9.2"
+        assert status.filename == "setup.exe"
+        assert status.bytes == 17205204
+        assert status.notes == ["One change"]
+        assert status.installer_path.is_empty()
+        assert status.install_command.is_empty()
+    }
+}
+
+test "release summaries keep four readable changes and omit linked or later sections" {
+    let notes = r#"
+- Preamble
+## What changed since 0.8.0
+### Features
+- **Route** `mic_gain`
+- See [Guide\\](https://example.org/)
+- Keep \[path\\\](left)
+- Read \[0\](left) and [More](https://example.org/)
+- Show escaped \*literal\*
+- Keep a Unicode name Ж
+- Skip the fifth item
+## Upgrading
+- Follow setup instructions
+"#
+    let updater = update_view(gateway.UpdateStatus { phase: .Available, notes })
+    assert updater.notes == ["Route mic_gain", r"Keep [path\](left)", "Show escaped *literal*", "Keep a Unicode name Ж"]
+    let empty = update_view(gateway.UpdateStatus { phase: .Available, notes: "## What changed since 0.8.0\n## Upgrading\n- Back up" })
+    assert empty.notes == ["See Releases on GitHub for the full release notes."]
+}

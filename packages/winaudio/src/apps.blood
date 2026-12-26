@@ -1,0 +1,154 @@
+namespace winaudio
+
+priv struct Process {
+    path: str
+    created: u64
+}
+
+@derive(Copy)
+priv struct AppId {
+    pid: u32
+    created: u64
+}
+
+priv fn parse_app(id: str) -> AppId fails { Error } {
+    let parts = id.split(":")
+    if parts.len() != 3 || parts[0] != "pid" {
+        fail Error { message: "App selection expired. Refresh and re-add the app." }
+    }
+    let pid = std.num.parse_u64(parts[1]) ?? 0
+    let created = std.num.parse_u64(parts[2]) ?? 0
+    if pid == 0 || pid > 0xffffffff || created == 0 {
+        fail Error { message: "App selection expired. Refresh and re-add the app." }
+    }
+    AppId { pid: pid.to_u32(), created }
+}
+
+priv fn player_handle(pid: u32) -> u64 needs { Win } {
+    Win.open_process(0x101000, 0, pid)
+}
+
+priv fn player_running(handle: u64) -> bool needs { Win } {
+    Win.wait(handle, 0) == WAIT_TIMEOUT
+}
+
+priv fn player_created(handle: u64) -> u64 needs { Win } {
+    let created: u64 = 0
+    let exited: u64 = 0
+    let kernel: u64 = 0
+    let user: u64 = 0
+    if Win.process_times(handle, mut created, mut exited, mut kernel, mut user) == 0 { return 0 }
+    created
+}
+
+priv fn process(pid: u32) -> Option<Process> needs { Win } {
+    let handle = player_handle(pid)
+    if handle == 0 { return .None }
+    defer { let _ = Win.close(handle) }
+    let path = Vec.filled(32768, 0u16)
+    let length: u32 = 32768
+    if Win.image_name(handle, 1, mut path.items.slice_mut(0, 32768), mut length) == 0 { return .None }
+    let created = player_created(handle)
+    if created == 0 || !player_running(handle) { return .None }
+    .Some(Process { path: std.utf16.utf16_to_utf8_lossy(path.view_of()[0..length.to_u64()]), created })
+}
+
+priv fn process_parents() -> Map<u32, u32> needs { Win } {
+    let parents = Map.new<u32, u32>()
+    let snapshot = Win.process_snapshot(2, 0)
+    if snapshot == std.u64.MAX { return parents }
+    defer { let _ = Win.close(snapshot) }
+    // Win64 PROCESSENTRY32W is 568 bytes; the two PIDs are at offsets 8 and 32.
+    let entry = [0u64; 71]
+    entry[0] = 568
+    let found = Win.process_first(snapshot, mut entry)
+    while found != 0 {
+        parents.insert((entry[1] & 0xffffffff).to_u32(), (entry[4] & 0xffffffff).to_u32())
+        found = Win.process_next(snapshot, mut entry)
+    }
+    parents
+}
+
+priv fn session_path(label: str) -> str {
+    let start = label.find("|") catch { std.NotFound { .. } => return "" }
+    let end = label.rfind("%") catch { std.NotFound { .. } => return "" }
+    if end <= start + 1 { return "" }
+    let path = label[start + 1..end]
+    if !path.starts_with("\\") { return "" }
+    path.clone()
+}
+
+priv fn same_path(left: str, right: str) -> bool needs { Win } {
+    let a = std.utf16.utf8_to_utf16(left)
+    let b = std.utf16.utf8_to_utf16(right)
+    Win.wide_compare(a, a.len().to_i32(), b, b.len().to_i32(), 1) == 2
+}
+
+priv fn resolve_player(pid: u32, label: str, parents: Map<u32, u32>) -> Option<mixmodel.Device> needs { Win } {
+    let path = session_path(label)
+    if path.is_empty() { return .None }
+    let .Some(current) = process(pid) else { return .None }
+    if !same_path(path, current.path) { return .None }
+    let root = pid
+    let created = current.created
+    while parents.lookup(root) is .Some(parent) {
+        if parent == 0 || parent == root { break }
+        let .Some(info) = process(parent) else { break }
+        // Reject reused parent IDs and launchers from a different executable.
+        if info.created >= created || !same_path(path, info.path) { break }
+        root = parent
+        created = info.created
+    }
+    let own = Win.current_process()
+    if root == own { return .None }
+    let slash = path.rfind("\\") ?? 0
+    let file = path[slash + 1..path.len()]
+    .Some(mixmodel.Device { id: "pid:$root:$created", name: "$file  ·  $root" })
+}
+
+priv fn record_app(mut result: mixmodel.Devices, move app: mixmodel.Device, playing: bool) {
+    for active in result.apps {
+        if active.id == app.id { return }
+    }
+    if playing {
+        result.paused_apps.retain { paused => paused.id != app.id }
+        result.apps.push(move app)
+    } else {
+        for paused in result.paused_apps {
+            if paused.id == app.id { return }
+        }
+        result.paused_apps.push(move app)
+    }
+}
+
+priv fn scan_sessions(device: u64, parents: Map<u32, u32>, mut result: mixmodel.Devices) needs { Win, Com, std.Unsafe } {
+    let manager = try_activate(device, SESSION_MANAGER_IID)
+    if manager == 0 { return }
+    defer { release(manager) }
+    let list: u64 = 0
+    if Com.out_pointer(slot(manager, 5), manager, mut list) < 0 { return }
+    defer { release(list) }
+    let count: u32 = 0
+    if Com.out_number(slot(list, 3), list, mut count) < 0 { return }
+    for i in 0..count {
+        let control: u64 = 0
+        if Com.indexed(slot(list, 4), list, i, mut control) >= 0 {
+            defer { release(control) }
+            scan_session(control, parents, mut result)
+        }
+    }
+}
+
+priv fn scan_session(control: u64, parents: Map<u32, u32>, mut result: mixmodel.Devices) needs { Win, Com, std.Unsafe } {
+    let state: u32 = 0
+    if Com.out_number(slot(control, 3), control, mut state) < 0 || state > 1 { return }
+    let details: u64 = 0
+    if Com.query(slot(control, 0), control, SESSION_CONTROL_IID, mut details) < 0 { return }
+    defer { release(details) }
+    let pid: u32 = 0
+    if Com.out_number(slot(details, 14), details, mut pid) < 0 || pid == 0 || pid == Win.current_process() { return }
+    let label = com_string(details, 12)
+    if resolve_player(pid, label, parents) is .Some(app) {
+        record_app(mut result, move app, state == 1)
+    }
+}

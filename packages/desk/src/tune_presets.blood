@@ -1,0 +1,136 @@
+namespace desk
+
+fn tune_presets(s: State, local: Local, ch: mixmodel.Channel, i: u64, mut v: ui.View<Msg>) {
+    let status = s.preset_status.lookup(ch.source.id) ?? PresetStatus {}
+    let current = status.current ?? "Custom tuning"
+    let audition = tune_preset_preview(s, ch.source.id)
+    let input = arg("input", ch.source.id)
+    v.row("presetHeader", ui.Box.row(10.0)) { mut v =>
+        heading(mut v, "Voice presets")
+        btn(mut v, "closePresets", "Done", INK, .Hug, .Tune(.Effects))
+    }
+    v.row("presetChannel", ui.Box.row(10.0)) { mut v =>
+        tune_mono(mut v, "number", "CH ${tune_channel_number(i)}", CORAL)
+        body(mut v, "name", tune_name(ch.source.name))
+    }
+    note(mut v, "presetHelp", "Gain, routing, echo cancellation and VST3 stay with this input.")
+    if audition is .Some(preview) { tune_preview_card(s, preview, mut v) }
+    if status.alternate is .Some(previous) {
+        let style = tune_fill(mut v, BG, BG, 9.0)
+        v.col("presetSwap", ui.Box { style, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            v.row("current", ui.Box.row(8.0)) { mut v =>
+                tune_mono(mut v, "tag", "NOW", MINT)
+                body(mut v, "name", current)
+            }
+            v.row("previous", ui.Box.row(6.0)) { mut v =>
+                note(mut v, "name", previous)
+                tool(mut v, "swapPreset", "Swap A/B", INK, "swap_preset", input)
+            }
+        }
+    }
+    tune_save_preset(s, local, ch, mut v)
+    v.scroll("presets", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        if s.presets_problem is .Some(problem) { wf_text(mut v, "presetsProblem", problem, 13.0, CORAL) }
+        for builtin in [true, false] {
+            let any = false
+            for p in s.presets {
+                if p.builtin == builtin {
+                    if !any {
+                        tune_cap(mut v, if builtin { "builtIn" } else { "saved" }, if builtin { "BUILT-IN" } else { "SAVED" })
+                        any = true
+                    }
+                    tune_preset_card(local, p, ch.source.id, current, audition, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn tune_preset_preview(s: State, id: str) -> Option<Preview> {
+    if s.preview is .Some(preview) {
+        if preview.input == id { return .Some(preview.clone()) }
+    }
+    .None
+}
+
+fn tune_preview_card(s: State, shown: Preview, mut v: ui.View<Msg>) {
+    let style = tune_fill(mut v, RED_BG, AMBER, 9.0)
+    v.col("presetPreviewCard", ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style }) { mut v =>
+        v.row("previewName", ui.Box.row(8.0)) { mut v =>
+            tune_mono(mut v, "badge", "PREVIEW", AMBER)
+            body(mut v, "name", shown.name)
+        }
+        v.row("previewActions${shown.generation}", ui.Box.row(6.0)) { mut v =>
+            note(mut v, "status", if s.mix is .Live { "Auditioning live." } else { "Start mix to hear." })
+            btn(mut v, "keepPresetPreview", "Keep", CORAL, .Hug, .Send(finish_preview_action(shown, .Keep)))
+            btn(mut v, "revertPresetPreview", "Revert", INK, .Hug, .Send(finish_preview_action(shown, .Revert)))
+        }
+    }
+}
+
+fn tune_save_preset(s: State, local: Local, ch: mixmodel.Channel, mut v: ui.View<Msg>) {
+    let input = ch.source.id
+    let draft = local.preset_name
+    let target = saved_preset_entry(s, draft)
+    let revision = if target is .Some(entry) { "${entry.revision}" } else { "" }
+    let replace = target.is_some()
+    let portable = library.tuning(ch)
+    let tuning_key = std.json.encode(portable)
+    let fields = "${arg("input", input)},${arg("name", draft)},${flag("replace", replace)}"
+    let submit = sound_action("save_preset", fields, .SavePreset(PresetSave {
+        draft: draft.clone(), input: input.clone(), target, tuning: portable,
+    }))
+    v.row("presetSaveRow", ui.Box.row(10.0)) { mut v =>
+        let style = v.style(ui.Style {
+            bg: .Some(color(BG)), border: .Some(color(EDGE)), border_w: 1.0, radius: 7.0,
+            color: .Some(color(if local.preset_name.is_empty() { MUTED } else { INK })), caret_ink: .Some(color(INK)),
+            font: ui.Font.sized(14.0, FONT_REGULAR), pad: ui.Insets.xy(8.0, 4.0)
+        })
+        v.field("presetName", "Name this sound", local.preset_name, ui.FieldSpec { w: .Fill, h: fixed(34.0), style },
+            |move value| { Msg.PresetName(move value) })
+        v.on_key(.Enter, ui.Mods {}, .Send(submit.clone()))
+        btn(mut v, "presetSave$input|${std.json.encode(draft)}|$revision|$tuning_key", if replace { "Replace" } else { "Save" },
+            INK, .Hug, .Send(submit.clone()))
+    }
+}
+
+fn tune_preset_card(local: Local, p: Preset, input: str, current: str, audition: Option<Preview>, mut v: ui.View<Msg>) {
+    let name = p.name
+    let active = current == name && current != "Custom tuning"
+    let preview = if audition is .Some(shown) { shown.name == name } else { false }
+    let target = preset_entry(p)
+    let deleting = !p.builtin && local.remove_preset == .Some(target.clone())
+    let style = tune_fill(mut v, if active || preview { RED_BG } else { RAISED },
+        if preview { AMBER } else if active { 0x854152 } else { EDGE }, 9.0)
+    let fields = "${arg("input", input)},${arg("name", name)}"
+    v.col("preset$name|${p.revision}", ui.Box { gap: 5.0, pad: ui.Insets.all(10.0), style }) { mut v =>
+        v.row("name", ui.Box.row(6.0)) { mut v =>
+            if deleting {
+                note(mut v, "confirmTitle", "Delete $name?")
+                btn(mut v, "cancelDeletePreset", "Cancel", INK, .Hug, .RemovePreset(.None))
+                let remove = sound_action("delete_preset", "${arg("name", name)},\"confirm\":true",
+                    .Preset { target: target.clone(), input: .None })
+                btn(mut v, "confirmDeletePreset", "Delete", CORAL, .Hug, .Send(remove))
+            } else {
+                body(mut v, "name", name)
+                if active { tune_mono(mut v, "active", "ACTIVE", MINT) }
+                else if preview { tune_mono(mut v, "preview", "PREVIEW", AMBER) }
+                if !p.builtin {
+                    btn(mut v, "deletePreset$name", "×", INK, .Hug, .RemovePreset(.Some(target.clone())))
+                    v.describe(0u8, "Delete $name")
+                }
+            }
+        }
+        if !p.description.is_empty() { note(mut v, "description", p.description) }
+        if !active && !preview && !deleting {
+            v.row("presetActions", ui.Box.row(6.0)) { mut v =>
+                let request = sound_action("preview_preset", fields, .Preset { target: target.clone(), input: .Some(input.clone()) })
+                btn(mut v, "previewPreset$name", "Preview", INK, .Hug, .Send(request))
+                v.describe(0u8, "Preview $name")
+                let request = sound_action("apply_preset", fields, .Preset { target: target.clone(), input: .Some(input.clone()) })
+                btn(mut v, "applyPreset$name", "Apply", INK, .Hug, .Send(request))
+                v.describe(0u8, "Apply $name")
+            }
+        }
+    }
+}

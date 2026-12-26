@@ -1,0 +1,167 @@
+namespace desk
+
+const BG: u32 = 0x101115
+const PANEL: u32 = 0x191a20
+const WELL: u32 = 0x131419
+const RAISED: u32 = 0x22242c
+const EDGE: u32 = 0x30313a
+const INK: u32 = 0xf4f3f6
+const MUTED: u32 = 0xa2a5b3
+const DIM: u32 = 0x828697
+const MINT: u32 = 0x70f5c0
+const MINT_BG: u32 = 0x203d34
+const BLUE: u32 = 0x95afff
+const BLUE_BG: u32 = 0x2c3655
+const AMBER: u32 = 0xf0c574
+const CORAL: u32 = 0xff5369
+const RED_BG: u32 = 0x39222c
+
+fn color(hex: u32) -> ui.Color {
+    ui.Color.srgb((hex >> 16u32).to_u8(), ((hex >> 8u32) & 255u32).to_u8(), (hex & 255u32).to_u8(), 1.0)
+}
+
+fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+fn desk_line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: u32, w: ui.Sizing,
+    align: ui.TextAlign = .Left, height: f32 = 0.0) {
+    let style = v.style(ui.Style {
+        color: .Some(color(ink)), font: ui.Font.sized(size, face), text_align: .Some(align),
+        text_trim: .Cap, clip_children: true, skip_text_measure: w is .Fixed
+    })
+    v.text_box(key, text, w, fixed(if height > 0.0 { height } else { size + 4.0 }), style)
+}
+
+fn dot(mut v: ui.View<Msg>, key: str, tone: u32, size: f32 = 7.0) {
+    let style = v.style(ui.Style { corners: .Circle, bg: .Some(color(tone)) })
+    v.rect(key, ui.Box { w: fixed(size), h: fixed(size), style })
+}
+
+fn desk_cap(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing = .Hug) {
+    // Use Inter's hair space for the small caps. Keep shaped device names intact.
+    let caption = std.text.with_capacity(text.len() * 4)
+    for ch in text.chars() {
+        if ch > 127 { caption = text.clone(); break }
+        if !caption.is_empty() { caption.push_scalar(0x200a) }
+        caption.push_scalar(ch)
+    }
+    desk_line(mut v, key, caption, 11.0, FONT_SEMIBOLD, MUTED, w, .Left, 14.0)
+}
+
+fn text_at(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: u32) {
+    let style = v.style(ui.Style { color: .Some(color(ink)), font: ui.Font.sized(size, face) })
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+fn heading(mut v: ui.View<Msg>, text: str) { text_at(mut v, "heading", text, 19.0, FONT_BOLD, INK) }
+
+// Keep both lines within the output card, including endpoints with very long driver names.
+fn output_name(mut v: ui.View<Msg>, name: str, width: f32, face: u8) {
+    let font = ui.Font.sized(14.0, face)
+    let split: u64 = 0
+    if v.measure_text(name, font) > width {
+        let next: u64 = 0
+        for word in name.split(" ") {
+            let end = next + word.len()
+            if end > name.len() || v.measure_text(name[..end], font) > width { break }
+            split = end
+            next = end + 1
+        }
+    }
+    v.col("device", ui.Box { w: .Fill }) { mut v =>
+        if split > 0 && split < name.len() {
+            desk_line(mut v, "first", name[..split], 14.0, face, INK, .Fill)
+            desk_line(mut v, "last", name[split..].trim(), 14.0, face, INK, .Fill)
+        } else { desk_line(mut v, "name", name, 14.0, face, INK, .Fill) }
+    }
+}
+fn body(mut v: ui.View<Msg>, key: str, text: str) { text_at(mut v, key, text, 14.0, FONT_SEMIBOLD, INK) }
+fn note(mut v: ui.View<Msg>, key: str, text: str) { text_at(mut v, key, text, 12.0, FONT_MEDIUM, MUTED) }
+fn readout(mut v: ui.View<Msg>, key: str, text: str, ink: u32) { text_at(mut v, key, text, 12.0, FONT_MONO, ink) }
+
+fn panel(mut v: ui.View<Msg>, w: ui.Sizing, h: ui.Sizing) -> ui.Box {
+    ui.Box {
+        w, h, pad: ui.Insets.all(18.0), gap: 14.0,
+        style: v.style(ui.Style { bg: .Some(color(PANEL)), border: .Some(color(EDGE)), border_w: 1.0, radius: 14.0 })
+    }
+}
+
+fn inset(mut v: ui.View<Msg>, w: ui.Sizing, h: ui.Sizing) -> ui.Box {
+    ui.Box { w, h, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(color(RAISED)), radius: 10.0 }) }
+}
+
+fn divider(mut v: ui.View<Msg>, key: str) {
+    let style = v.style(ui.Style { bg: .Some(color(EDGE)) })
+    v.rect(key, ui.Box { h: fixed(1.0), style })
+}
+
+fn btn(mut v: ui.View<Msg>, key: str, label: str, tone: u32, w: ui.Sizing, move msg: Msg, height: f32 = 32.0, pad: f32 = 12.0) {
+    let bg = match tone { MINT => MINT_BG, BLUE => BLUE_BG, CORAL => RED_BG, _ => RAISED }
+    let style = v.style(ui.Style {
+        bg: .Some(color(bg)), hover_bg: .Some(color(EDGE)), pressed_bg: .Some(color(WELL)),
+        border: .Some(color(if tone == CORAL { 0x75404b } else { EDGE })), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(pad, 0.0),
+        color: .Some(color(tone)), font: ui.Font.sized(13.0, FONT_BOLD), text_trim: .Cap, text_align: .Some(.Center)
+    })
+    v.button_box(key, label, w, fixed(height), style, move msg)
+}
+
+fn desk_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move message: Msg) {
+    let style = v.style(ui.Style {
+        corners: .Capsule, bg: .Some(color(if on { CORAL } else { 0x40424e })),
+        hover_bg: .Some(color(if on { 0xff7285 } else { 0x595c6d })),
+        color: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, FONT_REGULAR), pad: ui.Insets.zero()
+    })
+    v.stack(key, ui.Box.fixed(34.0, 20.0)) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, style, move message)
+        v.describe_switch(on)
+        v.row("thumb", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: if on { 17.0 } else { 3.0 } } }) { mut v =>
+            v.decorative()
+            dot(mut v, "knob", if on { INK } else { 0xb7b8c3 }, 14.0)
+        }
+    }
+}
+
+fn switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    btn(mut v, key, label, if on { CORAL } else { INK }, .Hug, move msg)
+    v.describe_switch(on)
+}
+
+fn tool(mut v: ui.View<Msg>, key: str, label: str, tone: u32, name: str, fields: str = "") {
+    btn(mut v, key, label, tone, .Hug, .Send(action(name, fields)))
+}
+
+fn field(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, send: |move str| -> Msg) {
+    let style = v.style(ui.Style { bg: .Some(color(WELL)), border: .Some(color(EDGE)), border_w: 1.0,
+        color: .Some(color(INK)), pad: ui.Insets.xy(8.0, 5.0), radius: 6.0 })
+    v.field(key, label, value, ui.FieldSpec { w: fixed(width), style }, send)
+}
+
+fn graph(mut v: ui.View<Msg>, key: str, a: Vec<f64>, b: Vec<f64>, width: f32, height: f32,
+    low: f64 = -72.0, high: f64 = 0.0) {
+    let style = v.style(ui.Style { bg: .Some(color(WELL)), radius: 8.0, clip_children: true })
+    v.canvas_static_styled(key, ui.Size { w: width, h: height }, style, |mut c| {
+        for i in 1..4 {
+            let y = height * i.to_f32() / 4.0
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(width, y), ui.canvas.StrokeStyle.plain(color(EDGE)))
+        }
+        trace(mut c, a, width, height, low, high, BLUE)
+        trace(mut c, b, width, height, low, high, MINT)
+    })
+}
+
+fn trace(mut c: ui.canvas.Ctx, samples: Vec<f64>, w: f32, h: f32, low: f64, high: f64, ink: u32) {
+    if samples.len() < 2 { return }
+    let first = if samples.len() > 100 { samples.len() - 100 } else { 0u64 }
+    let count = samples.len() - first
+    let step = w / (count - 1u64).to_f32()
+    let brush = ui.canvas.StrokeStyle { width: 1.6, ink: color(ink) }
+    for i in 1..count {
+        let start = graph_y(samples[first + i - 1u64], h, low, high)
+        let end = graph_y(samples[first + i], h, low, high)
+        c.line(ui.canvas.Pt.new((i - 1u64).to_f32() * step, start), ui.canvas.Pt.new(i.to_f32() * step, end), brush)
+    }
+}
+
+fn graph_y(value: f64, h: f32, low: f64, high: f64) -> f32 {
+    if !std.f64.is_finite(value) { return h }
+    h * (1.0 - std.num.clamp<f64>((value - low) / (high - low), 0.0, 1.0).to_f32())
+}

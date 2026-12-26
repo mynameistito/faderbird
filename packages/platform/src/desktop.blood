@@ -1,0 +1,159 @@
+namespace platform
+
+priv const UI_HELP: str = """
+faderbird ui list | press ID | set ID VALUE | focus ID | scroll ID
+Use a listed selector or name:LABEL for an exact, unique accessible name.
+Open one Faderbird window first. Only faderbird ui open (Windows) starts or restores it.
+Windows and Linux controls use the Faderbird window in your desktop session. macOS requires Accessibility permission.
+"""
+priv const DISPATCHED: str = "{\"dispatched\":true}"
+priv const NO_WINDOW_WIN: str = "Expected one visible Faderbird window. Run faderbird ui open first."
+priv const NO_WINDOW_MAC: str = "Open one matching Faderbird window and check Accessibility permission."
+
+@derive(Copy, Eq)
+priv enum Operation { Help, Open, List, Press, Set, Focus, Scroll }
+
+@derive(Copy, Eq)
+priv enum Selector { Id, Name, Node }
+
+priv struct Request {
+    operation: Operation,
+    by: Selector = .Id,
+    key: str = "",
+    value: str = "",
+}
+
+priv fn request(args: Vec<str>) -> Request fails { Error } {
+    if args.is_empty() { return Request { operation: .Help } }
+    let op: Operation = match args[0] {
+        "help" | "-h" | "--help" if args.len() == 1 => .Help,
+        "open" => .Open,
+        "list" => .List,
+        "press" => .Press,
+        "set" => .Set,
+        "focus" => .Focus,
+        "scroll" => .Scroll,
+        _ => fail Error { message: UI_HELP.clone() },
+    }
+    if op == .Help { return Request { operation: op } }
+    let count: u64 = match op {
+        .Open | .List => 1,
+        .Set => 3,
+        _ => 2,
+    }
+    if args.len() != count && (args.len() != count + 1 || args[count] != "--json") {
+        fail Error { message: UI_HELP.clone() }
+    }
+    if count == 1 { return Request { operation: op } }
+    let selector = args[1]
+    let by: Selector = .Id
+    let key = selector.clone()
+    if selector.starts_with("name:") {
+        by = .Name
+        key = selector[5..selector.len()].clone()
+    } else if selector.starts_with("node:") {
+        by = .Node
+        key = selector[5..selector.len()].clone()
+    }
+    if key.is_empty() { fail Error { message: "Missing control ID or name. Run faderbird ui list." } }
+    let value = if op == .Set { args[2].clone() } else { "" }
+    Request { operation: op, by: by, key: key, value: value }
+}
+
+priv fn desktop_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinFiles } fails { Error } {
+    if std.os.target() is .Windows {
+        provide { WinFiles } {
+            let current = win_path(win_text(win_current_canonical()?)?)
+            let name = std.text.ascii_lower_str(file_name(current)?)
+            if name == "faderbird-cli.exe" {
+                let folder = path_parent(current)?
+                return "${folder}Faderbird.exe"
+            }
+            if name != "faderbird.exe" {
+                fail Error { message: "Run the installed faderbird command or the bundled faderbird-cli.exe" }
+            }
+        }
+        let local = env_path("LOCALAPPDATA")?
+        return "$local\\Programs\\Faderbird\\Faderbird.exe"
+    }
+    let executable = own_executable()?
+    let current = std.sys.Fs.resolve(executable) catch { error => fail cli_io(error) }
+    let folder = path_parent(current)?
+    "${folder}faderbird"
+}
+
+priv fn wire_request(request: Request) -> UiRequest fails { Error } {
+    let operation = match request.operation {
+        .List => "list", .Press => "press", .Set => "set", .Focus => "focus", .Scroll => "scroll",
+        _ => fail Error { message: UI_HELP.clone() },
+    }
+    let selector = match request.by { .Id => "id", .Name => "name", .Node => "node" }
+    UiRequest { operation, selector, key: request.key.clone(), value: request.value.clone() }
+}
+
+priv fn windows_ui_command(request: Request, args: Vec<str>, executable: str) -> str
+    needs { WindowsUi, WinFiles, WinTray, std.Unsafe, std.sys.Env, std.sys.Process } fails { Error } {
+    let current = win_current_canonical()?
+    let folder = path_parent(executable)?
+    let bundled = "${folder}faderbird-cli.exe"
+    if win_same_path(current, win_canonical(wide(bundled))?) {
+        return send_windows_ui(wire_request(request)?, executable)?
+    }
+    let home = env_path("USERPROFILE")?
+    let installed = win_canonical(wide("$home\\.local\\bin\\faderbird.exe"))?
+    if !win_same_path(current, installed) {
+        fail Error { message: "Run the installed faderbird command or the bundled faderbird-cli.exe" }
+    }
+    // Invoke the authorized sibling for public CLI calls. The pipe never admits a
+    // copy of the CLI from outside the installation directory.
+    let command = std.sys.command(bundled)
+    command.args = ["ui"]
+    for arg in args { command.args.push(arg.clone()) }
+    command.timeout_ns = 5000000000
+    let result = std.sys.run_bytes(command, UI_REPLY_LIMIT) catch { e => fail cli_io(e) }
+    if result.timed_out || result.truncated { fail Error { message: "The bundled desktop command did not finish." } }
+    if !(result.status is .Code { code: 0 }) {
+        let detail = std.text.from_utf8_slice(result.stderr.view_of()) ?? ""
+        let message = if detail.trim().is_empty() { "The bundled desktop command failed." } else { detail.trim().clone() }
+        fail Error { message: move message }
+    }
+    let output = std.text.from_utf8_slice(result.stdout.view_of()) catch {
+        _ => fail Error { message: "Invalid bundled desktop response." }
+    }
+    output.trim().clone()
+}
+
+priv fn run_desktop(request: Request, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Unsafe, WinFiles, WinTray, WindowsUi, LinuxUi, DarwinUi, MacDesktop } fails { Error } {
+    if request.operation == .Help { return UI_HELP.clone() }
+    if request.operation == .Open {
+        if std.os.target() is .Windows {
+            let executable = desktop_path()?
+            provide { WinFiles } { launch_win(executable, [], 0x08000000)? }
+            return DISPATCHED.clone()
+        }
+        fail Error { message: "faderbird ui open is available only on Windows. Open Faderbird from your desktop." }
+    }
+    let executable = desktop_path()?
+    if std.os.target() is .Windows { return windows_ui_command(request, args, executable)? }
+    if std.os.target() is .Linux { return send_linux_ui(wire_request(request)?, executable)? }
+    if std.os.target() is .MacOs { return send_darwin_ui(wire_request(request)?, executable)? }
+    fail Error { message: "Desktop accessibility is unavailable on this platform" }
+}
+
+// Pass the arguments after 'ui'. This command writes one JSON result or help to
+// stdout, and diagnostics to stderr. It does not connect to the MCP transport.
+pub fn desktop(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Unsafe, WinFiles, WinTray, WindowsUi, LinuxUi, DarwinUi, MacDesktop } {
+    let output = try {
+        run_desktop(request(args)?, args)?
+    } catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    let line = "$output\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+    0
+}

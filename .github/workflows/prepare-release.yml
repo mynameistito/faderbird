@@ -30,7 +30,7 @@ jobs:
     concurrency: voxarc-release-branch
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions:
       contents: write
       pull-requests: write
@@ -40,8 +40,29 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+      - name: Set up pinned Blood
+        shell: pwsh
+        run: ./packaging/setup-blood.ps1
+      - name: Set up Linux desktop toolchain
+        uses: ./.github/actions/setup-linux-desktop
+      - name: Build the native Linux desktop
+        run: |
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          mkdir -p target/release
+          blood build faderbird.main --release -o target/release/faderbird
+          blood build faderbird.cli.main --release -o target/release/faderbird-cli
+          ./target/release/faderbird-cli self-test
+      - name: Verify the native Linux desktop
+        uses: ./.github/actions/smoke-linux-desktop
+        with:
+          bin: target/release
+      - name: Build delivery tooling
+        run: |
+          mkdir -p target
+          blood build delivery.main -o target/delivery
       - name: Update the release PR and run desktop checks
         env:
           GH_TOKEN: ${{ github.token }}
           BUMP: ${{ inputs.version || (inputs.bump != 'keep' && inputs.bump) || '' }}
-        run: python3 -B tools/release.py
+        run: ./target/delivery prepare

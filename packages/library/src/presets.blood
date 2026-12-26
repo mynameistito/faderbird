@@ -1,0 +1,290 @@
+namespace library
+
+priv fn portable(kind: mixmodel.Fx) -> bool { kind != .Echo && kind != .Plugin }
+
+pub fn tuning(ch: mixmodel.Channel) -> Vec<mixmodel.Stage> {
+    ch.stages.filter { stage => portable(stage.kind) }
+}
+
+pub fn same_stages(a: Vec<mixmodel.Stage>, b: Vec<mixmodel.Stage>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].kind != b[i].kind || a[i].on != b[i].on || a[i].values != b[i].values {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_portable(mut ch: mixmodel.Channel, next: Vec<mixmodel.Stage>) {
+    let i: u64 = 0
+    for stage in mut ch.stages {
+        if portable(stage.kind) && i < next.len() {
+            stage.kind = next[i].kind
+            stage.on = next[i].on
+            stage.values = next[i].values.clone()
+            i += 1
+        }
+    }
+}
+
+pub struct Preset {
+    name: str
+    stages: Vec<mixmodel.Stage>
+    revision: u64 = 0
+    description: str = ""
+}
+
+@derive(std.Json)
+priv struct PresetRecord {
+    name: str
+    stages: Vec<mixmodel.Stage>
+}
+
+pub struct PresetPreview {
+    source_id: str
+    preset: str
+    priv revision: u64
+    priv stages: Vec<mixmodel.Stage>
+    priv baseline: Vec<mixmodel.Stage>
+}
+
+pub fn Preset.built_in(preset: Preset) -> bool { !preset.description.is_empty() }
+pub fn Preset.matches(preset: Preset, ch: mixmodel.Channel) -> bool { same_stages(tuning(ch), preset.stages) }
+
+pub fn Preset.effects(preset: Preset) -> Vec<mixmodel.Fx> {
+    let active: Vec<mixmodel.Fx> = []
+    for stage in preset.stages {
+        if stage.on { active.push(stage.kind) }
+    }
+    active
+}
+
+pub fn Preset.validate_name(name: str) fails { Error } {
+    if !name_valid(name) { fail Error { message: "Enter a preset name of 1–32 characters." } }
+}
+
+priv fn validate_portable(stages: Vec<mixmodel.Stage>, name: str) fails { Error } {
+    let kinds = mixmodel.order().filter { kind => portable(kind) }
+    if stages.len() != kinds.len() {
+        fail Error { message: "Preset has missing or duplicate effects." }
+    }
+    for kind in kinds {
+        let count: u64 = 0
+        let params = mixmodel.params(kind)
+        for stage in stages {
+            if stage.kind != kind { continue }
+            count += 1
+            if stage.values.len() != params.len() {
+                fail Error { message: "Invalid ${mixmodel.label(kind)} settings in $name." }
+            }
+            for i in 0..params.len() {
+                let value = stage.values[i]
+                if !(value >= params[i].min && value <= params[i].max) {
+                    fail Error { message: "Invalid ${mixmodel.label(kind)} settings in $name." }
+                }
+            }
+        }
+        if count != 1 { fail Error { message: "Preset has missing or duplicate effects." } }
+    }
+}
+
+priv fn validate_preset(preset: Preset) fails { Error } {
+    Preset.validate_name(preset.name)?
+    validate_portable(preset.stages, preset.name)?
+}
+
+priv fn factory(name: str, description: str, settings: Vec<(mixmodel.Fx, Vec<f64>)>) -> Preset {
+    let stages: Vec<mixmodel.Stage> = []
+    for kind in mixmodel.order() {
+        if !portable(kind) { continue }
+        let stage = mixmodel.stage(kind)
+        stage.on = false
+        for (fx, values) in settings {
+            if fx == kind {
+                stage.on = true
+                stage.values = values.clone()
+                break
+            }
+        }
+        stages.push(stage)
+    }
+    Preset { name: name.clone(), stages, description: description.clone() }
+}
+
+pub fn factory_presets() -> Vec<Preset> {
+    [
+        factory("Clear speech", "Crisp presence and even speech levels.", [
+            (.HighPass, [85.0]), (.Expand, [-46.0, 1.7, 130.0]),
+            (.Eq, [285.0, -2.0, 0.9, 3100.0, 2.0, 0.9, 7800.0, 1.0, 0.8]),
+            (.DeEss, [6000.0, -26.0, 4.0]), (.Compress, [-23.0, 3.0, 7.0, 115.0, 4.0]),
+            (.Limit, [-2.0, 85.0]),
+        ]),
+        factory("Warm voice", "More body with gentle compression.", [
+            (.HighPass, [70.0]), (.Eq, [160.0, 1.5, 0.8, 480.0, -1.5, 1.0, 6200.0, -0.5, 0.8]),
+            (.DeEss, [5800.0, -27.0, 3.0]), (.Compress, [-21.0, 2.5, 12.0, 160.0, 3.0]),
+            (.Limit, [-2.0, 95.0]),
+        ]),
+        factory("Busy room", "Noise suppression and a soft expander.", [
+            (.HighPass, [100.0]), (.Suppression, []), (.Expand, [-43.0, 2.0, 145.0]),
+            (.Compress, [-22.0, 3.0, 9.0, 130.0, 3.0]), (.Limit, [-2.0, 85.0]),
+        ]),
+    ]
+}
+
+pub struct Presets {
+    priv path: str
+    priv saved: Vec<Preset> = []
+    priv defaults: Vec<Preset>
+    priv warning: Option<str> = .None
+    priv last_revision: u64 = 0
+}
+
+priv fn read_presets(path: str, defaults: Vec<Preset>) -> Vec<Preset> needs { std.sys.Fs } fails { Error } {
+    let .Some(json) = read_optional_text(path)? else { return [] }
+    let records = try { std.json.decode<Vec<PresetRecord>>(json)? } catch {
+        std.json.Bad { .. } => fail Error { message: "Invalid preset JSON." },
+    }
+    let saved: Vec<Preset> = []
+    let names: Set<str> = Set.new()
+    for preset in defaults { let _ = names.insert(name_key(preset.name)) }
+    for record in records {
+        let preset = Preset { name: record.name.clone(), stages: record.stages.clone() }
+        validate_preset(preset)?
+        if !names.insert(name_key(preset.name)) { fail Error { message: "Duplicate preset name." } }
+        saved.push(preset)
+    }
+    saved
+}
+
+pub fn Presets.open(path: str) -> Presets needs { std.sys.Fs } {
+    let library = Presets { path: path.clone(), defaults: factory_presets() }
+    try { library.saved = read_presets(path, library.defaults)? } catch {
+        Error { message } => library.warning = .Some("Cannot read presets.json. $message"),
+    }
+    library
+}
+
+pub fn Presets.problem(library: Presets) -> Option<str> { library.warning.clone() }
+
+pub fn Presets.items(library: Presets) -> Vec<Preset> {
+    let items = library.saved.clone()
+    for item in library.defaults { items.push(item.clone()) }
+    items
+}
+
+priv fn find_preset(presets: Vec<Preset>, key: str) -> Option<Preset> {
+    for preset in presets {
+        if name_key(preset.name) == key { return .Some(preset.clone()) }
+    }
+    .None
+}
+
+pub fn Presets.find(library: Presets, name: str) -> Option<Preset> {
+    let key = name_key(name)
+    if find_preset(library.saved, key) is .Some(preset) { return .Some(preset) }
+    find_preset(library.defaults, key)
+}
+
+priv fn tuning_name(presets: Vec<Preset>, stages: Vec<mixmodel.Stage>) -> Option<str> {
+    for preset in presets {
+        if same_stages(preset.stages, stages) { return .Some(preset.name.clone()) }
+    }
+    .None
+}
+
+pub fn Presets.current(library: Presets, ch: mixmodel.Channel) -> Option<str> {
+    let stages = tuning(ch)
+    if tuning_name(library.saved, stages) is .Some(name) { return .Some(name) }
+    tuning_name(library.defaults, stages)
+}
+
+pub fn Presets.alternate(library: Presets, stages: Vec<mixmodel.Stage>) -> str {
+    if tuning_name(library.saved, stages) is .Some(name) { return name }
+    tuning_name(library.defaults, stages).unwrap_or("Previous tuning")
+}
+
+priv fn commit_presets(mut library: Presets, move saved: Vec<Preset>) needs { std.sys.Fs } fails { Error } {
+    if library.warning.is_some() { fail Error { message: "Repair presets.json and reopen Faderbird before saving." } }
+    let records: Vec<PresetRecord> = []
+    for preset in saved {
+        records.push(PresetRecord { name: preset.name.clone(), stages: preset.stages.clone() })
+    }
+    write_json(library.path, std.json.encode(records))?
+    library.saved = move saved
+}
+
+pub fn Presets.save(mut library: Presets, ch: mixmodel.Channel, name: str, replace: bool) needs { std.sys.Fs } fails { Error } {
+    let trimmed = trim_name(name)
+    Preset.validate_name(trimmed)?
+    if library.find(trimmed) is .Some(existing) {
+        if existing.built_in() { fail Error { message: "Choose a name other than a built-in preset." } }
+        if !replace { fail Error { message: "That name is in use. Confirm replacement or choose another name." } }
+    }
+    let revision = std.u64.wrapping_add(library.last_revision, 1)
+    let preset = Preset { name: trimmed.clone(), stages: tuning(ch), revision }
+    validate_preset(preset)?
+    let saved: Vec<Preset> = [preset]
+    let key = name_key(trimmed)
+    for existing in library.saved {
+        if name_key(existing.name) != key { saved.push(existing.clone()) }
+    }
+    commit_presets(mut library, move saved)?
+    library.last_revision = revision
+}
+
+pub fn Presets.remove(mut library: Presets, name: str) needs { std.sys.Fs } fails { Error } {
+    let .Some(old) = library.find(name) else { fail Error { message: "Unknown preset." } }
+    if old.built_in() { fail Error { message: "Built-in presets cannot be removed." } }
+    let remaining = library.saved.filter { preset => preset.name != old.name }
+    commit_presets(mut library, move remaining)?
+}
+
+priv fn apply_tuning(mut ch: mixmodel.Channel, next: Vec<mixmodel.Stage>) -> Option<Vec<mixmodel.Stage>> {
+    let before = tuning(ch)
+    if same_stages(before, next) { return .None }
+    write_portable(mut ch, next)
+    .Some(before)
+}
+
+/// Returns the prior portable tuning on change. Keep it per channel for A/B comparison.
+pub fn Presets.apply(library: Presets, mut ch: mixmodel.Channel, name: str) -> Option<Vec<mixmodel.Stage>> fails { Error } {
+    let .Some(preset) = library.find(name) else { fail Error { message: "Unknown preset. Check list_presets." } }
+    apply_tuning(mut ch, preset.stages)
+}
+
+/// Reapply a previously returned tuning and return the tuning it replaced.
+pub fn swap_tuning(mut ch: mixmodel.Channel, previous: Vec<mixmodel.Stage>) -> Option<Vec<mixmodel.Stage>> fails { Error } {
+    validate_portable(previous, "Previous tuning")?
+    apply_tuning(mut ch, previous)
+}
+
+pub fn Presets.preview(library: Presets, ch: mixmodel.Channel, name: str) -> Option<PresetPreview> fails { Error } {
+    let .Some(preset) = library.find(name) else { fail Error { message: "Unknown preset. Check list_presets." } }
+    if preset.matches(ch) { return .None }
+    .Some(PresetPreview {
+        source_id: ch.source.id.clone(), preset: preset.name.clone(),
+        revision: preset.revision, stages: preset.stages.clone(), baseline: ch.stages.clone(),
+    })
+}
+
+pub fn Presets.preview_valid(library: Presets, ch: mixmodel.Channel, preview: PresetPreview) -> bool {
+    if ch.source.id != preview.source_id || !same_stages(ch.stages, preview.baseline) { return false }
+    let .Some(preset) = library.find(preview.preset) else { return false }
+    preset.revision == preview.revision && same_stages(preset.stages, preview.stages) && !preset.matches(ch)
+}
+
+/// Apply a valid preview to a live copy of the session.
+pub fn Presets.overlay_preview(library: Presets, mut session: mixmodel.Session, selected: u64, preview: PresetPreview) -> bool {
+    if selected >= session.inputs.len() || !library.preview_valid(session.inputs[selected], preview) {
+        return false
+    }
+    write_portable(mut session.inputs[selected], preview.stages)
+    true
+}
+
+/// Keep a valid preview and return the prior tuning for A/B comparison.
+pub fn Presets.commit_preview(library: Presets, mut ch: mixmodel.Channel, preview: PresetPreview) -> Option<Vec<mixmodel.Stage>> {
+    if !library.preview_valid(ch, preview) { return .None }
+    apply_tuning(mut ch, preview.stages)
+}

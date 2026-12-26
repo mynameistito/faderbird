@@ -1,0 +1,15 @@
+Package {
+    name: "virtualmic"
+    ffi: Ffi {
+        symbols: [
+            "CM_*", "SetupDi*", "CreateFileW", "CloseHandle", "GetLastError",
+            "LocalAlloc", "LocalFree", "DeviceIoControl", "GetOverlappedResult", "CancelIoEx",
+            "GetFileSizeEx", "ReadFile", "SetFilePointerEx", "WinVerifyTrust", "ShellExecuteExW",
+            "CoInitializeEx", "CoUninitialize",
+            "WaitForSingleObject", "GetExitCodeProcess", "CreateEventW", "SetEvent",
+            "AvSetMmThreadCharacteristicsW", "AvRevertMmThreadCharacteristics",
+            "RtlMoveMemory", "RtlCopyMemory", "lstrcpyW",
+        ]
+        windows: Link { libs: ["cfgmgr32", "setupapi", "kernel32", "shell32", "wintrust", "ole32", "avrt"] }
+    }
+}

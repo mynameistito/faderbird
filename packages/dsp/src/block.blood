@@ -1,0 +1,95 @@
+namespace dsp;
+
+pub const SAMPLE_RATE: u64 = 48000
+pub const BLOCK_FRAMES: u64 = 480
+pub const BLOCK_SAMPLES: u64 = 960
+pub const LEVEL_READOUT_MIN: f32 = 0.00001
+priv const STATE_FLOOR: f32 = 1e-20
+
+pub fn silence() -> Vec<f32> {
+    Vec.filled(BLOCK_SAMPLES, 0.0f32)
+}
+
+pub fn amp(db: f32) -> f32 {
+    let base: f32 = 10.0
+    base.pow(db / 20.0)
+}
+
+pub fn db(x: f32) -> f32 {
+    20.0 * x.max(LEVEL_READOUT_MIN).log10()
+}
+
+pub fn readout_db(x: f32) -> Option<f32> {
+    if x >= LEVEL_READOUT_MIN { .Some(db(x)) } else { .None }
+}
+
+pub fn peak(block: [f32]) -> f32 {
+    let value: f32 = 0.0
+    for x in block {
+        let magnitude = x.abs()
+        if magnitude > value { value = magnitude }
+    }
+    value
+}
+
+priv fn clear_block(mut block: [f32]) {
+    for sample in mut block { sample = 0.0 }
+}
+
+priv fn copy_block(mut dest: [f32], source: [f32]) {
+    for i in 0..dest.len() { dest[i] = source[i] }
+}
+
+priv fn coeff(ms: f32) -> f32 {
+    let exponent: f32 = -1.0 / (48.0 * ms)
+    1.0 - exponent.exp()
+}
+
+priv fn smooth(x: f32, target: f32, k: f32) -> f32 {
+    x + k * (target - x)
+}
+
+priv fn finite(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+priv fn flush_tiny(x: f32) -> f32 {
+    if x.abs() < STATE_FLOOR { 0.0 } else { x }
+}
+
+priv fn frame_level(l: f32, r: f32) -> f32 {
+    l.abs().max(r.abs())
+}
+
+priv fn mono(l: f32, r: f32) -> f32 {
+    let sum = l + r
+    if sum.is_finite() { return sum * 0.5 }
+    ((finite(l).to_f64() + finite(r).to_f64()) * 0.5).to_f32()
+}
+
+pub fn stage_index(kind: mixmodel.Fx) -> u64 {
+    match kind {
+        .HighPass => 0, .Echo => 1, .Suppression => 2, .Dereverb => 3,
+        .Gate => 4, .Expand => 5, .Eq => 6, .DeEss => 7, .Compress => 8,
+        .Agc => 9, .Normalize => 10, .LowPass => 11, .Pitch => 12,
+        .Drive => 13, .Reverb => 14, .Plugin => 15, .Limit => 16
+    }
+}
+
+@derive(Copy)
+priv struct BlockPeaks {
+    stereo: [f32; 2] = [0.0; 2]
+    mono: f32 = 0.0
+}
+
+priv fn block_peaks(block: [f32]) -> BlockPeaks {
+    let p = BlockPeaks {}
+    for i in 0..BLOCK_FRAMES {
+        let l = block[2 * i]
+        let r = block[2 * i + 1]
+        p.stereo[0] = p.stereo[0].max(l.abs())
+        p.stereo[1] = p.stereo[1].max(r.abs())
+        p.mono = p.mono.max(mono(l, r).abs())
+    }
+    p
+}

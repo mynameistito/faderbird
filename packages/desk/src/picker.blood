@@ -1,0 +1,101 @@
+namespace desk
+
+fn picker_button(mut v: ui.View<Msg>, local: Local, kind: Picker, key: str, label: str) {
+    btn(mut v, key, label, if local.picker == kind { CORAL } else { INK }, .Hug, .Picker(kind))
+}
+
+fn picker_panel(s: State, local: Local, mut v: ui.View<Msg>, width: f32 = 260.0) {
+    let side = panel(mut v, fixed(width), .Fill)
+    let name = match local.picker {
+        .App => "Add an app", .Microphone => "Add a mic", .Playback => "Speaker audio", _ => "Add an output"
+    }
+    v.col("picker", side) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            heading(mut v, name)
+            btn(mut v, "deskPickerDone", "Done", INK, .Hug, .Picker(.None))
+        }
+        v.row("actions", ui.Box.row(7.0)) { mut v =>
+            tool(mut v, "deskRescan", "Refresh", INK, "list_devices")
+            if local.picker == .App {
+                switch(mut v, "paused", "Show paused", local.picker_paused, .PickerPaused(!local.picker_paused))
+            }
+        }
+        v.scroll("deskSources", ui.Box { h: .Fill, gap: 7.0 }) { mut v =>
+            match local.picker {
+                .Microphone => {
+                    for device in s.devices.inputs { input_choice(s, device, false, mut v) }
+                    if s.devices.inputs.is_empty() { note(mut v, "hint", "Connect your microphone, then refresh.") }
+                }
+                .App => {
+                    for app in s.devices.apps { device_row(s, app, false, false, mut v) }
+                    if local.picker_paused {
+                        for app in s.devices.paused_apps {
+                            if !device_present(s.devices.apps, app.id) { device_row(s, app, false, true, mut v) }
+                        }
+                    }
+                    note(mut v, "hint", "Start playback or show paused apps. App channels last until Faderbird closes.")
+                }
+                .Playback => {
+                    for d in s.devices.outputs {
+                        if mixmodel.playback(d) && !mixmodel.cable(d) { device_row(s, mixmodel.loopback(d), false, false, mut v) }
+                    }
+                    note(mut v, "hint", "Capture everything playing on a device. Keep calls off their own return.")
+                }
+                .Output => {
+                    if s.microphone.supported { device_row(s, mixmodel.virtual_mic(), true, false, mut v) }
+                    for d in s.devices.outputs { if mixmodel.playback(d) { device_row(s, d, true, false, mut v) } }
+                    if s.devices.outputs.is_empty() { note(mut v, "none", "No playback devices found.") }
+                }
+                _ => {}
+            }
+        }
+        divider(mut v, "divider")
+        let setup = local.picker == .Output && s.microphone.supported && !s.microphone.connected
+        btn(mut v, "routing", if setup { "Faderbird Mic setup in Routing" } else { "Routing" }, INK, .Fill, .OpenRouting)
+    }
+}
+
+priv fn pick_mic_replacement(s: State, candidate: mixmodel.Device, mut v: ui.View<Msg>) {
+    for i in 0..s.session.inputs.len() {
+        let source = s.session.inputs[i].source
+        if mic_replacement(s, source) == .Some(candidate.clone()) {
+            let slot = i + 1u64
+            let channel = if slot < 10u64 { "0$slot" } else { "$slot" }
+            text_at(mut v, "micReplacement${candidate.id}", "${mixer_name(candidate)} matches channel $channel by name but has a different ID.",
+                12.0, FONT_MEDIUM, AMBER)
+            if s.mix is .Standby {
+                btn(mut v, "reviewMic${candidate.id}", "Review replacement", INK, .Hug, .ReviewMic(MicReview {
+                    source: source.clone(), candidate: candidate.clone(), sends: mixmodel.active_sends(s.session, i)
+                }))
+            } else {
+                note(mut v, "reviewMicStandby${candidate.id}", "Stop the mix to review this mic. + adds a separate channel.")
+            }
+            return
+        }
+    }
+}
+
+fn input_choice(s: State, d: mixmodel.Device, paused: bool, mut v: ui.View<Msg>) {
+    if mixmodel.cable(d) { return }
+    pick_mic_replacement(s, d, mut v)
+    device_row(s, d, false, paused, mut v)
+}
+
+priv fn device_row(s: State, d: mixmodel.Device, output: bool, paused: bool, mut v: ui.View<Msg>) {
+    let added = if output { output_index(s, d.id).is_some() } else { input_index(s, d.id).is_some() }
+    let style = v.style(ui.Style { bg: .Some(color(RAISED)), hover_bg: .Some(color(EDGE)), radius: 8.0 })
+    let key = if output { "deskPickOutput${d.id}" } else { "deskPickInput${d.id}" }
+    v.row(key, ui.Box { pad: ui.Insets.all(10.0), gap: 8.0, align: .Center, style }) { mut v =>
+        v.on_click(if output { Msg.PickOutput(d.id.clone()) } else { Msg.PickSource(d.id.clone()) })
+        v.describe(0u8, d.name)
+        v.col("device", ui.Box.col(3.0)) { mut v =>
+            body(mut v, "name", if output { d.name.clone() } else { mixer_name(d) })
+            if d.id.starts_with("pid:") {
+                let prefix = if paused { "PAUSED  ·  " } else { "" }
+                readout(mut v, "pid", "${prefix}PID ${d.id[4..]}", MUTED)
+            }
+        }
+        if added { desk_line(mut v, "added", "Added", 12.0, FONT_SEMIBOLD, MINT, .Hug) }
+        else { desk_line(mut v, "add", "+", 18.0, FONT_SEMIBOLD, INK, .Hug) }
+    }
+}

@@ -1,0 +1,501 @@
+namespace faderbird
+
+@derive(Copy, std.Json)
+priv struct LifecycleStatus {
+    running: bool
+    stopping: bool
+    frames: u64
+}
+
+@derive(std.Json)
+priv struct LifecycleSendBatch { patches: Vec<mixmodel.SendPatch> }
+
+priv fn lifecycle_mix() -> mixmodel.Session {
+    let mic = mixmodel.Device { id: "lifecycle-mic", name: "Desk microphone" }
+    let phones = mixmodel.Device { id: "lifecycle-phones", name: "Desk headphones" }
+    mixmodel.Session {
+        inputs: [mixmodel.channel(mic, 1)],
+        outputs: [mixmodel.Bus { device: phones }]
+    }
+}
+
+priv fn lifecycle_app(paths: library.SettingsPaths) -> App needs { std.sys.Fs } {
+    let app = load_app(Launch {}, paths, "")
+    app.screen.session = lifecycle_mix()
+    app.screen.loading = false
+    app
+}
+
+priv fn lifecycle_snapshot(s: mixmodel.Session, revision: u64, peak: f32,
+    capture_generation: u64 = 0, capture_changes: u64 = 0) -> engine.Snapshot {
+    let mixer = dsp.new_engine(s)
+    mixer.meters.frames = 4 * dsp.BLOCK_FRAMES
+    if !s.inputs.is_empty() {
+        mixer.meters.inputs[0] = dsp.InputMeter { raw: peak, peak, audible: true, capture_changes }
+        mixer.meters.inputs[0].stereo.level = [peak, peak]
+    }
+    engine.Snapshot { revision, capture_generation, meters: .Some(move mixer.meters) }
+}
+
+test "removing an unused output invalidates a capture review even when fresh meters match" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-rebuilt-review")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = lifecycle_app(library.SettingsPaths.in_dir(temp.path()))
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        app.screen.session.inputs[0].fallback = .Some(mixmodel.Device { id: "backup", name: "Backup microphone" })
+        app.screen.session.inputs[0].sends[0] = false
+        mixmodel.add_bus(mut app.screen.session, mixmodel.Device { id: "spare", name: "Unused output" })
+        let _ = run_command(mut app, commands, "set_mix", r#"{"running":true}"#, 0)?
+        let .Ok(.Apply { revision, session, .. }) = commands.try_recv() else { assert false; return }
+        receive_audio(mut app, lifecycle_snapshot(session, revision, 0.4, 0, 1))
+        let status = mixmodel.arguments<std.json.Value>(run_command(mut app, commands, "get_status", "{}", 1)?)?
+        let input = (status.get("inputs") ?? .Null).at(0) ?? .Null
+        let original = mixmodel.arguments<mixmodel.CaptureReview>(std.json.encode(input.get("capture_review") ?? .Null))?
+        assert original.fallback_id == "backup" && original.state == .Primary
+        let patch = mixmodel.SendPatch {
+            input: "lifecycle-mic", output: "lifecycle-phones", expected_enabled: false,
+            enabled: true, expected_capture: .Some(original.clone())
+        }
+
+        let _ = run_command(mut app, commands, "remove_output", r#"{"output":"spare"}"#, 2)?
+        let .Ok(.Apply { revision: rebuilt_rev, session: rebuilt, .. }) = commands.try_recv() else { assert false; return }
+        receive_audio(mut app, lifecycle_snapshot(rebuilt, rebuilt_rev, 0.4, 1, 1))
+        let .Some(current) = app.meta.context.reviews.lookup("lifecycle-mic") else { assert false; return }
+        assert current.state == original.state && current.revision > original.revision
+        let stale = try run_command(mut app, commands, "set_sends", std.json.encode(LifecycleSendBatch { patches: [patch.clone()] }), 3)
+        assert stale is .Err(mixmodel.Error { message }) && message == "Review the current primary and backup microphone again."
+        assert !app.screen.session.inputs[0].sends[0] && commands.try_recv().is_err()
+
+        patch.expected_capture = .Some(current)
+        let args = std.json.encode(LifecycleSendBatch { patches: [patch] })
+        let existing_save = app.store.pending_at()
+        let _ = run_command(mut app, commands, "set_sends", args, 4, .Some(37))?
+        let .Ok(.ApplySends { revision: send_rev, guards, .. }) = commands.try_recv() else { assert false; return }
+        assert guards.len() == 1 && guards[0].capture.generation == 1 && guards[0].capture.changes == 1
+        assert !app.screen.session.inputs[0].sends[0]
+        let disable = r#"{"input":"lifecycle-mic","output":"lifecycle-phones","enabled":false}"#
+        let overlap = try run_command(mut app, commands, "set_send", disable, 5)
+        assert overlap is .Err(mixmodel.Error { message }) && message == "Wait for the current send change to finish."
+        assert commands.try_recv().is_err()
+        let .Some((.Some(ticket), false)) = finish_send(mut app,
+            .Some(engine.SendReceipt { revision: send_rev, accepted: false }), 5) else { assert false; return }
+        assert ticket == 37
+        assert !app.screen.session.inputs[0].sends[0] && app.store.pending_at() == existing_save
+
+        receive_audio(mut app, lifecycle_snapshot(rebuilt, send_rev, 0.4, 1, 1))
+        let send = r#"{"input":"lifecycle-mic","output":"lifecycle-phones","enabled":true,"gain_db":-18}"#
+        let _ = run_command(mut app, commands, "set_send", send, 6)?
+        let .Ok(.ApplySends { revision: retry_rev, session: proposed, .. }) = commands.try_recv() else { assert false; return }
+        assert proposed.inputs[0].send_gain[0] == -18.0 && app.screen.session.inputs[0].send_gain[0] == 0.0
+        assert finish_send(mut app, .Some(engine.SendReceipt { revision: send_rev, accepted: false }), 7).is_none()
+        assert finish_send(mut app, .Some(engine.SendReceipt { revision: retry_rev, accepted: true }), 7).is_some()
+        assert app.screen.session.inputs[0].sends[0] && app.store.pending_at() == .Some(357)
+        housekeep(mut app, 357)
+        let .Loaded(saved) = library.load_from(temp.join("session.json")?) else { assert false; return }
+        assert saved.inputs[0].sends[0] && saved.inputs[0].send_gain[0] == -18.0
+    }
+}
+
+test "fresh launch populates the mixer from discovery and only saves setup after a successful scan" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-fresh-launch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        let scan = mixmodel.Devices {
+            inputs: [
+                mixmodel.Device { id: "physical-one", name: "Desk mic" },
+                mixmodel.Device { id: "cable", name: "Virtual Cable" },
+                mixmodel.Device { id: "nvidia", name: "Microphone (NVIDIA Broadcast)" },
+                mixmodel.Device { id: "physical-two", name: "Headset mic" }
+            ]
+        }
+        let ordinary = load_app(Launch {}, paths, "")
+        ordinary.meta.context.windows = true
+        ordinary.screen.devices = scan.clone()
+        assert ordinary.screen.loading && ordinary.screen.session.inputs.is_empty()
+        finish_launch(mut ordinary, true)
+        assert !ordinary.screen.loading && ordinary.screen.mix is .Standby
+        assert !ordinary.autostart && !std.sys.Fs.exists(paths.session)?
+        assert ordinary.screen.session.outputs[0].device == mixmodel.virtual_mic()
+        assert ordinary.screen.session.inputs.len() == 2
+        assert ordinary.screen.session.inputs[0].source.id == "physical-one" && !ordinary.screen.session.inputs[0].mute
+        assert ordinary.screen.session.inputs[1].source.id == "physical-two" && ordinary.screen.session.inputs[1].mute
+
+        let failed_setup = load_app(Launch { setup: true }, paths, "")
+        failed_setup.meta.context.windows = true
+        failed_setup.screen.devices = scan.clone()
+        finish_launch(mut failed_setup, false)
+        assert !failed_setup.screen.loading && !failed_setup.autostart && !std.sys.Fs.exists(paths.session)?
+
+        let setup = load_app(Launch { setup: true }, paths, "")
+        setup.meta.context.windows = true
+        setup.screen.devices = scan.clone()
+        finish_launch(mut setup, true)
+        let .Loaded(saved) = library.load_from(paths.session) else { assert false; return }
+        assert mixmodel.encode(saved) == mixmodel.encode(setup.screen.session)
+        assert !setup.store.resume_mix()
+    }
+}
+
+test "damaged session suppresses automatic start and explicit recovery backs up the original bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-launch-recovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        let bad: Vec<u8> = [255, 10, 17]
+        std.sys.Fs.write_atomic(paths.session, bad)?
+        let occupied = temp.join("session.backup-1.json")?
+        std.sys.Fs.write_atomic(occupied, "older backup")?
+        let app = load_app(Launch { start: true }, paths, "")
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        app.meta.context.windows = true
+        app.screen.devices = mixmodel.Devices { inputs: [lifecycle_mix().inputs[0].source.clone()] }
+        app.store.remember_mix(true)?
+        finish_launch(mut app, true)
+        try_start(mut app, commands)
+        assert commands.try_recv().is_err() && app.screen.mix is .Standby
+        assert app.screen.recovery_required && app.meta.autosave.state == "paused"
+        assert !app.screen.autosave.is_empty()
+
+        let _ = run_command(mut app, commands, "set_input", r#"{"input":"lifecycle-mic","gain_db":-5}"#, 100)?
+        housekeep(mut app, 10000)
+        assert std.sys.Fs.read(paths.session)? == bad
+        assert std.sys.Fs.read_text(occupied)? == "older backup"
+        assert !std.sys.Fs.exists(temp.join("session.backup-2.json")?)?
+
+        recover(mut app, commands, "ui_recover_session", 10000)?
+        assert std.sys.Fs.read(temp.join("session.backup-2.json")?)? == bad
+        assert std.sys.Fs.read_text(occupied)? == "older backup"
+        assert !app.screen.recovery_required && app.meta.autosave.state == "idle"
+        assert app.screen.mix is .Standby && commands.try_recv().is_err()
+        let .Loaded(saved) = library.load_from(paths.session) else { assert false; return }
+        assert saved.inputs[0].gain == -5.0
+    }
+}
+
+test "restart intent starts a saved mix after discovery and setup launch leaves it in standby" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-restart-launch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        let saved = lifecycle_mix()
+        library.save_to(paths.session, saved)?
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        let app = load_app(Launch {}, paths, "")
+        app.store.remember_mix(true)?
+        try_start(mut app, commands)
+        assert commands.try_recv().is_err()
+        finish_launch(mut app, true)
+        try_start(mut app, commands)
+        assert app.screen.mix is .Starting
+        let .Ok(.Apply { revision, session, .. }) = commands.try_recv() else { assert false; return }
+        assert revision == app.revision && mixmodel.encode(session) == mixmodel.encode(saved)
+
+        let setup = load_app(Launch { setup: true }, paths, "")
+        finish_launch(mut setup, true)
+        try_start(mut setup, commands)
+        assert setup.screen.mix is .Standby && commands.try_recv().is_err()
+        assert setup.store.resume_mix()
+    }
+}
+
+test "starting waits for valid current meters before persisting restart intent and stop waits for closure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-start-stop")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        let app = lifecycle_app(paths)
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        let json = run_command(mut app, commands, "set_mix", r#"{"running":true}"#, 100)?
+        let starting = std.json.decode<LifecycleStatus>(json)?
+        assert starting.running && !starting.stopping && starting.frames == 0
+        assert app.screen.mix is .Starting
+        let .Ok(.Apply { revision, session, .. }) = commands.try_recv() else { assert false; return }
+        assert mixmodel.encode(session) == mixmodel.encode(app.screen.session)
+        receive_audio(mut app, lifecycle_snapshot(session, revision - 1, 0.8))
+        receive_audio(mut app, lifecycle_snapshot(mixmodel.Session {}, revision, 0.0))
+        housekeep(mut app, 200)
+        assert app.screen.mix is .Starting && app.meters.is_none() && !app.store.resume_mix()
+
+        receive_audio(mut app, lifecycle_snapshot(session, revision, 0.25))
+        housekeep(mut app, 201)
+        assert app.screen.mix is .Live && app.store.resume_mix()
+        assert app.screen.input_meters[0].capture == "Primary"
+
+        let json = run_command(mut app, commands, "set_mix", r#"{"running":false}"#, 202)?
+        let stopping = std.json.decode<LifecycleStatus>(json)?
+        assert !stopping.running && stopping.stopping && stopping.frames == 0
+        let .Ok(.Stop { revision: stop_revision }) = commands.try_recv() else { assert false; return }
+        assert stop_revision > revision && !app.store.resume_mix()
+        receive_audio(mut app, lifecycle_snapshot(session, revision, 0.8))
+        assert app.screen.mix is .Stopping && app.meters.is_none()
+        receive_audio(mut app, engine.Snapshot { revision: stop_revision })
+        assert app.screen.mix is .Standby && !app.store.resume_mix()
+    }
+}
+
+test "an acknowledged live edit clears old meters and rejects the previous revision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-live-edit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        let app = lifecycle_app(paths)
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        let _ = run_command(mut app, commands, "set_mix", r#"{"running":true}"#, 10)?
+        let .Ok(.Apply { revision, session, .. }) = commands.try_recv() else { assert false; return }
+        receive_audio(mut app, lifecycle_snapshot(session, revision, 0.8))
+        assert app.screen.mix is .Live && app.screen.input_meters[0].processed.left_db > -100.0
+
+        let json = run_command(mut app, commands, "set_input", r#"{"input":"lifecycle-mic","gain_db":-9}"#, 20)?
+        let status = std.json.decode<LifecycleStatus>(json)?
+        assert status.running && status.frames == 0
+        let .Ok(.Apply { revision: updated, session: after, .. }) = commands.try_recv() else { assert false; return }
+        assert updated > revision && after.inputs[0].gain == -9.0
+        receive_audio(mut app, lifecycle_snapshot(session, revision, 0.8))
+        assert app.meters.is_none() && app.screen.input_meters[0].processed.left_db == -100.0
+        receive_audio(mut app, lifecycle_snapshot(after, updated, 0.1))
+        assert app.screen.input_meters[0].processed.left_db < -15.0
+        housekeep(mut app, 369)
+        assert !std.sys.Fs.exists(paths.session)?
+        housekeep(mut app, 370)
+        let .Loaded(saved) = library.load_from(paths.session) else { assert false; return }
+        assert saved.inputs[0].gain == -9.0
+    }
+}
+
+test "closed audio channel rejects start and a failed live edit leaves the acknowledged state intact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-rejected-edit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        let app = lifecycle_app(paths)
+        let closed = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move closed)
+        closed.close()
+        let start = try run_command(mut app, closed, "set_mix", r#"{"running":true}"#, 100)
+        assert start is .Err(mixmodel.Error { message }) && message == "The audio worker is unavailable."
+        assert app.screen.mix is .Standby && app.revision == 0 && !app.store.resume_mix()
+
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        let _ = run_command(mut app, commands, "set_mix", r#"{"running":true}"#, 110)?
+        let .Ok(.Apply { revision, session, .. }) = commands.try_recv() else { assert false; return }
+        receive_audio(mut app, lifecycle_snapshot(session, revision, 0.4))
+        let input_peak = app.screen.input_meters[0].processed.left_db
+        commands.close()
+        let failed = try run_command(mut app, commands, "set_input", r#"{"input":"lifecycle-mic","gain_db":-9}"#, 120)
+        assert failed is .Err(mixmodel.Error { message }) && message == "The audio worker is unavailable."
+        assert app.screen.mix is .Live && app.revision == revision
+        assert mixmodel.encode(app.screen.session) == mixmodel.encode(session)
+        assert app.screen.input_meters[0].processed.left_db == input_peak
+        assert app.store.pending_at().is_none()
+        housekeep(mut app, 20000)
+        assert !std.sys.Fs.exists(paths.session)?
+    }
+}
+
+test "replacing a microphone preserves its preset alternate only after confirmation succeeds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-replace-mic")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = lifecycle_app(library.SettingsPaths.in_dir(temp.path()))
+        app.screen.devices.inputs.push(mixmodel.Device { id: "new-id", name: "Desk microphone" })
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        let original = std.json.encode(app.screen.session.inputs[0].stages)
+        let _ = run_command(mut app, commands, "apply_preset", r#"{"input":"lifecycle-mic","name":"Clear speech"}"#, 0)?
+        let edited = std.json.encode(app.screen.session.inputs[0].stages)
+        assert original != edited
+        let request = r#"{"input":"lifecycle-mic","replacement":"new-id","expected_sends":["lifecycle-phones"]}"#
+        let stale = request.replace("lifecycle-phones", "stale-output")
+        assert (try run_command(mut app, commands, "replace_input", stale, 10)).is_err()
+        assert app.sounds.alternates.contains("lifecycle-mic") && !app.sounds.alternates.contains("new-id")
+        let _ = run_command(mut app, commands, "replace_input", request, 20)?
+        assert std.json.encode(app.screen.session.inputs[0].stages) == edited
+        assert !app.sounds.alternates.contains("lifecycle-mic") && app.sounds.alternates.contains("new-id")
+        let _ = run_command(mut app, commands, "swap_preset", r#"{"input":"new-id"}"#, 30)?
+        assert std.json.encode(app.screen.session.inputs[0].stages) == original
+    }
+}
+
+test "failed live preview commit preserves the audition, alternate and saved tuning" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-rejected-preview")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        let app = lifecycle_app(paths)
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        let _ = run_command(mut app, commands, "apply_preset", r#"{"input":"lifecycle-mic","name":"Clear speech"}"#, 0)?
+        housekeep(mut app, 350)
+        let committed = std.sys.Fs.read(paths.session)?
+        let alternate = std.json.encode(app.sounds.alternates.lookup("lifecycle-mic"))
+        assert app.sounds.alternates.contains("lifecycle-mic") && app.store.pending_at().is_none()
+
+        let _ = run_command(mut app, commands, "set_mix", r#"{"running":true}"#, 351)?
+        let .Ok(.Apply { revision, session, .. }) = commands.try_recv() else { assert false; return }
+        receive_audio(mut app, lifecycle_snapshot(session, revision, 0.4))
+        let _ = run_command(mut app, commands, "preview_preset", r#"{"input":"lifecycle-mic","name":"Warm voice"}"#, 352)?
+        let .Ok(.Apply { revision: audition_rev, session: audition_mix, audition }) = commands.try_recv() else { assert false; return }
+        assert audition is .Some(p) && p.input == "lifecycle-mic" && p.preset == "Warm voice"
+        receive_audio(mut app, lifecycle_snapshot(audition_mix, audition_rev, 0.4))
+        assert app.screen.preview is .Some(preview) && preview.name == "Warm voice"
+        let stable = mixmodel.encode(app.screen.session)
+        commands.close()
+
+        let keep = r#"{"input":"lifecycle-mic","name":"Warm voice","keep":true}"#
+        let failed = try run_command(mut app, commands, "finish_preset_preview", keep, 360)
+        assert failed is .Err(mixmodel.Error { message }) && message == "The audio worker is unavailable."
+        assert app.screen.preview is .Some(preview) && preview.input == "lifecycle-mic" && preview.name == "Warm voice"
+        assert std.json.encode(app.sounds.alternates.lookup("lifecycle-mic")) == alternate
+        cancel_preview(mut app, commands)
+        assert app.sounds.preview is .Some(p) && p.preset == "Warm voice"
+        assert app.revision == audition_rev && mixmodel.encode(app.screen.session) == stable
+        assert app.store.pending_at().is_none()
+        housekeep(mut app, 20000)
+        assert std.sys.Fs.read(paths.session)? == committed
+    }
+}
+
+test "playback-only wake resumes while a background microphone connection is pending" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-wake")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        let app = lifecycle_app(paths)
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        let scans = new_discovery()
+        defer release_discovery(move scans)
+        app.meta.context.windows = true
+        app.meta.microphone.driver_installed = true
+        set_mix(mut app, commands, true)?
+        let .Ok(.Apply { revision, session, .. }) = commands.try_recv() else { assert false; return }
+        receive_audio(mut app, lifecycle_snapshot(session, revision, 0.4))
+        handle_power(mut app, commands, scans, false)?
+        assert commands.try_recv() is .Ok(.Compare { .. })
+        let .Ok(.Stop { revision: stop }) = commands.try_recv() else { assert false; return }
+        receive_audio(mut app, engine.Snapshot { revision: stop })
+        try_start(mut app, commands)
+        assert app.suspended && app.screen.mix is .Standby && commands.try_recv().is_err()
+        handle_power(mut app, commands, scans, true)?
+        assert commands.try_recv() is .Ok(.Connect) && app.meta.microphone.connecting
+        try_start(mut app, commands)
+        assert app.screen.mix is .Starting && !app.resume
+        assert commands.try_recv() is .Ok(.Apply { .. })
+
+        let with_mic = lifecycle_app(paths)
+        with_mic.screen.session.outputs[0].device = mixmodel.virtual_mic()
+        with_mic.meta.microphone.connecting = true
+        with_mic.resume = true
+        try_start(mut with_mic, commands)
+        assert with_mic.screen.mix is .Standby && with_mic.resume
+        assert commands.try_recv().is_err()
+    }
+}
+
+test "a replacement insert accepts only controls reported for its own live revision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-insert-swap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = lifecycle_app(library.SettingsPaths.in_dir(temp.path()))
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        let first = temp.join("First.vst3")?
+        let second = temp.join("Second.vst3")?
+        std.sys.write_text(first, "")?
+        std.sys.write_text(second, "")?
+        accept_plugins(mut app, .Ok([first.clone(), second.clone()]))
+        let select = "{\"input\":\"lifecycle-mic\",\"path\":${std.json.encode(first)}}"
+        let enable = r#"{"input":"lifecycle-mic","effect":"Plugin","enabled":true}"#
+        let _ = run_command(mut app, commands, "set_plugin", select, 1)?
+        let _ = run_command(mut app, commands, "set_effect", enable, 2)?
+        set_mix(mut app, commands, true)?
+        let .Ok(.Apply { revision, session, .. }) = commands.try_recv() else { assert false; return }
+        let original = lifecycle_snapshot(session, revision, 0.4)
+        original.controls = [[inserts.Control { id: "7", name: "First insert drive", value: 0.2 }]]
+        receive_audio(mut app, move original)
+        assert app.screen.plugin_controls.len() == 1
+        let query = r#"{"input":"lifecycle-mic"}"#
+        assert run_command(mut app, commands, "get_chain", query, 2)?.contains("First insert drive")
+        let _ = run_command(mut app, commands, "set_plugin", select.replace("First.vst3", "Second.vst3"), 3)?
+        assert commands.try_recv() is .Ok(.Apply { .. })
+        let reply = run_command(mut app, commands, "set_effect", enable, 4)?
+        let .Ok(.Apply { revision: current, session: next, .. }) = commands.try_recv() else { assert false; return }
+        assert !reply.contains("First insert drive") && app.screen.plugin_controls.is_empty()
+        let late = lifecycle_snapshot(session, revision, 0.4)
+        late.controls = [[inserts.Control { id: "7", name: "First insert drive", value: 0.2 }]]
+        receive_audio(mut app, move late)
+        assert !run_command(mut app, commands, "get_chain", query, 5)?.contains("First insert drive")
+        let patch = r#"{"input":"lifecycle-mic","controls":{"7":0.6}}"#
+        assert (try run_command(mut app, commands, "set_plugin", patch, 5)).is_err()
+        assert commands.try_recv().is_err()
+        let fresh = lifecycle_snapshot(next, current, 0.4)
+        fresh.controls = [[inserts.Control { id: "9", name: "Depth", value: 0.3 }]]
+        receive_audio(mut app, move fresh)
+        let current_patch = r#"{"input":"lifecycle-mic","controls":{"9":0.6}}"#
+        let updated = run_command(mut app, commands, "set_plugin", current_patch, 6)?
+        assert updated.contains("Depth") && app.screen.session.inputs[0].controls.lookup("9") == .Some(0.6)
+        let adjust = r#"{"input":"lifecycle-mic","controls":{"9":0.8}}"#
+        let _ = run_command(mut app, commands, "set_plugin", adjust, 7)?
+        assert app.screen.session.inputs[0].controls.lookup("9") == .Some(0.8)
+    }
+}
+
+test "a cached app that exited cannot replace a working route but its sends remain removable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-expired-process")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = lifecycle_app(library.SettingsPaths.in_dir(temp.path()))
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        let expired = mixmodel.Device { id: "pid:4294967295:1", name: "Closed player" }
+        app.meta.context.windows = true
+        app.screen.devices.apps.push(expired.clone())
+        let add = try run_command(mut app, commands, "add_input", r#"{"input":"pid:4294967295:1"}"#, 1)
+        assert add is .Err(mixmodel.Error { message }) && message.contains("closed or restarted")
+        assert app.screen.session.inputs.len() == 1
+
+        let stale = mixmodel.channel(expired, 1)
+        stale.sends[0] = false
+        app.screen.session.inputs[0].sends[0] = true
+        app.screen.session.inputs.push(move stale)
+        let patch = r#"{"patches":[{"input":"lifecycle-mic","output":"lifecycle-phones","expected_enabled":true,"enabled":false},{"input":"pid:4294967295:1","output":"lifecycle-phones","expected_enabled":false,"enabled":true}]}"#
+        let result = try run_command(mut app, commands, "set_sends", patch, 2)
+        assert result is .Err(mixmodel.Error { message }) && message.contains("closed or restarted")
+        assert app.screen.session.inputs[0].sends[0] && !app.screen.session.inputs[1].sends[0]
+        assert app.store.pending_at().is_none() && commands.try_recv().is_err()
+
+        app.screen.session.inputs[1].sends[0] = true
+        let disable = r#"{"input":"pid:4294967295:1","output":"lifecycle-phones","enabled":false}"#
+        let _ = run_command(mut app, commands, "set_send", disable, 3)?
+        assert !app.screen.session.inputs[1].sends[0] && app.screen.session.inputs[0].sends[0]
+    }
+}
+
+test "a rejected comparison sync leaves a recoverable session and retry action intact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-rejected-recovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        std.sys.Fs.write(paths.session, [123u8])?
+        let app = lifecycle_app(paths)
+        assert app.store.is_blocked()
+        app.screen.comparison.has_take = true
+        let saved = lifecycle_mix()
+        saved.inputs[0].gain = -12.0
+        library.save_to(paths.session, saved)?
+        let commands = std.sync.Channel.new<engine.Command>(0)
+        defer std.sync.Channel.release(move commands)
+        commands.close()
+        let rejected = try recover(mut app, commands, "ui_retry_session_load", 100)
+        assert rejected is .Err(mixmodel.Error { message }) && message == "The audio worker is unavailable."
+        assert app.screen.session.inputs[0].gain != -12.0 && app.store.is_blocked()
+    }
+}

@@ -1,0 +1,232 @@
+namespace engine
+
+priv const SECOND: u64 = 1000000000
+priv const PERIOD: u64 = 10000000
+
+priv struct Health {
+    retry: u64 = 0
+    last_packet: u64 = 0
+    ready: bool = false
+    error: Option<str> = .None
+}
+
+priv fn fail_endpoint(mut state: Health, now: u64, move message: str) {
+    state.retry = now + SECOND
+    state.ready = false
+    state.error = .Some(move message)
+}
+
+priv fn received(mut state: Health, now: u64, packet: bool, device: mixmodel.Device) -> bool {
+    if packet || mixmodel.media(device) {
+        state.last_packet = now
+        state.ready = true
+        state.error = .None
+    } else if now - state.last_packet >= SECOND * 2 {
+        fail_endpoint(mut state, now, "No microphone frames for two seconds.")
+    }
+    state.ready
+}
+
+priv fn zero(mut samples: Vec<f32>) {
+    for sample in mut samples { sample = 0.0 }
+}
+
+// A read can buffer a partial packet without yielding any frames. Count down
+// only what crossed the device boundary, independently on each capture path.
+@derive(Copy)
+priv struct CaptureGate {
+    closed: bool = false
+    remaining: u64 = 0
+    blocked: u64 = 0
+}
+
+fn CaptureGate.shut(mut gate: CaptureGate) {
+    gate.closed = true
+    gate.remaining = 0
+    gate.blocked = 0
+}
+
+fn CaptureGate.reopen(mut gate: CaptureGate, frames: u64) {
+    gate.closed = false
+    gate.remaining = frames
+}
+
+fn CaptureGate.consume(mut gate: CaptureGate, packet: bool) {
+    gate.blocked = if packet { std.num.min(dsp.BLOCK_FRAMES, gate.remaining) } else { 0 }
+    gate.remaining -= gate.blocked
+}
+
+priv linear struct Slot {
+    stream: Option<Source>
+    health: Health
+    gate: CaptureGate
+    // One poll's read result. Health.ready can stay set through gaps.
+    packet: bool = false
+}
+
+priv fn idle_slot() -> Slot { Slot { stream: .None, health: Health {}, gate: CaptureGate {} } }
+
+priv fn close_slot(move slot: Slot) needs { Audio, std.Unsafe } {
+    let Slot { stream, .. } = move slot
+    close_input(move stream)
+}
+
+priv fn Slot.reset(mut slot: Slot) needs { Audio, std.Unsafe } {
+    close_input(std.mem.replace(mut slot.stream, .None))
+    slot.health = Health {}
+    slot.gate = CaptureGate {}
+    slot.packet = false
+}
+
+priv fn read_packet(mut slot: Slot, audible: bool, mut block: Vec<f32>) -> bool
+    needs { Audio, std.Unsafe } fails { Error } {
+    if !audible {
+        slot.gate.shut()
+    } else if slot.gate.closed {
+        let count = blocked_on_reopen(mut slot.stream)?
+        slot.gate.reopen(count)
+    }
+    let packet = read(mut slot.stream, mut block)?
+    slot.gate.consume(packet)
+    packet
+}
+
+priv fn capture_block(mut slot: Slot, d: mixmodel.Device, now: u64, mut block: Vec<f32>, audible: bool) -> bool
+    needs { Audio, std.Unsafe } {
+    slot.packet = false
+    zero(mut block)
+    if slot.stream is .None {
+        if now < slot.health.retry { return false }
+        // A stopped process must be selected again, even when its PID is reused.
+        if d.id.starts_with("pid:") && slot.health.error.is_some() { return false }
+        let handle = open_input(d) catch {
+            Error { message } => {
+                fail_endpoint(mut slot.health, now, move message)
+                return false
+            }
+        }
+        close_input(std.mem.replace(mut slot.stream, .Some(move handle)))
+        slot.gate = CaptureGate {}
+        slot.health.last_packet = now
+        slot.health.retry = 0
+    }
+    let packet = read_packet(mut slot, audible, mut block) catch {
+        Error { message } => {
+            close_input(std.mem.replace(mut slot.stream, .None))
+            fail_endpoint(mut slot.health, now, move message)
+            zero(mut block)
+            return false
+        }
+    }
+    slot.packet = packet
+    let ready = received(mut slot.health, now, packet, d)
+    if slot.health.retry != 0 { close_input(std.mem.replace(mut slot.stream, .None)) }
+    ready
+}
+
+priv linear struct Capture {
+    primary: Slot
+    backup: Slot
+    path: dsp.CapturePath
+    audible: bool
+}
+
+priv fn new_capture() -> Capture {
+    Capture { primary: idle_slot(), backup: idle_slot(), path: .Offline, audible: false }
+}
+
+priv fn close_capture(move c: Capture) needs { Audio, std.Unsafe } {
+    let Capture { primary, backup, .. } = move c
+    close_slot(move primary)
+    close_slot(move backup)
+}
+
+priv fn capture_error(c: Capture) -> Option<str> {
+    if c.backup.health.retry > c.primary.health.retry { return c.backup.health.error.clone() }
+    c.primary.health.error.clone()
+}
+
+priv fn observe_capture(mut c: Capture, audible: bool) -> bool {
+    let closed = c.audible && !audible
+    if !audible {
+        c.primary.gate.shut()
+        c.backup.gate.shut()
+    }
+    c.audible = audible
+    closed
+}
+
+priv fn blocked_capture(c: Capture) -> u64 {
+    match c.path {
+        .Primary => c.primary.gate.blocked,
+        .Backup => c.backup.gate.blocked,
+        .Offline => 0,
+    }
+}
+
+priv fn read_capture(mut c: Capture, ch: mixmodel.Channel, now: u64, mut block: Vec<f32>) -> dsp.CapturePath
+    needs { Audio, std.Unsafe } {
+    let ready = capture_block(mut c.primary, ch.source, now, mut block, c.audible)
+    if ready || (c.primary.stream is .Some && c.path != .Backup) {
+        if c.path != .Primary { c.backup.reset() }
+        c.path = .Primary
+        return c.path
+    }
+    if ch.fallback is .Some(d) {
+        if capture_block(mut c.backup, d, now, mut block, c.audible) {
+            c.path = .Backup
+            return c.path
+        }
+    }
+    zero(mut block)
+    c.path = .Offline
+    c.path
+}
+
+priv linear struct Destination {
+    stream: Option<Sink>
+    health: Health
+    last_missed_frame: u64 = 0
+}
+
+priv fn new_destination() -> Destination { Destination { stream: .None, health: Health {} } }
+
+priv fn close_destination(move d: Destination) needs { Audio, std.Unsafe } {
+    let Destination { stream, .. } = move d
+    close_output(move stream)
+}
+
+priv fn record_delivery(mut health: Health, mut last_missed_frame: u64, frame: u64, dropped: u64) -> bool {
+    health.error = .None
+    if dropped == 0 { return true }
+    last_missed_frame = frame
+    false
+}
+
+priv fn send_block(mut dest: Destination, device: mixmodel.Device, now: u64, frame: u64, samples: Vec<f32>) -> bool
+    needs { Audio, std.Unsafe, std.sys.Clock } {
+    if dest.stream is .None {
+        if now < dest.health.retry {
+            dest.last_missed_frame = frame
+            return false
+        }
+        let handle = open_output(device) catch {
+            Error { message } => {
+                fail_endpoint(mut dest.health, now, move message)
+                dest.last_missed_frame = frame
+                return false
+            }
+        }
+        close_output(std.mem.replace(mut dest.stream, .Some(move handle)))
+        dest.health.retry = 0
+    }
+    let dropped = write_delivery(mut dest.stream, samples) catch {
+        Error { message } => {
+            close_output(std.mem.replace(mut dest.stream, .None))
+            fail_endpoint(mut dest.health, now, move message)
+            dest.last_missed_frame = frame
+            return false
+        }
+    }
+    record_delivery(mut dest.health, mut dest.last_missed_frame, frame, dropped)
+}

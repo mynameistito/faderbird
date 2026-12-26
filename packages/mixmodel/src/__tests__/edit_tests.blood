@@ -1,0 +1,138 @@
+namespace mixmodel
+
+priv fn hardware() -> Devices {
+    Devices {
+        inputs: [named("mic"), named("backup")],
+        outputs: [named("phones"), named("speakers")],
+        apps: [named("pid:19:1234")],
+    }
+}
+
+test "a new microphone starts disconnected and commands use exact IDs" {
+    let ctx = Context { windows: true }
+    let s = edit(Session {}, hardware(), ctx, "add_output", r#"{"output":"voxarc:mic"}"#)?
+    s = edit(s, hardware(), ctx, "add_input", r#"{"input":"mic"}"#)?
+    assert s.inputs[0].sends == [false]
+    s = edit(s, hardware(), ctx, "set_input", r#"{"input":"mic","gain_db":3,"key":"F8","delay_ms":24,"hold_to_talk":false}"#)?
+    assert s.inputs[0].gain == 3.0 && s.inputs[0].delay == 24.0
+    assert key_name(s.inputs[0].key) == "F8" && !s.inputs[0].talk
+    s = edit(s, hardware(), ctx, "set_send", r#"{"input":"mic","output":"voxarc:mic","enabled":true,"gain_db":-6}"#)?
+    assert s.inputs[0].sends[0] && s.inputs[0].send_gain[0] == -6.0
+    s = edit(s, hardware(), ctx, "set_output", r#"{"output":"voxarc:mic","mode":"mono","duck_db":12,"mute":true}"#)?
+    assert s.outputs[0].mode == .Mono && s.outputs[0].duck_db == 12.0 && s.outputs[0].mute
+    for args in [
+        r#"{"output":"blood:mic","mode":"swap"}"#,
+        r#"{"output":"voxarc:mic","mode":null}"#,
+        r#"{"output":"voxarc:mic","gain_db":15}"#,
+        r#"{"output":"voxarc:mic","duck":true}"#,
+        r#"{"output":"voxarc:mic","mode":"unlisted"}"#
+    ] {
+        assert (try edit(s, hardware(), ctx, "set_output", args)).is_err()
+    }
+}
+
+test "reviewed send batches detect stale captures and never apply a prefix" {
+    let s = fixture()
+    s.inputs[0].fallback = .Some(named("backup"))
+    let ctx = Context { running: true }
+    let patch = r#"{"patches":[{"input":"mic","output":"voxarc:mic","expected_enabled":true,"enabled":false},{"input":"mic","output":"phones","enabled":true,"expected_enabled":false,"expected_capture":{"fallback_id":"backup","state":"primary","revision":42}}]}"#
+    let review = CaptureReview { fallback_id: "backup", state: .Primary, revision: 42 }
+    ctx.reviews.insert("mic", move review)
+    let next = edit(s, hardware(), ctx, "set_sends", patch)?
+    assert next.inputs[0].sends == [false, true]
+    for wrong in [
+        patch.replace("42", "41"),
+        patch.replace("primary", "backup"),
+        patch.replace("phones", "voxarc:mic"),
+        patch.replace("phones", "missing"),
+        patch.replace("expected_enabled", "was_enabled"),
+        patch.replace("false,", "true,"),
+        r#"{"patches":[]}"#
+    ] {
+        assert (try edit(s, hardware(), ctx, "set_sends", wrong)).is_err()
+        assert s.inputs[0].sends == [true, false]
+    }
+    ctx.reviews.insert("mic", CaptureReview { fallback_id: "backup", state: .Starting, revision: 42 })
+    assert (try edit(s, hardware(), ctx, "set_sends", patch.replace("primary", "starting"))).is_err()
+}
+
+test "batch evaluates only the final graph and rejects an indirect Broadcast return" {
+    let s = fixture()
+    add_bus(mut s, named("speakers"))
+    s.inputs.push(channel(loopback(named("phones")), 3))
+    s.inputs.push(channel(loopback(named("speakers")), 3))
+    s.inputs[1].sends[2] = true
+    let swap = r#"{"patches":[{"input":"loopback:speakers","output":"phones","expected_enabled":false,"enabled":true},{"input":"loopback:phones","output":"speakers","expected_enabled":true,"enabled":false}]}"#
+    let ctx = Context { broadcast_source: "Desk mic" }
+    let next = edit(s, hardware(), ctx, "set_sends", swap)?
+    assert next.inputs[2].sends[1] && !next.inputs[1].sends[2]
+    next.inputs[0].fallback = .Some(named("NVIDIA Broadcast"))
+    next.inputs[0].sends = [false, false, true]
+    next.inputs[1].sends[0] = true
+    validate_edit(next, ctx)?
+    ctx.pending_source = .Some("System Default")
+    assert (try validate_edit(next, ctx)).is_err()
+}
+
+test "replacement preserves settings but requires fresh consent to restore sends" {
+    let s = fixture()
+    s.inputs[0].gain = -3.0
+    s.inputs[0].fallback = .Some(named("backup"))
+    let ctx = Context {}
+    let request = r#"{"input":"mic","replacement":"backup","restore_sends":true,"expected_sends":["voxarc:mic"]}"#
+    let replaced = edit(s, hardware(), ctx, "replace_input", request)?
+    assert replaced.inputs[0].source.id == "backup" && replaced.inputs[0].fallback.is_none()
+    assert replaced.inputs[0].gain == -3.0 && replaced.inputs[0].sends[0]
+    assert (try edit(s, hardware(), ctx, "replace_input", request.replace("voxarc:mic", "phones"))).is_err()
+    let stale = request.replace("voxarc:mic", "phones").replace("true", "false")
+    assert (try edit(s, hardware(), ctx, "replace_input", stale)).is_err()
+    let plain = r#"{"input":"mic","replacement":"backup"}"#
+    assert !edit(s, hardware(), ctx, "replace_input", plain)?.inputs[0].sends[0]
+    assert !edit(s, hardware(), ctx, "replace_input", request.replace("true", "false"))?.inputs[0].sends[0]
+    ctx.running = true
+    assert (try edit(s, hardware(), ctx, "replace_input", request)).is_err()
+    assert (try edit(s, hardware(), ctx, "remove_input", r#"{"input":"mic"}"#)).is_err()
+}
+
+test "an expired app can be disconnected but cannot be routed again" {
+    let ctx = Context { windows: true }
+    let s = edit(fixture(), hardware(), ctx, "add_input", r#"{"input":"pid:19:1234"}"#)?
+    let route = r#"{"input":"pid:19:1234","output":"phones","enabled":true}"#
+    assert (try edit(s, Devices {}, ctx, "set_send", route)).is_err()
+    s = edit(s, hardware(), ctx, "set_send", route)?
+    s = edit(s, Devices {}, ctx, "set_send", route.replace("true", "false"))?
+    assert !s.inputs[1].sends[1]
+}
+
+test "effect edits reject conflicting keys and preserve chain order" {
+    let ctx = Context {}
+    let s = fixture()
+    let arg = r#"{"input":"mic","effect":"Gate","parameters":{"attack":11,"Hold":245}}"#
+    s = edit(s, Devices {}, ctx, "set_effect", arg)?
+    assert s.inputs[0].stages[4].values[2] == 11.0
+    assert (try edit(s, Devices {}, ctx, "set_effect", arg.replace("Hold", "Attack"))).is_err()
+    assert (try edit(s, Devices {}, ctx, "set_effect", arg.replace("245", "900"))).is_err()
+    s = edit(s, Devices {}, ctx, "move_effect", r#"{"input":"mic","effect":"Gate","position":1}"#)?
+    assert s.inputs[0].stages[0].kind == .Gate && s.inputs[0].stages[1].kind == .HighPass
+    s = edit(s, Devices {}, ctx, "set_effect", r#"{"input":"mic","effect":"Gate","reset":true,"enabled":false}"#)?
+    assert !s.inputs[0].stages[0].on && s.inputs[0].stages[0].values[2] == 3.0
+}
+
+test "insert paths and control IDs must come from the current catalog" {
+    let ctx = Context { plugins: ["known.vst3"] }
+    let select = r#"{"input":"mic","path":"known.vst3"}"#
+    let enable = r#"{"input":"mic","effect":"Plugin","enabled":true}"#
+    let change = r#"{"input":"mic","controls":{"1":0.7}}"#
+    let s = fixture()
+    assert (try edit(s, Devices {}, ctx, "set_effect", enable)).is_err()
+    assert (try edit(s, Devices {}, ctx, "set_plugin", select.replace("known", "other"))).is_err()
+    s = edit(s, Devices {}, ctx, "set_plugin", select)?
+    assert !active(s.inputs[0], .Plugin)
+    s = edit(s, Devices {}, ctx, "set_effect", enable)?
+    assert (try edit(s, Devices {}, ctx, "set_plugin", change)).is_err()
+    ctx.controls.insert("mic", ["1"])
+    s = edit(s, Devices {}, ctx, "set_plugin", change)?
+    assert s.inputs[0].controls.lookup("1") == .Some(0.7)
+    s = edit(s, Devices {}, ctx, "set_plugin", r#"{"input":"mic","path":"none"}"#)?
+    assert s.inputs[0].controls.len() == 0 && !active(s.inputs[0], .Plugin)
+}

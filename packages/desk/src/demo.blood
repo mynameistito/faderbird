@@ -1,0 +1,197 @@
+namespace desk
+
+/// A native fixture for exercising UI controls against the same mixer edits as the application.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, WindowsHandle } {
+        let args = std.os.args()
+        if args.get_cloned(0) == .Some("--snap") {
+            let .Some(path) = args.get_view(1) else { return 2u8 }
+            return snapshot(path, args.get_cloned(2) ?? "mixer", args.contains("--minimum"), args.contains("--1x"))
+        }
+        demo()
+    }
+}
+
+// Exercise the real widget, layout and renderer paths without opening devices or a user session.
+priv fn snapshot(path: str, scene_name: str, small: bool, single_scale: bool) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let width = if small { 1070.0f32 } else { 1220.0f32 }
+    let height = if small { 650.0f32 } else { 810.0f32 }
+    let scale: ui.BackingScale = if single_scale { .Scale1x } else { .Retina2x }
+    let window = ui.Window.open(width, height, "Faderbird", .Dark, .Headless { scale })
+    if !window.is_open() { return 3u8 }
+    defer window.close()
+    let scene = ui.Scene.new_in<Msg>(window.host_handle(), width, height)
+    scene.prefer(.Instant)
+    let state = demo_state()
+    let local = Local { width, height, mark: load_artwork(mut window) }
+    state.broadcast.detected = true
+    state.version = "0.9.2"
+    if scene_name != "live" {
+        state.session.outputs = [mixmodel.Bus { device: mixmodel.virtual_mic() }]
+        state.microphone = Microphone { installed: true, supported: true }
+        state.input_meters = []
+        state.output_meters = []
+        state.route_meters = []
+        let primary = mixmodel.Device { id: "fixture:mic", name: "Microphone (Studio microphone)" }
+        let secondary = mixmodel.Device { id: "fixture:backup", name: "Microphone (USB microphone)" }
+        state.devices.inputs = [primary.clone(), secondary.clone()]
+        state.session.inputs = [mixmodel.channel(primary, 1), mixmodel.channel(secondary, 1)]
+        state.session.inputs[1].mute = true
+    }
+    match scene_name {
+        "mixer" => (),
+        "remove" => dispatch(state, mut local, remove_input(state.session.inputs[0].source)),
+        "remove-output" => dispatch(state, mut local, remove_output(state.session.outputs[0].device)),
+        "tune-remove" => {
+            local.page = .Tune
+            dispatch(state, mut local, remove_input(state.session.inputs[0].source))
+        },
+        "routing-remove" => {
+            local.page = .Settings
+            dispatch(state, mut local, remove_output(state.session.outputs[0].device))
+        },
+        "live" => state.mix = .Live,
+        "empty" => state.session = mixmodel.Session {},
+        "long" => {
+            let many = mixmodel.Device { id: "fixture:many", name: "Headphones (USB Audio Interface — Secondary Monitoring Output 24/96)" }
+            state.session.outputs[0].device = many.clone()
+            state.devices.outputs.push(move many)
+            for index in 0..16 {
+                let mic = mixmodel.Device { id: "fixture:$index", name: "Microphone (Büro $index • USB Audio Interface High Definition Audio)" }
+                state.devices.inputs.push(mic.clone())
+                state.session.inputs.push(mixmodel.channel(mic, 1))
+            }
+        },
+        "matrix" => local.page = .Matrix,
+        "tune" => local.page = .Tune,
+        "input" => { local.page = .Tune; local.tune = .Input },
+        "eq" => { local.page = .Tune; local.fx = .Eq },
+        "presets" => { local.page = .Tune; local.tune = .Presets },
+        "signal" => local.page = .Signal,
+        "setup" => local.page = .Setup,
+        "profiles" => local.page = .Profiles,
+        "compare" => local.page = .Compare,
+        "routing" => local.page = .Settings,
+        "general" => { local.page = .Settings; local.settings = .General },
+        "mcp" => { local.page = .Settings; local.settings = .Automation },
+        "about" => { local.page = .Settings; local.settings = .About },
+        "broadcast" => { local.page = .Settings; local.settings = .Broadcast },
+        "picker" => local.picker = .Microphone,
+        _ => return 2u8,
+    }
+    let kind = scene.step_host_with(local, mut window, |model, mut v| { draw(state, model, mut v) })
+    let _ = window.present_offscreen(mut scene, kind, false)
+    if window.screenshot(path) { 0u8 } else { 4u8 }
+}
+
+fn demo() -> u8 needs { ui.WindowHost, WindowsHandle, std.sys.Fs, std.sys.Process } {
+    let .Some(view) = View.open() else { return 2u8 }
+    defer view.close()
+    if std.os.target_os() == 2u8 && view.native_handle() == 0u64 { return 3u8 }
+    let state = demo_state()
+    let repaint = true
+    loop {
+        let frame = view.tick(state, repaint, 16u64)
+        if !frame.open || frame.close_requested { break }
+        repaint = !frame.actions.is_empty()
+        for request in frame.actions {
+            if request.name == "ui_quit" { return 0u8 }
+            demo_apply(mut state, request)
+        }
+    }
+    0u8
+}
+
+fn demo_state() -> State {
+    let mic = mixmodel.Device { id: "fixture:mic", name: "Studio microphone" }
+    let backup = mixmodel.Device { id: "fixture:backup", name: "Headset microphone" }
+    let phones = mixmodel.Device { id: "fixture:phones", name: "Studio headphones" }
+    let speakers = mixmodel.Device { id: "fixture:speakers", name: "Desktop speakers" }
+    let cable = mixmodel.Device { id: "fixture:cable", name: "Call feed" }
+    let music = mixmodel.loopback(speakers)
+    let voice = mixmodel.channel(mic, 2)
+    let player = mixmodel.channel(music, 2)
+    player.gain = -8.0
+    player.sends[0] = true
+    player.send_gain[0] = -6.0
+    let session = mixmodel.Session {
+        inputs: [voice, player],
+        outputs: [mixmodel.Bus { device: phones.clone() }, mixmodel.Bus { device: cable.clone(), duck_db: 7.0 }],
+        reference: .Some(speakers.clone())
+    }
+    let volume: Map<str, mixmodel.Volume> = Map.new()
+    volume.insert(phones.id.clone(), mixmodel.Volume { percent: 72.0, mute: false })
+    State {
+        session: session.clone(),
+        devices: mixmodel.Devices { inputs: [mic.clone(), backup], outputs: [phones.clone(), speakers, cable],
+            headphones: [phones.id.clone()], volumes: move volume },
+        input_meters: [
+            InputMeter { id: mic.id.clone(), capture: "Primary", post_db: -14.0, raw: Stereo { left_db: -17.5, right_db: -19.0 },
+                processed: Stereo { left_db: -14.0, right_db: -14.0, left_peak_db: -10.2, right_peak_db: -10.2 } },
+            InputMeter { id: music.id.clone(), post_db: -26.0, processed: Stereo { left_db: -26.0, right_db: -32.0,
+                left_peak_db: -20.0, right_peak_db: -27.0 } }
+        ],
+        route_meters: [
+            RouteMeter { input: mic.id.clone(), output: phones.id.clone(), passing: true, label: "Passing", contribution_db: -14.0 },
+            RouteMeter { input: music.id.clone(), output: phones.id.clone(), passing: true, label: "Passing", contribution_db: -32.0 }
+        ],
+        output_meters: [OutputMeter { id: phones.id.clone(),
+            level: Stereo { left_db: -12.0, right_db: -13.7, left_peak_db: -7.4, right_peak_db: -8.8 },
+            loudness: .Some(-19.3), true_peak: .Some(-7.4) }],
+        presets: [
+            Preset { name: "Broadcast Voice", builtin: true, description: "Balanced speech with gentle dynamics." },
+            Preset { name: "Close Mic", description: "Saved speech tuning." }
+        ],
+        profiles: [Profile { name: "Calls", session: move session }],
+        microphone: Microphone { supported: std.os.target_os() == 2u8, installed: true, connected: true },
+        automation: Automation {},
+        version: "Blood desktop harness"
+    }
+}
+
+@derive(Copy, std.Json)
+struct DemoRunning { running: bool }
+
+fn demo_apply(mut s: State, request: Action) {
+    s.error = ""
+    match request.name {
+        "list_devices" => {}
+        "set_mix" => {
+            if (std.json.decode<DemoRunning>(request.args) catch { std.json.Bad { .. } => DemoRunning { running: false } }).running {
+                s.mix = .Live
+            } else {
+                s.mix = .Standby
+            }
+        }
+        "ui_self_test" => s.checks = [Check { name: "Fixture outputs", result: "Detected", passed: true }],
+        "ui_check_updates" => s.updater = Updater {
+            phase: .Available, version: "0.0.0-fixture", filename: "fixture-installer.exe", bytes: 3120000,
+            notes: ["This release entry exercises the desktop update controls."],
+            status: "Simulated release information for the desktop fixture."
+        },
+        "ui_download_update" => {
+            if s.updater.phase == .Available {
+                s.updater.phase = .Verified
+                s.updater.status = "Simulated verification for the desktop fixture."
+            }
+        }
+        "ui_install_update" => {
+            if s.updater.phase == .Verified {
+                s.updater.phase = .InstallerOpened
+                s.updater.status = "The desktop fixture simulated installer handoff."
+            }
+        }
+        "ui_cancel_update" => s.updater = Updater {},
+        _ => {
+            let updated = mixmodel.edit(s.session, s.devices,
+                mixmodel.Context { running: s.mix is .Live, windows: true, mic_connected: true },
+                request.name, request.args) catch {
+                mixmodel.Error { message } => {
+                    s.error = move message
+                    return
+                }
+            }
+            s.session = move updated
+        }
+    }
+}

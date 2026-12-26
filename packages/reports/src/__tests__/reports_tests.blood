@@ -1,0 +1,243 @@
+namespace reports
+
+priv fn test_device(id: str, name: str) -> mixmodel.Device {
+    mixmodel.Device { id: id.clone(), name: name.clone() }
+}
+
+priv fn test_session() -> mixmodel.Session {
+    let ch = mixmodel.channel(test_device("mic", "Microphone (Desk)"), 2)
+    ch.sends = [true, false]
+    mixmodel.Session {
+        inputs: [move ch],
+        outputs: [mixmodel.Bus { device: test_device("phones", "Phones") }, mixmodel.Bus { device: mixmodel.virtual_mic() }]
+    }
+}
+
+priv fn test_meters(s: mixmodel.Session) -> Option<dsp.Meters> {
+    let engine = dsp.new_engine(s)
+    engine.meters.frames = 480
+    engine.meters.inputs[0] = dsp.InputMeter {
+        raw: 0.125, processed: 0.125, peak: 0.125, mono_peak: 0.125, audible: true, gate_open: true
+    }
+    .Some(move engine.meters)
+}
+
+priv fn test_live() -> Metadata {
+    Metadata { context: mixmodel.Context { running: true }, topology_current: true }
+}
+
+test "route blockers take precedence over missing or stale meter frames" {
+    let s = test_session()
+    let meta = test_live()
+    assert route(s, .None, meta, 0, 1).label == "Send off"
+    s.outputs[0].mute = true
+    assert route(s, .None, meta, 0, 0).label == "Output muted"
+    s.outputs[0].mute = false
+    meta.context.stopping = true
+    assert route(s, .None, meta, 0, 0).label == "Stopping"
+    meta.context.stopping = false
+    assert route(s, .None, meta, 0, 0).label == "Starting"
+    let m = test_meters(s)
+    meta.topology_current = false
+    assert route(s, m, meta, 0, 0).label == "Updating meters"
+    assert !route(s, m, meta, 0, 0).passing
+    assert live_input(s, m, meta, 0).is_none()
+}
+
+test "refresh pauses indirect Broadcast returns while other sends keep passing" {
+    let s = test_session()
+    s.outputs.push(mixmodel.Bus { device: test_device("monitor", "Monitor") })
+    s.inputs[0].source = test_device("broadcast", "Microphone (NVIDIA Broadcast)")
+    s.inputs[0].sends = [true, false, true]
+    s.inputs[0].send_gain = [0.0, 0.0, 0.0]
+    let loopback = mixmodel.channel(mixmodel.loopback(s.outputs[0].device), 3)
+    loopback.sends = [false, true, false]
+    s.inputs.push(move loopback)
+    let m = test_meters(s)
+    let meta = test_live()
+    meta.refreshing = true
+    meta.broadcast_detected = true
+    assert route(s, m, meta, 0, 0).label == "Refreshing"
+    assert route(s, m, meta, 0, 2).signal_present
+    assert why_silent(s, m, meta, 0, .Some(0)).action == .Some("Open NVIDIA Broadcast")
+}
+
+test "backup reviews require the current capture and preview revisions" {
+    let s = test_session()
+    s.inputs[0].fallback = .Some(test_device("backup", "Headset"))
+    let meta = test_live()
+    meta.capture_revisions.insert("mic", 7)
+    let engine = dsp.new_engine(s)
+    engine.meters.frames = 480
+    engine.meters.inputs[0] = dsp.InputMeter { backup: true, audible: true, capture_changes: 3 }
+    let m: Option<dsp.Meters> = .Some(move engine.meters)
+    meta.capture_changes.insert("mic", 4)
+    let pending = capture_review(s, m, meta, 0)
+    assert pending == .Some(mixmodel.CaptureReview { fallback_id: "backup", state: .Starting, revision: 7 })
+    let next = s.clone()
+    next.inputs[0].sends[1] = true
+    let accepted = try { validate_live_sends(s, next, m, meta)?; true } catch { mixmodel.Error { .. } => false }
+    assert !accepted
+    meta.capture_changes.insert("mic", 3)
+    meta.preview = .Some(PresetPreview { input: "mic", name: "Busy room" })
+    assert live_input(s, m, meta, 0).is_none()
+    meta.meter_preview_input = .Some("mic")
+    let current = capture_review(s, m, meta, 0)
+    assert current == .Some(mixmodel.CaptureReview { fallback_id: "backup", state: .Backup, revision: 7 })
+    assert capture_reviews(s, m, meta).lookup("mic") == current
+    assert active_source(s.inputs[0], live_input(s, m, meta, 0)) == s.inputs[0].fallback
+    validate_live_sends(s, next, m, meta)?
+}
+
+test "a mono route can be open while phase cancellation keeps it quiet" {
+    let s = test_session()
+    s.outputs[0].mode = .Mono
+    let engine = dsp.new_engine(s)
+    engine.meters.frames = 480
+    engine.meters.inputs[0] = dsp.InputMeter { raw: 0.25, peak: 0.25, audible: true }
+    engine.meters.outputs[0] = 0.5
+    let m: Option<dsp.Meters> = .Some(move engine.meters)
+    let meta = test_live()
+    let path = route(s, m, meta, 0, 0)
+    assert path.passing && !path.signal_present && path.label == "Mono quiet"
+    let trace = std.json.decode<SignalReport>(check_signal(s, m, meta, "mic")?)?
+    assert trace.routes[0].mix_peak_db.is_some()
+    assert trace.routes[0].contribution_peak_db.is_none()
+    assert trace.routes[0].why_silent.status == "Mono quiet"
+    assert trace.why_silent.status == "Send off"
+    s.outputs[0].mode = .Swap
+    assert route(s, m, meta, 0, 0).signal_present
+}
+
+test "media sends wait for a current post-duck measurement" {
+    let s = test_session()
+    s.inputs[0] = mixmodel.channel(test_device("pid:4:12", "Music.exe"), 2)
+    s.inputs[0].sends[0] = true
+    s.outputs[0].duck_db = 18.0
+    let e = dsp.new_engine(s)
+    let input: Vec<Vec<f32>> = [Vec.filled(dsp.BLOCK_SAMPLES, 0.2f32)]
+    let outputs: Vec<Vec<f32>> = [dsp.silence(), dsp.silence()]
+    dsp.process(mut e, s, mut input, [], mut outputs)
+    let m: Option<dsp.Meters> = .Some(move e.meters)
+    let meta = test_live()
+    meta.media_edits.insert("phones", 1)
+    assert route(s, m, meta, 0, 0).label == "Updating meters"
+    meta.media_edits.insert("phones", 0)
+    assert route(s, m, meta, 0, 0).signal_present
+}
+
+test "first call uses the delivered window and rejects old held peaks" {
+    let s = test_session()
+    let e = dsp.new_engine(s)
+    e.meters.frames = 960
+    e.meters.window_start = 480
+    e.meters.inputs[0] = dsp.InputMeter { raw: 0.25, peak: 0.25, audible: true }
+    let m: Option<dsp.Meters> = .Some(move e.meters)
+    let meta = test_live()
+    assert route(s, m, meta, 0, 0).signal_present
+    assert first_call_route(s, m, meta, 0, 0).label == "Updating meters"
+    meta.current_edit = .Some(0)
+    meta.last_missed_frames.insert("phones", 480)
+    assert first_call_current(s, m, meta, 0, 0)
+    let window = first_call_route(s, m, meta, 0, 0)
+    assert window.passing && !window.signal_present && window.label == "Input quiet"
+    meta.last_missed_frames.insert("phones", 481)
+    assert !first_call_route(s, m, meta, 0, 0).passing
+}
+
+test "first quiet enabled effect beats a closed downstream gate" {
+    let s = test_session()
+    let e = dsp.new_engine(s)
+    e.meters.frames = 480
+    e.meters.inputs[0] = dsp.InputMeter { raw: 0.5, audible: true }
+    e.meters.inputs[0].levels[dsp.stage_index(.HighPass)].before = 0.5
+    let m: Option<dsp.Meters> = .Some(move e.meters)
+    let meta = test_live()
+    assert first_quiet_effect(s, m, meta, 0) == .Some(mixmodel.Fx.HighPass)
+    assert route(s, m, meta, 0, 0).label == "Chain quiet"
+    assert why_silent(s, m, meta, 0, .Some(0)).action == .Some("Tune High-pass filter")
+}
+
+test "offline output errors take precedence over active echo reference errors" {
+    let s = test_session()
+    let echo = mixmodel.stage_index(s.inputs[0], .Echo)?
+    s.inputs[0].stages[echo].on = true
+    s.reference = .Some(test_device("ref", "Reference"))
+    let m = test_meters(s)
+    let meta = test_live()
+    meta.reference_error = .Some("Reference disappeared")
+    meta.output_errors.insert("phones", "Playback disconnected")
+    assert route(s, m, meta, 0, 0).label == "Output offline"
+    assert why_silent(s, m, meta, 0, .Some(0)).summary.contains("(Playback disconnected)")
+    let _ = meta.output_errors.remove("phones")
+    assert route(s, m, meta, 0, 0).label == "Echo offline"
+    assert why_silent(s, m, meta, 0, .Some(0)).summary.contains("(Reference disappeared)")
+}
+
+test "status and device projections preserve the readiness and discovery wire fields" {
+    let s = test_session()
+    s.inputs[0].sends[1] = true
+    s.inputs[0].key = 119
+    let meta = Metadata {
+        context: mixmodel.Context { windows: true, plugins: ["Some.vst3"] },
+        loopback_supported: true
+    }
+    let state = std.json.decode<Status>(get_status(s, .None, meta))?
+    assert state.microphone.state == .SetupNeeded
+    assert state.microphone.configured && !state.running
+    assert state.inputs[0].key == "F8"
+    assert state.inputs[0].why_silent.status == "Setup needed"
+    assert state.inputs[0].processed_stereo.left_db.is_none()
+    assert state.inputs[0].sends == ["phones", "voxarc:mic"]
+    let devices = mixmodel.Devices {
+        outputs: [test_device("phones", "Phones"), test_device("sixteen", "Interface 16ch"),
+            test_device("cable", "Virtual Cable"), mixmodel.virtual_mic()],
+        paused_apps: [test_device("pid:4:12", "Movie")],
+    }
+    let list = std.json.decode<DeviceList>(list_devices(devices, meta))?
+    assert list.playback.len() == 3 && list.loopbacks.len() == 1
+    assert list.loopbacks[0].id == "loopback:phones"
+    assert list.paused_applications[0].id == "pid:4:12"
+    assert list.virtual_microphone == .Some(mixmodel.virtual_mic())
+    assert list.plugins == ["Some.vst3"]
+}
+
+@derive(std.Json)
+priv struct TestChain {
+    input: str
+    stages: Vec<TestStage>
+    controls: Vec<ControlValue>
+    preset: Option<str>
+}
+
+@derive(std.Json)
+priv struct TestStage {
+    effect: mixmodel.Fx
+    enabled: bool
+    parameters: Vec<Parameter>
+    response_preview: Option<Vec<ResponsePoint>> = .None
+}
+
+test "chain includes an EQ preview when bypassed and keeps numeric plugin control IDs" {
+    let s = test_session()
+    let stage = mixmodel.stage_index(s.inputs[0], .Eq)?
+    s.inputs[0].stages[stage].values = [63.0, 4.0, 1.0, 700.0, 0.0, 1.0, 8000.0, 0.0, 1.0]
+    s.inputs[0].controls.insert("10", 0.8)
+    let meta = Metadata {}
+    meta.presets.insert("mic", PresetMatch { current: .Some("Clear") })
+    meta.plugin_controls.insert("mic", [
+        PluginControl { id: "10", name: "Wet", initial: 0.3 },
+        PluginControl { id: "12", name: "Gain", initial: 0.4 },
+    ])
+    let json = get_chain(s, .None, meta, "mic")?
+    assert json.split(r#""response_preview""#).len() == 2
+    let result = std.json.decode<TestChain>(json)?
+    assert result.input == "mic" && result.preset == .Some("Clear")
+    assert result.controls[0].id == 10 && result.controls[0].value == 0.8
+    assert result.controls[1].id == 12 && result.controls[1].value == 0.4
+    assert result.stages[stage].effect == .Eq && !result.stages[stage].enabled
+    assert result.stages[stage].parameters[0].value == 63.0
+    assert result.stages[0].response_preview.is_none()
+    let points = result.stages[stage].response_preview ?? []
+    assert points.len() == 10 && points[0].hz == 63.0 && points[0].gain_db > 3.99
+}

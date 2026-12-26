@@ -1,0 +1,119 @@
+namespace bridge
+
+
+priv fn object() -> std.json.Value {
+    .Object { keys: std.buf.new(), values: std.buf.new() }
+}
+
+priv fn array() -> std.json.Value {
+    .List { items: std.buf.new() }
+}
+
+priv fn text(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn boolean(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn item(v: std.json.Value, index: u64) -> std.json.Value {
+    v.at(index) ?? .Null
+}
+
+priv fn string(v: std.json.Value, key: str) -> str {
+    field(v, key).as_str() ?? ""
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    field(v, key).as_bool() ?? false
+}
+
+priv fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn set(mut v: std.json.Value, key: str, move data: std.json.Value) {
+    let current = std.mem.replace(mut v, .Null)
+    if current is .Object { keys, values } {
+        for offset in 0..keys.len() {
+            let i = keys.len() - 1 - offset
+            if keys[i] == key {
+                values.set(i, move data)
+                v = .Object { keys, values }
+                return
+            }
+        }
+        keys.push(key.clone())
+        values.push(move data)
+        v = .Object { keys, values }
+    }
+}
+
+priv fn append(mut v: std.json.Value, move data: std.json.Value) {
+    let current = std.mem.replace(mut v, .Null)
+    if current is .List { items } {
+        items.push(move data)
+        v = .List { items }
+    }
+}
+
+priv fn quoted(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn json_type(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object"
+    }
+}
+
+// Rust's JSON object decoder retains the last occurrence of a key.
+// Hand the app a single value regardless of its typed decoder's duplicate-key policy.
+priv fn unique_fields(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let order = Vec.with_capacity<u64>(keys.len())
+            for i in 0..keys.len() {
+                order.push(i)
+            }
+            order.sort_by { a, b =>
+                let key_order = std.text.cmp(keys[a], keys[b])
+                if key_order == .Equal { a.cmp(b) } else { key_order }
+            }
+            let result = std.json.object()
+            for i in 0..order.len() {
+                let entry = order[i]
+                if i + 1 == order.len() || keys[entry] != keys[order[i + 1]] {
+                    result.push(keys[entry], unique_fields(values[entry]))
+                }
+            }
+            std.json.ObjectBuilder.finish(move result)
+        },
+        .List { items } => {
+            let result = std.buf.new<std.json.Value>()
+            for entry in items.view_of() {
+                result.push(unique_fields(entry))
+            }
+            .List { items: result }
+        },
+        _ => value.clone()
+    }
+}
+
+pub struct Error {
+    pub message: str
+}
+
+priv fn problem(message: str) -> Error {
+    Error { message: message.clone() }
+}

@@ -1,0 +1,61 @@
+namespace gateway
+
+test "worker queues without waiting and publishes checking and error events off the caller" {
+    provide { std.sys.Host, std.tasks.PoolTasks, InstallerWindows } {
+        let completed = with_worker("invalid-version", "") { worker =>
+            if worker.poll().is_some() || !worker.submit(.CheckUpdate) { return false }
+            let first = worker.events.recv_timeout(5_000_000_000)
+            let second = worker.events.recv_timeout(5_000_000_000)
+            if !(first is .Ok(.Update { status }) && status.phase == .Checking) { return false }
+            if !(second is .Ok(.Update { status }) && status.phase == .Error && !status.detail.is_empty()) { return false }
+            if !worker.submit(.CancelUpdate) { return false }
+            let cancelled = worker.events.recv_timeout(5_000_000_000)
+            cancelled is .Ok(.Update { status }) && status.phase == .Idle
+        }
+        assert completed
+    }
+}
+
+test "full updater queue returns immediately and leaves Broadcast queue available" {
+    let worker = Worker {
+        broadcasts: std.sync.Channel.new<Job>(1),
+        updates: std.sync.Channel.new<Job>(1),
+        events: std.sync.Channel.new<Event>(1),
+    }
+    defer release_worker(move worker)
+    assert worker.submit(.CheckUpdate)
+    assert !worker.submit(.DownloadUpdate)
+    assert worker.submit(.Broadcast { id: 5, snapshot: Broadcast.empty(), action: .Refresh })
+    assert worker.poll().is_none()
+}
+
+test "the updater keeps the file until session save and rejects a stale handoff ticket" {
+    provide { std.sys.Host, InstallerWindows } {
+        let dir = std.r#test.TempDir.with_prefix("gateway-worker")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = make_test_installer(dir.path())?
+        let path = join_host(file.folder, file.offer.name)
+        let state = UpdateWorker {
+            status: UpdateStatus { phase: .Ready }, offer: .None,
+            staged: .Some(move file), prepared: .None, ticket: 40,
+        }
+        defer release_update_worker(move state)
+        let events = std.sync.Channel.new<Event>(12)
+        defer std.sync.Channel.release(move events)
+        finish_on_worker(mut state, events, 40, true)
+        assert state.status.phase == .Ready
+        prepare_on_worker(mut state, events)
+        assert state.status.phase == .AwaitingSave
+        assert state.ticket == 41
+        assert events.try_recv() is .Ok(.Update { status }) && status.phase == .Verifying
+        assert events.try_recv() is .Ok(.Update { status }) && status.phase == .AwaitingSave
+        assert events.try_recv() is .Ok(.SaveBeforeInstall { ticket }) && ticket == 41
+        finish_on_worker(mut state, events, 40, true)
+        assert state.status.phase == .AwaitingSave
+        assert std.sys.Fs.exists(path)?
+        finish_on_worker(mut state, events, 41, false)
+        assert state.status.phase == .Error
+        assert state.status.detail == UpdateError.SaveFailed.message()
+        assert !std.sys.Fs.exists(path)?
+    }
+}

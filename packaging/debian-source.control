@@ -1,0 +1,8 @@
+Source: faderbird
+Section: sound
+Priority: optional
+Maintainer: Faderbird contributors <mynameistito@users.noreply.github.com>
+
+Package: faderbird
+Architecture: any
+Description: Faderbird desktop mixer

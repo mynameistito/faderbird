@@ -1,0 +1,216 @@
+namespace virtualmic
+
+priv const INSTALLER_NAME: str = "USBip-0.9.8.1-x64.exe"
+priv const INSTALLER_URL: str = "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe"
+priv const INSTALLER_LIMIT: u64 = 134217728
+priv const MIC_INSTANCE: str = "USB\\VID_1209&PID_0001\\FaderbirdMic01"
+
+priv fn installer_digest_matches(bytes: [u8]) -> bool {
+    let pinned: [u8; 32] = [
+        0x38, 0xca, 0xd6, 0xd4, 0x43, 0x2b, 0x52, 0xd5, 0xbb, 0x94, 0x09, 0xd9, 0xad, 0x03, 0xb7, 0x2f,
+        0xdf, 0xfc, 0x4a, 0xda, 0x4c, 0xd3, 0xa4, 0x8f, 0xbe, 0xca, 0x1a, 0x27, 0x52, 0xa8, 0x51, 0x8a,
+    ]
+    let actual = std.crypto.sha256(bytes)
+    for i in 0..32 { if pinned[i] != actual[i] { return false } }
+    true
+}
+
+priv fn wide_buffer(value: str) -> u64 needs { Windows } fails { MicError } {
+    let units = std.sys.utf8_to_utf16_nul(value)
+    let buffer = Windows.allocate(0x40, units.len() * 2)
+    if buffer == 0 { fail windows_error("Allocating a Windows string", Windows.last_error()) }
+    let _ = Windows.copy_wide(buffer, units)
+    buffer
+}
+
+priv fn windows_tool(name: str) -> str needs { std.sys.Env } fails { MicError } {
+    let .Some(root) = std.sys.Env.var("SystemRoot") else { fail MicError { message: "Windows SystemRoot is unavailable." } }
+    std.path.join(std.path.join(root, "System32"), name)
+}
+
+priv fn run_tool(program: str, move args: Vec<str>, timeout_ns: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { MicError } {
+    let command = std.sys.command(program)
+    command.args = move args
+    command.timeout_ns = timeout_ns
+    let result = std.sys.run_bytes(command, 1048576) catch {
+        error => fail MicError { message: "Could not run $program ($error)." },
+    }
+    if !(result.status is .Code { code: 0 }) || result.truncated {
+        let details = std.text.from_utf8_slice(result.stderr) ?? ""
+        fail MicError { message: "$program exited unsuccessfully. ${details.trim()}" }
+    }
+    result
+}
+
+priv fn verify_digest(handle: u64) needs { Windows } fails { MicError } {
+    let size: i64 = 0
+    if Windows.file_size(handle, mut size) == 0 {
+        fail windows_error("Reading the USBip installer size", Windows.last_error())
+    }
+    if size <= 0 || size.to_u64() > INSTALLER_LIMIT {
+        fail MicError { message: "The USBip installer has an unexpected size." }
+    }
+    let total = size.to_u64()
+    let bytes = std.bytes.Bytes.with_capacity(total)
+    while bytes.len() < total { bytes.push_byte(0) }
+    let offset: u64 = 0
+    while offset < total {
+        let read: u32 = 0
+        let remaining = total - offset
+        if Windows.read_file(handle, mut bytes.slice_mut(offset, total), remaining.to_u32(), mut read, 0) == 0 {
+            fail windows_error("Reading the USBip installer", Windows.last_error())
+        }
+        if read == 0 { fail MicError { message: "The USBip installer is incomplete." } }
+        offset += read.to_u64()
+    }
+    if !installer_digest_matches(bytes.view_of()) {
+        fail MicError { message: "USBip package checksum mismatch. Setup stopped." }
+    }
+}
+
+priv fn verify_signature(handle: u64, path: str) needs { Windows } fails { MicError } {
+    if Windows.seek_file(handle, 0, 0, 0) == 0 {
+        fail windows_error("Resetting the USBip installer read position", Windows.last_error())
+    }
+    let wide = wide_buffer(path)?
+    defer free_buffer(wide)
+    let file = Windows.allocate(0x40, 32)
+    if file == 0 { fail windows_error("Allocating Authenticode file details", Windows.last_error()) }
+    defer free_buffer(file)
+    // WINTRUST_FILE_INFO has four bytes of padding before the first pointer.
+    let info = std.bytes.Bytes.with_capacity(32)
+    info.push_u64_le(32)
+    info.push_u64_le(wide)
+    info.push_u64_le(handle)
+    info.push_u64_le(0)
+    Windows.copy_to(file, info.view_of(), info.len())
+    let policy = Guid { a: 0xaac56b, b: 0xcd44, c: 0x11d0, d: [0x8c, 0xc2, 0, 0xc0, 0x4f, 0xc2, 0x95, 0xee] }
+    let data = TrustData { file }
+    let result = Windows.verify_trust(INVALID_HANDLE, policy, mut data)
+    data.action = 2
+    let _ = Windows.verify_trust(INVALID_HANDLE, policy, mut data)
+    if result != 0 { fail windows_error("USBip Authenticode validation", result.cast_unsigned()) }
+}
+
+priv fn run_elevated(path: str, arguments: str, directory: str) -> u32 needs { Windows } fails { MicError } {
+    let com = Windows.init_com(0, 2)
+    // RPC_E_CHANGED_MODE means this thread already has an apartment.
+    if com < 0 && com.cast_unsigned() != 0x80010106 {
+        fail windows_error("Initializing Windows shell services", com.cast_unsigned())
+    }
+    defer { if com >= 0 { Windows.uninit_com() } }
+    let verb = wide_buffer("runas")?
+    defer free_buffer(verb)
+    let file = wide_buffer(path)?
+    defer free_buffer(file)
+    let tail = wide_buffer(arguments)?
+    defer free_buffer(tail)
+    let cwd = if directory.is_empty() { 0 } else { wide_buffer(directory)? }
+    defer free_buffer(cwd)
+    let launch = ShellExecute { verb, file, arguments: tail, directory: cwd }
+    if Windows.execute(mut launch) == 0 {
+        fail windows_error("Starting the elevated Windows action", Windows.last_error())
+    }
+    let process = launch.process
+    if process == 0 { fail MicError { message: "Windows did not return a process for the requested action." } }
+    defer close_handle(process)
+    if Windows.wait(process, std.u32.MAX) != 0 { fail windows_error("Waiting for the Windows action", Windows.last_error()) }
+    let code: u32 = 0
+    if Windows.process_status(process, mut code) == 0 { fail windows_error("Reading the Windows action result", Windows.last_error()) }
+    code
+}
+
+priv fn installer_running() -> bool needs { std.sys.Env, std.sys.Process } fails { MicError } {
+    let tasklist = windows_tool("tasklist.exe")?
+    let result = run_tool(tasklist, ["/FO", "CSV", "/NH"], 10000000000)?
+    // Tasklist may use the host code page; process executable names are ASCII.
+    let stdout = std.utf16.utf16_to_utf8_lossy(tasklist_units(result.stdout))
+    stdout.contains("\"usbip-0.9.8.1-x64.exe\"") || stdout.contains("\"usbip-0.9.8.1-x64.tmp\"")
+}
+
+priv fn tasklist_units(bytes: [u8]) -> Vec<u16> {
+    let units = Vec.with_capacity<u16>(bytes.len)
+    for byte in bytes {
+        units.push(if byte >= 65 && byte <= 90 { byte.to_u16() + 32 } else { byte.to_u16() })
+    }
+    units
+}
+
+/// Download and validate the pinned driver. Verification mode ends before elevation.
+pub fn setup(verify_only: bool) needs { Windows, std.sys.Env, std.sys.Fs, std.sys.Process } fails { MicError } {
+    if !(std.os.target() is .Windows) { fail MicError { message: "USBip setup is only available on Windows." } }
+    try {
+        let folder = std.r#test.TempDir.with_prefix("Faderbird-USBip")?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = folder.join(INSTALLER_NAME)?
+        let curl = windows_tool("curl.exe")?
+        let _ = run_tool(curl, [
+            "-q", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir",
+            "=https", "--max-time", "120", "--max-filesize", "$INSTALLER_LIMIT", "--output", path.clone(), INSTALLER_URL,
+        ], 125000000000)?
+        let wide = std.sys.utf8_to_utf16_nul(path)
+        // Keep a read-only lock from verification through installation.
+        let handle = Windows.open(wide, 0x80000000, 1, 0, 3, 0x80, 0)
+        if handle == INVALID_HANDLE { fail windows_error("Locking the USBip installer", Windows.last_error()) }
+        defer close_handle(handle)
+        verify_digest(handle)?
+        verify_signature(handle, path)?
+        if verify_only { return }
+        if installer_running()? { fail MicError { message: "Close the other USBip installer and try again." } }
+        let code = run_elevated(path, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /COMPONENTS=main,client", folder.path())?
+        if code == 3010 { fail MicError { message: "Windows needs a restart to finish installing USBip." } }
+        if code != 0 { fail windows_error("USBip setup", code) }
+    } catch {
+        std.sys.IoError { kind, .. } => fail MicError { message: "Could not prepare the USBip installer ($kind)." },
+        e => fail e,
+    }
+}
+
+priv fn valid_root_id(id: str) -> bool {
+    if id.len() != 13 || !id.starts_with("ROOT\\USB\\") { return false }
+    for at in 9..13 {
+        let byte = id.byte(at)
+        if !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70)) { return false }
+    }
+    true
+}
+
+priv fn repair_target() -> str needs { Windows } fails { MicError } {
+    let unverified = "Could not verify the USBip controller for Faderbird Mic."
+    let identity = std.sys.utf8_to_utf16_nul(MIC_INSTANCE)
+    let mic: u32 = 0
+    let hub: u32 = 0
+    let controller: u32 = 0
+    if Windows.locate(mut mic, identity, 0) != 0 || Windows.parent(mut hub, mic, 0) != 0 || Windows.parent(mut controller, hub, 0) != 0 {
+        fail MicError { message: unverified }
+    }
+    let id = device_id(controller)?
+    if !valid_root_id(id) || device_property(controller, 6)? != "usbip2_ude" {
+        fail MicError { message: unverified }
+    }
+    let first: u32 = 0
+    let sibling: u32 = 0
+    if Windows.child(mut first, hub, 0) != 0 || first != mic || Windows.sibling(mut sibling, first, 0) != CR_NO_SUCH_DEVNODE {
+        fail MicError { message: "Faderbird Mic must be the only device on its virtual hub." }
+    }
+    id
+}
+
+/// Restart only the USBip controller hosting a verified stranded microphone.
+pub fn repair() needs { Windows, std.sys.Env, std.sys.Process, std.sys.Clock } fails { MicError } {
+    if !(std.os.target() is .Windows) { fail MicError { message: "USBip repair is only available on Windows." } }
+    let id = repair_target()?
+    let .Some(program_files) = std.sys.Env.var("ProgramFiles") else { fail MicError { message: "Windows ProgramFiles is unavailable." } }
+    let usbip = std.path.join(std.path.join(program_files, "USBip"), "usbip.exe")
+    let in_use = "USBip may be in use. Close other Faderbird instances and finish USBip sessions before retrying."
+    let ports = run_tool(usbip, ["port"], 10000000000) catch { _ => fail MicError { message: in_use } }
+    if !ports.stdout.is_empty() || repair_target()? != id { fail MicError { message: in_use } }
+    let tool = windows_tool("pnputil.exe")?
+    let code = run_elevated(tool, "/restart-device $id", "")?
+    if code != 0 { fail windows_error("Restarting the USBip controller", code) }
+    for _ in 0..51 {
+        if (try capture_endpoint()) is .Ok(.None) && installed() { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail MicError { message: "USBip is still restarting. Wait for Windows to release Faderbird Mic and retry." }
+}

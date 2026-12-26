@@ -1,0 +1,322 @@
+namespace dsp;
+
+// Twelve 5 ms partitions cover the acoustic path after the tracked render delay.
+priv const ECHO_PARTITIONS: u64 = 12
+priv const ECHO_HISTORY: u64 = 32768
+priv const ECHO_HEADROOM: u64 = 240
+priv const ECHO_QUIET: u64 = 13
+
+priv struct ResidualEcho {
+    render_power: [f32; 257] = [0.0; 257]
+    error_power: [f32; 257] = [0.0; 257]
+    cross: [Complex; 257] = [Complex {}; 257]
+}
+
+priv struct EchoFilter {
+    weights: Vec<[Complex; 257]> = []
+    echo_power: f32 = 0.0
+    mixed_power: f32 = 0.0
+    settled: bool = false
+    residual: ResidualEcho = ResidualEcho {}
+}
+
+priv fn EchoFilter.reset(mut f: EchoFilter) {
+    for partition in mut f.weights { partition = [Complex {}; 257] }
+    f.echo_power = 0.0
+    f.mixed_power = 0.0
+    f.settled = false
+    f.residual = ResidualEcho {}
+}
+
+priv struct EchoReference {
+    spectra: Vec<[Complex; 257]> = []
+    power: [f32; 257] = [0.0; 257]
+    tail: [f32; 240] = [0.0; 240]
+    head: u64 = 0
+    quiet: u64 = ECHO_QUIET
+    energy: f32 = 0.0
+}
+
+priv fn EchoReference.reset(mut r: EchoReference) {
+    for partition in mut r.spectra { partition = [Complex {}; 257] }
+    r.power = [0.0; 257]
+    r.tail = [0.0; 240]
+    r.head = 0
+    r.quiet = ECHO_QUIET
+    r.energy = 0.0
+}
+
+priv fn EchoReference.index(r: EchoReference, partition: u64) -> u64 {
+    (r.head + ECHO_PARTITIONS - partition) % ECHO_PARTITIONS
+}
+
+priv fn EchoReference.push(mut r: EchoReference, plan: SpeechFft, incoming: [f32], energy: f32) {
+    let prior_energy = r.energy
+    r.energy = energy
+    if prior_energy + energy < 1e-10 {
+        if r.quiet >= ECHO_QUIET { return }
+        r.quiet += 1
+    } else {
+        r.quiet = 0
+    }
+    r.head = (r.head + 1) % ECHO_PARTITIONS
+    let bins = [Complex {}; 512]
+    if prior_energy + energy >= 1e-10 {
+        for i in 0..SPEECH_HOP {
+            bins[i].real = r.tail[i]
+            bins[i + SPEECH_HOP].real = incoming[i]
+        }
+        transform(plan, mut bins, false)
+    }
+    for i in 0..SPEECH_HOP { r.tail[i] = incoming[i] }
+    for k in 0..SPEECH_BINS {
+        let old = r.spectra[r.head][k]
+        r.power[k] = (r.power[k] - power(old) + power(bins[k])).max(0.0)
+        r.spectra[r.head][k] = bins[k]
+    }
+    if r.quiet >= ECHO_PARTITIONS { r.power = [0.0; 257] }
+}
+
+priv struct EchoState {
+    render: Vec<f32> = []
+    head: u64 = 0
+    valid: u64 = 0
+    delay: u64 = 0
+    hint: u64 = 0
+    constraint: u64 = 0
+    reference: EchoReference = EchoReference {}
+    filters: [EchoFilter; 2] = empty_echo_filters()
+    tracker: DelayTracker = DelayTracker {}
+}
+
+priv fn empty_echo_filters() -> [EchoFilter; 2] { [EchoFilter {}, EchoFilter {}] }
+
+priv fn new_echo_state() -> EchoState {
+    let e = EchoState { render: Vec.filled(ECHO_HISTORY, 0.0f32), tracker: delay_tracker() }
+    e.reference.spectra = Vec.filled(ECHO_PARTITIONS, [Complex {}; 257])
+    for filter in mut e.filters { filter.weights = Vec.filled(ECHO_PARTITIONS, [Complex {}; 257]) }
+    e
+}
+
+priv fn EchoState.reset_model(mut e: EchoState) {
+    e.constraint = 0
+    e.reference.reset()
+    for filter in mut e.filters { filter.reset() }
+}
+
+priv fn EchoState.reset(mut e: EchoState) {
+    e.head = 0
+    e.valid = 0
+    e.delay = 0
+    e.hint = 0
+    reset_delay_tracker(mut e.tracker)
+    e.reset_model()
+}
+
+priv fn EchoFilter.predict(f: EchoFilter, ref: EchoReference, mut bins: [Complex]) {
+    for part in 0..ECHO_PARTITIONS {
+        let x = ref.spectra[ref.index(part)]
+        let h = f.weights[part]
+        for k in 0..SPEECH_BINS {
+            let echo = product(x[k], h[k])
+            bins[k].real += echo.real
+            bins[k].imag += echo.imag
+        }
+    }
+}
+
+priv fn EchoFilter.learn(mut f: EchoFilter, ref: EchoReference, prediction: [Complex], error: [Complex], step: f32, protect_voice: bool) {
+    let correction = [Complex {}; 257]
+    for k in 0..SPEECH_BINS {
+        // A quiet talker may dominate individual bins while overall echo is louder.
+        let expected = 0.03 * power(prediction[k]) + 0.001
+        let residual = power(error[k])
+        let relative = residual / expected
+        let confidence: f32 = 1.0
+        if protect_voice {
+            let neighbor = if k < 4 { power(error[k + 4]) }
+                else if k >= SPEECH_BINS - 4 { power(error[k - 4]) }
+                else { (power(error[k - 4]) + power(error[k + 4])) * 0.5 }
+            if residual > 3.0 * neighbor { confidence = (1.0 / relative.max(1.0)).max(0.02) }
+        }
+        let scale = step * confidence / (ref.power[k] + 0.002)
+        correction[k] = Complex { real: error[k].real * scale, imag: error[k].imag * scale }
+    }
+    for part in 0..ECHO_PARTITIONS {
+        let x = ref.spectra[ref.index(part)]
+        for k in 0..SPEECH_BINS {
+            let conjugate = Complex { real: x[k].real, imag: -x[k].imag }
+            let adjustment = product(conjugate, correction[k])
+            f.weights[part][k].real += adjustment.real
+            f.weights[part][k].imag += adjustment.imag
+        }
+    }
+}
+
+priv fn EchoFilter.constrain(mut f: EchoFilter, plan: SpeechFft, part: u64) {
+    let bins = [Complex {}; 512]
+    for k in 0..SPEECH_BINS { bins[k] = f.weights[part][k] }
+    mirror_bins(mut bins)
+    transform(plan, mut bins, true)
+    // Project one partition per hop onto the causal, 240-tap time-domain support.
+    for i in SPEECH_HOP..SPEECH_FFT { bins[i] = Complex {} }
+    transform(plan, mut bins, false)
+    for k in 0..SPEECH_BINS { f.weights[part][k] = bins[k] }
+}
+
+// Suppress only the coherent portion of the residual. Independent near-end
+// energy lowers coherence even when it occupies the same frequency bin.
+priv fn ResidualEcho.suppress(mut s: ResidualEcho, prediction: [Complex], mut error: [Complex], amount: f32) -> bool {
+    let changed = false
+    for k in 0..SPEECH_BINS {
+        let predicted = prediction[k]
+        let x = error[k]
+        let cross = product(predicted, Complex { real: x.real, imag: -x.imag })
+        s.render_power[k] = smooth(s.render_power[k], power(predicted), 0.10)
+        s.error_power[k] = smooth(s.error_power[k], power(x), 0.10)
+        s.cross[k].real = smooth(s.cross[k].real, cross.real, 0.10)
+        s.cross[k].imag = smooth(s.cross[k].imag, cross.imag, 0.10)
+        if amount == 0.0 { continue }
+        let coherence = power(s.cross[k]) / (s.render_power[k] * s.error_power[k] + 1e-9)
+        let near = (power(x) / (0.12 * power(predicted) + 0.001)).clamp(0.0, 1.0)
+        let gain = 1.0 - amount * (1.0 - near) * ((coherence - 0.25) / 0.75).clamp(0.0, 1.0)
+        changed = changed || gain < 0.995
+        error[k].real *= gain
+        error[k].imag *= gain
+    }
+    changed
+}
+
+priv fn EchoFilter.cancel(mut f: EchoFilter, ref: EchoReference, plan: SpeechFft, mut block: [f32], start: u64, constrained: u64) {
+    let bins = [Complex {}; 512]
+    f.predict(ref, mut bins)
+    let prediction = [Complex {}; 257]
+    for k in 0..SPEECH_BINS { prediction[k] = bins[k] }
+    mirror_bins(mut bins)
+    transform(plan, mut bins, true)
+    let input_power: f32 = 0.0
+    let estimate_power: f32 = 0.0
+    let error_power: f32 = 0.0
+    for i in 0..SPEECH_HOP {
+        let x = finite(block[start + 2 * i]).clamp(-8.0, 8.0)
+        let echo = finite(bins[i + SPEECH_HOP].real)
+        let error = x - echo
+        input_power += x * x
+        estimate_power += echo * echo
+        error_power += error * error
+        bins[i].real = 0.0
+        bins[i + SPEECH_HOP].real = error
+    }
+    if input_power == 0.0 { return }
+    // Slow adaptation while the local talker dominates an already useful model.
+    let was_converged = f.echo_power > 1e-7 && f.mixed_power < f.echo_power * 0.35
+    let double_talk = was_converged && error_power > estimate_power * 0.65 && input_power > estimate_power * 1.55
+    if !double_talk {
+        f.echo_power = smooth(f.echo_power, estimate_power, 0.10)
+        f.mixed_power = smooth(f.mixed_power, error_power, 0.10)
+        if f.echo_power > 1e-6 && f.mixed_power < f.echo_power * 0.003 { f.settled = true }
+    }
+    let trust_echo = error_power <= input_power * 1.20 + 1e-7
+    if trust_echo {
+        for i in 0..SPEECH_HOP { block[start + 2 * i] = bins[i + SPEECH_HOP].real }
+    }
+    if input_power > (ref.energy * 18.0 + estimate_power * 10.0 + 0.12) { return }
+    for i in 0..SPEECH_FFT {
+        if i < SPEECH_HOP || i >= 2 * SPEECH_HOP { bins[i].real = 0.0 }
+        bins[i].imag = 0.0
+    }
+    transform(plan, mut bins, false)
+    let step: f32 = if double_talk { 0.008 } else if was_converged { 0.32 } else { 0.48 }
+    f.learn(ref, prediction, bins, step, f.settled && trust_echo)
+    f.constrain(plan, constrained)
+    let amount: f32 = if trust_echo && was_converged && !double_talk && error_power < estimate_power * 0.20 { 0.65 } else { 0.0 }
+    if f.residual.suppress(prediction, mut bins, amount) {
+        mirror_bins(mut bins)
+        transform(plan, mut bins, true)
+        for i in 0..SPEECH_HOP {
+            let index = start + 2 * i
+            let edge = std.num.min(i, SPEECH_HOP - 1 - i).to_f32()
+            block[index] = smooth(block[index], bins[i + SPEECH_HOP].real, (edge / 24.0).min(1.0))
+        }
+    }
+}
+
+priv fn EchoState.run(mut e: EchoState, plan: SpeechFft, mut block: [f32], far: [f32], delay: u64, drain: bool) {
+    let aligned = e.delay
+    if delay != e.hint { reset_delay_tracker(mut e.tracker) }
+    let tracked = track_delay(mut e.tracker, far, block, drain)
+    if delay != e.hint {
+        aligned = delay - std.num.min(delay, ECHO_HEADROOM)
+    } else if tracked is .Some(lag) {
+        if lag < aligned || lag > aligned + 2 * ECHO_HEADROOM {
+            aligned = lag - std.num.min(lag, ECHO_HEADROOM)
+        }
+    }
+    if aligned != e.delay || delay != e.hint {
+        e.reset_model()
+        e.delay = aligned
+        e.hint = delay
+    }
+    let available = far.len() == BLOCK_SAMPLES
+    for hop in 0..2 {
+        let incoming = [0.0f32; 240]
+        let energy: f32 = 0.0
+        let offset = hop * SPEECH_HOP
+        for i in 0..SPEECH_HOP {
+            let j = (offset + i) * 2
+            let sample = if available { mono(far[j], far[j + 1]).clamp(-8.0, 8.0) } else { 0.0 }
+            e.render[e.head] = sample
+            if e.head >= e.valid { e.valid = e.head + 1 }
+            let cursor = (e.head + ECHO_HISTORY - aligned) & (ECHO_HISTORY - 1)
+            let x = if cursor < e.valid { e.render[cursor] } else { 0.0 }
+            incoming[i] = x
+            energy += x * x
+            e.head += 1
+            if e.head == ECHO_HISTORY { e.head = 0 }
+        }
+        e.reference.push(plan, incoming, energy)
+        if drain || e.reference.quiet >= ECHO_PARTITIONS { continue }
+        for ch in 0..2 {
+            e.filters[ch].cancel(e.reference, plan, mut block, offset * 2 + ch, e.constraint)
+        }
+        e.constraint = (e.constraint + 1) % ECHO_PARTITIONS
+    }
+}
+
+priv struct SpeechEcho {
+    plan: Vec<SpeechFft> = []
+    live: EchoState = EchoState {}
+    meter: EchoState = EchoState {}
+    meter_drain: u64 = 0
+}
+
+priv fn prepare_echo(mut e: SpeechEcho, enabled: bool) {
+    if enabled == !e.plan.is_empty() { return }
+    e.meter_drain = 0
+    if enabled {
+        e.plan.push(speech_fft())
+        e.live = new_echo_state()
+        e.meter = new_echo_state()
+    } else {
+        e.plan.clear()
+        e.live = EchoState {}
+        e.meter = EchoState {}
+    }
+}
+
+priv fn reset_echo(mut e: SpeechEcho) {
+    e.live.reset()
+    e.meter.reset()
+    e.meter_drain = 0
+}
+
+priv fn speech_echo(mut e: SpeechEcho, mut b: [f32], far: [f32], delay: u64, output: ChainOutput) {
+    e.live.run(e.plan[0], mut b, far, delay, output != .Live)
+    if output == .MeterOnly {
+        e.meter.run(e.plan[0], mut b, far, delay, false)
+        e.meter_drain = 30
+    } else if e.meter_drain > 0 {
+        e.meter.run(e.plan[0], mut b, far, delay, true)
+        e.meter_drain -= 1
+    }
+}

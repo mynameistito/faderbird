@@ -1,0 +1,75 @@
+namespace library
+
+// Unicode 16.0 Case_Ignorable and Cased ranges from Blood's regex UCD tables.
+// Each range stores a gap from the previous range and an inclusive span as 5-bit varints.
+// Digits 0–9 and A–V end a value. a–z, W–Z, + and / continue it.
+// The data and attribution are covered by ../UNICODE-NOTICE.txt.
+priv const UCD_BP_CASE_IGNORABLE: str = "h1060B0d1010h2040104021xF/541409110X76p6050r1m110111110m10B5AA10d10AKG0f371913b1010UQX2AW1A4020ONl12m107158j1z1x1010474036A1D0F0W104380K1Q021z1041412230U130B1z10441140K1M510W1020138071B1U0Z10C0s1030x1012521371B1T0W10206051K1S1z114380K1T0i207210W2026B8c30289016j21R01010x1D14115A1d190g33151121P142G3D02160F0+20aJ2sT2T1U1U1a2116802A3050n14t10b21c10w32419062X6120W10161010276920h108Ur13q10141050i18C1a132112y10113012W1721a25s221C16406031s1+1D0c1e3ZD012B2D2D2D1C481A02024r141910D0GCt1a1lY21r32Z30F0a3Vp10vE0e133450Z25Z22wyR0ch15o80c331910S3q21Eb1o20N2h3231803040P150x41QHD0g17PAo12q102321H0L1c252121C080d10B0t1012215110R0E15110e3492z302040qzJ0t4GZHF30CFc1020j507060B0d1010p10n11d20L2bG0c70v44fa151j118gI21153i1240f51ZH3g10Q410X91p23g2Ar13X30w1Ej1021A2r13212040A0s12e1417+10C1u18A320/2220116020Z4037L1z1130f1634g25D01010E1v272210N0u25104111o736111R1v272011k30102510f30102314d8811a811040q432140a19i1523809522o1C11wC61510s2L261111W3530111610i213010XA1B1u145010N0vg5G6EigBB32ao24X1693YF2i11cF0/1Ga2111laG31611+e3113Ys4n12MaH29F26U3u42XZ1w14r180E0M41Eqk161G2611145Z1b10a5DqB0Z13XF4+71aN6n37pv24badO0U/2a4p7";
+priv const UCD_BP_CASED: str = "b2P6Pp10A0405M1U1c6134p61d171U4a30k132123106012101J1s21k48f51f19i1xy2f110502k113aLv225ce2A5k122a2/5a2v8252f125271010101U2u11610321633254C5216u30D0GCf3040291034601010131540235440HV31rPt1wy1e76331Cf11050siUn1ITe4f3331Z1211017L412vPk11D6p2aWJ6C4ja1P6Pff1p2a3d14d1u3A1E16111A1E1611dE0221j118fg1s1Ds1Z2LALWy2/1alL/1amPu21g2112021231B10161a21327161R131410361tA2O1O1U1O1U1O1U1O1U1O17uz191J65f8Z1se2d2m/1P6P6P";
+
+priv fn range_number(data: str, mut at: u64) -> u64 {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while at < data.len() {
+        let digit = data.byte(at)
+        at += 1
+        if digit >= '0' && digit <= '9' { return value | ((digit - '0').to_u64() << shift) }
+        if digit >= 'A' && digit <= 'V' { return value | ((digit - 'A' + 10).to_u64() << shift) }
+        let chunk: u64 = if digit >= 'a' && digit <= 'z' {
+            (digit - 'a').to_u64()
+        } else if digit >= 'W' && digit <= 'Z' {
+            (digit - 'W' + 26).to_u64()
+        } else if digit == '+' { 30 } else { 31 }
+        value = value | (chunk << shift)
+        shift += 5
+    }
+    value
+}
+
+priv fn in_case_ranges(c: u32, data: str) -> bool {
+    let at: u64 = 0
+    let base: u64 = 0
+    let value = c.to_u64()
+    while at < data.len() {
+        let first = base + range_number(data, mut at)
+        if value < first { return false }
+        let last = first + range_number(data, mut at)
+        if value <= last { return true }
+        base = last + 1
+    }
+    false
+}
+
+priv fn cased_after(name: str, start: u64) -> bool {
+    let at = start
+    while at < name.len() {
+        let scalar = std.text.decode_char(name, at)
+        if !in_case_ranges(scalar.c, UCD_BP_CASE_IGNORABLE) {
+            return in_case_ranges(scalar.c, UCD_BP_CASED)
+        }
+        at += scalar.len
+    }
+    false
+}
+
+priv fn lower_name(name: str) -> str {
+    let expanded = name.replace("İ", "i\u{307}")
+    if !expanded.contains("Σ") { return std.text.lower(expanded) }
+    let result = ""
+    let cased_before: bool = false
+    let at: u64 = 0
+    while at < expanded.len() {
+        let scalar = std.text.decode_char(expanded, at)
+        at += scalar.len
+        // Rust's Unicode lowercasing writes final sigma after a cased letter at the end of a word.
+        if scalar.c == 0x03a3 && cased_before && !cased_after(expanded, at) {
+            result.push("ς")
+        } else {
+            std.text.push_char(mut result, std.text.lower_char(scalar.c))
+        }
+        if !in_case_ranges(scalar.c, UCD_BP_CASE_IGNORABLE) {
+            cased_before = in_case_ranges(scalar.c, UCD_BP_CASED)
+        }
+    }
+    result
+}

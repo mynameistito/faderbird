@@ -1,0 +1,7 @@
+Package {
+    name: "compare"
+    deps: [
+        Dep { name: "mixmodel" },
+        Dep { name: "dsp" }
+    ]
+}

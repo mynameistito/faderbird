@@ -1,0 +1,227 @@
+namespace bridge
+
+
+pub const LIMIT: u64 = 131072
+pub const VERSION: str = "0.9.2"
+pub const PROTOCOL_VERSION: str = "2025-11-25"
+priv const BUSY: str = "Faderbird is busy or closed. Check status before retrying."
+priv const OFFLINE: str = "Open Faderbird and check that its MCP server is running."
+
+pub struct Invocation {
+    pub name: str,
+    pub args: str,
+    pub id: str
+}
+
+pub enum Rpc {
+    Notification,
+    Reply(str),
+    Call(Invocation)
+}
+
+pub fn supported_version(version: str) -> bool {
+    version == PROTOCOL_VERSION || version == "2025-06-18" ||
+        version == "2025-03-26" || version == "2024-11-05"
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    let msg = quoted(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$msg}}"
+}
+
+priv fn rpc_result(id: str, body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}"
+}
+
+pub fn tool_failure(id: str, message: str) -> str {
+    let msg = quoted(message)
+    rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$msg}],\"isError\":true}")
+}
+
+pub fn tool_success(id: str, result: str) -> str {
+    let data = std.json.Value.parse(result) catch {
+        std.json.Bad { .. } => return tool_failure(id, "Faderbird returned invalid tool JSON.")
+    }
+    let json = data.encode()
+    let display = quoted(json)
+    rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$display}],\"structuredContent\":$json,\"isError\":false}")
+}
+
+priv fn validate_type(schema: std.json.Value, value: std.json.Value) -> bool {
+    let shape = field(schema, "type")
+    let actual = json_type(value)
+    if shape.is_array() {
+        for i in 0..shape.len() {
+            if item(shape, i).as_str() == .Some(actual.clone()) {
+                return true
+            }
+        }
+        return false
+    }
+    let .Some(expected) = shape.as_str() else { return true }
+    if expected == "integer" {
+        if string(schema, "format") == "uint32" {
+            let .Some(number) = value.as_u64() else { return false }
+            return number <= 4294967295
+        }
+        return value.as_u64().is_some()
+    }
+    expected == actual
+}
+
+priv fn validate(schema: std.json.Value, value: std.json.Value) -> Option<str> {
+    let alternatives = field(schema, "anyOf")
+    if alternatives.is_array() {
+        for i in 0..alternatives.len() {
+            if validate(item(alternatives, i), value).is_none() {
+                return .None
+            }
+        }
+        return .Some("Invalid argument value.")
+    }
+    if !validate_type(schema, value) {
+        return .Some("Invalid argument type.")
+    }
+    let options = field(schema, "enum")
+    if options.is_array() {
+        let encoded = value.encode()
+        for i in 0..options.len() {
+            if item(options, i).encode() == encoded {
+                return .None
+            }
+        }
+        return .Some("Unknown argument option.")
+    }
+    if value.is_array() && has(schema, "items") {
+        let entry = field(schema, "items")
+        for i in 0..value.len() {
+            if validate(entry, item(value, i)) is .Some(err) {
+                return .Some(err)
+            }
+        }
+    }
+    if value is .Object { keys, values } {
+        let required = field(schema, "required")
+        for i in 0..required.len() {
+            let key = item(required, i).as_str() ?? ""
+            if !has(value, key) {
+                return .Some("missing field `$key`")
+            }
+        }
+        let props = field(schema, "properties")
+        let others = field(schema, "additionalProperties")
+        let numeric_key = field(field(schema, "patternProperties"), "^\\d+$")
+        for i in 0..keys.len() {
+            let key = keys[i]
+            let prop = field(props, key)
+            if !numeric_key.is_null() {
+                if !control_index(key) {
+                    return .Some("Invalid control index.")
+                }
+                if validate(numeric_key, values[i]) is .Some(err) {
+                    return .Some("$key: $err")
+                }
+                continue
+            }
+            if prop.is_null() && others.as_bool() == .Some(false) {
+                return .Some("unknown field `$key`")
+            }
+            let error = if prop.is_null() { validate(others, values[i]) } else { validate(prop, values[i]) }
+            if error is .Some(err) {
+                return .Some("$key: $err")
+            }
+        }
+    }
+    .None
+}
+
+priv fn control_index(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    for i in 0..key.len() {
+        if !std.text.is_ascii_digit(key.byte(i)) {
+            return false
+        }
+    }
+    let number = std.num.parse_u64(key) ?? std.u64.MAX
+    number <= 4294967295
+}
+
+priv fn validate_arguments(name: str, args: std.json.Value) -> Option<str> {
+    let .Some(tool) = catalog_tool(name) else { return .Some("Unknown Faderbird tool") }
+    if name == "set_sends" {
+        let patches = field(args, "patches")
+        if !patches.is_array() {
+            return .Some("Provide an array of send patch objects.")
+        }
+        for i in 0..patches.len() {
+            let patch = item(patches, i)
+            let review = field(patch, "expected_capture")
+            if !patch.is_object() || (!review.is_null() && !review.is_object()) {
+                return .Some("Provide an array of send patch objects.")
+            }
+        }
+    }
+    validate(field(tool, "inputSchema"), args)
+}
+
+priv fn initialize(id: str, params: std.json.Value) -> str {
+    let .Some(version) = field(params, "protocolVersion").as_str() else {
+        return rpc_error(id, -32602, "Missing protocolVersion")
+    }
+    let selected = if supported_version(version) { version.clone() } else { PROTOCOL_VERSION }
+    let instructions = quoted("Start with get_status and list_devices. Use device IDs, not names. Sending to voxarc:mic can transmit live audio to other apps. Respect mute and routing intent.")
+    rpc_result(id, "{\"protocolVersion\":\"$selected\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"faderbird\",\"version\":\"$VERSION\"},\"instructions\":$instructions}")
+}
+
+priv fn parse_call(id: str, params: std.json.Value) -> Rpc {
+    let args = field(params, "arguments")
+    if has(params, "arguments") && !args.is_object() {
+        return .Reply(rpc_error(id, -32602, "Expected arguments object"))
+    }
+    let data = if args.is_null() { object() } else { unique_fields(args) }
+    let name = string(params, "name")
+    if validate_arguments(name, data) is .Some(err) {
+        return .Reply(rpc_error(id, -32602, err))
+    }
+    .Call(Invocation { name, args: data.encode(), id: id.clone() })
+}
+
+priv fn parse_message(message: std.json.Value) -> Rpc {
+    let method = field(message, "method")
+    let id = field(message, "id")
+    let has_id = has(message, "id")
+    if string(message, "jsonrpc") != "2.0" || !method.is_str() ||
+        (has_id && !id.is_str() && id.as_i64().is_none() && id.as_u64().is_none()) {
+        return .Reply(rpc_error("null", -32600, "Invalid request"))
+    }
+    if !has_id {
+        return .Notification
+    }
+    let id_json = id.encode()
+    let params = field(message, "params")
+    if has(message, "params") && !params.is_object() {
+        return .Reply(rpc_error(id_json, -32602, "Expected named parameters"))
+    }
+    match string(message, "method") {
+        "initialize" => .Reply(initialize(id_json, params)),
+        "ping" => .Reply(rpc_result(id_json, "{}")),
+        "tools/list" => {
+            let tools = catalog_json()
+            .Reply(rpc_result(id_json, "{\"tools\":$tools}"))
+        },
+        "tools/call" => parse_call(id_json, params),
+        _ => .Reply(rpc_error(id_json, -32601, "Method not found"))
+    }
+}
+
+pub fn parse_rpc(input: str) -> Rpc {
+    if input.len() > LIMIT {
+        return .Reply(rpc_error("null", -32700, "Invalid or oversized JSON request"))
+    }
+    let message = std.json.Value.parse(input) catch {
+        std.json.Bad { .. } => return .Reply(rpc_error("null", -32700, "Invalid or oversized JSON request"))
+    }
+    parse_message(message)
+}

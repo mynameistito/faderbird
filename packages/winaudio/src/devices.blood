@@ -1,0 +1,134 @@
+namespace winaudio
+
+/// Return active hardware endpoints, native endpoint identifiers, and player sessions.
+pub fn scan() -> mixmodel.Devices needs { Win, Com, std.Unsafe } fails { Error } {
+    let owned = enter_com()?
+    defer { leave_com(owned) }
+    let ids = enumerator()?
+    defer { release(ids) }
+    let parents = process_parents()
+    let devices = mixmodel.Devices {}
+    scan_flow(ids, CAPTURE, parents, mut devices)?
+    scan_flow(ids, RENDER, parents, mut devices)?
+    devices.apps.sort_by { a, b => compare_names(a.name, b.name) }
+    devices.paused_apps.sort_by { a, b => compare_names(a.name, b.name) }
+    devices
+}
+
+priv fn scan_flow(ids: u64, flow: u32, parents: Map<u32, u32>, mut result: mixmodel.Devices) needs { Win, Com, std.Unsafe } fails { Error } {
+    let collection: u64 = 0
+    check(Com.enumerate(slot(ids, 3), ids, flow, ACTIVE, mut collection), "Enumerate Windows audio endpoints")?
+    defer { release(collection) }
+    let count: u32 = 0
+    check(Com.out_number(slot(collection, 3), collection, mut count), "Count audio endpoints")?
+    for i in 0..count {
+        let device: u64 = 0
+        if Com.indexed(slot(collection, 4), collection, i, mut device) >= 0 {
+            defer { release(device) }
+            record_endpoint(device, flow, parents, mut result)
+        }
+    }
+}
+
+priv fn record_endpoint(device: u64, flow: u32, parents: Map<u32, u32>, mut result: mixmodel.Devices) needs { Win, Com, std.Unsafe } {
+    let id = com_string(device, 5)
+    if id.is_empty() { return }
+    let (name, headphones) = endpoint_properties(device)
+    let label = if name.is_empty() { id.clone() } else { name.clone() }
+    if flow == CAPTURE {
+        if !label.contains("Faderbird Mic") && !label.contains("BloodMixer") {
+            result.inputs.push(mixmodel.Device { id, name: label })
+        }
+        return
+    }
+    let endpoint_volume = try read_volume(device)
+    if endpoint_volume is .Ok(volume) {
+        result.volumes.insert(id.clone(), volume)
+    }
+    if headphones { result.headphones.push(id.clone()) }
+    result.outputs.push(mixmodel.Device { id, name: label })
+    scan_sessions(device, parents, mut result)
+}
+
+priv fn endpoint_properties(device: u64) -> (str, bool) needs { Win, Com, std.Unsafe } {
+    let store: u64 = 0
+    if Com.indexed(slot(device, 4), device, 0, mut store) < 0 { return ("", false) }
+    defer { release(store) }
+    let name = [0u64; 3]
+    let form = [0u64; 3]
+    defer { let _ = Win.clear_variant(mut name) }
+    defer { let _ = Win.clear_variant(mut form) }
+    let label = if Com.property(slot(store, 5), store, FRIENDLY_NAME, mut name) >= 0 && (name[0] & 65535) == 31 {
+        normalize_label(from_wide(name[1]))
+    } else { "" }
+    let headphones = Com.property(slot(store, 5), store, FORM_FACTOR, mut form) >= 0
+        && (form[0] & 65535) == 19 && ((form[1] & 0xffffffff) == 3 || (form[1] & 0xffffffff) == 5)
+    (label, headphones)
+}
+
+priv fn normalize_label(raw: str) -> str {
+    let label = std.text.with_capacity(raw.len())
+    let gap = false
+    for scalar in raw.chars() {
+        if std.text.is_whitespace(std.text.Char(scalar)) {
+            gap = !label.is_empty()
+        } else {
+            if gap && scalar != 41 { label.push(" ") }
+            label.push_scalar(scalar)
+            gap = false
+        }
+    }
+    label
+}
+
+priv fn compare_names(a: str, b: str) -> Ordering needs { Win } {
+    let left = std.utf16.utf8_to_utf16(a)
+    let right = std.utf16.utf8_to_utf16(b)
+    match Win.wide_compare(left, left.len().to_i32(), right, right.len().to_i32(), 1) {
+        1 => .Less
+        3 => .Greater
+        _ => a.cmp(b)
+    }
+}
+
+priv fn read_level(volume: u64) -> mixmodel.Volume needs { Com, std.Unsafe } fails { Error } {
+    let level: f32 = 0.0
+    let muted: u32 = 0
+    check(Com.out_float(slot(volume, 9), volume, mut level), "Read endpoint volume")?
+    check(Com.out_number(slot(volume, 15), volume, mut muted), "Read endpoint mute")?
+    mixmodel.Volume { percent: (level.to_f64() * 100.0).round(), mute: muted != 0 }
+}
+
+priv fn read_volume(device: u64) -> mixmodel.Volume needs { Com, std.Unsafe } fails { Error } {
+    let volume = activate(device, VOLUME_IID, "Activate endpoint volume")?
+    defer { release(volume) }
+    read_level(volume)?
+}
+
+/// Update a render endpoint. Two absent changes perform a read-only query.
+pub fn set_volume(id: str, percent: Option<f64>, mute: Option<bool>) -> mixmodel.Volume needs { Win, Com, std.Unsafe } fails { Error } {
+    if !(std.os.target() is .Windows) { fail Error { message: "WASAPI endpoint volume requires Windows" } }
+    if percent is .Some(level) {
+        if !(level >= 0.0 && level <= 100.0) {
+            fail Error { message: "Endpoint volume must be between 0 and 100" }
+        }
+    }
+    let owned = enter_com()?
+    defer { leave_com(owned) }
+    let ids = enumerator()?
+    defer { release(ids) }
+    let device = endpoint(ids, id, RENDER)?
+    defer { release(device) }
+    let volume = activate(device, VOLUME_IID, "Activate endpoint volume")?
+    defer { release(volume) }
+    if mute is .Some(true) {
+        check(Com.set_mute(slot(volume, 14), volume, 1, 0), "Mute endpoint")?
+    }
+    if percent is .Some(level) {
+        check(Com.set_level(slot(volume, 7), volume, (level / 100.0).to_f32(), 0), "Set endpoint volume")?
+    }
+    if mute is .Some(false) {
+        check(Com.set_mute(slot(volume, 14), volume, 0, 0), "Unmute endpoint")?
+    }
+    read_level(volume)?
+}

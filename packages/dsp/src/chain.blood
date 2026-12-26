@@ -1,0 +1,409 @@
+namespace dsp;
+
+@derive(Copy, Eq)
+priv enum ChainOutput { Live, MeterOnly, AwaitingInput }
+
+@derive(Copy)
+pub struct StageLevel {
+    pub before: f32 = 0.0
+    pub after: f32 = 0.0
+    pub reduction_db: f32 = 0.0
+}
+
+pub struct Chain {
+    pub levels: [StageLevel; 17] = [StageLevel {}; 17]
+    pub open: bool = false
+    pub plugin_meter_dry: bool = false
+    priv bypassed: [bool; 17] = [true; 17]
+    priv hp: Biquad = Biquad {}
+    priv lp: Biquad = Biquad {}
+    priv eq: [Biquad; 3] = [Biquad {}; 3]
+    priv sibilance: Biquad = Biquad {}
+    priv split: [f32; 2] = [0.0; 2]
+    priv gate: f32 = 0.0
+    priv hold: u64 = 0
+    priv comp: f32 = 1.0
+    priv exp: f32 = 1.0
+    priv limit: f32 = 1.0
+    priv ess: f32 = 0.0
+    priv rms_gain: f32 = 1.0
+    priv norm: f32 = 1.0
+    priv tail: f32 = 0.0
+    priv early: f32 = 0.0
+    priv output: ChainOutput = .Live
+    priv delay: History
+    priv room: History
+    priv pitch: History
+    priv phase: f32 = 0.0
+    priv noise: SpeechNoise = SpeechNoise {}
+    priv echo: SpeechEcho = SpeechEcho {}
+    priv scratch: Vec<f32>
+}
+
+pub fn new_chain(c: mixmodel.Channel) -> Chain {
+    let state = Chain {
+        delay: history(48001), room: history(4093), pitch: history(2048), scratch: silence()
+    }
+    state.configure(c)
+    state
+}
+
+priv fn Chain.clear_filters(mut s: Chain) {
+    s.hp = Biquad {}
+    s.lp = Biquad {}
+    s.eq = [Biquad {}; 3]
+    s.sibilance = Biquad {}
+    s.split = [0.0; 2]
+}
+
+priv fn Chain.clear_delays(mut s: Chain) {
+    history_reset(mut s.delay)
+    history_reset(mut s.room)
+    history_reset(mut s.pitch)
+    s.phase = 0.0
+}
+
+/// Drop buffered capture and effect state while retaining allocated histories.
+pub fn Chain.reset_capture(mut s: Chain, c: mixmodel.Channel) {
+    s.clear_delays()
+    s.clear_filters()
+    s.levels = [StageLevel {}; 17]
+    s.bypassed = [true; 17]
+    s.open = false
+    s.plugin_meter_dry = false
+    s.gate = 0.0
+    s.hold = 0
+    s.comp = 1.0
+    s.exp = 1.0
+    s.limit = 1.0
+    s.rms_gain = 1.0
+    s.norm = 1.0
+    s.ess = 0.0
+    s.early = 0.0
+    s.tail = 0.0
+    s.output = .Live
+    reset_suppression(mut s.noise)
+    reset_echo(mut s.echo)
+    s.configure(c)
+}
+
+pub fn Chain.configure(mut s: Chain, c: mixmodel.Channel) {
+    prepare_echo(mut s.echo, mixmodel.active(c, .Echo))
+    prepare_suppression(mut s.noise, mixmodel.active(c, .Suppression))
+    for fx in c.stages {
+        let _ = s.update_bypass(fx)
+    }
+}
+
+priv fn Chain.update_bypass(mut s: Chain, fx: mixmodel.Stage) -> bool {
+    let neutral = (fx.kind == .Pitch || fx.kind == .Reverb) && !fx.values.is_empty() && fx.values[0].to_f32() == 0.0
+    let bypassed = !fx.on || neutral
+    let idx = stage_index(fx.kind)
+    if s.bypassed[idx] == bypassed { return bypassed }
+    s.bypassed[idx] = bypassed
+    if bypassed {
+        match fx.kind {
+            .HighPass => { s.hp = Biquad {} },
+            .LowPass => { s.lp = Biquad {} },
+            .Eq => { s.eq = [Biquad {}; 3] },
+            .DeEss => {
+                s.sibilance = Biquad {}
+                s.split = [0.0; 2]
+                s.ess = 0.0
+            },
+            .Gate => {
+                s.open = false
+                s.hold = 0
+                s.gate = 0.0
+            },
+            .Compress => { s.comp = 1.0 },
+            .Expand => { s.exp = 1.0 },
+            .Limit => { s.limit = 1.0 },
+            .Agc => { s.rms_gain = 1.0 },
+            .Normalize => { s.norm = 1.0 },
+            .Dereverb => {
+                s.early = 0.0
+                s.tail = 0.0
+            },
+            .Pitch => {
+                history_reset(mut s.pitch)
+                s.phase = 0.0
+            },
+            .Reverb => { history_reset(mut s.room) },
+            _ => {}
+        }
+    }
+    bypassed
+}
+
+priv fn close_chain(mut s: Chain) -> bool {
+    if s.output == .MeterOnly { return false }
+    // A close and reopen can arrive in the same edit queue without a drain block.
+    close_suppression(mut s.noise)
+    s.output = .MeterOnly
+    true
+}
+
+priv fn Chain.update_output(mut s: Chain, audible: bool, input_peak: f32) {
+    if !audible {
+        let _ = close_chain(mut s)
+        return
+    }
+    if s.output == .MeterOnly {
+        // Blocked input may be metered through the filters but its tails cannot be routed.
+        s.clear_delays()
+        s.clear_filters()
+    }
+    s.output = if s.output != .Live && input_peak == 0.0 { .AwaitingInput } else { .Live }
+}
+
+priv fn Chain.run_gate(mut s: Chain, mut b: [f32], p: [f64]) {
+    let high = amp(p[0].to_f32())
+    let low = amp(p[0].to_f32() - p[1].to_f32())
+    let attack = coeff(p[2].to_f32())
+    let release = coeff(p[4].to_f32())
+    let hold = (48.0 * p[3].to_f32()).to_u64()
+    for i in 0..BLOCK_FRAMES {
+        let j = i * 2
+        let threshold = if s.open { low } else { high }
+        if frame_level(b[j], b[j + 1]) >= threshold {
+            s.hold = hold
+            s.open = true
+        } else if s.hold > 0 {
+            s.hold -= 1
+        } else {
+            s.open = false
+        }
+        s.gate = if s.open { smooth(s.gate, 1.0, attack) } else { smooth(s.gate, 0.0, release) }
+        b[j] *= s.gate
+        b[j + 1] *= s.gate
+    }
+    s.gate = flush_tiny(s.gate)
+}
+
+priv fn dynamics(mut b: [f32], kind: mixmodel.Fx, p: [f64], mut envelope: f32) -> f32 {
+    let parameters: [f32; 3] = match kind {
+        .Compress => [coeff(p[2].to_f32()), coeff(p[3].to_f32()), amp(p[4].to_f32())],
+        .Expand => [coeff(p[2].to_f32()), coeff(2.0), 1.0],
+        _ => [1.0, coeff(p[1].to_f32()), 1.0]
+    }
+    let attack = parameters[0]
+    let release = parameters[1]
+    let makeup = parameters[2]
+    let threshold = amp(p[0].to_f32())
+    let ratio = p[1].to_f32()
+    let minimum: f32 = 1.0
+    for i in 0..BLOCK_FRAMES {
+        let j = i * 2
+        let x = frame_level(b[j], b[j + 1]).max(1e-7) / threshold
+        let target: f32 = match kind {
+            .Compress if x > 1.0 => x.pow(1.0 / ratio - 1.0),
+            .Compress => 1.0,
+            .Expand => flush_tiny(x.min(1.0).pow(ratio - 1.0)),
+            _ => 1.0 / x.max(1.0)
+        }
+        envelope = smooth(envelope, target, if target < envelope { attack } else { release })
+        minimum = minimum.min(envelope)
+        let gain = envelope * makeup
+        b[j] *= gain
+        b[j + 1] *= gain
+    }
+    envelope = flush_tiny(envelope)
+    -db(minimum)
+}
+
+priv fn auto_gain(mut b: [f32], agc: bool, p: [f64], before: f32, mut envelope: f32) {
+    let measured = before
+    let max_gain: f32 = 4.0
+    if agc {
+        let energy: f32 = 0.0
+        for sample in b { energy += sample * sample }
+        measured = (energy / BLOCK_SAMPLES.to_f32()).sqrt()
+        max_gain = amp(p[1].to_f32())
+    }
+    if measured > 0.003 {
+        let target = (amp(p[0].to_f32()) / measured).min(max_gain)
+        envelope = smooth(envelope, target, if target < envelope { 0.35 } else { 0.012 })
+    } else if agc && envelope > max_gain {
+        let next = smooth(envelope, max_gain, 0.35)
+        envelope = if next == envelope { max_gain } else { next }
+    }
+    for sample in mut b { sample *= envelope }
+}
+
+priv fn Chain.run_deess(mut s: Chain, mut b: [f32], p: [f64]) {
+    copy_block(mut s.scratch, b)
+    let hz = p[0].to_f32()
+    biquad_filter(mut s.sibilance, mut s.scratch, .HighPass, hz, 0.707, 0.0)
+    let threshold = amp(p[1].to_f32())
+    let cut = 1.0 - amp(-p[2].to_f32())
+    let g = (0.5 * std.f32.TAU * hz / 48000.0).tan()
+    let split = g / (1.0 + g)
+    for i in 0..BLOCK_FRAMES {
+        let j = i * 2
+        let target = if frame_level(s.scratch[j], s.scratch[j + 1]) > threshold { cut } else { 0.0 }
+        s.ess = smooth(s.ess, target, if target > 0.0 { 0.08 } else { 0.0006 })
+        for ch in 0..2 {
+            let x = b[j + ch]
+            let low = s.split[ch]
+            let v = (x - low) * split
+            b[j + ch] = x - (x - (low + v)) * s.ess
+            s.split[ch] = low + 2.0 * v
+        }
+    }
+    for ch in 0..2 { s.split[ch] = flush_tiny(s.split[ch]) }
+    s.ess = flush_tiny(s.ess)
+}
+
+priv fn Chain.run_dereverb(mut s: Chain, mut b: [f32], p: [f64]) {
+    let decay = coeff(p[1].to_f32())
+    let reduction = p[0].to_f32()
+    for i in 0..BLOCK_FRAMES {
+        let j = i * 2
+        s.early = smooth(s.early, frame_level(b[j], b[j + 1]), 0.004)
+        s.tail = s.early.max(s.tail * (1.0 - decay))
+        let ratio = s.early / (s.tail + 1e-6)
+        let gain = 1.0 - (1.0 - ratio) * reduction * 0.01
+        b[j] *= gain
+        b[j + 1] *= gain
+    }
+    s.early = flush_tiny(s.early)
+    s.tail = flush_tiny(s.tail)
+}
+
+priv fn Chain.run_pitch(mut s: Chain, mut b: [f32], semitones: f32) {
+    let base: f32 = 2.0
+    let step = (1.0 - base.pow(semitones / 12.0)) / 1920.0
+    for i in 0..BLOCK_FRAMES {
+        let j = i * 2
+        let head = s.pitch.head
+        history_write(mut s.pitch, [b[j], b[j + 1]])
+        b[j] = 0.0
+        b[j + 1] = 0.0
+        let phases: [f32; 2] = [s.phase, (s.phase + 0.5).fract()]
+        for phase in phases {
+            let pos = (head.to_f32() + 2048.0 - phase * 1920.0).rem_euclid(2048.0)
+            let a = history_read(s.pitch, pos.to_u64())
+            let z = history_read(s.pitch, (pos.to_u64() + 1) % 2048)
+            let w = 0.5 - 0.5 * (std.f32.TAU * phase).cos()
+            for ch in 0..2 { b[j + ch] += w * (a[ch] + (z[ch] - a[ch]) * pos.fract()) }
+        }
+        s.phase = (s.phase + step).rem_euclid(1.0)
+    }
+}
+
+priv fn Chain.run_reverb(mut s: Chain, mut b: [f32], p: [f64]) {
+    let wet = p[0].to_f32() * 0.01
+    let feedback = p[1].to_f32()
+    for i in 0..BLOCK_FRAMES {
+        let j = i * 2
+        let l = history_past(s.room, 3017)[0]
+        let r = history_past(s.room, 4093)[1]
+        history_write(mut s.room, [flush_tiny(b[j] + l * feedback * 0.01), flush_tiny(b[j + 1] + r * feedback * 0.01)])
+        b[j] = smooth(b[j], l, wet)
+        b[j + 1] = smooth(b[j + 1], r, wet)
+    }
+}
+
+priv fn no_insert(_index: u64, _c: mixmodel.Channel, mut _block: Vec<f32>) -> bool { false }
+
+priv fn Chain.run_insert(mut s: Chain, mut b: [f32], index: u64, c: mixmodel.Channel, wet: f32, insert: (u64, mixmodel.Channel, mut Vec<f32>) -> bool) {
+    let live = s.output == .Live
+    if live { copy_block(mut s.scratch, b) } else { clear_block(mut s.scratch) }
+    let rendered = insert(index, c, mut s.scratch)
+    if s.scratch.len() != BLOCK_SAMPLES {
+        s.scratch = silence()
+        return
+    }
+    if !rendered { return }
+    s.plugin_meter_dry = !live
+    if live {
+        for i in 0..b.len() { b[i] = finite(smooth(b[i], finite(s.scratch[i]), wet)) }
+    }
+}
+
+priv fn Chain.apply(mut s: Chain, mut b: [f32], fx: mixmodel.Stage, before: f32, far: [f32]) -> f32 {
+    let p = fx.values.view_of()
+    match fx.kind {
+        .Gate => s.run_gate(mut b, p),
+        .HighPass => biquad_filter(mut s.hp, mut b, .HighPass, p[0].to_f32(), 0.707, 0.0),
+        .LowPass => biquad_filter(mut s.lp, mut b, .LowPass, p[0].to_f32(), 0.707, 0.0),
+        .Eq => {
+            let count = std.num.min(3u64, p.len() / 3)
+            for band in 0..count {
+                let j = band * 3
+                biquad_filter(mut s.eq[band], mut b, .Eq, p[j].to_f32(), p[j + 2].to_f32(), p[j + 1].to_f32())
+            }
+        },
+        .Suppression => speech_noise(mut s.noise, mut b, s.output),
+        .Echo => speech_echo(mut s.echo, mut b, far, (p[0].clamp(0.0, 500.0).trunc() * 48.0).to_u64(), s.output),
+        .Compress => { return dynamics(mut b, .Compress, p, mut s.comp) },
+        .Expand => { return dynamics(mut b, .Expand, p, mut s.exp) },
+        .Limit => { return dynamics(mut b, .Limit, p, mut s.limit) },
+        .Agc => auto_gain(mut b, true, p, before, mut s.rms_gain),
+        .Normalize => auto_gain(mut b, false, p, before, mut s.norm),
+        .DeEss => s.run_deess(mut b, p),
+        .Dereverb => s.run_dereverb(mut b, p),
+        .Drive => {
+            let gain = p[0].to_f32()
+            for sample in mut b { sample = (sample * gain).tanh() }
+        },
+        .Pitch => s.run_pitch(mut b, p[0].to_f32()),
+        .Reverb => s.run_reverb(mut b, p),
+        .Plugin => {}
+    }
+    0.0
+}
+
+priv fn chain_run(mut s: Chain, c: mixmodel.Channel, mut b: Vec<f32>, far: [f32], audible: bool, index: u64, insert: (u64, mixmodel.Channel, mut Vec<f32>) -> bool) {
+    let gain = amp(c.gain.to_f32())
+    if c.mono {
+        for i in 0..BLOCK_FRAMES {
+            let j = i * 2
+            let x = finite((finite(b[j]) + finite(b[j + 1])) * 0.5 * gain)
+            b[j] = x
+            b[j + 1] = x
+        }
+    } else {
+        for sample in mut b { sample = finite(sample * gain) }
+    }
+    let before = peak(b)
+    s.update_output(audible, before)
+    s.plugin_meter_dry = false
+    for fx in c.stages {
+        let idx = stage_index(fx.kind)
+        let meter = StageLevel { before, after: before }
+        if !s.update_bypass(fx) {
+            if fx.kind == .Plugin {
+                s.run_insert(mut b, index, c, fx.values[0].to_f32() * 0.01, insert)
+            } else {
+                meter.reduction_db = s.apply(mut b, fx, before, far)
+            }
+            before = peak(b)
+            meter.after = before
+        }
+        s.levels[idx] = meter
+    }
+    let n = (c.delay.to_f32().clamp(0.0, 1000.0) * 48.0).to_u64()
+    let pan = c.pan.to_f32()
+    let l = 1.0 - pan.max(0.0)
+    let r = 1.0 + pan.min(0.0)
+    for i in 0..BLOCK_FRAMES {
+        let j = i * 2
+        history_write(mut s.delay, [b[j] * l, b[j + 1] * r])
+        let f = history_past(s.delay, n + 1)
+        b[j] = finite(f[0])
+        b[j + 1] = finite(f[1])
+    }
+}
+
+/// Render Compare or another offline chain, ignoring session mute, solo and push keys.
+pub fn render_chain(mut s: Chain, c: mixmodel.Channel, mut block: Vec<f32>, reference: Vec<f32>) {
+    render_chain_with_insert(mut s, c, mut block, reference, no_insert)
+}
+
+pub fn render_chain_with_insert(mut s: Chain, c: mixmodel.Channel, mut block: Vec<f32>, reference: Vec<f32>, insert: (u64, mixmodel.Channel, mut Vec<f32>) -> bool) {
+    if block.len() != BLOCK_SAMPLES { return }
+    s.configure(c)
+    chain_run(mut s, c, mut block, reference, true, 0, insert)
+}

@@ -1,0 +1,112 @@
+namespace brand
+
+priv fn fixture_pe() -> Vec<u8> {
+    let fields: [u8; 1025] = [0; 1025]
+    write_word(mut fields, 0, 0x5a4d)
+    write_dword(mut fields, 60, 64)
+    write_dword(mut fields, 64, 0x00004550)
+    write_word(mut fields, 68, 0x8664)
+    write_word(mut fields, 70, 1)
+    write_word(mut fields, 84, 240)
+    write_word(mut fields, 86, 0x22)
+    write_word(mut fields, 88, 0x020b)
+    write_dword(mut fields, 104, 4096)
+    write_dword(mut fields, 148, 512)
+    write_word(mut fields, 156, 3)
+    write_dword(mut fields, 196, 16)
+    write_dword(mut fields, 336, 32)
+    write_dword(mut fields, 340, 4096)
+    write_dword(mut fields, 344, 512)
+    write_dword(mut fields, 348, 512)
+    write_dword(mut fields, 364, 0x60000020)
+    fields[1024] = 7
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(fields)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "valid PE subsystem and checksum are changed without losing section data" {
+    let image = fixture_pe()
+    assert word(image, 156) == 3
+    gui_subsystem(mut image)?
+    assert word(image, 156) == 2
+    assert image[1024] == 7
+    assert dword(image, 152) == pe_checksum(image, 152)
+    let first = image.clone()
+    gui_subsystem(mut image)?
+    assert first == image
+}
+
+test "rejects truncated, signed, DLL, unsupported, and invalid section layouts" {
+    let image = fixture_pe()
+    assert (try pe_headers(image[0..64])).is_err()
+    let dll = image.clone()
+    write_word(mut dll, 86, 0x2022)
+    assert (try pe_headers(dll)).is_err()
+    let signed = image.clone()
+    write_dword(mut signed, 232, 1024)
+    write_dword(mut signed, 236, 16)
+    assert (try pe_headers(signed)).is_err()
+    let wrong_format = image.clone()
+    write_word(mut wrong_format, 156, 1)
+    assert (try pe_headers(wrong_format)).is_err()
+    let invalid_section = image.clone()
+    write_dword(mut invalid_section, 348, 514)
+    assert (try pe_headers(invalid_section)).is_err()
+    let invalid_entry = image.clone()
+    write_dword(mut invalid_entry, 104, 0x9000)
+    assert (try pe_headers(invalid_entry)).is_err()
+}
+
+test "icon groups preserve directory metadata and use resource IDs" {
+    let icon: [u8; 34] = [0; 34]
+    write_word(mut icon, 2, 1)
+    write_word(mut icon, 4, 1)
+    icon[6] = 32
+    icon[7] = 32
+    write_word(mut icon, 10, 1)
+    write_word(mut icon, 12, 32)
+    write_dword(mut icon, 14, 12)
+    write_dword(mut icon, 18, 22)
+    write_dword(mut icon, 22, 12)
+    let images = ico_images(icon)?
+    assert images.len() == 1 && images[0].length == 12 && images[0].offset == 22
+    let group = icon_group(icon, images, [5])
+    assert group.len() == 20
+    assert group[0..18] == icon[0..18]
+    assert word(group, 18) == 5
+    write_dword(mut icon, 18, 20)
+    assert (try ico_images(icon)).is_err()
+    write_dword(mut icon, 18, 23)
+    assert (try ico_images(icon)).is_err()
+}
+
+priv fn has_wide(data: [u8], label: str) -> bool {
+    let expected = std.bytes.Bytes.new()
+    for unit in wide(label) { expected.push_u16_le(unit) }
+    for index in 0..data.len() / 2 {
+        let offset = index * 2
+        let end = offset + expected.len()
+        if end <= data.len() && data[offset..end] == expected.view_of() { return true }
+    }
+    false
+}
+
+test "Faderbird version strings have no trailing revision" {
+    let version = release_version("0.9.2")?
+    let data = version_info(version)
+    assert word(data, 0).to_u64() == data.len()
+    assert word(data, 2) == 52
+    assert dword(data, 40) == 0xfeef04bd
+    assert dword(data, 48) == 9
+    assert dword(data, 52) == 0x00020000
+    assert dword(data, 56) == 9
+    assert dword(data, 60) == 0x00020000
+    assert has_wide(data, "Faderbird")
+    assert has_wide(data, "ProductVersion")
+    assert has_wide(data, "0.9.2")
+    assert !has_wide(data, "0.9.2.0")
+    for invalid in ["0.9", "0.9.2.0", "0.9.-2", "0.9.65536", "v0.9.2"] {
+        assert (try release_version(invalid)).is_err()
+    }
+}

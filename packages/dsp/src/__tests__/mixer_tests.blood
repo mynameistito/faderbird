@@ -1,0 +1,478 @@
+namespace dsp;
+
+test "offline self-test reports all nine checks" {
+    let result = self_test()
+    for check in result.checks {
+        if !check.passed { dbg(check.detail.clone()) }
+        assert check.passed
+    }
+    assert result.passed_count() == 9
+    assert result.passed()
+    assert result.format_text().contains("PASS (9/9 checks passed)")
+}
+
+test "input faults preserve the other lane and recover without poisoning meters" {
+    let s = mixmodel.Session { inputs: [probe_channel("voice", 1)], outputs: [probe_bus("main")] }
+    let e = new_engine(s)
+    let input: Vec<Vec<f32>> = [constant_block(std.f32.INFINITY, 0.25)]
+    let out: Vec<Vec<f32>> = [silence()]
+    process(mut e, s, mut input, [], mut out)
+    assert e.meters.inputs[0].raw == 0.25
+    assert e.meters.inputs[0].stereo.level[0] == 0.0
+    assert out[0][1] == 0.25
+    input[0][0] = 0.3
+    process(mut e, s, mut input, [], mut out)
+    assert out[0][0] == 0.3
+    assert e.meters.outputs[0] == 0.3
+}
+
+test "reopen can meter a queued capture without routing it" {
+    let s = mixmodel.Session { inputs: [probe_channel("mic", 1)], outputs: [probe_bus("main")] }
+    let e = new_engine(s)
+    let input: Vec<Vec<f32>> = [constant_block(0.6, 0.0)]
+    let out: Vec<Vec<f32>> = [silence()]
+    s.inputs[0].mute = true
+    process(mut e, s, mut input, [], mut out)
+    s.inputs[0].mute = false
+    copy_block(mut input[0], constant_block(0.6, 0.0))
+    input[0][200] = 0.2
+    process_with_capture(mut e, s, mut input, [], mut out, [.Primary], [100], [], no_insert)
+    assert e.meters.inputs[0].raw == 0.6
+    assert out[0][198] == 0.0
+    assert out[0][200] == 0.2
+}
+
+test "push-key blocked insert drains live state with silence and blends fresh audio" {
+    let ch = probe_channel("mic", 1)
+    ch.key = 0x76
+    let plugin = mixmodel.stage(.Plugin)
+    plugin.values[0] = 50.0
+    plugin.on = true
+    ch.stages.push(move plugin)
+    let s = mixmodel.Session { inputs: [move ch], outputs: [probe_bus("main")] }
+    let e = new_engine(s)
+    let input: Vec<Vec<f32>> = [constant_block(0.2, 0.4)]
+    let out: Vec<Vec<f32>> = [silence()]
+    let last_input: f32 = -1.0
+    for is_pressed in [false, true] {
+        copy_block(mut input[0], constant_block(0.2, 0.4))
+        provide { std.sys.Clock.Fixed } {
+            process_with_io(mut e, s, mut input, [is_pressed], mut out, [], [], { index, c, mut samples =>
+                last_input = peak(samples)
+                samples[0] = std.f32.INFINITY
+                samples[1] = 0.6
+                index == 0 && c.key == 0x76 && std.sys.Clock.now() == 0
+            })
+        }
+        if is_pressed {
+            assert last_input == 0.4
+            assert !e.meters.inputs[0].plugin_meter_dry
+            assert (out[0][0] - 0.1).abs() < 1e-6
+            assert (out[0][1] - 0.5).abs() < 1e-6
+        } else {
+            assert last_input == 0.0
+            assert e.meters.inputs[0].plugin_meter_dry
+            assert e.meters.inputs[0].processed == 0.4
+            assert peak(out[0]) == 0.0
+        }
+    }
+}
+
+test "queued bypass edits clear reverb history even before the next block" {
+    let c = probe_channel("voice", 1)
+    let room = mixmodel.stage(.Reverb)
+    room.on = true
+    c.stages.push(move room)
+    let wet = mixmodel.Session { inputs: [move c], outputs: [probe_bus("main")] }
+    let dry = wet.clone()
+    dry.inputs[0].stages[0].on = false
+    let e = new_engine(wet)
+    let input: Vec<Vec<f32>> = [constant_block(0.4, 0.1)]
+    let out: Vec<Vec<f32>> = [silence()]
+    process(mut e, wet, mut input, [], mut out)
+    configure_engine(mut e, wet, dry)
+    configure_engine(mut e, dry, wet)
+    clear_block(mut input[0])
+    for _ in 0..10 {
+        process(mut e, wet, mut input, [], mut out)
+        assert peak(out[0]) == 0.0
+    }
+    assert e.meters.edit == 2
+}
+
+test "ducking classifies a backup on a media channel as a microphone" {
+    let s = mixmodel.Session {
+        inputs: [probe_channel("loopback:a", 1), probe_channel("loopback:b", 1)], outputs: [probe_bus("main")]
+    }
+    s.outputs[0].duck_db = 12.0
+    let e = new_engine(s)
+    let input: Vec<Vec<f32>> = [constant_block(0.2, 0.0), constant_block(0.0, 0.15)]
+    let out: Vec<Vec<f32>> = [silence()]
+    process_with_io(mut e, s, mut input, [], mut out, [.Primary, .Primary], [], no_insert)
+    assert out[0][BLOCK_SAMPLES - 1] == 0.15
+    process_with_io(mut e, s, mut input, [], mut out, [.Backup, .Primary], [], no_insert)
+    assert e.meters.inputs[0].backup
+    assert e.meters.inputs[0].capture_changes == 2
+    assert e.meters.media_peak(0, 0).is_none()
+    assert e.meters.media_peak(1, 0).is_some()
+    assert out[0][BLOCK_SAMPLES - 1] < 0.10
+}
+
+test "mono phase cancellation happens before output protection and ducking" {
+    let s = mixmodel.Session {
+        inputs: [probe_channel("mic", 1), probe_channel("loopback:music", 1)], outputs: [probe_bus("main")]
+    }
+    s.outputs[0].mode = .Mono
+    s.outputs[0].duck_db = 24.0
+    let e = new_engine(s)
+    let input: Vec<Vec<f32>> = [constant_block(1.8, -1.8), constant_block(0.15, 0.15)]
+    let out: Vec<Vec<f32>> = [silence()]
+    process(mut e, s, mut input, [], mut out)
+    assert (out[0][0] - 0.15).abs() < 1e-6
+    assert e.meters.loudness[0].duck_reduction_db == 0.0
+    assert e.meters.loudness[0].protection_db == 0.0
+    assert e.meters.send_peak(s, 0, 0) == 0.0
+}
+
+test "output true peak and loudness use four-block reports and expire over silence" {
+    let a = new_analyzer()
+    let tone = test_tone(1000.0, 0.1)
+    let quiet = silence()
+    for _ in 0..39 { let _ = a.push(tone, 1.0) }
+    assert a.value.momentary_lufs.is_none()
+    let momentary = a.push(tone, 0.5)
+    assert ((momentary.momentary_lufs ?? 0.0) + 20.0).abs() < 0.2
+    assert ((momentary.true_peak_dbtp ?? 0.0) + 20.0).abs() < 0.2
+    assert momentary.protection_db > 6.0
+    for _ in 0..259 { let _ = a.push(tone, 1.0) }
+    assert a.value.short_term_lufs.is_none()
+    let short_term = a.push(tone, 1.0)
+    assert ((short_term.short_term_lufs ?? 0.0) + 20.0).abs() < 0.2
+    for _ in 0..320 { let _ = a.push(quiet, 1.0) }
+    assert a.value.true_peak_dbtp.is_none()
+    assert (a.value.short_term_lufs ?? -100.0) < -80.0
+}
+
+test "true peak catches an intersample maximum" {
+    let a = new_analyzer()
+    let b = silence()
+    for i in 0..BLOCK_FRAMES {
+        let x = (std.f32.HALF_PI * i.to_f32() + 0.25 * std.f32.PI).sin() * 0.9
+        b[2 * i] = x
+        b[2 * i + 1] = x
+    }
+    for _ in 0..4 { let _ = a.push(b, 1.0) }
+    assert (a.value.true_peak_dbtp ?? -100.0) > db(peak(b)) + 2.0
+}
+
+test "noise suppression attenuates quiet noise and preserves a louder voiced signal" {
+    let c = probe_channel("voice", 1)
+    let fx = mixmodel.stage(.Suppression)
+    fx.on = true
+    c.stages.push(move fx)
+    let chain = new_chain(c)
+    let b = silence()
+    let noise = test_tone(2000.0, 0.0001)
+    let loud = test_tone(400.0, 0.25)
+    for _ in 0..16 {
+        copy_block(mut b, noise)
+        render_chain(mut chain, c, mut b, [])
+    }
+    assert peak(b) < 0.00006
+    for _ in 0..3 {
+        copy_block(mut b, loud)
+        render_chain(mut chain, c, mut b, [])
+    }
+    assert peak(b) > 0.23
+}
+
+priv fn effect_channel(kind: mixmodel.Fx) -> mixmodel.Channel {
+    let c = probe_channel("effect", 1)
+    let fx = mixmodel.stage(kind)
+    fx.on = true
+    c.stages.push(move fx)
+    c
+}
+
+test "remaining tone and dynamics stages change the measured signal" {
+    let effects: [mixmodel.Fx; 7] = [.LowPass, .DeEss, .Expand, .Agc, .Normalize, .Drive, .Dereverb]
+    for kind in effects {
+        let c = effect_channel(kind)
+        let tone = match kind {
+            .LowPass => test_tone(20000.0, 0.4),
+            .DeEss => test_tone(10000.0, 0.4),
+            .Expand => test_tone(1000.0, 0.001),
+            .Agc | .Normalize => test_tone(1000.0, 0.02),
+            _ => test_tone(1000.0, 0.4)
+        }
+        if kind == .LowPass { c.stages[0].values[0] = 1500.0 }
+        let chain = new_chain(c)
+        let b = silence()
+        for _ in 0..16 {
+            copy_block(mut b, tone)
+            render_chain(mut chain, c, mut b, [])
+        }
+        let actual = peak(b)
+        let dry = peak(tone)
+        assert finite_block(b)
+        match kind {
+            .LowPass => { assert actual < dry * 0.05 },
+            .DeEss | .Expand => { assert actual < dry * 0.85 },
+            .Agc | .Normalize | .Drive => { assert actual > dry * 1.20 },
+            _ => {
+                copy_block(mut b, constant_block(0.005, 0.005))
+                render_chain(mut chain, c, mut b, [])
+                assert b[BLOCK_SAMPLES - 1] < 0.004
+            }
+        }
+    }
+}
+
+test "pitch doubles a test tone and reverb keeps separate stereo tap times" {
+    let c = effect_channel(.Pitch)
+    c.stages[0].values[0] = 12.0
+    let pitch = new_chain(c)
+    let reference = test_tone(1000.0, 0.3)
+    let b = silence()
+    for _ in 0..10 {
+        copy_block(mut b, reference)
+        render_chain(mut pitch, c, mut b, [])
+    }
+    let crossings = 0u64
+    for i in 1..BLOCK_FRAMES {
+        if b[i * 2] > 0.0 && b[(i - 1) * 2] <= 0.0 { crossings += 1 }
+    }
+    assert crossings >= 18 && crossings <= 22
+
+    let r = effect_channel(.Reverb)
+    r.stages[0].values[0] = 50.0
+    let room = new_chain(r)
+    let left = 0.0f32
+    let right = 0.0f32
+    for i in 0..9 {
+        clear_block(mut b)
+        if i == 0 {
+            b[0] = 0.4
+            b[1] = -0.2
+        }
+        render_chain(mut room, r, mut b, [])
+        if i == 6 { left = b[(3017 - 6 * BLOCK_FRAMES) * 2] }
+        if i == 8 { right = b[(4093 - 8 * BLOCK_FRAMES) * 2 + 1] }
+    }
+    assert (left - 0.2).abs() < 1e-6
+    assert (right + 0.1).abs() < 1e-6
+}
+
+test "pan and fractional synchronization delay preserve frame alignment across blocks" {
+    let c = effect_channel(.Pitch)
+    c.stages[0].values[0] = 1e-80
+    c.pan = 0.5
+    c.delay = 10.03125
+    let chain = new_chain(c)
+    let b = silence()
+    b[0] = 0.4
+    b[1] = -0.3
+    render_chain(mut chain, c, mut b, [])
+    assert peak(b) == 0.0
+    render_chain(mut chain, c, mut b, [])
+    assert b[0] == 0.0 && b[1] == 0.0
+    assert b[2] == 0.2 && b[3] == -0.3
+    assert b[4] == 0.0 && b[5] == 0.0
+}
+
+test "echo learns a delayed render reference and blocks capture when loopback is unavailable" {
+    let c = probe_channel("voice", 1)
+    let fx = mixmodel.stage(.Echo)
+    fx.on = true
+    fx.values[0] = 10.0
+    c.stages.push(move fx)
+    let s = mixmodel.Session { inputs: [move c], outputs: [probe_bus("main")], reference: .Some(mixmodel.Device { id: "speaker", name: "Speaker" }) }
+    let e = new_engine(s)
+    let far = test_tone(1000.0, 0.2)
+    let heard = test_tone(1000.0, 0.1)
+    let input: Vec<Vec<f32>> = [heard.clone()]
+    let out: Vec<Vec<f32>> = [silence()]
+    process(mut e, s, mut input, [], mut out)
+    assert !e.meters.reference_ready
+    assert e.meters.inputs[0].raw > 0.09
+    assert peak(out[0]) == 0.0
+    for _ in 0..5 {
+        copy_block(mut input[0], heard)
+        process_with_io(mut e, s, mut input, [], mut out, [.Primary], far, no_insert)
+    }
+    assert e.meters.reference_ready
+    assert peak(out[0]) < 0.01
+}
+
+@overflow(wrap)
+priv fn probe_random(mut state: u32) -> f32 {
+    state = state * 1664525 + 1013904223
+    (state >> 8).to_f32() / 8388608.0 - 1.0
+}
+
+test "spectral suppression learns louder room noise and preserves foreground stereo speech" {
+    let c = effect_channel(.Suppression)
+    let chain = new_chain(c)
+    let b = silence()
+    let seed: u32 = 297398
+    let noise_power: f64 = 0.0
+    let residual: f64 = 0.0
+    let voice_projection: f64 = 0.0
+    let voice_power: f64 = 0.0
+    for block in 0..125 {
+        for i in 0..BLOCK_FRAMES {
+            let t = (std.f32.TAU * 300.0 * i.to_f32() / 48000.0).sin()
+            let noise = probe_random(mut seed) * 0.035
+            if block >= 95 && block < 110 { noise_power += (noise * noise).to_f64() }
+            let sample = if block >= 110 { noise + 0.20 * t } else { noise }
+            b[i * 2] = sample
+            b[i * 2 + 1] = sample * -0.5
+        }
+        render_chain(mut chain, c, mut b, [])
+        if block < 95 { continue }
+        for i in 0..BLOCK_FRAMES {
+            let x = b[i * 2]
+            assert (b[i * 2 + 1] + x * 0.5).abs() < 1e-6
+            if block < 110 {
+                residual += (x * x).to_f64()
+            } else if block > 110 {
+                let delayed = (i + BLOCK_FRAMES - 240) % BLOCK_FRAMES
+                let voice = (std.f32.TAU * 300.0 * delayed.to_f32() / 48000.0).sin() * 0.20
+                voice_projection += (x * voice).to_f64()
+                voice_power += (voice * voice).to_f64()
+            }
+        }
+    }
+    assert residual < noise_power * 0.078
+    assert voice_projection > voice_power * 0.88
+}
+
+test "echo cancels late stereo reflections and preserves simultaneous near-end signal" {
+    let c = effect_channel(.Echo)
+    c.stages[0].values[0] = 25.0
+    let chain = new_chain(c)
+    let far = silence()
+    let b = silence()
+    let room = [0.0f32; 4096]
+    let pos: u64 = 0
+    let seed: u32 = 84131
+    let input_power: f64 = 0.0
+    let residual: f64 = 0.0
+    let original_voice: [f64; 2] = [0.0; 2]
+    let preserved_voice: [f64; 2] = [0.0; 2]
+    for block in 0..190 {
+        let talker = if block < 175 { 0u64 } else { 1u64 }
+        let near_level: f32 = if talker == 0 { 0.24 } else { 0.018 }
+        for i in 0..BLOCK_FRAMES {
+            let render = probe_random(mut seed) * 0.28
+            room[pos] = render
+            let direct = room[(pos + 4096 - 1063) % 4096]
+            let reflection = room[(pos + 4096 - 2187) % 4096]
+            let tail = room[(pos + 4096 - 3061) % 4096]
+            let near = if block >= 160 { (std.f32.TAU * 200.0 * i.to_f32() / 48000.0).sin() * near_level } else { 0.0 }
+            b[i * 2] = 0.55 * direct + 0.34 * reflection + 0.28 * tail + near
+            b[i * 2 + 1] = 0.36 * direct - 0.38 * reflection + 0.19 * tail - 0.7 * near
+            far[i * 2] = render
+            far[i * 2 + 1] = render
+            pos = (pos + 1) % 4096
+        }
+        if block >= 140 && block < 160 {
+            for x in b { input_power += (x * x).to_f64() }
+        }
+        render_chain(mut chain, c, mut b, far)
+        assert finite_block(b)
+        if block >= 140 && block < 160 {
+            for x in b { residual += (x * x).to_f64() }
+        } else if block >= 160 {
+            for i in 0..BLOCK_FRAMES {
+                let near = (std.f32.TAU * 200.0 * i.to_f32() / 48000.0).sin() * near_level
+                original_voice[talker] += (near * near * 1.49).to_f64()
+                preserved_voice[talker] += ((b[i * 2] - 0.7 * b[i * 2 + 1]) * near).to_f64()
+            }
+        }
+    }
+    assert residual < input_power * 0.004
+    assert (preserved_voice[0] / original_voice[0] - 1.0).abs() < 0.03
+    assert (preserved_voice[1] / original_voice[1] - 1.0).abs() < 0.08
+    clear_block(mut b)
+    render_chain(mut chain, c, mut b, far)
+    assert peak(b) == 0.0
+}
+
+test "speech overlap cannot route a previous mute interval or erase the first fresh voiced block" {
+    let c = effect_channel(.Suppression)
+    let echo = mixmodel.stage(.Echo)
+    echo.on = true
+    c.stages.push(move echo)
+    let s = mixmodel.Session { inputs: [move c], outputs: [probe_bus("main")] }
+    s.inputs[0].mute = true
+    let e = new_engine(s)
+    let voice = test_tone(800.0, 0.2)
+    let input: Vec<Vec<f32>> = [silence()]
+    let out: Vec<Vec<f32>> = [silence()]
+    let far = test_tone(1800.0, 0.15)
+    for _ in 0..6 {
+        copy_block(mut input[0], voice)
+        process_with_io(mut e, s, mut input, [], mut out, [.Primary], far, no_insert)
+        assert peak(out[0]) == 0.0
+    }
+    assert e.meters.inputs[0].processed > 0.05
+    s.inputs[0].mute = false
+    for _ in 0..2 {
+        process_with_io(mut e, s, mut input, [], mut out, [.Primary], far, no_insert)
+        assert peak(out[0]) == 0.0
+    }
+    copy_block(mut input[0], voice)
+    process_with_io(mut e, s, mut input, [], mut out, [.Primary], far, no_insert)
+    assert peak(out[0]) > 0.15
+}
+
+test "echo tracks large fractional delay changes beyond the configured cancellation window" {
+    let c = effect_channel(.Echo)
+    c.stages[0].values[0] = 25.0
+    let chain = new_chain(c)
+    let far = silence()
+    let b = silence()
+    let room = Vec.filled(32768, 0.0f32)
+    let pos: u64 = 0
+    let seed: u32 = 3491
+    let delays: [u64; 3] = [6013, 25793, 1811]
+    for delay in delays {
+        let dry: f64 = 0.0
+        let wet: f64 = 0.0
+        for block in 0..170 {
+            for i in 0..BLOCK_FRAMES {
+                let render = probe_random(mut seed) * 0.26
+                room[pos] = render
+                let direct = room[(pos + 32768 - delay) % 32768]
+                let reflection = room[(pos + 32768 - delay - 271) % 32768]
+                far[2 * i] = render
+                far[2 * i + 1] = render
+                b[2 * i] = 0.58 * direct + 0.19 * reflection
+                b[2 * i + 1] = -0.46 * direct + 0.25 * reflection
+                pos = (pos + 1) % 32768
+            }
+            if block >= 150 { for x in b { dry += (x * x).to_f64() } }
+            render_chain(mut chain, c, mut b, far)
+            if block >= 150 { for x in b { wet += (x * x).to_f64() } }
+        }
+        assert wet < dry * 0.01
+    }
+}
+
+test "speech suppression adds five milliseconds and echo adds no capture delay" {
+    for kind in [mixmodel.Fx.Suppression, mixmodel.Fx.Echo] {
+        let c = effect_channel(kind)
+        let chain = new_chain(c)
+        let b = silence()
+        b[0] = 0.4
+        b[1] = 0.4
+        render_chain(mut chain, c, mut b, [])
+        let peak_frame = 0u64
+        for i in 1..BLOCK_FRAMES {
+            if b[2 * i].abs() > b[2 * peak_frame].abs() { peak_frame = i }
+        }
+        let expected = if kind == .Suppression { 240 } else { 0 }
+        assert peak_frame == expected
+    }
+}

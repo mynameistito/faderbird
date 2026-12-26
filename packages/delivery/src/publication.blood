@@ -1,0 +1,182 @@
+namespace delivery
+
+pub fn repo_path() -> str needs { std.sys.Env } fails { Error } {
+    let repo = std.sys.Env.var("GITHUB_REPOSITORY") ?? ""
+    let parts = repo.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        fail problem("Expected GITHUB_REPOSITORY in owner/repository form")
+    }
+    let punctuation: Vec<u8> = [45, 46, 47, 95]
+    for i in 0..repo.len() {
+        let b = repo.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+            punctuation.contains(b) { continue }
+        fail problem("Invalid GITHUB_REPOSITORY")
+    }
+    "repos/$repo"
+}
+
+pub fn api_command(path: str, move args: Vec<str>) -> std.sys.Command needs { std.sys.Env } fails { Error } {
+    let command_args: Vec<str> = ["api", "${repo_path()?}/$path"]
+    for arg in args { command_args.push(arg.clone()) }
+    command_at("gh", move command_args, "", 60)
+}
+
+pub fn api(path: str, move args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    invoke(api_command(path, move args)?)?
+}
+
+pub fn git(move args: Vec<str>) -> str needs { std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    run("git", move args)?.trim()
+}
+
+pub fn valid_digest(value: str) -> bool {
+    if value.len() != 71 || !value.starts_with("sha256:") { return false }
+    for i in 7..71 {
+        let byte = value.byte(i)
+        if !(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102) && !(byte >= 65 && byte <= 70) { return false }
+    }
+    true
+}
+
+priv fn strict_u64(asset: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let field = asset.field(key)?
+    let raw = field.raw()?
+    for byte in raw {
+        if byte < 48 || byte > 57 { return 0 }
+    }
+    field.as_u64()?
+}
+
+priv fn asset_problem(asset: std.json.Cursor, state: str, installer: bool) -> str {
+    if state != "uploaded" { return "upload pending" }
+    if !installer { return "" }
+    if (strict_u64(asset, "id") ?? 0) == 0 { return "invalid asset ID" }
+    let size = strict_u64(asset, "size") ?? 0
+    if size < MIN_INSTALLER || size > MAX_INSTALLER { return "invalid size" }
+    let digest = (asset.opt_str("digest") ?? .None) ?? ""
+    if !valid_digest(digest) { return "invalid SHA-256 digest" }
+    ""
+}
+
+pub fn pending_message(tag: str) -> str {
+    "Tag $tag is awaiting publication. Check the release job in Desktop builds."
+}
+
+pub fn asset_names(version: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for platform in platforms() { names.push(installer_name(version, platform)) }
+    names
+}
+
+priv fn complete_json(bytes: [u8]) -> bool {
+    let stream = std.json.Cursor.new(bytes)
+    let document = stream.next_doc() ?? .None
+    document.is_some() && stream.at_end()
+}
+
+pub fn release_problem(version: str, body: str) -> str fails { Error, std.json.Bad } {
+    let tag = "v$version"
+    let bytes = std.bytes.of_str(body)
+    if !complete_json(bytes) { fail problem("Malformed release for $tag") }
+    let document = std.json.Cursor.new(bytes)
+    if document.field("tag_name")?.as_str()? != tag { fail problem("Expected a release for $tag") }
+    let draft = document.field("draft")?.as_bool()?
+    let prerelease = document.field("prerelease")?.as_bool()?
+    let timestamp = document.field("published_at")?
+    let published_at = if timestamp.kind()? is .Null { "" } else { timestamp.as_str()? }
+    let installers = asset_names(version)
+    let expected = installers.clone()
+    expected.push("SHA256SUMS")
+    expected.push("THIRD-PARTY-NOTICES.txt")
+    let assets = document.field("assets")?
+    if !(assets.kind()? is .Array) { fail problem("Malformed release assets for $tag") }
+    let issues: Vec<str> = ["missing", "missing", "missing", "missing", "missing"]
+    while assets.next_elem()? is .Some(asset) {
+        let name = asset.field("name")?.as_str()?
+        let state = asset.field("state")?.as_str()?
+        if name.trim().is_empty() || state.trim().is_empty() {
+            fail problem("Malformed release asset for $tag")
+        }
+        for i in 0..expected.len() {
+            if expected[i] != name { continue }
+            let installer = i < installers.len()
+            if installer && issues[i] != "missing" {
+                issues[i] = "duplicate installer, keep one verified copy"
+            } else if installer || issues[i] != "" {
+                issues[i] = asset_problem(asset, state, installer)
+            }
+        }
+    }
+    let problems: Vec<str> = []
+    for i in 0..expected.len() {
+        let issue = issues[i]
+        if !issue.is_empty() { problems.push("${expected[i]} ($issue)") }
+    }
+    let messages: Vec<str> = []
+    if !problems.is_empty() {
+        messages.push("Check ${std.text.join(problems, ", ")}. Restore or complete verified uploads on the existing release $tag using files from the tagged build.")
+    }
+    if draft {
+        messages.push("$tag is a draft. Verify the files and publish it as a stable release.")
+    } else if prerelease {
+        messages.push("$tag is a prerelease. Verify the files and mark the release as stable.")
+    } else if published_at.trim().is_empty() {
+        messages.push(pending_message(tag))
+    }
+    std.text.join(messages, " ")
+}
+
+pub fn explicit_404(body: str) -> bool {
+    let bytes = std.bytes.of_str(body)
+    if !complete_json(bytes) { return false }
+    let cursor = std.json.Cursor.new(bytes)
+    let status = cursor.field("status") catch { std.json.Bad { .. } => return false }
+    let bytes = status.raw() catch { std.json.Bad { .. } => return false }
+    let text = std.text.from_utf8_slice(bytes) ?? ""
+    text == "404" || text == "\"404\""
+}
+
+pub fn listed_release(tag: str, body: str) -> (Option<str>, u64) fails { std.json.Bad, Error, std.Malformed } {
+    let bytes = std.bytes.of_str(body)
+    if !complete_json(bytes) { fail problem("Malformed release list for $tag") }
+    let page = std.json.Cursor.new(bytes)
+    if !(page.kind()? is .Array) { fail problem("Malformed release list for $tag") }
+    let count: u64 = 0
+    let release: Option<str> = .None
+    while page.next_elem()? is .Some(item) {
+        let name = item.field("tag_name")?.as_str()?
+        if name.trim().is_empty() { fail problem("Malformed release tag in list for $tag") }
+        if name == tag {
+            if release.is_some() { fail problem("Duplicate releases for $tag") }
+            release = .Some(std.text.from_utf8_slice(item.raw()?)?)
+        }
+        count += 1
+    }
+    (move release, count)
+}
+
+priv fn release_by_tag(tag: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let command = api_command("releases/tags/$tag", [])?
+    let result = captured(command)?
+    if result.status is .Code { code: 0 } { return .Some(output(command, result)?) }
+    let body = std.text.from_utf8_slice(result.stdout.view_of()) ?? ""
+    if !explicit_404(body) { return .Some(output(command, result)?) }
+    // The by-tag endpoint excludes draft releases.
+    for page in 1..101 {
+        let (found, count) = listed_release(tag, api("releases?per_page=100&page=$page", [])?)?
+        if found.is_some() || count < 100 { return found }
+    }
+    fail problem("Exceeded the release list pagination limit for $tag")
+}
+
+pub fn publication_issue(version: str) -> str needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tag = "v$version"
+    let local = git(["tag", "--list", tag.clone()])?
+    if local.is_empty() {
+        return "Tag $tag is missing. Check Desktop builds. If the tag is also absent on origin, manually push $tag at the verified release commit. Never move an existing tag."
+    }
+    if local != tag { fail problem("Expected a local tag for $tag") }
+    let .Some(body) = release_by_tag(tag)? else { return pending_message(tag) }
+    release_problem(version, body)?
+}

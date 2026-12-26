@@ -1,0 +1,109 @@
+namespace winaudio
+
+priv const E_POINTER: i32 = -2147467261
+priv const E_NOINTERFACE: i32 = -2147467262
+priv const UNKNOWN_IID: [u32; 4] = [0, 0, 0xc0, 0x46000000]
+priv const COMPLETION_IID: [u32; 4] = [0x41d949ab, 0x444a9862, 0x61c2f680, 0xeba54d33]
+priv const AGILE_IID: [u32; 4] = [0x94ea2b94, 0x49e0e9cc, 0x64eeffc0, 0x905b8fca]
+priv const ACTIVATION_LOCK: u64 = 16
+priv const ACTIVATION_REFS: u64 = 24
+priv const ACTIVATION_VTABLE: u64 = 32
+priv const ACTIVATION_PARAMS: u64 = 64
+
+// The completion handler is native memory. Only its reference count is
+// mutable after publication, protected by the inline Win32 SRW lock.
+priv fn activation_ref(handler: u64, delta: i32) -> u32 needs { Win, std.Unsafe } {
+    let lock = handler + ACTIVATION_LOCK
+    let refs = std.ffi.MutPtr.from_raw<i32>(handler + ACTIVATION_REFS)
+    Win.lock(lock)
+    let next = refs.read() + delta
+    refs.write(next)
+    Win.unlock(lock)
+    next.to_u32()
+}
+
+@target(os: "windows")
+@c_fn("faderbird_activation_query")
+priv fn activation_query(handler: u64, iid: u64, output: u64) -> i32 {
+    if output == 0 { return E_POINTER }
+    provide { Win, std.Unsafe } {
+        let out = std.ffi.MutPtr.from_raw<u64>(output)
+        out.write(0)
+        if iid == 0 { return E_POINTER }
+        let guid = std.ffi.Ptr.from_raw<u32>(iid)
+        let requested = [guid.read_at(0), guid.read_at(1), guid.read_at(2), guid.read_at(3)]
+        if requested != UNKNOWN_IID && requested != COMPLETION_IID && requested != AGILE_IID {
+            return E_NOINTERFACE
+        }
+        let _ = activation_ref(handler, 1)
+        out.write(handler)
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("faderbird_activation_add")
+priv fn activation_add(handler: u64) -> u32 {
+    provide { Win, std.Unsafe } { activation_ref(handler, 1) }
+}
+
+@target(os: "windows")
+@c_fn("faderbird_activation_release")
+priv fn activation_release(handler: u64) -> u32 {
+    provide { Win, std.Unsafe } {
+        let remaining = activation_ref(handler, -1)
+        if remaining == 0 {
+            let event = std.ffi.Ptr.from_raw<u64>(handler).read_at(1)
+            let _ = Win.close(event)
+            Win.free(handler)
+        }
+        remaining
+    }
+}
+
+@target(os: "windows")
+@c_fn("faderbird_activation_signal")
+priv fn activation_signal(handler: u64, _operation: u64) -> i32 {
+    provide { Win, std.Unsafe } {
+        let event = std.ffi.Ptr.from_raw<u64>(handler).read_at(1)
+        let _ = Win.signal(event)
+        0
+    }
+}
+
+priv fn activate_player(pid: u32) -> u64 needs { Win, Com, std.Unsafe } fails { Error } {
+    let event = Win.create_event(0, 0, 0, 0)
+    if event == 0 { fail win_error("Create application loopback event") }
+    let handler = Win.alloc(80)
+    if handler == 0 {
+        let _ = Win.close(event)
+        fail Error { message: "Could not allocate the application loopback handler" }
+    }
+    let object = std.ffi.MutPtr.from_raw<u64>(handler)
+    object.write_at(0, handler + ACTIVATION_VTABLE)
+    object.write_at(1, event)
+    object.write_at(2, 0)
+    object.write_at(3, 1)
+    object.write_at(4, Win.activation_query().raw())
+    object.write_at(5, Win.activation_add().raw())
+    object.write_at(6, Win.activation_release().raw())
+    object.write_at(7, Win.activation_signal().raw())
+    // AUDIOCLIENT_ACTIVATION_PARAMS: process loopback, PID, include descendants.
+    object.write_at(8, 1 | (pid.to_u64() << 32))
+    object.write_at(9, 0)
+    defer { release(handler) }
+    let path = to_wide("VAD\\Process_Loopback")?
+    // PROPVARIANT with VT_BLOB, holding the 12-byte activation parameters.
+    let parameters: [u64; 3] = [65, 12, handler + ACTIVATION_PARAMS]
+    let operation: u64 = 0
+    check(Win.activate_async(path, AUDIO_IID, parameters, handler, mut operation), "Activate process loopback")?
+    defer { release(operation) }
+    let wait = Win.wait(event, 5000)
+    if wait == WAIT_TIMEOUT { fail Error { message: "Application loopback activation timed out" } }
+    if wait != 0 { fail win_error("Wait for application loopback activation") }
+    let status: i32 = 0
+    let client: u64 = 0
+    check(Com.activation_result(slot(operation, 3), operation, mut status, mut client), "Get application loopback activation result")?
+    check(status, "Start application loopback activation")?
+    client
+}

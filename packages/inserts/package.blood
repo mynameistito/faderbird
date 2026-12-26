@@ -1,0 +1,17 @@
+Package {
+    name: "inserts"
+    caps: [.Env, .Fs]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "faderbird_vst3_*", "calloc", "free",
+            "GetFullPathNameW", "LoadLibraryExW", "GetProcAddress", "FreeLibrary", "GetLastError",
+            "dlopen", "dlsym", "dlclose", "dlerror",
+            "CFURLCreateFromFileSystemRepresentation", "CFBundleCreate",
+            "CFBundleLoadExecutable", "CFBundleGetFunctionPointerForName",
+            "CFStringCreateWithCString", "CFRelease"
+        ]
+        windows: Link { libs: ["kernel32"] }
+        linux: Link { libs: ["dl"] }
+        macos: Link { frameworks: ["CoreFoundation"] }
+    }
+}

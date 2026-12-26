@@ -1,0 +1,202 @@
+namespace platform
+
+priv const CURRENT_USER: u64 = 0xffffffff80000001
+priv const RUN_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Run"
+priv const RUN_VALUE: str = "Faderbird"
+priv const SETTINGS_KEY: str = r"Software\VoxArc"
+priv const MAX_RUN_UNITS: u64 = 261
+priv const NOT_FOUND: i32 = 2
+priv const MORE_DATA: i32 = 234
+priv const REG_SZ: u32 = 1
+priv const REG_DWORD: u32 = 4
+priv const QUERY_VALUE: u32 = 1
+priv const SET_VALUE: u32 = 2
+
+@target(os: "windows")
+pub shareable extern service Registry {
+    fn open(key: u64, @ptr subkey: [u16], options: u32, access: u32, mut out: u64) -> i32 = "RegOpenKeyExW";
+    fn create(key: u64, @ptr subkey: [u16], reserved: u32, class: u64, options: u32, access: u32, security: u64, mut out: u64, disposition: u64) -> i32 = "RegCreateKeyExW";
+    fn close(key: u64) -> i32 = "RegCloseKey";
+    fn query(key: u64, @ptr name: [u16], reserved: u64, mut kind: u32, @ptr mut data: [u16], mut size: u32) -> i32 = "RegQueryValueExW";
+    fn get_dword(key: u64, @ptr subkey: [u16], @ptr name: [u16], flags: u32, kind: u64, mut data: u32, mut size: u32) -> i32 = "RegGetValueW";
+    fn write(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetValueExW";
+    fn write_dword(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u32], size: u32) -> i32 = "RegSetValueExW";
+    fn delete_value(key: u64, @ptr name: [u16]) -> i32 = "RegDeleteValueW";
+}
+
+@derive(Copy, Eq)
+priv enum RunEntry { Missing, Owned, Foreign }
+
+@derive(Copy, Eq)
+priv enum RunChange { Keep, Write, Delete }
+
+priv fn registry_status(status: i32, operation: str) fails { Error } {
+    if status != 0 { fail Error { message: "$operation failed (Windows error $status)" } }
+}
+
+// Keep the native UTF-16 spelling, including unpaired surrogates in NT paths.
+priv fn run_command(path: [u16]) -> Vec<u16> {
+    let unc = std.utf16.utf8_to_utf16(r"\\?\UNC\")
+    let prefix = std.utf16.utf8_to_utf16(r"\\?\")
+    let command: Vec<u16> = [34]
+    let start: u64 = 0
+    if path.len() >= 8 && path[0..8] == unc.view_of() {
+        command.push(92)
+        command.push(92)
+        start = 8
+    } else if path.len() >= 7 && path[0..4] == prefix.view_of() && path[5] == 58 {
+        start = 4
+    }
+    for unit in path[start..path.len()] { command.push(unit) }
+    for unit in wide("\" --login") { command.push(unit) }
+    command
+}
+
+priv fn run_entry(status: i32, kind: u32, size: u32, buffer: [u16], command: [u16]) -> RunEntry fails { Error } {
+    if status == NOT_FOUND { return .Missing }
+    if status == MORE_DATA { return .Foreign }
+    registry_status(status, "Read the Faderbird sign-in entry")?
+    if kind == REG_SZ && size.to_u64() == command.len() * 2 && buffer.len() >= command.len() && buffer[0..command.len()] == command {
+        return .Owned
+    }
+    .Foreign
+}
+
+priv fn run_change(entry: RunEntry, enabled: bool) -> RunChange fails { Error } {
+    match entry {
+        .Missing if enabled => .Write,
+        .Owned if !enabled => .Delete,
+        .Foreign if enabled => fail Error { message: "The Faderbird sign-in entry is already used by another command" },
+        _ => .Keep,
+    }
+}
+
+priv fn setting_value(status: i32, value: u32, fallback: bool) -> bool fails { Error } {
+    if status == NOT_FOUND { return fallback }
+    registry_status(status, "Read the Faderbird preference")?
+    value != 0
+}
+
+priv fn open_run(access: u32, create: bool) -> u64 needs { Registry } fails { Error } {
+    let key: u64 = 0
+    let name = wide(RUN_KEY)
+    if create {
+        registry_status(Registry.create(CURRENT_USER, name, 0, 0, 0, access, 0, mut key, 0), "Create Windows sign-in key")?
+    } else {
+        let status = Registry.open(CURRENT_USER, name, 0, access, mut key)
+        if status == NOT_FOUND { return 0 }
+        registry_status(status, "Open Windows sign-in key")?
+    }
+    key
+}
+
+priv fn query_run(key: u64, command: [u16], uninstall: bool = false) -> RunEntry needs { Registry, WinFiles } fails { Error } {
+    let buffer: [u16; 261] = [0; 261]
+    let size: u32 = 522
+    let kind: u32 = 0
+    let status = Registry.query(key, wide(RUN_VALUE), 0, mut kind, mut buffer, mut size)
+    let entry = run_entry(status, kind, size, buffer, command)?
+    // Inno can retain the spelling of a previous installation directory.
+    if uninstall && entry == .Foreign && status == 0 && kind == REG_SZ &&
+        size.to_u64() == command.len() * 2 && command.len() <= buffer.len() &&
+        win_same_path(buffer[0..command.len()], command) {
+        return .Owned
+    }
+    entry
+}
+
+priv fn delete_run(key: u64) needs { Registry } fails { Error } {
+    let status = Registry.delete_value(key, wide(RUN_VALUE))
+    if status != NOT_FOUND { registry_status(status, "Remove the Faderbird sign-in entry")? }
+}
+
+pub fn sign_in_enabled() -> bool needs { Registry, WinFiles } fails { Error } {
+    if std.os.target() is .Windows {
+        provide { Registry, WinFiles } {
+            let command = run_command(win_current_canonical()?)
+            let key = open_run(QUERY_VALUE, false)?
+            if key == 0 { return false }
+            defer { let _ = Registry.close(key) }
+            return query_run(key, command)? is .Owned
+        }
+    }
+    false
+}
+
+pub fn set_sign_in_enabled(enabled: bool) needs { Registry, WinFiles } fails { Error } {
+    if std.os.target() is .Windows {
+        provide { Registry, WinFiles } {
+            let command = run_command(win_current_canonical()?)
+            if enabled && command.len() > MAX_RUN_UNITS {
+                fail Error { message: "The Faderbird executable path is too long for Windows sign-in launch" }
+            }
+            let key = open_run(QUERY_VALUE | SET_VALUE, enabled)?
+            if key == 0 { return }
+            defer { let _ = Registry.close(key) }
+            let change = run_change(query_run(key, command)?, enabled)?
+            let name = wide(RUN_VALUE)
+            match change {
+                .Keep => {},
+                .Write => registry_status(Registry.write(key, name, 0, REG_SZ, command, (command.len() * 2).to_u32()), "Write the Faderbird sign-in entry")?,
+                .Delete => delete_run(key)?,
+            }
+        }
+        return
+    }
+    fail Error { message: "Windows sign-in preferences are unavailable on this platform" }
+}
+
+// Resolve the helper itself. This works through junctions, even if the desktop
+// is missing, and never opens a path supplied by the user's Run key.
+priv fn sibling_login(helper: [u16]) -> Vec<u16> fails { Error } {
+    let end = helper.len()
+    while end > 0 && helper[end - 1] != 92 { end -= 1 }
+    if end == 0 || end == helper.len() { fail Error { message: "Cannot locate the installation directory" } }
+    let image = Vec.new<u16>()
+    for unit in helper[0..end] { image.push(unit) }
+    for unit in std.utf16.utf8_to_utf16("Faderbird.exe") { image.push(unit) }
+    run_command(image)
+}
+
+fn uninstall_sign_in() needs { Registry, WinFiles } fails { Error } {
+    if std.os.target() is .Windows {
+        provide { Registry, WinFiles } {
+            let command = sibling_login(win_current_canonical()?)?
+            let key = open_run(QUERY_VALUE | SET_VALUE, false)?
+            if key == 0 { return }
+            defer { let _ = Registry.close(key) }
+            if query_run(key, command, true)? == .Owned { delete_run(key)? }
+        }
+    }
+}
+
+priv fn read_preference(name: str, fallback: bool) -> bool needs { Registry } fails { Error } {
+    if std.os.target() is .Windows {
+        provide { Registry } {
+            let value: u32 = 0
+            let size: u32 = 4
+            let status = Registry.get_dword(CURRENT_USER, wide(SETTINGS_KEY), wide(name), 0x10, 0, mut value, mut size)
+            return setting_value(status, value, fallback)?
+        }
+    }
+    fallback
+}
+
+priv fn write_preference(name: str, enabled: bool) needs { Registry } fails { Error } {
+    if std.os.target() is .Windows {
+        provide { Registry } {
+            let key: u64 = 0
+            registry_status(Registry.create(CURRENT_USER, wide(SETTINGS_KEY), 0, 0, 0, SET_VALUE, 0, mut key, 0), "Create the Faderbird preferences key")?
+            defer { let _ = Registry.close(key) }
+            let data: [u32; 1] = [if enabled { 1 } else { 0 }]
+            registry_status(Registry.write_dword(key, wide(name), 0, REG_DWORD, data, 4), "Write the Faderbird preference")?
+        }
+        return
+    }
+    fail Error { message: "Windows tray preferences are unavailable on this platform" }
+}
+
+pub fn start_minimized() -> bool needs { Registry } fails { Error } { read_preference("StartMinimized", false)? }
+pub fn set_start_minimized(enabled: bool) needs { Registry } fails { Error } { write_preference("StartMinimized", enabled)? }
+pub fn close_to_tray() -> bool needs { Registry } fails { Error } { read_preference("CloseToTray", true)? }
+pub fn set_close_to_tray(enabled: bool) needs { Registry } fails { Error } { write_preference("CloseToTray", enabled)? }

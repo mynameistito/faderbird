@@ -1,0 +1,96 @@
+namespace delivery
+
+priv const USAGE: str = """
+Faderbird delivery tools (run from the checkout root)
+
+  preflight                Check versions and dependency notices
+  check-package PLATFORM   Validate Windows, macOS, Linux or all installers
+  brand-windows            Apply the desktop icon and native version metadata
+  package                  Assemble and verify the host installer from target/release
+  test-upgrade             Exercise the Windows installer on a disposable hosted runner
+  install-local            Brand, verify and install the local Windows build
+  plan-push                Identify an eligible release tag on GitHub Actions
+  fresh                    Verify the bot-generated release against current main
+  preview                  Detect a generated version-only change
+  prepare                  Prepare the release PR on GitHub Actions
+  publish TAG              Verify installers and publish to GitHub
+"""
+
+priv fn action(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.Unsafe, brand.Windows, ImageMove }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let verb = args.get_cloned(0) ?? ""
+    if verb == "--help" || verb == "-h" || verb.is_empty() {
+        line(USAGE)?
+        return
+    }
+    let operand = args.get_cloned(1) ?? ""
+    if verb == "install-local" {
+        let cli = false
+        let resume = false
+        for arg in args.slice(1, args.len()) {
+            if arg == "--install-cli" && !cli { cli = true }
+            else if arg == "--resume-mix" && !resume { resume = true }
+            else { fail problem(USAGE) }
+        }
+        install_local(LocalInstall { install_cli: cli, resume_mix: resume })?
+        return
+    }
+    let needs_operand = verb == "publish" || verb == "check-package"
+    if (needs_operand && (args.len() != 2 || operand.is_empty())) || (!needs_operand && args.len() != 1) {
+        fail problem(USAGE)
+    }
+    if verb == "prepare" {
+        prepare()?
+        return
+    }
+    let ref_tag = if (std.sys.Env.var("GITHUB_REF_TYPE") ?? "") == "tag" { required_env("GITHUB_REF_NAME")? } else { "" }
+    let version = read_version(if verb == "publish" { operand } else { ref_tag })?
+    match verb {
+        "preflight" => check_local_notices()?,
+        "check-package" => {
+            for platform in select_platform(operand)? {
+                let path = "dist/${installer_name(version, platform)}"
+                verified_installer(path, platform)?
+                line(path)?
+            }
+        },
+        "package" => build_package(version)?,
+        "brand-windows" => brand_windows(version)?,
+        "test-upgrade" => test_upgrade(version)?,
+        "plan-push" => push_plan(version)?,
+        "fresh" => check_freshness()?,
+        "preview" => {
+            if version_only_preview(version)? { line("metadata_only=true")? }
+        },
+        "publish" => publish(version, operand)?,
+        _ => fail problem(USAGE),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { brand.Windows, ImageMove } {
+            try {
+                action(std.os.args())?
+                0u8
+            } catch {
+                Error { message } => {
+                    std.sys.Stdio.eprintln("Faderbird delivery: $message")
+                    1u8
+                },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("Faderbird delivery: ${kind} at $path")
+                    1u8
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("Faderbird delivery: invalid UTF-8 in a file or command")
+                    1u8
+                },
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("Faderbird delivery: malformed GitHub response")
+                    1u8
+                },
+            }
+        }
+    }
+}

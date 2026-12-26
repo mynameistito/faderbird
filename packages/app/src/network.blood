@@ -1,0 +1,220 @@
+namespace faderbird
+
+priv fn network_field(value: std.json.Value, name: str) -> std.json.Value {
+    value.get(name) ?? .Null
+}
+
+priv fn broadcast_label(id: str) -> str {
+    let name = id.replace("_", " ")
+    if name.is_empty() { return "" }
+    let first = std.text.decode_char(name, 0)
+    let label = ""
+    std.text.push_char(mut label, std.text.upper_char(first.c))
+    label.push(name[first.len..name.len()])
+    label
+}
+
+pub fn broadcast_view(data: gateway.Broadcast, detected: bool, status: str) -> desk.Broadcast {
+    let detail = if !status.is_empty() { status.clone() }
+        else if !data.transport.is_empty() { "Connected" }
+        else if detected { "Open NVIDIA Broadcast, enable its local HTTP gateway, and refresh." }
+        else { "" }
+    let view = desk.Broadcast { detected, connected: !data.transport.is_empty(), through_mix: data.through_mix(), status: detail }
+    if data.transport.is_empty() { return view }
+
+    for kind in ["microphone", "speaker", "camera"] {
+        let group = network_field(data.devices, "${kind}s")
+        if group is .List { items } {
+            for i in 0..items.len() { add_broadcast_device(mut view, kind, items[i]) }
+        }
+        let effects = network_field(data.state, kind)
+        if effects is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let id = keys[i]
+                let effect = values[i]
+                let enabled = network_field(effect, "enabled").as_bool()
+                if !id.is_empty() && enabled is .Some(on) {
+                    let parameters = if on { broadcast_parameters(effect) } else { [] }
+                    let conflict = if on { "" } else { broadcast_conflict(effects, id) }
+                    let image_path = if on { network_field(effect, "imagePath").as_str() ?? "" } else { "" }
+                    view.effects.push(desk.BroadcastEffect {
+                        id: id.clone(), name: broadcast_label(id), kind: kind.clone(), enabled: on, parameters, conflict, image_path
+                    })
+                }
+            }
+        }
+    }
+    view
+}
+
+priv fn broadcast_conflict(effects: std.json.Value, id: str) -> str {
+    let names: Vec<str> = []
+    for other in gateway.broadcast_conflicts(id) {
+        if network_field(network_field(effects, other), "enabled").as_bool() == .Some(true) {
+            names.push(broadcast_label(other))
+        }
+    }
+    if names.is_empty() { return "" }
+    "Enabling replaces ${std.text.join(names, " and ")}"
+}
+
+priv fn add_broadcast_device(mut view: desk.Broadcast, kind: str, item: std.json.Value) {
+    let id = network_field(item, "id").as_str() ?? ""
+    if id.trim().is_empty() { return }
+    let name = network_field(item, "name").as_str() ?? "Device"
+    // Faderbird Mic has a dedicated route action. System Default is a separate device.
+    if kind == "microphone" && name.contains(gateway.MIX_MIC_NAME) && !name.contains("System Default") { return }
+    let compact_name = std.text.join(std.text.split_whitespace(name), " ").replace(" )", ")")
+    let active = network_field(item, "active").as_bool() ?? false
+    view.devices.push(desk.BroadcastDevice { kind: kind.clone(), id: id.clone(), name: compact_name, active })
+
+    if kind != "camera" || !active { return }
+    let modes = network_field(item, "availableResolutions")
+    let current = network_field(item, "currentResolution")
+    if modes is .List { items } {
+        for i in 0..items.len() {
+            let mode = items[i]
+            let width = network_field(mode, "width").as_u64() ?? 0
+            let height = network_field(mode, "height").as_u64() ?? 0
+            let fps = network_field(mode, "frameRate").as_f64() ?? 0.0
+            if width == 0 || width > std.u32.MAX.to_u64() || height == 0 || height > std.u32.MAX.to_u64() || !fps.is_finite() || fps <= 0.0 {
+                continue
+            }
+            let selected = network_field(current, "width").as_u64() == .Some(width) &&
+                network_field(current, "height").as_u64() == .Some(height) &&
+                network_field(current, "frameRate").as_f64() == .Some(fps)
+            view.resolutions.push(desk.BroadcastResolution { device_id: id.clone(), width: width.to_u32(), height: height.to_u32(), frame_rate: fps, active: selected })
+        }
+    }
+}
+
+priv fn broadcast_text_choices(options: [str]) -> Vec<desk.BroadcastChoice> {
+    let choices: Vec<desk.BroadcastChoice> = []
+    for option in options {
+        choices.push(desk.BroadcastChoice { label: broadcast_label(option), value: .Str { value: option.clone() } })
+    }
+    choices
+}
+
+priv fn broadcast_parameters(effect: std.json.Value) -> Vec<desk.BroadcastParam> {
+    let params: Vec<desk.BroadcastParam> = []
+    for name in ["strength", "zoom", "warmth", "mode", "micProfile", "model", "multiplier", "faceTracking", "outputHeight"] {
+        if effect.get_view(name).is_none() { continue }
+        let value = network_field(effect, name)
+        let label = match name {
+            "micProfile" => "Mic profile",
+            "faceTracking" => "Face tracking",
+            "outputHeight" => "Output height",
+            _ => broadcast_label(name),
+        }
+        let choices: Vec<desk.BroadcastChoice> = match name {
+            "mode" => broadcast_text_choices(["performance", "quality"]),
+            "micProfile" => broadcast_text_choices(["default", "bright", "full", "warm"]),
+            "model" => broadcast_text_choices(["performance", "balanced", "quality"]),
+            "multiplier" => [
+                desk.BroadcastChoice { label: "2×", value: std.json.Value.from_u64(2) },
+                desk.BroadcastChoice { label: "4×", value: std.json.Value.from_u64(4) },
+            ],
+            "outputHeight" => {
+                let heights: Vec<desk.BroadcastChoice> = []
+                for height in [720u64, 1080u64, 1440u64, 2160u64] {
+                    heights.push(desk.BroadcastChoice { label: "${height}p", value: std.json.Value.from_u64(height) })
+                }
+                heights
+            },
+            _ => [],
+        }
+        let display_value: std.json.Value = match name {
+            "strength" | "zoom" | "warmth" => {
+                let amount = value.as_f64() ?? 0.5
+                std.json.Value.from_f64(if amount.is_finite() { amount } else { 0.5 })
+            },
+            "faceTracking" => .Bool { value: value.as_bool() ?? false },
+            _ => value.clone(),
+        }
+        params.push(desk.BroadcastParam { name: name.clone(), label, value: display_value, choices })
+    }
+    params
+}
+
+pub fn update_view(status: gateway.UpdateStatus) -> desk.Updater {
+    let phase: desk.UpdatePhase = match status.phase {
+        .Idle => .Idle,
+        .Checking => .Checking,
+        .Current => .Current,
+        .Available => .Available,
+        .Downloading => .Downloading,
+        .Ready => .Verified,
+        .Verifying | .AwaitingSave => .Installing,
+        .Started => .InstallerOpened,
+        .Error => .Error,
+    }
+    let notes = release_highlights(status.notes)
+    if phase == .Available && notes.is_empty() { notes.push("See Releases on GitHub for the full release notes.") }
+    desk.Updater {
+        phase, version: status.version.clone(), filename: status.filename.clone(), bytes: status.bytes,
+        notes: move notes, status: status.detail.clone(),
+    }
+}
+
+priv fn release_highlights(notes: str) -> Vec<str> {
+    let lines = notes.lines()
+    let start: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].trim().starts_with("## What changed since ") {
+            start = i + 1
+            break
+        }
+    }
+    let highlights: Vec<str> = []
+    for i in start..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("## ") { break }
+        if plain_release_bullet(line) is .Some(bullet) {
+            highlights.push(bullet.clone())
+            if highlights.len() == 4 { break }
+        }
+    }
+    highlights
+}
+
+priv fn plain_release_bullet(line: str) -> Option<str> {
+    if !line.starts_with("- ") { return .None }
+    let text = std.bytes.Bytes.with_capacity(line.len())
+    let i: u64 = 2
+    while i < line.len() {
+        let byte = line.byte(i)
+        let next = if i + 1 < line.len() { line.byte(i + 1) } else { 0 }
+        if byte == 92 && release_escape(next) {
+            text.push_byte(next)
+            i += 2
+            continue
+        }
+        if byte == 93 && next == 40 { return .None }
+        if byte == 42 && next == 42 {
+            i += 2
+            continue
+        }
+        if byte != 96 { text.push_byte(byte) }
+        i += 1
+    }
+    let summary = text.to_str() ?? ""
+    if summary.trim().is_empty() { return .None }
+    .Some(summary.clone())
+}
+
+priv fn release_escape(byte: u8) -> bool {
+    match byte {
+        92 | 96 | 42 | 95 | 91 | 93 | 60 | 62 => true,
+        _ => false,
+    }
+}
+
+pub fn sync_broadcast(mut meta: reports.Metadata, data: gateway.Broadcast, detected: bool) {
+    meta.context.broadcast_source = gateway.mic_name(data)
+    meta.broadcast = data.transport.clone()
+    meta.broadcast_detected = detected
+    meta.broadcast_mix = .Some(data.through_mix())
+    let mic = network_field(data.state, "microphone")
+    meta.broadcast_noise_removal = network_field(network_field(mic, "noise_removal"), "enabled").as_bool() ?? false
+}

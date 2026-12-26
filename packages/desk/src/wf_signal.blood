@@ -1,0 +1,311 @@
+namespace desk
+
+fn signal(s: State, local: Local, mut v: ui.View<Msg>) {
+    let .Some(i) = selected_input(s, local.input) else {
+        v.row("emptySignal", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            let empty = panel(mut v, fixed(320.0), .Fill)
+            v.col("emptySignalCheck", ui.Box { justify: .Center, ..empty }) { mut v =>
+                heading(mut v, "Add an input to check its signal")
+                btn(mut v, "signalFirstCall", "First call", INK, .Fill, .Go(.Setup))
+                note(mut v, "intro", "Add a microphone or app in Mixer, or run the self-test without audio hardware.")
+                btn(mut v, "emptyOpenMixer", "Open Mixer", CORAL, .Fill, .Go(.Mixer))
+            }
+            wf_self_test_report(s, false, mut v)
+        }
+        return
+    }
+    if local.signal_report {
+        wf_self_test_report(s, true, mut v)
+        return
+    }
+    v.col("signalCheck", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        wf_self_test_strip(s, mut v)
+        v.row("signalTrace", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            wf_signal_sources(s, i, mut v)
+            wf_signal_path(s, s.session.inputs[i], mut v)
+            wf_signal_outputs(s, local, i, mut v)
+        }
+    }
+}
+
+priv fn wf_self_test_status(s: State) -> (str, u32) {
+    if s.checks.is_empty() { return ("NOT RUN", MUTED) }
+    let passed: u64 = 0
+    for check in s.checks { if check.passed { passed += 1 } }
+    if passed == s.checks.len() { ("PASS $passed/${s.checks.len()}", MINT) }
+    else { ("FAIL ${s.checks.len() - passed}/${s.checks.len()}", CORAL) }
+}
+
+priv fn wf_self_test_strip(s: State, mut v: ui.View<Msg>) {
+    let (badge, tone) = wf_self_test_status(s)
+    let style = v.style(ui.Style { bg: .Some(color(PANEL)), border: .Some(color(EDGE)), border_w: 1.0, radius: 10.0 })
+    v.row("selfTestStrip", ui.Box { h: fixed(46.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
+        wf_text(mut v, "caption", "SELF-TEST", 11.0, MUTED, .Hug)
+        wf_value(mut v, "status", badge, tone)
+        note(mut v, "summary", if s.checks.is_empty() { "Verify DSP chain, sends, mute, solo, gain & limiters · No hardware verified" }
+            else if tone == MINT { "In-memory DSP & bus mix verified · No hardware verified" }
+            else { "One or more in-memory checks failed · Open report for details" })
+        if !s.checks.is_empty() { btn(mut v, "viewSelfTest", "View report", INK, .Hug, .SignalReport(true)) }
+        btn(mut v, "runSelfTest", "Run self-test", INK, .Hug, .SignalRun)
+    }
+}
+
+priv fn wf_self_test_report(s: State, closable: bool, mut v: ui.View<Msg>) {
+    let (badge, tone) = wf_self_test_status(s)
+    let layout = panel(mut v, .Fill, .Fill)
+    v.col("selfTestReport", layout) { mut v =>
+        v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            wf_text(mut v, "title", "Audio self-test", 19.0, INK, .Hug)
+            wf_value(mut v, "status", badge, tone)
+            wf_space(mut v, "remaining")
+            btn(mut v, "runSelfTest", "Run self-test", CORAL, .Hug, .SignalRun)
+            if closable { btn(mut v, "closeSelfTest", "Back to signal", INK, .Hug, .SignalReport(false)) }
+        }
+        let limit = wf_card(mut v, false, false, 10.0, 4.0)
+        v.col("limitation", limit) { mut v =>
+            wf_value(mut v, "heading", "LIMITATION · NO HARDWARE VERIFIED", WF_AMBER)
+            note(mut v, "text", "The checks run in memory. They do not verify your microphone, headphone output, drivers or call app.")
+        }
+        v.scroll("self-test-checks", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            if s.checks.is_empty() {
+                body(mut v, "intro", "Run a deterministic in-memory check of Faderbird's audio engine.")
+                note(mut v, "checks", "Tests silence floor, voice DSP chain (HPF, gate, EQ, compressor, limiter), send routing, input/send/bus gain, mute, solo isolation, bus summing, loudness, and stereo ceiling limiting.")
+                note(mut v, "privacy", "No live routing, recording, audio devices, drivers, VST3 plugins, or network calls are touched.")
+            }
+            for check in s.checks {
+                let box = wf_card(mut v, false, false, 10.0)
+                v.row("selfTestCheck_${check.name}", ui.Box { align: .Center, ..box }) { mut v =>
+                    wf_value(mut v, "status", if check.passed { "PASS" } else { "FAIL" }, if check.passed { MINT } else { CORAL })
+                    body(mut v, "name", check.name)
+                    wf_value(mut v, "result", check.result, MUTED)
+                }
+            }
+        }
+    }
+}
+
+priv fn wf_signal_sources(s: State, selected: u64, mut v: ui.View<Msg>) {
+    let left = panel(mut v, fixed(270.0), .Fill)
+    v.col("chooseInput", left) { mut v =>
+        heading(mut v, "Choose input")
+        note(mut v, "intro", "Check the raw signal, even while muted.")
+        v.scroll("check-inputs", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            for i in 0..s.session.inputs.len() {
+                let ch = s.session.inputs[i]
+                let m = input_meter(s, ch.source.id)
+                let raw = std.num.max<f64>(m.raw.left_db, m.raw.right_db)
+                let updating = s.mix is .Live && (m.capture == "Updating meters" || m.capture == "Starting")
+                let box = wf_signal_surface(mut v, i == selected, 12.0, 10.0, 9.0)
+                v.col("signalInput${ch.source.id}", box) { mut v =>
+                    v.on_click(.Input(ch.source.id.clone()))
+                    let short = wf_short(ch.source)
+                    v.describe(if i == selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, short)
+                    body(mut v, "name", if m.capture.starts_with("Backup · ") { "$short · Backup mic · ${m.capture[10..]}" } else { short.clone() })
+                    v.row("level", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        wf_level_bar(mut v, "peak", 112.0, raw)
+                        wf_space(mut v, "remaining")
+                        wf_value(mut v, "value", if ch.mute { "Muted" } else if updating { "Updating" } else { wf_db(raw) }, if ch.mute { CORAL } else { MUTED })
+                    }
+                }
+            }
+        }
+        wf_full_button(mut v, "tuneSelectedInput", "Tune selected input", false, .TuneInput(s.session.inputs[selected].source.id.clone()))
+    }
+}
+
+priv fn wf_stage(s: State, input: str, kind: mixmodel.Fx) -> StageMeter {
+    for m in s.stage_meters {
+        if m.input == input && m.effect == kind { return m.clone() }
+    }
+    StageMeter { input: input.clone(), effect: kind }
+}
+
+priv fn wf_signal_path(s: State, ch: mixmodel.Channel, mut v: ui.View<Msg>) {
+    let m = input_meter(s, ch.source.id)
+    let layout = panel(mut v, .Fill, .Fill)
+    v.col("signalPath", layout) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            heading(mut v, "Signal path")
+            wf_value(mut v, "units", "dBFS", MUTED)
+        }
+        v.scroll("check-path", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            wf_signal_level(mut v, "raw", "Raw capture", std.num.max<f64>(m.raw.left_db, m.raw.right_db))
+            wf_signal_level(mut v, "processed", "After effects & delay", std.num.max<f64>(m.processed.left_db, m.processed.right_db))
+            wf_signal_level(mut v, "audible", "After mute & solo", m.post_db)
+            divider(mut v, "effectRule")
+            wf_cap(mut v, "effectHeading", "ACTIVE EFFECTS")
+            v.row("explanation", ui.Box { align: .Center }) { mut v =>
+                note(mut v, "select", "Select an effect to tune")
+                wf_value(mut v, "inout", "IN   /   OUT", MUTED)
+            }
+            let active = false
+            for stage in ch.stages {
+                if !stage.on { continue }
+                active = true
+                let meter = wf_stage(s, ch.source.id, stage.kind)
+                let box = wf_signal_surface(mut v, false, 9.0, 10.0, 7.0)
+                v.row("effect${std.json.encode(stage.kind)}", ui.Box { h: fixed(36.0), align: .Center, ..box }) { mut v =>
+                    v.on_click(.TuneEffect(stage.kind))
+                    v.describe(0u8, mixmodel.label(stage.kind))
+                    body(mut v, "name", mixmodel.label(stage.kind))
+                    wf_value(mut v, "in", wf_db(meter.before_db, ""), CORAL)
+                    wf_value(mut v, "arrow", "→", MUTED)
+                    wf_value(mut v, "out", wf_db(meter.after_db, ""), MINT)
+                }
+            }
+            if !active { note(mut v, "bypassed", "All effects bypassed.") }
+            divider(mut v, "gainRule")
+            wf_cap(mut v, "gainHeading", "GAIN REDUCTION")
+            for kind in [mixmodel.Fx.Compress, .Limit] {
+                if mixmodel.active(ch, kind) {
+                    let reduction = wf_stage(s, ch.source.id, kind).reduction_db
+                    wf_signal_reading(mut v, "reduction${std.json.encode(kind)}", mixmodel.label(kind), "${wf_decimal(reduction)} dB", INK)
+                }
+            }
+        }
+    }
+}
+
+priv fn wf_signal_level(mut v: ui.View<Msg>, key: str, label: str, db: f64) {
+    v.col(key, ui.Box.col(10.0)) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            body(mut v, "label", label)
+            wf_value(mut v, "value", wf_db(db), INK)
+        }
+        wf_level_bar(mut v, "meter", 268.0, db)
+    }
+}
+
+priv fn wf_signal_reading(mut v: ui.View<Msg>, key: str, label: str, reading: str, tone: u32) {
+    v.row(key, ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        note(mut v, "name", label)
+        wf_value(mut v, "value", reading, tone)
+    }
+}
+
+priv fn wf_signal_outputs(s: State, local: Local, i: u64, mut v: ui.View<Msg>) {
+    let ch = s.session.inputs[i]
+    let selected = selected_output(s, local.output)
+    let layout = panel(mut v, fixed(344.0), .Fill)
+    v.col("outputChecks", layout) { mut v =>
+        heading(mut v, "Output checks")
+        note(mut v, "intro", "Estimates include send gain, media ducking, channel mode and output gain before summing and limiting.")
+        v.scroll("signal-buses", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            wf_why_silent(s, ch, selected, mut v)
+            let meter = input_meter(s, ch.source.id)
+            for n in 0..meter.notes.len() { wf_text(mut v, "note$n", meter.notes[n], 13.0, WF_AMBER) }
+            if meter.notes.is_empty() && s.mix is .Standby { wf_text(mut v, "standby", "Start the mix for live readings.", 13.0, WF_AMBER) }
+            if s.session.outputs.is_empty() { note(mut v, "noOutputs", "No outputs configured.") }
+            for j in 0..s.session.outputs.len() { wf_signal_bus(s, ch, j, selected == .Some(j), mut v) }
+        }
+        wf_full_button(mut v, "editRouting", "Edit routing", false, .OpenRouting)
+    }
+}
+
+priv fn wf_why_silent(s: State, ch: mixmodel.Channel, selected: Option<u64>, mut v: ui.View<Msg>) {
+    let device: Option<mixmodel.Device> = if selected is .Some(j) { .Some(s.session.outputs[j].device.clone()) } else { .None }
+    let id = if device is .Some(d) { d.id.clone() } else { "" }
+    let route = wf_route(s, ch.source.id, id)
+    let status = if route is .Some(path) {
+        if path.diagnosis == "Route open" { "Signal passing" } else { path.diagnosis.clone() }
+    } else if selected is .Some(j) {
+        let fallback = why_silent(s, ch, j)
+        if fallback == "Faderbird Mic is offline" {
+            if !s.microphone.supported { "Unavailable" } else if !s.microphone.installed { "Setup needed" } else { "Offline" }
+        } else { fallback }
+    } else { "No output" }
+    let summary = if route is .Some(path) {
+        if path.summary.is_empty() { status.clone() } else { path.summary.clone() }
+    } else if selected.is_none() { "No output destination is configured yet. Add Faderbird Mic or a playback output in Routing." }
+        else if status == "Offline" { "Faderbird Mic is offline. Reconnect it or remove it in Routing before starting the mix." }
+        else if status == "Setup needed" { "Set up Faderbird Mic or remove it in Routing before starting the mix." }
+        else if status == "Unavailable" { "Faderbird Mic requires Windows. Choose a playback output in Routing." }
+        else { status.clone() }
+    let tone = if status == "Signal passing" { MINT } else if status == "Updating meters" || status == "Stopping" { MUTED } else { WF_AMBER }
+    let style = v.style(ui.Style { bg: .Some(color(0x252028)), border: .Some(color(if tone == MINT { 0x336958 } else if tone == WF_AMBER { 0x6b532e } else { EDGE })), border_w: 1.0, radius: 9.0 })
+    v.col("signalWhySilent", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0), style }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            wf_cap(mut v, "caption", "WHY SILENT?")
+            wf_value(mut v, "status", status, tone)
+        }
+        if device is .Some(d) { note(mut v, "route", "${wf_short(ch.source)}  →  ${wf_short(d)}") }
+        wf_text(mut v, "detail", summary, 13.0, INK)
+        wf_signal_fix(mut v, s, ch, status)
+    }
+}
+
+priv fn wf_signal_fix(mut v: ui.View<Msg>, s: State, ch: mixmodel.Channel, status: str) {
+    match status {
+        "Send off" => btn(mut v, "signalFixAction", "Open Mixer to review send", CORAL, .Fill, .Go(.Mixer)),
+        "Output muted" => btn(mut v, "signalFixAction", "Open Mixer to review output", CORAL, .Fill, .Go(.Mixer)),
+        "Input muted" => btn(mut v, "signalFixAction", "Open Mixer to review mute", CORAL, .Fill, .Go(.Mixer)),
+        "Solo blocked" => btn(mut v, "signalFixAction", "Open Mixer to review solos", CORAL, .Fill, .Go(.Mixer)),
+        "Gate closed" => btn(mut v, "signalFixAction", "Tune Noise gate", CORAL, .Fill, .TuneEffect(.Gate)),
+        "Chain quiet" => {
+            let meter = input_meter(s, ch.source.id)
+            for stage in ch.stages {
+                let name = mixmodel.label(stage.kind)
+                if name == meter.first_quiet_effect {
+                    btn(mut v, "signalFixAction", "Tune $name", CORAL, .Fill, .TuneEffect(stage.kind))
+                    return
+                }
+            }
+            btn(mut v, "signalFixAction", "Open Mixer to check gain", CORAL, .Fill, .Go(.Mixer))
+        }
+        "Signal passing" => btn(mut v, "signalFixAction", "Call app setup", INK, .Fill, .Guide(5)),
+        "Standby" => btn(mut v, "signalFixAction", "Open First call guide", CORAL, .Fill, .Go(.Setup)),
+        "Stopping" | "Updating meters" | "Preview quiet" => {},
+        _ => wf_full_button(mut v, "signalFixAction", "Open Routing", true, .OpenRouting),
+    }
+}
+
+priv fn wf_signal_bus(s: State, ch: mixmodel.Channel, j: u64, selected: bool, mut v: ui.View<Msg>) {
+    let bus = s.session.outputs[j]
+    let output = output_meter(s, bus.device.id)
+    let route = wf_route(s, ch.source.id, bus.device.id) ?? RouteMeter { input: ch.source.id.clone(), output: bus.device.id.clone() }
+    let label = if !route.label.is_empty() { route.label.clone() } else if s.mix is .Standby { "Standby" } else { why_silent(s, ch, j) }
+    let tone = if route.contribution_db >= -80.0 && route.passing { MINT } else if route.passing { WF_AMBER } else { MUTED }
+    let box = wf_card(mut v, selected, true, 14.0, 12.0)
+    v.col("signalBus${bus.device.id}", box) { mut v =>
+        v.on_click(.Output(bus.device.id.clone()))
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, bus.device.name)
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            body(mut v, "destination", bus.device.name)
+            wf_value(mut v, "status", label, tone)
+        }
+        wf_signal_reading(mut v, "send", "Send level · ${mode_label(bus.mode)}", "${ch.send_gain.get_cloned(j) ?? 0.0} dB", INK)
+        wf_signal_reading(mut v, "estimate", "This input · estimated", wf_db(route.contribution_db), tone)
+        wf_level_bar(mut v, "contribution", 278.0, route.contribution_db, 80.0)
+        if mixmodel.media(ch.source) && bus.duck_db > 0.0 && !input_meter(s, ch.source.id).capture.starts_with("Backup") {
+            wf_signal_reading(mut v, "media", "Media reduction", "${wf_decimal(route.duck_reduction)} dB", INK)
+        }
+        divider(mut v, "mixRule")
+        wf_cap(mut v, "full", "FULL MIX")
+        if output.offline { wf_text(mut v, "offline", "Reconnecting output.", 12.0, WF_AMBER) }
+        wf_signal_reading(mut v, "momentary", "Momentary · 400 ms", wf_optional_reading(output.loudness, "LUFS"), INK)
+        wf_signal_reading(mut v, "short", "Short term · 3 s", wf_optional_reading(output.short_loudness, "LUFS"), INK)
+        let hot = (output.true_peak ?? -100.0) >= 0.0
+        wf_signal_reading(mut v, "truePeak", "True peak · 3 s", wf_optional_reading(output.true_peak, "dBTP"), if hot { CORAL } else { INK })
+        wf_signal_reading(mut v, "limiter", "Limiter reduction", "${wf_decimal(output.protection_reduction)} dB", INK)
+        if hot || output.protection_reduction > 1.0 {
+            wf_text(mut v, "headroom", "Lower the output gain to leave more headroom.", 12.0, WF_AMBER)
+        }
+        if mixmodel.is_mixer(bus.device) && s.session.broadcast_mix {
+            divider(mut v, "broadcastRule")
+            wf_value(mut v, "broadcast", "→  NVIDIA Broadcast", MINT)
+            note(mut v, "broadcastDetail", "Readings are before NVIDIA effects.")
+        }
+    }
+}
+
+priv fn wf_optional_reading(value: Option<f64>, unit: str) -> str {
+    if value is .Some(x) { "${wf_decimal(x)} $unit" } else { "—" }
+}
+
+priv fn wf_signal_surface(mut v: ui.View<Msg>, active: bool, pad: f32, gap: f32, radius: f32) -> ui.Box {
+    let style = v.style(ui.Style {
+        bg: .Some(color(if active { RED_BG } else { RAISED })), radius,
+        hover_bg: .Some(color(0x353641)), pressed_bg: .Some(color(0x39222c))
+    })
+    ui.Box { h: .Hug, pad: ui.Insets.all(pad), gap, style }
+}

@@ -1,0 +1,40 @@
+namespace platform
+
+test "Darwin transport uses a four-byte big-endian UTF-8 payload size" {
+    let .Some(packet) = darwin_encode_frame(std.bytes.of_str("Māia"), UI_REQUEST_LIMIT) else { assert false; return }
+    assert packet[0..4] == [0u8, 0, 0, 5]
+    assert darwin_frame_size(packet[0..4], UI_REQUEST_LIMIT) == .Some(5)
+    assert std.text.from_utf8_slice(packet[4..packet.len()])? == "Māia"
+}
+
+test "Darwin framing rejects truncated, empty and oversized frame lengths" {
+    assert darwin_frame_size([0, 0, 0], UI_REQUEST_LIMIT).is_none()
+    assert darwin_frame_size([0, 0, 0, 0], UI_REQUEST_LIMIT).is_none()
+    assert darwin_frame_size([0, 0, 64, 0], UI_REQUEST_LIMIT) == .Some(UI_REQUEST_LIMIT)
+    assert darwin_frame_size([0, 0, 64, 1], UI_REQUEST_LIMIT).is_none()
+    assert darwin_frame_size([0, 8, 0, 0], UI_REPLY_LIMIT) == .Some(UI_REPLY_LIMIT)
+    assert darwin_frame_size([0, 8, 0, 1], UI_REPLY_LIMIT).is_none()
+    assert darwin_encode_frame(std.bytes.of_str("abcd"), 3).is_none()
+    assert darwin_encode_frame([], UI_REQUEST_LIMIT).is_none()
+}
+
+test "Darwin address uses sun_len and rejects paths that won't fit" {
+    let address = darwin_address("/test/ui")?
+    assert address == [11u8, 1, 47, 116, 101, 115, 116, 47, 117, 105, 0]
+    let path = "/"
+    for _ in 0..102 { path.push("a") }
+    assert darwin_address(path)?.len() == 106
+    path.push("a")
+    assert (try darwin_address(path)).is_err()
+    assert (try darwin_address("relative")).is_err()
+    assert (try darwin_address("/nul\0byte")).is_err()
+}
+
+test "Darwin request decoder accepts a complete frame and rejects invalid JSON" {
+    let request = UiRequest { operation: "set", selector: "name", key: "Fader", value: "42" }
+    let json = std.json.encode(request)
+    let .Some(packet) = darwin_encode_frame(std.bytes.of_str(json), UI_REQUEST_LIMIT) else { assert false; return }
+    let .Some(parsed) = decode_ui_request(packet[4..packet.len()]) else { assert false; return }
+    assert parsed.operation == "set" && parsed.selector == "name" && parsed.key == "Fader" && parsed.value == "42"
+    assert decode_ui_request([255u8]).is_none()
+}

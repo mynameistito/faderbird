@@ -1,0 +1,546 @@
+namespace bridge
+
+pub service Desktop {
+    fn run(args: Vec<str>) -> u8
+}
+
+priv const HELP: str = r#"Faderbird CLI   •   faderbird <command> [options] [--json]
+
+  faderbird status
+  faderbird self-test                  (offline audio checks)
+  faderbird ui list                    (local desktop controls)
+  faderbird ui open                    (Windows only)
+  faderbird ui --help
+  faderbird profile list
+  faderbird devices
+  faderbird input replace --input OLD_ID --replacement NEW_ID
+  faderbird input replace --input OLD_ID --replacement NEW_ID --restore-sends true --expected-send voxarc:mic
+  faderbird check --input C1U
+  faderbird chain --input C1U
+  faderbird preset list --input C1U
+  faderbird preset save --input C1U --name "Desk mic"
+  faderbird preset apply --input C1U --name "Clear speech"
+  faderbird preset swap --input C1U
+  faderbird effect set --input C1U --effect Expand --param Release=137.5
+  faderbird input set --input C1U --gain-db -6
+  faderbird output set --output DEVICE_ID --mode mono
+  faderbird output set --output voxarc:mic --duck-db 12
+  faderbird send set --input C1U --output voxarc:mic --enabled true --gain-db -3
+  faderbird send apply '{"patches":[{"input":"INPUT_ID","output":"voxarc:mic","expected_enabled":false,"enabled":true}]}'
+  faderbird volume set --output Headphones --percent 40   (Windows)
+  faderbird broadcast status                            (Windows with NVIDIA Broadcast)
+  faderbird cli search "microphone gain"
+  faderbird schema effect set
+  faderbird call get_status '{}'
+
+Use --help after a command for its exact schema. Use --json for scripts.
+Use --param 'Low gain=-1.5' for spaced names. Repeat --param as needed.
+Replacement disables sends by default. To restore, review status --json first.
+Repeat --expected-send for every active destination ID on the old input.
+Use an ID or unique name for input and output. Raw calls, send apply and output mode changes
+require exact IDs from status --json. Modes are stereo, mono and swap.
+Use a single dash in place of a JSON object to read it from stdin.
+Use shell for a connected session. Type exit to leave.
+
+Commands                 MCP tool"#
+
+priv const UI_HELP: str = r#"faderbird ui list | press SELECTOR | set SELECTOR VALUE | focus SELECTOR | scroll SELECTOR
+Use a selector returned by faderbird ui list or name:LABEL for an exact, unique accessible name.
+Open one Faderbird window first. On Windows, faderbird ui open starts or restores it.
+On Linux, enable accessibility in the desktop session and install the AT-SPI runtime (libatspi.so.0 and at-spi2-core).
+On macOS, grant Accessibility permission to the command or its terminal in System Settings."#
+
+priv const TEST_HELP: str = "faderbird self-test   Run the offline audio checks without opening devices or MCP."
+
+priv fn option(args: Vec<str>, idx: u64) -> str {
+    args.get_cloned(idx) ?? ""
+}
+
+priv fn split_once(value: str, separator: str) -> Option<(str, str)> {
+    let at = value.find(separator) catch { std.NotFound { .. } => return .None }
+    .Some((value[0..at].clone(), value[at + separator.len()..].clone()))
+}
+
+priv fn words(input: str) -> Vec<str> {
+    let output: Vec<str> = []
+    let word = ""
+    for char in input.chars() {
+        if std.text.is_whitespace(char) {
+            if !word.is_empty() {
+                output.push(std.mem.take(mut word))
+            }
+        } else {
+            std.text.push_char(mut word, char)
+        }
+    }
+    if !word.is_empty() {
+        output.push(word)
+    }
+    output
+}
+
+priv fn shell_words(input: str) -> Vec<str> fails { Error } {
+    let result: Vec<str> = []
+    let word = ""
+    let quote = std.text.Char(0)
+    let escape = false
+    let active = false
+    for char in input.chars() {
+        if escape {
+            if quote == 34 && char != 34 && char != 36 && char != 92 && char != 96 && char != 10 {
+                std.text.push_char(mut word, std.text.Char(92))
+            }
+            if char != 10 {
+                std.text.push_char(mut word, char)
+            }
+            escape = false
+        } else if char == 92 && quote != 39 {
+            escape = true
+            active = true
+        } else if quote != 0 {
+            if char == quote {
+                quote = std.text.Char(0)
+            } else {
+                std.text.push_char(mut word, char)
+            }
+        } else if char == 34 || char == 39 {
+            quote = char
+            active = true
+        } else if std.text.is_whitespace(char) {
+            if active {
+                result.push(std.mem.take(mut word))
+                active = false
+            }
+        } else if char == 35 && !active {
+            break
+        } else {
+            active = true
+            std.text.push_char(mut word, char)
+        }
+    }
+    if quote != 0 || escape {
+        fail problem("Check the quotes in your command.")
+    }
+    if active {
+        result.push(word)
+    }
+    result
+}
+
+priv fn parse_or_text(value: str) -> std.json.Value {
+    std.json.Value.parse(value) ?? text(value)
+}
+
+priv fn enum_flag(options: std.json.Value, raw: str) -> std.json.Value {
+    let needle = std.text.ascii_lower_str(raw)
+    for i in 0..options.len() {
+        let entry = item(options, i)
+        if entry.is_str() && std.text.ascii_lower_str(entry.as_str() ?? "") == needle {
+            return entry
+        }
+    }
+    text(raw)
+}
+
+priv fn set_group(mut args: std.json.Value, props: std.json.Value, key: str, raw: str) fails { Error } {
+    let name = if key == "param" { "parameters" } else { "controls" }
+    if !field(props, name).is_object() {
+        fail problem("This command does not support --$key")
+    }
+    let .Some((label, value)) = split_once(raw, "=") else { fail problem("Expected name=value") }
+    if label.is_empty() || value.is_empty() {
+        fail problem("Expected name=value")
+    }
+    let group = field(args, name)
+    if group.is_null() {
+        group = object()
+    }
+    let .Object { keys, .. } = group else {
+        fail problem("Duplicate or invalid --$key")
+    }
+    let needle = std.text.ascii_lower_str(label)
+    for candidate in keys.view_of() {
+        if (key == "param" && std.text.ascii_lower_str(candidate) == needle) || candidate == label {
+            fail problem("Duplicate or invalid --$key")
+        }
+    }
+    set(mut group, label, parse_or_text(value))
+    set(mut args, name, group)
+}
+
+priv fn set_expected_send(mut args: std.json.Value, props: std.json.Value, raw: str) fails { Error } {
+    if !field(props, "expected_sends").is_object() {
+        fail problem("This command does not support --expected-send")
+    }
+    if raw.is_empty() {
+        fail problem("Expected a destination ID")
+    }
+    let sends = field(args, "expected_sends")
+    if !has(args, "expected_sends") {
+        sends = array()
+    }
+    if !sends.is_array() {
+        fail problem("Expected an array of destination IDs")
+    }
+    for i in 0..sends.len() {
+        if item(sends, i).as_str() == .Some(raw.clone()) {
+            fail problem("Duplicate --expected-send")
+        }
+    }
+    append(mut sends, text(raw))
+    set(mut args, "expected_sends", sends)
+}
+
+priv fn decode_flag(key: str, raw: str, prop: std.json.Value) -> std.json.Value fails { Error } {
+    let ty = field(prop, "type")
+    let options = field(prop, "enum")
+    if key == "mode" {
+        for i in 0..options.len() {
+            if item(options, i).as_str() == .Some(raw.clone()) {
+                return text(raw)
+            }
+        }
+        fail problem("Expected --mode stereo, mono or swap")
+    }
+    if options.is_array() {
+        return enum_flag(options, raw)
+    }
+    if ty.as_str() == .Some("string") {
+        return text(raw)
+    }
+    if ty.is_array() {
+        for i in 0..ty.len() {
+            if item(ty, i).as_str() == .Some("string") {
+                return text(raw)
+            }
+        }
+    }
+    parse_or_text(raw)
+}
+
+pub fn cli_flags(schema: std.json.Value, args: Vec<str>) -> std.json.Value fails { Error } {
+    let props = field(schema, "properties")
+    let result = object()
+    let i: u64 = 0
+    while i < args.len() {
+        let opt = option(args, i)
+        i += 1
+        if !opt.starts_with("--") {
+            fail problem("Expected --option value or one JSON object")
+        }
+        let body = opt[2..].clone()
+        let (flag_name, raw) = match split_once(body, "=") {
+            .Some(pair) => pair,
+            .None => {
+                if i >= args.len() {
+                    fail problem("Missing flag value")
+                }
+                let value = option(args, i)
+                i += 1
+                (body.clone(), value)
+            }
+        }
+        let key = flag_name.replace("-", "_")
+        match key {
+            "expected_send" => set_expected_send(mut result, props, raw)?,
+            "param" | "control" => set_group(mut result, props, key, raw)?,
+            _ => {
+                let property = field(props, key)
+                if !property.is_object() {
+                    fail problem("Unknown flag --$flag_name. Try --help")
+                }
+                if has(result, key) {
+                    fail problem("Repeated flag --$flag_name")
+                }
+                set(mut result, key, decode_flag(key, raw, property)?)
+            }
+        }
+    }
+    result
+}
+
+priv fn print_json(value: std.json.Value, compact: bool) needs { std.sys.Stdio } fails { Error } {
+    let json = value.encode()
+    let output = if compact { json.clone() } else { std.json.format_pretty(json) ?? json.clone() }
+    write_line(output)?
+}
+
+priv fn print_help() needs { std.sys.Stdio } fails { Error } {
+    write_line(HELP)?
+    for tool in catalog() {
+        let command = padded(tool.command, 24)
+        write_line("  $command ${tool.name}")?
+    }
+}
+
+priv struct SearchRow {
+    score: u64,
+    order: u64,
+    item: std.json.Value
+}
+
+priv fn search(args: Vec<str>, compact: bool) needs { std.sys.Stdio } fails { Error } {
+    let query = std.text.lower(std.text.join(args, " "))
+    let terms = words(query)
+    let found: Vec<SearchRow> = []
+    for tool in catalog() {
+        let haystack = std.text.lower("${tool.command} ${tool.wire}")
+        let score: u64 = 0
+        for term in terms {
+            if haystack.contains(term) {
+                score += 1
+            }
+        }
+        if query.is_empty() || score > 0 {
+            let wire = std.json.Value.parse(tool.wire) ?? .Null
+            let row = object()
+            set(mut row, "command", text(tool.command))
+            set(mut row, "tool", field(wire, "name"))
+            set(mut row, "description", field(wire, "description"))
+            let order = found.len()
+            found.push(SearchRow { score, order, item: row })
+        }
+    }
+    found.sort_by { a, b =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else { a.order.cmp(b.order) }
+    }
+    let result = array()
+    let count = if query.is_empty() { found.len() } else { std.num.min(found.len(), 5) }
+    for i in 0..count {
+        append(mut result, found[i].item.clone())
+    }
+    print_json(result, compact)?
+}
+
+priv fn prefix(args: Vec<str>, command: Vec<str>) -> bool {
+    if args.len() < command.len() {
+        return false
+    }
+    for i in 0..command.len() {
+        if option(args, i) != option(command, i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn command(args: Vec<str>, raw: bool) -> (std.json.Value, u64) fails { Error } {
+    for tool in catalog() {
+        if option(args, 0) == tool.name {
+            return (std.json.Value.parse(tool.wire) ?? .Null, 1)
+        }
+        let aliases = words(tool.command)
+        if !raw && prefix(args, aliases) {
+            return (std.json.Value.parse(tool.wire) ?? .Null, aliases.len())
+        }
+    }
+    fail problem("Unknown command. Try 'help' or 'search microphone'.")
+}
+
+priv fn input_json(raw: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail problem("Quote the JSON object or use command flags")
+    }
+}
+
+priv fn arguments(schema: std.json.Value, args: Vec<str>, interactive: bool)
+    -> std.json.Value needs { std.sys.Stdio } fails { Error } {
+    let first = option(args, 0)
+    if first.starts_with("{") || first == "-" {
+        if args.len() != 1 {
+            fail problem("Pass a single JSON object")
+        }
+        if first == "-" {
+            if interactive {
+                fail problem("Use inline JSON in the interactive prompt")
+            }
+            let buffer = std.sys.Stdio.read_all_bytes(LIMIT + 1) catch {
+                std.sys.IoError { .. } => fail problem("Could not read JSON from stdin")
+            }
+            if buffer.len() > LIMIT {
+                fail problem("Invalid or oversized JSON request")
+            }
+            return std.json.Value.parse_bytes(buffer.view_of()) catch {
+                std.json.Bad { .. } => fail problem("Expected a JSON object")
+            }
+        }
+        return input_json(first)?
+    }
+    cli_flags(schema, args)?
+}
+
+priv fn tool_call(path: str, name: str, args: std.json.Value) -> std.json.Value
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } fails { Error } {
+    let key = quoted(name)
+    let payload = args.encode()
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":$key,\"arguments\":$payload}}"
+    let reply = match parse_rpc(request) {
+        .Call(call) => forward_tool_call(path, request, call.id),
+        .Reply(error) => error,
+        .Notification => fail problem("Unexpected response")
+    }
+    let response = std.json.Value.parse(reply) ?? .Null
+    let error = field(response, "error")
+    if error.is_object() {
+        fail problem(field(error, "message").as_str() ?? "MCP error")
+    }
+    let result = field(response, "result")
+    if flag(result, "isError") {
+        fail problem(field(item(field(result, "content"), 0), "text").as_str() ?? "Tool failed")
+    }
+    field(result, "structuredContent")
+}
+
+priv fn check_restore_schema(path: str)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } fails { Error } {
+    let message = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#
+    let reply = forward(path, message, "1") catch {
+        Error { .. } => fail problem(OFFLINE)
+    }
+    let response = std.json.Value.parse(reply) ?? .Null
+    let tools = field(field(response, "result"), "tools")
+    for i in 0..tools.len() {
+        let tool = item(tools, i)
+        if string(tool, "name") == "replace_input" && field(field(field(tool, "inputSchema"), "properties"), "expected_sends").is_object() {
+            return
+        }
+    }
+    fail problem("Update Faderbird before restoring sends. This server cannot check reviewed destinations.")
+}
+
+priv fn normal_name(name: str) -> str {
+    let normalized = ""
+    for char in name.chars() {
+        if std.text.is_alphanumeric(char) {
+            std.text.push_char(mut normalized, std.text.lower_char(char))
+        }
+    }
+    normalized
+}
+
+priv fn find_device(devices: Vec<std.json.Value>, query: str) -> str fails { Error } {
+    for device in devices {
+        if field(device, "id").as_str() == .Some(query.clone()) {
+            return query.clone()
+        }
+    }
+    let needle = normal_name(query)
+    if needle.is_empty() {
+        fail problem("Specify a device")
+    }
+    let match_id: Option<str> = .None
+    for device in devices {
+        if normal_name(string(device, "name")).contains(needle) {
+            if match_id.is_some() {
+                fail problem("Ambiguous device. Specify its full ID.")
+            }
+            match_id = .Some(field(device, "id").as_str() ?? "")
+        }
+    }
+    let .Some(id) = match_id else { fail problem("No matching device. Use status --json or devices.") }
+    if id.is_empty() {
+        fail problem("Missing ID")
+    }
+    id
+}
+
+priv fn needs_resolution(query: std.json.Value) -> bool {
+    let .Some(id) = query.as_str() else { return false }
+    id != "none" && !id.starts_with("{") && !id.contains(":")
+}
+
+priv fn devices_for(response: std.json.Value, name: str, side: str, discovery: bool) -> Vec<std.json.Value> fails { Error } {
+    let keys: Vec<str> = if discovery && side == "input" {
+        ["microphones", "applications", "paused_applications", "loopbacks"]
+    } else if discovery {
+        ["playback"]
+    } else if side == "input" {
+        ["inputs"]
+    } else {
+        ["outputs"]
+    }
+    let devices: Vec<std.json.Value> = []
+    for list in keys {
+        let values = field(response, list)
+        if !discovery && !values.is_array() {
+            fail problem("Missing mixer devices")
+        }
+        for i in 0..values.len() {
+            devices.push(item(values, i))
+        }
+    }
+    let mic = field(response, "virtual_microphone")
+    if name == "add_output" && mic.is_object() {
+        devices.push(mic)
+    }
+    devices
+}
+
+priv fn resolve(path: str, name: str, mut args: std.json.Value)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } fails { Error } {
+    if name == "set_sends" || (name == "set_output" && has(args, "mode")) {
+        return
+    }
+    let input = field(args, "input")
+    let output = field(args, "output")
+    if !needs_resolution(input) && !needs_resolution(output) {
+        return
+    }
+    let discover = name == "add_input" || name == "add_output" || name == "set_echo_reference" || name == "set_playback_volume"
+    let response = tool_call(path, if discover { "list_devices" } else { "get_status" }, object())?
+    for side in ["input", "output"] {
+        let query = field(args, side)
+        if needs_resolution(query) {
+            let devices = devices_for(response, name, side, discover)?
+            let id = find_device(devices, query.as_str() ?? "")?
+            set(mut args, side, text(id))
+        }
+    }
+}
+
+priv fn execute(path: str, args: Vec<str>, interactive: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, ProtectData, std.Unsafe } fails { Error } {
+    let compact = args.contains("--json")
+    let words: Vec<str> = []
+    for arg in args {
+        if arg != "--json" {
+            words.push(arg.clone())
+        }
+    }
+    let cmd = option(words, 0)
+    if words.is_empty() || ((cmd == "help" || cmd == "--help" || cmd == "-h") && words.len() == 1) {
+        print_help()?
+        return 0
+    }
+    if cmd == "tools" || cmd == "list" || cmd == "search" || (cmd == "cli" && option(words, 1) == "search") {
+        let start: u64 = if cmd == "cli" { 2 } else { 1 }
+        search(words.slice(start, words.len()), compact)?
+        return 0
+    }
+    let schema = cmd == "schema"
+    let raw = cmd == "call"
+    let help = cmd == "help" || words.contains("--help") || words.contains("-h")
+    let start: u64 = if schema || raw || cmd == "help" { 1 } else { 0 }
+    let (tool, count) = command(words.slice(start, words.len()), raw)?
+    if schema || help {
+        print_json(tool, compact)?
+        return 0
+    }
+    let input_schema = field(tool, "inputSchema")
+    let name = string(tool, "name")
+    let params = arguments(input_schema, words.slice(start + count, words.len()), interactive)?
+    if !params.is_object() {
+        fail problem("Expected a JSON object")
+    }
+    if name == "replace_input" && flag(params, "restore_sends") {
+        check_restore_schema(path)?
+    }
+    if !raw {
+        resolve(path, name, mut params)?
+    }
+    let result = tool_call(path, name, params)?
+    report(name, result, compact)?
+    0
+}

@@ -10,7 +10,11 @@ Mix your microphone, music and desktop audio for calls or streams. Send a differ
 
 [Download Faderbird](https://github.com/mynameistito/faderbird/releases/latest) · [Release notes](https://github.com/mynameistito/faderbird/releases) · [First call](#first-call) · [Troubleshooting](#find-a-silent-or-distorted-signal) · [Developer guide](#development-and-delivery)
 
-Faderbird starts in standby on first launch. Later launches resume a previously running mix. Faderbird does not record audio to disk. The native desktop app uses Rust and [Rune](https://github.com/anomalyco/rune). It processes 48 kHz stereo audio in 10 ms blocks.
+Faderbird starts in standby on first launch and resumes a previously running mix on later launches. Audio stays in memory. The native [Blood](https://blood-lang.org/) mixer processes 48 kHz stereo in 10 ms blocks.
+
+![Faderbird mixer with two microphone channels, independent sends and output faders](assets/mixer.png)
+
+This checkout uses a pre-alpha Blood toolchain. The [latest published installer](https://github.com/mynameistito/faderbird/releases/latest) may predate the migration. For this version, [build from source](#development-and-delivery) or use a test installer from the corresponding pull request.
 
 ## Install
 
@@ -62,7 +66,7 @@ If setup was interrupted, reopen Faderbird from Start or Applications. You can r
 
 | Feature | Windows | macOS and Linux |
 | --- | --- | --- |
-| Rune desktop, per-input effects, monitoring, output buses and send levels | WASAPI | Experimental CPAL backend |
+| Native desktop, per-input effects, monitoring, output buses and send levels | WASAPI | Experimental Core Audio and ALSA backends |
 | MCP over local HTTP and CLI | Yes | Experimental |
 | App capture, speaker loopback, master device volume, echo reference, global push keys | Yes | Use system tools |
 | Faderbird Mic | USBip and USB Audio Class 2 | Optional PipeWire launcher on Linux, external virtual device on macOS |
@@ -93,15 +97,21 @@ If Windows still lists Faderbird Mic after the USBip connection ends, choose **S
 
 **On Linux with PipeWire (experimental)**
 
-The DEB includes `faderbird-pipewire`. On Ubuntu with PipeWire and its PulseAudio service running, install the client tools with `sudo apt install python3 pulseaudio-utils libasound2-plugins`. Close Faderbird first and keep your usual headphones or speakers selected as the system output.
+The DEB includes `faderbird-pipewire`. On Ubuntu with PipeWire and its PulseAudio service running, install the client tools with `sudo apt install pulseaudio-utils libasound2-plugins`. Close Faderbird first and keep your usual headphones or speakers selected as the system output.
 
 1. Start playback in the apps you want to mix. Run `faderbird-pipewire list` to see playback stream IDs, channel volumes and names. IDs can change when playback restarts.
 2. Optionally run `faderbird-pipewire volume 56 65` to set stream 56 to 65%. This changes system stream volume and stays in effect after exit.
-3. Run `faderbird-pipewire run 56 61` with your own IDs, or omit the IDs for a mic-only session. Selected streams leave their usual outputs and share one **Faderbird Apps** input. Leave call playback out to avoid echo.
+3. Run `faderbird-pipewire run 56 61` with your own IDs, or omit the IDs for a mic-only session. Selected streams leave their usual outputs and share one **Faderbird Apps** input. Leave call playback out to avoid echo. If the launcher cannot confirm every move, it attempts to restore the streams it moved and exits. Run `faderbird-pipewire list` again to check the IDs.
 4. In **Routing**, add **Faderbird Apps** and/or your physical mic as inputs and **Faderbird Mix** as the output. Enable the desired sends in **Mixer** and choose **Start mix**. Add a separate headphone send to hear the apps locally.
 5. Select **Faderbird_Mic** in your call app and test it. Keep the terminal open. Quitting Faderbird removes the temporary devices and attempts to return each still-routed stream to its previous output. **Stop mix** alone leaves the devices connected.
 
 The launcher adds temporary devices to Faderbird’s ALSA configuration. Keep your headphones or speakers connected. If PipeWire switches the default output to a bridge device, the launcher closes Faderbird to limit unintended sharing. Audio can pass through during the switch. If the launcher is forcibly killed and devices remain, log out and back in to reset the session.
+
+**Faderbird Apps** requests a 50 ms capture buffer and can wait one extra 10 ms block at startup. **Faderbird Mix** requests a 60 ms playback buffer and starts with 30 ms of silence to cover short scheduling delays. This queues 20 ms more audio than before. Physical devices keep their usual buffers, and PipeWire still chooses the session’s processing interval.
+
+When **Faderbird Apps** and **Faderbird Mix** are the only devices in the mix, Faderbird can wait up to 10 ms for a late fragment. After a short scheduling delay it catches up using fresh audio already in the input buffer. If the input stalls, the mixer sends silence until audio returns.
+
+On systems using Mesa software rendering, the launcher defaults to one rendering worker for the Faderbird window to leave CPU time for audio. It respects an existing `LP_NUM_THREADS` setting.
 
 **On macOS or Linux with an existing virtual device**
 
@@ -204,7 +214,7 @@ You can also run the desktop executable directly.
 **From a source checkout**
 
 ```powershell
-cargo run --locked --bin faderbird -- --self-test
+./target/release/faderbird.exe --self-test
 ```
 
 </details>
@@ -278,7 +288,7 @@ On Windows, **App audio** lists active playback sessions. Helpers with the same 
 
 Add headphones and enable selected sends for monitoring. Keep speaker monitoring off to prevent acoustic feedback. For a call, leave the call app off the outgoing mic mix. This is mix-minus. App capture copies a running process tree's playback without changing its Windows playback destination. App sources are session-only and start with sends off.
 
-Faderbird serves one capture-only stereo USB Audio Class 2 microphone on loopback. The [USB/IP server](src/microphone/usbip.rs) accepts a single connection for the local controller. The [device profile](src/microphone/uac2.rs) defines the USB identity, controls and fixed 48 kHz stereo format. Both ship inside Faderbird. Faderbird connects directly to the signed usbip-win2 0.9.8.1 controller. Windows uses its built-in USB audio class driver. Closing the local connection releases the one-shot attachment without launching usbip.exe during shutdown. No VB-CABLE device is needed. Existing playback devices, including cables, remain optional destinations. USBip is a shared system driver and stays installed when Faderbird closes.
+Faderbird serves one capture-only stereo USB Audio Class 2 microphone on loopback. The [USB/IP server](packages/virtualmic/src/usbip.blood) accepts a single connection for the local controller. The [device profile](packages/virtualmic/src/uac2.blood) defines the USB identity, controls and fixed 48 kHz stereo format. Both ship inside Faderbird. Faderbird connects directly to the signed usbip-win2 0.9.8.1 controller. Windows uses its built-in USB audio class driver. Closing the local connection releases the one-shot attachment without launching usbip.exe during shutdown. No VB-CABLE device is needed. Existing playback devices, including cables, remain optional destinations. USBip is a shared system driver and stays installed when Faderbird closes.
 
 </details>
 
@@ -309,7 +319,7 @@ Only connect trusted clients. They can start the mix, unmute inputs and send aud
 
 ## Control Faderbird over MCP
 
-Open **Settings → MCP** in Faderbird. The server starts on `http://127.0.0.1:47381/mcp`. Enter a port from 1024 through 65535 and choose **Apply port**. If the port is busy, the existing listener stays active. **Stop server** stops the listener immediately. If Faderbird cannot save that choice, it warns that the server may start again when the app reopens. Use **Retry saving stop** or `faderbird ui press retrySavingStop` after the file is writable. Changing ports or stopping MCP leaves audio running.
+Open **Settings → MCP** in Faderbird. The server starts on `http://127.0.0.1:47381/mcp`. Enter a port from 1024 through 65535 and choose **Apply port**. If the port is busy, the existing listener stays active. **Stop server** stops the listener immediately. If Faderbird cannot save that choice, it warns that the server may start again when the app reopens. Use **Retry saving stop** or `faderbird ui press "name:Retry saving stop"` after the file is writable. Changing ports or stopping MCP leaves audio running.
 
 - **Local stdio clients** can launch `%LOCALAPPDATA%\Programs\Faderbird\Faderbird.exe` with the single argument `--mcp-stdio`. Expand the path for clients that require an absolute filename. This mode serves tool discovery without opening a second window. Each call reads the current port and key. Leave the desktop app running.
 - **Streamable HTTP clients** can use **Copy URL** and **Copy key**. Use the key as a bearer token in the Authorization header. Update these clients after changing the port or choosing **Replace key**. The server accepts native clients only, rejects requests with an Origin header and uses stateless JSON responses. It does not open an event stream.
@@ -412,15 +422,17 @@ The `--input` and `--output` flags accept exact device IDs or unambiguous parts 
 
 ### Local desktop controls
 
-Run `faderbird ui list` to read the open Faderbird window’s accessible controls as JSON. This works with MCP stopped. Use the CLI from the same installation as the window. In `faderbird shell`, omit the leading `faderbird`.
+Run `faderbird ui list` to read the open window’s controls as JSON. This works with MCP stopped. Use the CLI from the same installation as the window. In `faderbird shell`, omit the leading `faderbird`.
 
-- **Windows** uses UI Automation. Run `faderbird ui open` to restore the tray window or launch Faderbird normally if closed. Wait for the window before listing controls. No other UI command starts the app.
-- **Linux (experimental)** requires an open window in your desktop session with AT-SPI enabled. On Ubuntu, the optional packages are `python3-gi`, `gir1.2-atspi-2.0` and `at-spi2-core`. The helper uses `/usr/bin/python3` in isolated mode. A virtual environment does not supply these bindings.
-- **macOS (experimental)** requires an open Faderbird window. In **System Settings → Privacy & Security**, allow the terminal or other host you trust to use **Accessibility** and **Automation → System Events** when prompted. The helper uses the system’s `osascript`.
+The CLI reports faders as sliders and accepts numeric values. Windows screen readers may announce a fader track as a button. Use the adjacent value field for exact keyboard entry.
+
+- **Windows** supports `faderbird ui open` to restore the tray window or launch Faderbird if it is closed. Wait for the window before listing controls. No other UI command starts the app.
+- **Linux (experimental)** requires an open window in your desktop session. The bundled CLI connects directly to that window through a local socket.
+- **macOS (experimental)** requires an open Faderbird window. Allow the trusted host launching the CLI to use **Accessibility** under **System Settings → Privacy & Security**.
 
 | Command | Effect |
 | --- | --- |
-| `faderbird ui press ID` | Press a button or toggle a switch. For example, `faderbird ui press nav0` opens Mixer. |
+| `faderbird ui press ID` | Press a button or toggle a switch. For example, `faderbird ui press name:Mixer` opens Mixer. |
 | `faderbird ui set ID VALUE` | Set editable text, a number within a slider’s range, or a switch to `on` or `off`. |
 | `faderbird ui focus ID` | Request focus for a control. |
 | `faderbird ui scroll ID` | Scroll the control into view if the platform supports it. |
@@ -455,26 +467,57 @@ For a silent Discord mic, call `get_status` and find your microphone’s input I
 <details>
 <summary>Build, test and publish Faderbird</summary>
 
-Use Python 3.11 or newer, stable Rust with rustfmt and Clippy, and the native dependencies below. Run `python tools/preflight.py` before opening a PR. It checks release metadata, the generated notices, formatting, strict Clippy and tests. On Windows it also exercises the portable audio backend. Install [actionlint](https://github.com/rhysd/actionlint) to lint workflows locally. CI runs that check on every change.
+Use [Blood 0.0.22](https://blood-lang.org/) and the versions in [package.lock](package.lock). The app, audio backends, effects, UI, MCP server, CLI, tests and release tools are Blood packages in [one workspace](workspace.blood). The installer definitions, CI steps and compiler setup use each platform’s native tools.
 
-- `python tools/preflight.py --quick` runs the checks that require no Rust compilation.
-- `python tools/preflight.py --test` runs Clippy and tests for the current platform.
-- On x64 Windows with MSVC, run `python -B tools/check_vst3.py` after `cargo test --locked`, as **Desktop builds** does. The [VST3 helper](tools/check_vst3.py) builds the locked `vst3` crate’s gain example in a temporary directory. It runs only `dsp::tests::plugin_gain` and `dsp::tests::external_insert` there. Both must pass.
-- Before tagging, pass `--tag vX.Y.Z` with the intended version. After packaging, check the installers in `dist` with the matching option below or `--package all` for the combined download. Each installer must be 1 KiB to 512 MiB inclusive.
+- **Windows x64** needs the MSVC x64 tools, Windows SDK, Clang and lld-link. Run the commands in a developer shell. Packaging also needs Inno Setup 6.
+- **Apple silicon** needs the Xcode command line tools. The build uses Core Audio and the native macOS window host.
+- **Linux amd64** needs ALSA, Clang 19, LLD 19, the desktop development libraries and the pinned wgpu-native archive. Follow [Linux desktop setup](.github/actions/setup-linux-desktop/action.yml), including the compiler wrapper and its `BLOOD_CC` and `BLOOD_DIRECT_LD` settings. The wrapper links the pinned renderer and desktop libraries.
 
-| Preflight option | Required filename | Header |
-| --- | --- | --- |
-| `--package Windows` | `Faderbird-X.Y.Z-windows-x64-setup.exe` | PE |
-| `--package macOS` | `Faderbird-X.Y.Z-macos-arm64.pkg` | XAR |
-| `--package Linux` | `Faderbird-X.Y.Z-linux-amd64.deb` | Debian |
+Run these checks at the repository root.
+
+```sh
+blood pkg fetch
+blood check
+blood lint
+blood test --all-reaching
+```
+
+For the native suite on Windows or Linux, create `test-fixtures`, build the gain plug-in with `blood build gainfixture --emit cdylib -o test-fixtures/gain.vst3`, set `FADERBIRD_TEST_GAIN=1` in the test environment and run `blood test --all-reaching --engine native`. This exercises a real VST3 module without a third-party plug-in. See [speech processing benchmarks](packages/dsp/BENCHMARK.md) for signal measurements.
+
+### Build and verify on Windows
+
+```powershell
+New-Item -ItemType Directory -Force target/release | Out-Null
+blood build faderbird.main --release -o target/release/faderbird.exe
+blood build faderbird.cli.main --release -o target/release/faderbird-cli.exe
+blood build brand.main --release -o target/release/faderbird-brand.exe
+blood build delivery.main -o target/delivery.exe
+./target/delivery.exe preflight
+./target/delivery.exe brand-windows
+./target/release/faderbird.exe --self-test
+./target/release/faderbird-cli.exe --version
+```
+
+Keep the desktop and CLI together. To try the mixer with synthetic devices and no audio access, build `blood build desk.main -o target/desk.exe` and run `./target/desk.exe`. Use `./target/desk.exe --snap target/mixer.png mixer --1x` to save the mixer view. Substitute `tune`, `routing`, `signal` or `presets` for other views. Add `--minimum` to check the smallest supported window. See [desktop integration](packages/desk/README.md).
+
+Run `./target/delivery.exe package` to build and verify the setup EXE in `dist`. For a local developer installation, quit Faderbird and run `./Install.ps1` after building the desktop and CLI. The script invokes the Blood installer for the current user. Add `-InstallCli` to install the public command. Settings remain in `%LOCALAPPDATA%\VoxArc`.
+
+### Build on macOS and Linux
+
+```sh
+mkdir -p target/release
+blood build faderbird.main --release -o target/release/faderbird
+blood build faderbird.cli.main --release -o target/release/faderbird-cli
+blood build delivery.main -o target/delivery
+./target/delivery preflight
+./target/release/faderbird --self-test
+```
+
+On Linux, also run `blood build faderbird.pipewire.main --release -o target/release/faderbird-pipewire`. Run `./target/delivery package` to build and verify the PKG or DEB on its target OS. To recheck an existing installer, pass `Windows`, `macOS`, `Linux` or `all` to `delivery check-package`.
 
 ### Find CI results and installers
 
-The [Desktop builds](https://github.com/mynameistito/faderbird/actions/workflows/build.yml) workflow runs **Preflight** first. On ordinary pull requests, a successful preflight starts three packaging jobs and three lint and test jobs. Windows tests both audio backends in one job and runs the VST3 gain check. Open the PR run and scroll to **Artifacts** to download test installers for seven days. Windows and Linux PR installers use faster compression and can be larger than release downloads.
-
-When a PR from this repository lands on `main` via a merge commit, **Plan push builds** can reuse all seven successful results. The merged files must match the PR, the PR must have tested against the previous tip of `main`, and all six native jobs must have reported exact Rust cache hits. In that case the skipped jobs on `main` are expected. The PR run holds the test results and installers.
-
-Squash merges, rebase merges, missing checks, mismatched or duplicate native jobs and cold caches trigger a full rebuild. Changes to workflows, tooling, packaging, Cargo configuration, `build.rs`, `Install.ps1`, `assets/faderbird.rc` or `assets/brand` also trigger a full rebuild. To build fresh installers without publishing, choose **Actions → Desktop builds → Run workflow** on `main`. Release builds always run the full checks.
+[Desktop builds](.github/workflows/build.yml) runs preflight, workflow lint, platform tests and packaging. Pull request runs keep test installers under **Artifacts** for seven days. The Windows installer upgrade test runs on a disposable hosted runner. The Linux smoke test exercises the packaged desktop under Xvfb. To build fresh installers without publishing, choose **Actions → Desktop builds → Run workflow** on `main`.
 
 ### Prepare a desktop release
 
@@ -491,11 +534,11 @@ Use one override label per PR. `skip-changelog` hides the note while retaining t
 
 **Manual bump** — Open **Actions → Prepare release → Run workflow**, select `main`, then choose `patch`, `minor` or `major`. An exact version such as `0.4.2` takes priority. The override persists across merges for this release. Choose `keep` to refresh without changing the override. Choose `auto` with the version field empty to recalculate from PRs. If none qualify, the workflow closes its generated PR and clears the override. You can also use `gh workflow run prepare-release.yml --ref main -f bump=patch`.
 
-Automatic release previews run preflight and check that the notes are current. They skip native jobs when the diff contains only release notes and the exact generated version edits in the manifest, lockfile and macOS plist. To test installers before merging, run **Desktop builds** on `automation/faderbird-release` with the metadata-only option unchecked.
+Automatic release previews run preflight and check that the notes are current. They skip native jobs when the diff contains only release notes and the exact generated version edits in the Blood app manifest, app and MCP version constants and macOS plist. To test installers before merging, run **Desktop builds** on `automation/faderbird-release` with the metadata-only option unchecked.
 
 Review the version and [release notes](RELEASE.md) in the generated PR. Change the source PR titles or labels and regenerate to correct individual entries. Edit the [template](packaging/release-template.md) on main for standing guidance. Avoid committing to the generated branch. The workflow stops if it detects manual edits.
 
-**Merging the generated PR publishes the release.** The [desktop workflow](.github/workflows/build.yml) runs strict linting, tests, the native self-test and packaging on Windows, macOS and Ubuntu. After all three builds pass, it tags the merge commit and publishes the installers, SHA-256 manifest and dependency notices. If main advances before you merge, wait for the PR to refresh. Publication checks its base again and stops on stale notes. Once published, the workflow checks for any PRs merged during packaging.
+**Merging the generated PR publishes the release.** The [desktop workflow](.github/workflows/build.yml) runs linting, tests, the native self-test and packaging on Windows, macOS and Ubuntu. After all three builds pass, it tags the merge commit and publishes the installers, SHA-256 manifest and dependency notices. If main advances before you merge, wait for the PR to refresh. Publication checks its base again and stops on stale notes. Once published, the workflow checks for any PRs merged during packaging.
 
 Automatic runs of **Prepare release** wait for the current version to be fully published. The workflow rejects manual bumps until then.
 
@@ -506,48 +549,9 @@ Automatic runs of **Prepare release** wait for the current version to be fully p
 
 Rerun **Prepare release** once the stable release is complete.
 
-Run `python tools/notices.py` after changing dependencies and review the resulting notices and About inventory. Before public distribution, test on native hardware, arrange signing, review licenses and replace the prototype USB identity. CI does not install drivers.
+Follow [the inventory instructions](THIRD_PARTY.md) after changing dependencies or bundled assets. Run `delivery preflight` and review the offline notices in **Settings → About**.
 
-On macOS install the Xcode command line tools. On Ubuntu see the development packages in [the build workflow](.github/workflows/build.yml). Use stable Rust and run `cargo build --release --locked`. Run `bash packaging/unix.sh` for a native installer or launch `target/release/faderbird` with `faderbird-cli` alongside it. The Windows build can exercise the CPAL code using `cargo test --locked --features portable`. It still uses Windows for system integration.
-
-## Build and verify on Windows
-
-Use stable Rust MSVC and the Visual Studio C++ tools on 64-bit Windows. The dependency lockfile and Rune revision are pinned. Run these commands from the project folder.
-
-```powershell
-cargo build --release --locked
-cargo test --locked
-cargo clippy --all-targets -- -D warnings
-cargo run -- --snap target/mixer.png --tree target/tree.json
-.\Install.ps1
-```
-
-Quit Faderbird before reinstalling. With Inno Setup 6 installed, run `.\packaging\windows.ps1` to build the per-user EXE under `dist`. On first launch Faderbird adds physical microphones and mutes all but the first. Settings are saved to `%LOCALAPPDATA%\VoxArc\session.json`. To reset, quit Faderbird and rename that file.
-
-The separate developer helper `.\Install.ps1` copies the local build and creates a Start menu shortcut. It imports a legacy Blood session and MCP configuration only when the corresponding Faderbird file is absent. It migrates the main cable bus to Faderbird Mic while retaining sends and headphone buses.
-
-The release installer excludes the USBip driver. Choosing driver setup in Routing downloads the pinned 0.9.8.1 x64 release on demand. The app checks SHA-256 and Authenticode before launching the installer. Only the driver installer requests elevation. To verify without installing, run `cargo test verify_package -- --ignored`. The USB identity uses a prototype product ID for local use. Obtain a dedicated VID/PID and review third-party licensing before distribution.
-
-**Never run all ignored tests together.** Run hardware tests outside calls. The hardware test opens mics, a muted cable mix and a muted headphone mix. The round-trip test plays a quiet test signal only to the cable. The NVIDIA Broadcast test only reads local state. `verify_published_installer` downloads and verifies the latest installer from GitHub.
-
-For the Faderbird Mic hardware checks, leave the app open with its mix stopped. Run `cargo test standby_capture -- --ignored` to check for silent frames from the installed device. Run `cargo test windows_tone -- --ignored` outside calls to attach a temporary test microphone, route a quiet tone through the same implementation, and verify the signal via raw WASAPI. Windows can change its default input after attaching a USB device. Check Sound settings after the test. Windows microphone enhancements or call-app suppression may filter sustained tones in normal mode.
-
-**Optional timings.** Use release mode and list the matching tests first.
-
-```powershell
-cargo test --release --locked --bin faderbird benchmark_ -- --ignored --list
-```
-
-Run the next command only if the list contains exactly these four tests.
-
-- `audio::benchmark::benchmark_mixer_pipeline`
-- `audio::tests::benchmark_mixer_sends`
-- `dsp::tests::benchmark_dsp_chain`
-- `signal::tests::benchmark_loudness_windows`
-
-```powershell
-cargo test --release --locked --bin faderbird benchmark_ -- --ignored --nocapture
-```
+The setup EXE excludes the USBip driver. Routing can download the pinned usbip-win2 0.9.8.1 x64 installer on demand. Faderbird verifies the digest and Authenticode signature before starting it. CI does not install drivers. Before distributing a build publicly, test each platform on hardware, arrange signing, review the bundled licenses and replace the prototype USB identity with an assigned VID/PID. Review the pre-alpha toolchain’s unaudited cryptography before relying on it for production use.
 
 </details>
 

@@ -1,0 +1,17 @@
+Package {
+    name: "brand"
+    entry: "brand.main"
+    ffi: Ffi {
+        symbols: [
+            "AttachConsole", "GetStdHandle", "SetStdHandle", "GetFileType",
+            "GetLastError", "GetBinaryTypeW", "BeginUpdateResourceW", "UpdateResourceW",
+            "EndUpdateResourceW", "ReplaceFileW", "MoveFileExW", "LoadLibraryExW", "FreeLibrary",
+            "FindResourceW", "SizeofResource", "LoadResource", "LockResource", "memcmp",
+            "@indirect", "GetFileVersionInfoSizeW", "GetFileVersionInfoW", "VerQueryValueW",
+            "CoInitializeEx", "CoUninitialize", "CoCreateInstance", "CoTaskMemFree",
+            "SHGetKnownFolderPath", "CreateDirectoryW", "RemoveDirectoryW", "CreateFileW",
+            "CloseHandle", "DeviceIoControl",
+        ]
+        windows: Link { libs: ["kernel32", "version", "ole32", "shell32"] }
+    }
+}

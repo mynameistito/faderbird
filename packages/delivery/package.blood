@@ -1,0 +1,9 @@
+Package {
+    name: "delivery"
+    entry: "delivery.main"
+    deps: [Dep { name: "brand", source: .Path { path: "../brand" }, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["MoveFileExW", "GetLastError"]
+        windows: Link { libs: ["kernel32"] }
+    }
+}
