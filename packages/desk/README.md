@@ -22,7 +22,7 @@ The other action names and argument shapes follow the mixer MCP tools. The deskt
 | Action | JSON fields |
 | --- | --- |
 | `ui_install_microphone`, `ui_repair_microphone` | None |
-| `ui_set_desktop` | One of `login`, `minimized`, `close_to_tray` as a boolean |
+| `ui_set_desktop` | One of `login`, `minimized`, `close_to_tray`, `software_rendering` as a boolean |
 | `ui_quit` | None |
 | `ui_mcp_configure` | `running` as a boolean, optional integer `port` and boolean `replace_key` |
 | `ui_mcp_copy` | `item` is `url` or `key` |

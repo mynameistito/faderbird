@@ -131,6 +131,7 @@ pub struct DesktopSettings {
     pub login: bool = false
     pub minimized: bool = false
     pub close_to_tray: bool = false
+    pub software_rendering: bool = false
     pub tray_available: bool = false
 }
 

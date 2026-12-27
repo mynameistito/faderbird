@@ -1,5 +1,23 @@
 namespace desk
 
+test "software rendering requests only the opposite renderer preference" {
+    let state = demo_state()
+    let local = Local { page: .Settings, settings: .General }
+    let scene = ui.Scene.new<Msg>(local.width, local.height)
+    scene.prefer(.Instant)
+    let prefs = ui.Id.root().child("faderbird").child("settings").child("general").child("desktopPreferences")
+    let toggle = prefs.child("softwareRendering").child("toggle").child("action")
+    for enabled in [false, true] {
+        state.desktop.software_rendering = enabled
+        desk_test_draw(state, local, mut scene)
+        desk_test_click(state, mut local, mut scene, toggle)
+        assert local.actions.len() == 1 && local.actions[0].name == "ui_set_desktop"
+        let expected = if enabled { r#"{"software_rendering":false}"# } else { r#"{"software_rendering":true}"# }
+        assert local.actions[0].args == expected
+        local.actions.clear()
+    }
+}
+
 test "retrying an unsaved MCP stop cannot restart the listener" {
     let state = demo_state()
     let local = Local { page: .Settings, settings: .Automation }

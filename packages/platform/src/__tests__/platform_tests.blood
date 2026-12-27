@@ -54,6 +54,19 @@ test "Windows preferences default when missing and respect a stored false" {
     assert (try setting_value(5, 0, false)).is_err()
 }
 
+@target(os: "windows")
+test "software rendering applies only during window creation and respects an inherited hint" {
+    provide { WinTray, std.sys.Host } {
+        let name = "BLOOD_UI_PREFER_WARP"
+        let before = std.sys.Env.var(name)
+        let disabled = with_desktop_renderer(false) { std.sys.Env.var(name) }
+        assert disabled == before
+        let enabled = with_desktop_renderer(true) { std.sys.Env.var(name) }
+        assert enabled == .Some((before ?? "1").clone())
+        assert std.sys.Env.var(name) == before
+    }
+}
+
 test "the notification icon rejects unrelated ids and accepts keyboard selection" {
     assert icon_action(0x10400) == 1
     assert icon_action(0x10401) == 1
