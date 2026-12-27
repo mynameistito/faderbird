@@ -139,6 +139,23 @@ test "fresh launch populates the mixer from discovery and only saves setup after
     }
 }
 
+test "window launch distinguishes standby, resume, setup and explicit start before discovery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("faderbird-renderer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = library.SettingsPaths.in_dir(temp.path())
+        let app = load_app(Launch {}, paths, "")
+        assert !wants_mix(app)
+        app.store.save(lifecycle_mix())?
+        app.store.remember_mix(true)?
+        assert wants_mix(load_app(Launch {}, paths, ""))
+        assert !wants_mix(load_app(Launch { setup: true }, paths, ""))
+        app.store.remember_mix(false)?
+        assert !wants_mix(load_app(Launch {}, paths, ""))
+        assert wants_mix(load_app(Launch { start: true }, paths, ""))
+    }
+}
+
 test "damaged session suppresses automatic start and explicit recovery backs up the original bytes" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, winaudio.Win } {
         let temp = std.r#test.TempDir.with_prefix("faderbird-launch-recovery")?

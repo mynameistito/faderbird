@@ -24,13 +24,30 @@ pub fn View.open(software_rendering: bool = false) -> Option<View> needs { ui.Wi
     .Some(View { window: move window, scene: move scene, local: move local, software_rendering })
 }
 
-/// Pumps input with a bounded wait and returns actions in event order. A close
-/// request leaves the window alive so the application can hide it or exit.
-pub fn View.tick(mut view: View, state: State, repaint: bool = true, wait_ms: u64 = 0) -> Frame needs { ui.WindowHost } {
-    view.poll(state, wait_ms, repaint)
+@derive(Copy)
+pub enum FramePolicy { Immediate, Deferred, Minimized }
+
+pub fn View.frame_interval_ms(view: View, background: bool) -> u64 {
+    if background { return 500 }
+    if view.software_rendering { return 100 }
+    0
 }
 
-fn View.poll(mut view: View, state: State, wait: u64, repaint: bool = true) -> Frame needs { ui.WindowHost } {
+priv fn should_draw(policy: FramePolicy, input: bool, pending: bool) -> bool {
+    match policy {
+        .Immediate => true,
+        .Deferred => input || pending,
+        .Minimized => false,
+    }
+}
+
+/// Pumps input with a bounded wait and returns actions in event order. A close
+/// request leaves the window alive so the application can hide it or exit.
+pub fn View.tick(mut view: View, state: State, repaint: bool = true, wait_ms: u64 = 0, policy: FramePolicy = .Immediate) -> Frame needs { ui.WindowHost } {
+    view.poll(state, wait_ms, repaint, policy)
+}
+
+fn View.poll(mut view: View, state: State, wait: u64, repaint: bool = true, policy: FramePolicy = .Immediate) -> Frame needs { ui.WindowHost } {
     if !view.window.is_open() { return Frame { open: false, close_requested: false, actions: [] } }
     let close = false
     if repaint {
@@ -42,7 +59,9 @@ fn View.poll(mut view: View, state: State, wait: u64, repaint: bool = true) -> F
     }
     let events = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 64]
     let count = view.window.poll_window(wait, mut events, mut view.scene, ui.OutlineText {})
+    let input = false
     for i in 0..count {
+        if events[i].kind != ui.engine.EV_TICK { input = true }
         if events[i].kind == ui.engine.EV_QUIT {
             close = true
         } else {
@@ -54,7 +73,7 @@ fn View.poll(mut view: View, state: State, wait: u64, repaint: bool = true) -> F
                 })
         }
     }
-    if view.visible {
+    if view.visible && should_draw(policy, input, view.window.has_pending_submit()) {
         let bounds = view.scene.vp()
         if view.local.width != bounds.w || view.local.height != bounds.h {
             view.local.width = bounds.w

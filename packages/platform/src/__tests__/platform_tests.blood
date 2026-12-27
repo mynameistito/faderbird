@@ -47,11 +47,10 @@ test "sign-in only writes a missing entry or deletes the exact owned string" {
 }
 
 test "Windows preferences default when missing and respect a stored false" {
-    assert setting_value(NOT_FOUND, 0, true)?
-    assert !setting_value(NOT_FOUND, 0, false)?
-    assert setting_value(0, 1, false)?
-    assert !setting_value(0, 0, true)?
-    assert (try setting_value(5, 0, false)).is_err()
+    assert setting_value(NOT_FOUND, 0)? == .None
+    assert setting_value(0, 1)? == .Some(true)
+    assert setting_value(0, 0)? == .Some(false)
+    assert (try setting_value(5, 0)).is_err()
 }
 
 @target(os: "windows")

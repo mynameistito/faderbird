@@ -1,18 +1,22 @@
 namespace desk
 
-test "software rendering requests only the opposite renderer preference" {
+test "renderer controls choose software, hardware or restore automatic selection" {
     let state = demo_state()
     let local = Local { page: .Settings, settings: .General }
     let scene = ui.Scene.new<Msg>(local.width, local.height)
     scene.prefer(.Instant)
     let prefs = ui.Id.root().child("faderbird").child("settings").child("general").child("desktopPreferences")
-    let toggle = prefs.child("softwareRendering").child("toggle").child("action")
-    for enabled in [false, true] {
-        state.desktop.software_rendering = enabled
+    let choices = prefs.child("renderer").child("choices")
+    for key in ["software", "hardware", "auto"] {
+        if key == "auto" { state.desktop.software_rendering = .Some(false) }
         desk_test_draw(state, local, mut scene)
-        desk_test_click(state, mut local, mut scene, toggle)
+        desk_test_click(state, mut local, mut scene, choices.child(key))
         assert local.actions.len() == 1 && local.actions[0].name == "ui_set_desktop"
-        let expected = if enabled { r#"{"software_rendering":false}"# } else { r#"{"software_rendering":true}"# }
+        let expected = match key {
+            "auto" => r#"{"reset_renderer":true}"#,
+            "software" => r#"{"software_rendering":true}"#,
+            _ => r#"{"software_rendering":false}"#,
+        }
         assert local.actions[0].args == expected
         local.actions.clear()
     }

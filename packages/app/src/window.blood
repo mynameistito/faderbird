@@ -93,8 +93,13 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
     commands: std.sync.Channel<engine.Command>, reports_in: std.sync.Channel<engine.Snapshot>,
     scans: Discovery, remote: gateway.Worker, power: virtualmic.PowerSignal) -> u8
     needs { Desktop, Automation, winaudio.Win, winaudio.Com, std.sys.Clock, std.sys.Stdio } {
-    let software = platform.software_rendering() ?? false
+    let app = load_app(flags, paths, config)
+    read_preferences(mut app)
+    let software = app.screen.desktop.software_rendering ?? (std.os.windows() && !wants_mix(app))
     let opened = platform.with_desktop_renderer(software) { active => desk.View.open(active) }
+    // The scoped renderer hint has been removed, so Windows can retry on hardware.
+    if software && opened.is_none() && std.sys.Env.var("BLOOD_UI_PREFER_WARP").is_none() &&
+        std.sys.Env.var("BLOOD_UI_FORCE_WARP") != .Some("1") { opened = desk.View.open() }
     let .Some(view) = move opened else {
         std.sys.Stdio.eprintln("Faderbird could not open a desktop window.")
         return 1u8
@@ -110,9 +115,7 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
     defer release_tray(move tray)
     let server = bridge.Server.new()
     defer bridge.Server.close(move server)
-    let app = load_app(flags, paths, config)
     defer save_exit(mut app)
-    read_preferences(mut app)
     load_licenses(mut app)
     refresh_cli(mut app)
     if flags.login && app.screen.desktop.minimized && tray is .Some(icon) && icon.confirm() {
@@ -126,7 +129,11 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
         }
     }
     let repaint = true
+    let last_frame = 0u64
+    let was_minimized = false
     while !app.quit {
+        // UI actions are applied after tick. Show their result before pacing meter updates.
+        let immediate = repaint
         let now = std.sys.Clock.now() / 1000000
         if pump_devices(mut app, scans, commands, mut server) { repaint = true }
         if engine.drain(reports_in) is .Some(report) {
@@ -174,9 +181,20 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
         // Wait inside the native message pump so UI Automation, resizing and
         // input wake the window immediately instead of waiting a frame per call.
         let elapsed = std.sys.Clock.now() / 1000000 - now
-        let frame_ms: u64 = if app.hidden { 25 } else { 16 }
+        let handle = view.native_handle()
+        let minimized = !app.hidden && platform.desktop_minimized(handle)
+        let restored = was_minimized && !minimized
+        was_minimized = minimized
+        if restored { repaint = true }
+        let frame_ms: u64 = if app.hidden || minimized { 25 } else { 16 }
         let wait = if repaint || elapsed >= frame_ms { 0u64 } else { frame_ms - elapsed }
-        let frame = view.tick(app.screen, repaint, wait)
+        // Keep draining audio reports and native input between background meter frames.
+        let interval = view.frame_interval_ms(!app.hidden && platform.desktop_in_background(handle))
+        let policy: desk.FramePolicy = if minimized { .Minimized }
+            else if !immediate && !restored && now < last_frame + interval { .Deferred }
+            else { .Immediate }
+        if policy is .Immediate { last_frame = now }
+        let frame = view.tick(app.screen, repaint, wait, policy)
         repaint = !frame.actions.is_empty()
         if !frame.open { break }
         if frame.close_requested {
