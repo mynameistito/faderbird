@@ -51,7 +51,7 @@ fn tune_effect_inspector(s: State, local: Local, ch: mixmodel.Channel, input: u6
             v.row("eqSummary", ui.Box.row(8.0)) { mut v =>
                 tune_mono(mut v, "inputLevel", "IN  ${tune_level(meter.before_db)}", CORAL)
                 v.spacer("gap", .Fill, fixed(1.0))
-                tune_mono(mut v, "outputLevel", "OUT  ${tune_level(meter.after_db)}", MINT)
+                tune_mono(mut v, "outputLevel", "OUT  ${tune_level(meter.after_db)}", ACCENT)
                 btn(mut v, "eqView${ch.source.id}", "Levels", INK, .Hug, .EqLevels(true))
             }
             tune_eq_graph(stage, band, compact, mut v)

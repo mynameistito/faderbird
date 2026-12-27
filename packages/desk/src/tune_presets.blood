@@ -19,7 +19,7 @@ fn tune_presets(s: State, local: Local, ch: mixmodel.Channel, i: u64, mut v: ui.
         let style = tune_fill(mut v, BG, BG, 9.0)
         v.col("presetSwap", ui.Box { style, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
             v.row("current", ui.Box.row(8.0)) { mut v =>
-                tune_mono(mut v, "tag", "NOW", MINT)
+                tune_mono(mut v, "tag", "NOW", ACCENT)
                 body(mut v, "name", current)
             }
             v.row("previous", ui.Box.row(6.0)) { mut v =>
@@ -113,7 +113,7 @@ fn tune_preset_card(local: Local, p: Preset, input: str, current: str, audition:
                 btn(mut v, "confirmDeletePreset", "Delete", CORAL, .Hug, .Send(remove))
             } else {
                 body(mut v, "name", name)
-                if active { tune_mono(mut v, "active", "ACTIVE", MINT) }
+                if active { tune_mono(mut v, "active", "ACTIVE", ACCENT) }
                 else if preview { tune_mono(mut v, "preview", "PREVIEW", AMBER) }
                 if !p.builtin {
                     btn(mut v, "deletePreset$name", "×", INK, .Hug, .RemovePreset(.Some(target.clone())))

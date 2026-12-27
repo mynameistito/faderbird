@@ -9,7 +9,7 @@ priv fn meter_bar(mut c: ui.canvas.Ctx, y: f32, w: f32, height: f32, level: f64,
     let end = meter_ratio(level) * w
     let zones = [-60.0f64, -20.0, -9.0, 0.0]
     let dark = [0x183b30u32, 0x514022u32, 0x50232eu32]
-    let lit = [0x40d987u32, 0xffcf4bu32, 0xff5062u32]
+    let lit = [SIGNAL_GREEN, 0xffcf4bu32, 0xff5062u32]
     for i in 0..3 {
         let x = w * meter_ratio(zones[i])
         let right = w * meter_ratio(zones[i + 1])

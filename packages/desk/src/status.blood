@@ -24,11 +24,11 @@ fn bus_badge(s: State, bus: mixmodel.Bus) -> OutputBadge {
     if s.mix is .Live {
         let high = std.num.max<f64>(meter.level.left_db, meter.level.right_db)
         if high <= -90.0 { return OutputBadge { text: "Live · Quiet", ink: MUTED, meter: meter.level } }
-        return OutputBadge { text: level_db(high), ink: if high >= -0.63 { CORAL } else { MINT },
+        return OutputBadge { text: level_db(high), ink: if high >= -0.63 { CORAL } else { SIGNAL_GREEN },
             meter: meter.level, signal: true }
     }
     if s.mix is .Starting { return OutputBadge { text: "Starting…", ink: MUTED } }
-    if mic { OutputBadge { text: "Connected · Standby", ink: MINT } }
+    if mic { OutputBadge { text: "Connected · Standby", ink: ACCENT } }
     else { OutputBadge { text: "Standby", ink: MUTED } }
 }
 
@@ -58,7 +58,7 @@ fn header_status(s: State) -> Header {
         if badge.text == "Muted" {
             return Header { status: "Live · Muted", dot: CORAL, ink: CORAL, label: "Stop mix", action: .Stop }
         }
-        return Header { status: "Live", dot: MINT, label: "Stop mix", action: .Stop }
+        return Header { status: "Live", dot: ACCENT, label: "Stop mix", action: .Stop }
     }
     if s.mix is .Stopping || s.mix is .Starting || s.loading {
         let label = if s.loading { "Loading…" } else if s.mix is .Stopping { "Stopping…" } else { "Starting…" }
@@ -81,5 +81,5 @@ fn header_status(s: State) -> Header {
         return Header { status: if mic { "Connected · Muted" } else { "Standby · Muted" },
             dot: CORAL, ink: CORAL, label: "Start mix", action: .Start }
     }
-    Header { status: badge.text, dot: if mic { MINT } else { DIM }, label: "Start mix", action: .Start }
+    Header { status: badge.text, dot: if mic { ACCENT } else { DIM }, label: "Start mix", action: .Start }
 }

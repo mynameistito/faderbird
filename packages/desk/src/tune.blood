@@ -116,7 +116,7 @@ fn tune_input_meter(mut v: ui.View<Msg>, value: f64) {
     let width = meter_ratio_tune(value) * 160.0
     v.row("meter", ui.Box { w: fixed(160.0), h: fixed(7.0), style }) { mut v =>
         if width > 0.0 {
-            let bar = v.style(ui.Style { bg: .Some(color(if value > -0.63 { CORAL } else { MINT })), radius: 3.5 })
+            let bar = v.style(ui.Style { bg: .Some(color(if value > -0.63 { CORAL } else { SIGNAL_GREEN })), radius: 3.5 })
             v.rect("level", ui.Box { w: fixed(width), h: fixed(7.0), style: bar })
         }
     }
@@ -132,7 +132,7 @@ fn tune_mic_send(s: State, ch: mixmodel.Channel, j: u64, mut v: ui.View<Msg>) {
     let patch = send_patch(s, ch, j, !enabled)
     v.row("micSendRow", ui.Box.row(10.0)) { mut v =>
         text_at(mut v, "sendName", "Send to Faderbird Mic", 13.0, FONT_MEDIUM, if enabled { INK } else { MUTED })
-        tune_mono(mut v, "sendState", if enabled { "ON" } else { "OFF" }, if enabled { MINT } else { MUTED })
+        tune_mono(mut v, "sendState", if enabled { "ON" } else { "OFF" }, if enabled { ACCENT } else { MUTED })
         if !enabled && ch.fallback.is_some() && patch.expected_capture.is_none() {
             tune_hug(mut v, "review", "Check", 12.0, FONT_MEDIUM, AMBER)
         } else {

@@ -95,7 +95,7 @@ priv fn device_row(s: State, d: mixmodel.Device, output: bool, paused: bool, mut
                 readout(mut v, "pid", "${prefix}PID ${d.id[4..]}", MUTED)
             }
         }
-        if added { desk_line(mut v, "added", "Added", 12.0, FONT_SEMIBOLD, MINT, .Hug) }
+        if added { desk_line(mut v, "added", "Added", 12.0, FONT_SEMIBOLD, ACCENT, .Hug) }
         else { desk_line(mut v, "add", "+", 18.0, FONT_SEMIBOLD, INK, .Hug) }
     }
 }

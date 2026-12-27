@@ -8,7 +8,7 @@ fn settings_about(s: State, local: Local, mut v: ui.View<Msg>) {
                 v.image("mark", ui.Size { w: 40.0, h: 40.0 }, local.mark)
                 desk_line(mut v, "name", "Faderbird", 21.0, FONT_BOLD, INK, .Hug)
             }
-            readout(mut v, "version", "v${s.version}   /   MIT", MINT)
+            readout(mut v, "version", "v${s.version}   /   MIT", ACCENT)
             let phase = s.updater.phase
             let check = phase == .Idle || phase == .Current
             let label = if check { "Check for updates" } else if phase == .Error { "View update error" }
@@ -47,7 +47,7 @@ priv fn about_link(mut v: ui.View<Msg>, key: str, title: str, width: ui.Sizing, 
         v.row("arrow", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             v.decorative()
             v.space()
-            settings_mono(mut v, "mark", "↗", MINT)
+            settings_mono(mut v, "mark", "↗", ACCENT)
         }
     }
 }
@@ -107,7 +107,7 @@ priv fn license_catalog(licenses: Vec<LicenseEntry>, local: Local, mut v: ui.Vie
                     note(mut v, "version", entry.version)
                 }
                 let terms = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(RAISED)), radius: 6.0,
-                    text_align: .Some(.Left), pad: ui.Insets.xy(6.0, 0.0), color: .Some(color(MINT)),
+                    text_align: .Some(.Left), pad: ui.Insets.xy(6.0, 0.0), color: .Some(color(ACCENT)),
                     font: ui.Font.sized(12.0, FONT_MONO), text_trim: .Cap })
                 let read = if !entry.text.is_empty() { Msg.CreditsRead(entry.id.clone()) } else {
                     Msg.Send(action("ui_open_licenses", ""))
@@ -139,7 +139,7 @@ priv fn license_reader(license: LicenseEntry, mut v: ui.View<Msg>) {
     }
     v.row("terms", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
         settings_mono(mut v, "version", license.version, MUTED)
-        readout(mut v, "type", license.license, MINT)
+        readout(mut v, "type", license.license, ACCENT)
     }
     divider(mut v, "reader-rule")
     v.scroll("license-text-${license.id}", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
@@ -189,11 +189,11 @@ priv fn updater_content(s: State, mut v: ui.View<Msg>) {
             note(mut v, "mixing", "You can keep mixing.")
         },
         .Current => {
-            text_at(mut v, "current", "You're up to date", 18.0, FONT_BOLD, MINT)
+            text_at(mut v, "current", "You're up to date", 18.0, FONT_BOLD, ACCENT)
             note(mut v, "current-note", "There is no newer stable release on GitHub.")
         },
         .Available => {
-            text_at(mut v, "offer", "Faderbird ${update.version} is available", 18.0, FONT_BOLD, MINT)
+            text_at(mut v, "offer", "Faderbird ${update.version} is available", 18.0, FONT_BOLD, ACCENT)
             note(mut v, "package", "${update.filename}  ·  ${amount(update.bytes.to_f64() / 1000000.0)} MB")
             note(mut v, "download-hint", "Downloading keeps your mix running. You decide when to install.")
             divider(mut v, "notes-rule")
@@ -201,15 +201,15 @@ priv fn updater_content(s: State, mut v: ui.View<Msg>) {
             for i in 0..update.notes.len() {
                 let line = update.notes[i]
                 v.row("note$i", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-                    settings_mono(mut v, "bullet", "•", MINT)
+                    settings_mono(mut v, "bullet", "•", ACCENT)
                     body(mut v, "text", line)
                 }
             }
         },
         .Verified => {
-            text_at(mut v, "ready", "Faderbird ${update.version} is ready", 18.0, FONT_BOLD, MINT)
+            text_at(mut v, "ready", "Faderbird ${update.version} is ready", 18.0, FONT_BOLD, ACCENT)
             body(mut v, "filename", update.filename)
-            readout(mut v, "sha", "SHA-256 verified", MINT)
+            readout(mut v, "sha", "SHA-256 verified", ACCENT)
             note(mut v, "signature", "The checksum matches the GitHub release. These builds do not have publisher certificates.")
             divider(mut v, "ready-rule")
             if s.mix is .Live {

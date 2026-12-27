@@ -22,7 +22,7 @@ fn tune_scope(m: StageMeter, adjustment: Option<ValueTarget>, threshold: f64, ke
             v.col("units", ui.Box { w: fixed(36.0) }) { mut v => note(mut v, "unit", "dBFS") }
             tune_scope_legend("before", "Before", m.before_db, BLUE, mut v)
             v.spacer("gap", fixed(12.0), fixed(1.0))
-            tune_scope_legend("after", "After", m.after_db, MINT, mut v)
+            tune_scope_legend("after", "After", m.after_db, ACCENT, mut v)
         }
         v.row("dynamicsGraph$key", ui.Box { w: fixed(320.0), align: .Center }) { mut v =>
             v.col("axis", ui.Box { w: fixed(36.0), gap: 4.0 }) { mut v =>
@@ -105,7 +105,7 @@ priv fn tune_scope_paint(history: Vec<f64>, before: bool, adjustable: bool, thre
             for i in 0..visible {
                 let x = start + (i.to_f32() + 0.5) * step
                 let y = tune_scope_y(history[oldest + i])
-                if y < 81.0 { tune_line(mut c, x, y, x, 81.0, if before { BLUE } else { MINT }) }
+                if y < 81.0 { tune_line(mut c, x, y, x, 81.0, if before { BLUE } else { ACCENT }) }
             }
         }
     }
@@ -162,7 +162,7 @@ fn tune_eq_graph(stage: mixmodel.Stage, band: u64, compact: bool, mut v: ui.View
     }
     let range = 6.0 * std.num.max<f64>(std.f64.ceil(peak / 6.0), 1.0)
     let style = v.style(ui.Style { bg: .Some(color(TUNE_CHART)), radius: 8.0 })
-    let ink = if stage.on { MINT } else { MUTED }
+    let ink = if stage.on { ACCENT } else { MUTED }
     v.stack("equalizerCurve", ui.Box { w: fixed(320.0), h: fixed(height), style }) { mut v =>
         v.canvas_static("eqCurve", ui.Size { w: 320.0, h: height }, |mut c| {
             for y in [middle - half, middle, middle + half] {

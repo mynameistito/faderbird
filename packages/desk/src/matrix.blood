@@ -183,7 +183,7 @@ fn matrix_grid(s: State, local: Local, mut v: ui.View<Msg>) {
         } else if local.matrix.notice.is_empty() {
             note(mut v, "hint", "Select a send to stage a change. Select it again to undo. The mix stays unchanged until Apply.")
         } else {
-            text_at(mut v, "matrixNotice", local.matrix.notice, 13.0, FONT_MEDIUM, if local.matrix.applied { MINT } else { MATRIX_AMBER })
+            text_at(mut v, "matrixNotice", local.matrix.notice, 13.0, FONT_MEDIUM, if local.matrix.applied { ACCENT } else { MATRIX_AMBER })
         }
         if pending > 0 && !local.matrix.applying {
             matrix_mono(mut v, "matrixPending", "$pending pending", .Hug, MATRIX_AMBER)
@@ -286,9 +286,9 @@ fn matrix_cell(s: State, local: Local, i: u64, j: u64, width: f32, mut v: ui.Vie
     let status = if pending { matrix_change(next) } else { matrix_state(on) }
     let gain = ch.send_gain.get_cloned(j) ?? 0.0
     let display_gain = std.f64.round(gain * 100.0) / 100.0
-    let fill = if pending { 0x362c24u32 } else if on { 0x1c302eu32 } else { RAISED }
-    let border = if pending { MATRIX_AMBER } else if on { 0x34574cu32 } else { EDGE }
-    let tone = if pending { MATRIX_AMBER } else if on { MINT } else { MUTED }
+    let fill = if pending { 0x362c24u32 } else if on { 0x341e27u32 } else { RAISED }
+    let border = if pending { MATRIX_AMBER } else if on { 0x783741u32 } else { EDGE }
+    let tone = if pending { MATRIX_AMBER } else if on { ACCENT } else { MUTED }
     let style = v.style(ui.Style {
         bg: .Some(color(fill)), hover_bg: .Some(color(0x353641)), pressed_border: .Some(color(INK)),
         border: .Some(color(border)), border_w: 1.0, radius: 8.0, color: .Some(ui.Color.clear())
@@ -357,7 +357,7 @@ fn matrix_review_route(s: State, patch: mixmodel.SendPatch, i: u64, j: u64, mut 
                     .Standby => "Standby", .Starting => "Waiting for capture", .Offline => "Reconnecting",
                     .Primary => "Using primary", .Backup => "Using backup"
                 }
-                let tone = match review.state { .Standby => MUTED, .Primary => MINT, _ => MATRIX_AMBER }
+                let tone = match review.state { .Standby => MUTED, .Primary => ACCENT, _ => MATRIX_AMBER }
                 text_at(mut v, "capture", status, 13.0, FONT_SEMIBOLD, tone)
             }
         }

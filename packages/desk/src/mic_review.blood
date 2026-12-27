@@ -72,7 +72,7 @@ fn mic_replacement_review(s: State, ch: mixmodel.Channel, review: MicReview, mut
         note(mut v, "currentLabel", "Current source")
         body(mut v, "current", review.source.name)
         note(mut v, "proposedLabel", "Proposed source")
-        text_at(mut v, "replaceProposedSource", review.candidate.name, 14.0, FONT_SEMIBOLD, MINT)
+        text_at(mut v, "replaceProposedSource", review.candidate.name, 14.0, FONT_SEMIBOLD, ACCENT)
         note(mut v, "preserved", "Preserves signal chain, presets A/B, gain, balance, delay, mono, push key, mute, solo, and send levels.")
         note(mut v, "currentId", "Current ID: ${review.source.id}")
         note(mut v, "proposedId", "Proposed ID: ${review.candidate.id}")
