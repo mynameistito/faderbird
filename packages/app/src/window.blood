@@ -127,6 +127,7 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
     }
     let repaint = true
     let next_background_frame = 0u64
+    let was_minimized = false
     while !app.quit {
         let now = std.sys.Clock.now() / 1000000
         if pump_devices(mut app, scans, commands, mut server) { repaint = true }
@@ -175,13 +176,19 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
         // Wait inside the native message pump so UI Automation, resizing and
         // input wake the window immediately instead of waiting a frame per call.
         let elapsed = std.sys.Clock.now() / 1000000 - now
-        let frame_ms: u64 = if app.hidden { 25 } else { 16 }
+        let handle = view.native_handle()
+        let minimized = !app.hidden && platform.desktop_minimized(handle)
+        let restored = was_minimized && !minimized
+        was_minimized = minimized
+        if restored { repaint = true }
+        let frame_ms: u64 = if app.hidden || minimized { 25 } else { 16 }
         let wait = if repaint || elapsed >= frame_ms { 0u64 } else { frame_ms - elapsed }
         // Keep draining audio reports and native input between background meter frames.
-        let background = !app.hidden && platform.desktop_in_background(view.native_handle())
-        let defer_frame = background && now < next_background_frame
-        if !defer_frame { next_background_frame = now + 100 }
-        let frame = view.tick(app.screen, repaint, wait, defer_frame)
+        let policy: desk.FramePolicy = if minimized { .Minimized }
+            else if !restored && now < next_background_frame && platform.desktop_in_background(handle) { .Deferred }
+            else { .Immediate }
+        if policy is .Immediate { next_background_frame = now + 500 }
+        let frame = view.tick(app.screen, repaint, wait, policy)
         repaint = !frame.actions.is_empty()
         if !frame.open { break }
         if frame.close_requested {

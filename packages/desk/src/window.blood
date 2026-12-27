@@ -24,13 +24,24 @@ pub fn View.open(software_rendering: bool = false) -> Option<View> needs { ui.Wi
     .Some(View { window: move window, scene: move scene, local: move local, software_rendering })
 }
 
-/// Pumps input with a bounded wait and returns actions in event order. A close
-/// request leaves the window alive so the application can hide it or exit.
-pub fn View.tick(mut view: View, state: State, repaint: bool = true, wait_ms: u64 = 0, defer_frame: bool = false) -> Frame needs { ui.WindowHost } {
-    view.poll(state, wait_ms, repaint, defer_frame)
+@derive(Copy)
+pub enum FramePolicy { Immediate, Deferred, Minimized }
+
+priv fn should_draw(policy: FramePolicy, input: bool, pending: bool) -> bool {
+    match policy {
+        .Immediate => true,
+        .Deferred => input || pending,
+        .Minimized => false,
+    }
 }
 
-fn View.poll(mut view: View, state: State, wait: u64, repaint: bool = true, defer_frame: bool = false) -> Frame needs { ui.WindowHost } {
+/// Pumps input with a bounded wait and returns actions in event order. A close
+/// request leaves the window alive so the application can hide it or exit.
+pub fn View.tick(mut view: View, state: State, repaint: bool = true, wait_ms: u64 = 0, policy: FramePolicy = .Immediate) -> Frame needs { ui.WindowHost } {
+    view.poll(state, wait_ms, repaint, policy)
+}
+
+fn View.poll(mut view: View, state: State, wait: u64, repaint: bool = true, policy: FramePolicy = .Immediate) -> Frame needs { ui.WindowHost } {
     if !view.window.is_open() { return Frame { open: false, close_requested: false, actions: [] } }
     let close = false
     if repaint {
@@ -54,7 +65,7 @@ fn View.poll(mut view: View, state: State, wait: u64, repaint: bool = true, defe
                 })
         }
     }
-    if view.visible && (!defer_frame || count > 0 || view.window.has_pending_submit()) {
+    if view.visible && should_draw(policy, count > 0, view.window.has_pending_submit()) {
         let bounds = view.scene.vp()
         if view.local.width != bounds.w || view.local.height != bounds.h {
             view.local.width = bounds.w

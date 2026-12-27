@@ -1,5 +1,17 @@
 namespace desk
 
+test "minimized windows suspend even pending frames until restore" {
+    assert !should_draw(.Minimized, true, true)
+    assert !should_draw(.Minimized, false, false)
+    assert should_draw(.Immediate, false, false)
+}
+
+test "background pacing lets input and pending frames through" {
+    assert !should_draw(.Deferred, false, false)
+    assert should_draw(.Deferred, true, false)
+    assert should_draw(.Deferred, false, true)
+}
+
 @derive(std.Json)
 struct TestInput { input: str, pan: f64 }
 
