@@ -204,7 +204,7 @@ pub fn software_rendering() -> Option<bool> needs { Registry } fails { Error } {
     read_preference("SoftwareRendering")?
 }
 pub fn reset_renderer() needs { Registry } fails { Error } {
-    if std.os.windows() {
+    if std.os.target() is .Windows {
         provide { Registry } {
             let key: u64 = 0
             let status = Registry.open(CURRENT_USER, wide(SETTINGS_KEY), 0, SET_VALUE, mut key)
