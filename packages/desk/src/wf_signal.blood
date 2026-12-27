@@ -32,7 +32,7 @@ priv fn wf_self_test_status(s: State) -> (str, u32) {
     if s.checks.is_empty() { return ("NOT RUN", MUTED) }
     let passed: u64 = 0
     for check in s.checks { if check.passed { passed += 1 } }
-    if passed == s.checks.len() { ("PASS $passed/${s.checks.len()}", MINT) }
+    if passed == s.checks.len() { ("PASS $passed/${s.checks.len()}", SIGNAL_GREEN) }
     else { ("FAIL ${s.checks.len() - passed}/${s.checks.len()}", CORAL) }
 }
 
@@ -43,7 +43,7 @@ priv fn wf_self_test_strip(s: State, mut v: ui.View<Msg>) {
         wf_text(mut v, "caption", "SELF-TEST", 11.0, MUTED, .Hug)
         wf_value(mut v, "status", badge, tone)
         note(mut v, "summary", if s.checks.is_empty() { "Verify DSP chain, sends, mute, solo, gain & limiters · No hardware verified" }
-            else if tone == MINT { "In-memory DSP & bus mix verified · No hardware verified" }
+            else if tone == SIGNAL_GREEN { "In-memory DSP & bus mix verified · No hardware verified" }
             else { "One or more in-memory checks failed · Open report for details" })
         if !s.checks.is_empty() { btn(mut v, "viewSelfTest", "View report", INK, .Hug, .SignalReport(true)) }
         btn(mut v, "runSelfTest", "Run self-test", INK, .Hug, .SignalRun)
@@ -75,7 +75,7 @@ priv fn wf_self_test_report(s: State, closable: bool, mut v: ui.View<Msg>) {
             for check in s.checks {
                 let box = wf_card(mut v, false, false, 10.0)
                 v.row("selfTestCheck_${check.name}", ui.Box { align: .Center, ..box }) { mut v =>
-                    wf_value(mut v, "status", if check.passed { "PASS" } else { "FAIL" }, if check.passed { MINT } else { CORAL })
+                    wf_value(mut v, "status", if check.passed { "PASS" } else { "FAIL" }, if check.passed { SIGNAL_GREEN } else { CORAL })
                     body(mut v, "name", check.name)
                     wf_value(mut v, "result", check.result, MUTED)
                 }
@@ -150,7 +150,7 @@ priv fn wf_signal_path(s: State, ch: mixmodel.Channel, mut v: ui.View<Msg>) {
                     body(mut v, "name", mixmodel.label(stage.kind))
                     wf_value(mut v, "in", wf_db(meter.before_db, ""), CORAL)
                     wf_value(mut v, "arrow", "→", MUTED)
-                    wf_value(mut v, "out", wf_db(meter.after_db, ""), MINT)
+                    wf_value(mut v, "out", wf_db(meter.after_db, ""), SIGNAL_GREEN)
                 }
             }
             if !active { note(mut v, "bypassed", "All effects bypassed.") }
@@ -221,8 +221,8 @@ priv fn wf_why_silent(s: State, ch: mixmodel.Channel, selected: Option<u64>, mut
         else if status == "Setup needed" { "Set up Faderbird Mic or remove it in Routing before starting the mix." }
         else if status == "Unavailable" { "Faderbird Mic requires Windows. Choose a playback output in Routing." }
         else { status.clone() }
-    let tone = if status == "Signal passing" { MINT } else if status == "Updating meters" || status == "Stopping" { MUTED } else { WF_AMBER }
-    let style = v.style(ui.Style { bg: .Some(color(0x252028)), border: .Some(color(if tone == MINT { 0x336958 } else if tone == WF_AMBER { 0x6b532e } else { EDGE })), border_w: 1.0, radius: 9.0 })
+    let tone = if status == "Signal passing" { SIGNAL_GREEN } else if status == "Updating meters" || status == "Stopping" { MUTED } else { WF_AMBER }
+    let style = v.style(ui.Style { bg: .Some(color(0x252028)), border: .Some(color(if tone == SIGNAL_GREEN { 0x346045 } else if tone == WF_AMBER { 0x6b532e } else { EDGE })), border_w: 1.0, radius: 9.0 })
     v.col("signalWhySilent", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0), style }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             wf_cap(mut v, "caption", "WHY SILENT?")
@@ -264,7 +264,7 @@ priv fn wf_signal_bus(s: State, ch: mixmodel.Channel, j: u64, selected: bool, mu
     let output = output_meter(s, bus.device.id)
     let route = wf_route(s, ch.source.id, bus.device.id) ?? RouteMeter { input: ch.source.id.clone(), output: bus.device.id.clone() }
     let label = if !route.label.is_empty() { route.label.clone() } else if s.mix is .Standby { "Standby" } else { why_silent(s, ch, j) }
-    let tone = if route.contribution_db >= -80.0 && route.passing { MINT } else if route.passing { WF_AMBER } else { MUTED }
+    let tone = if route.contribution_db >= -80.0 && route.passing { SIGNAL_GREEN } else if route.passing { WF_AMBER } else { MUTED }
     let box = wf_card(mut v, selected, true, 14.0, 12.0)
     v.col("signalBus${bus.device.id}", box) { mut v =>
         v.on_click(.Output(bus.device.id.clone()))
@@ -292,7 +292,7 @@ priv fn wf_signal_bus(s: State, ch: mixmodel.Channel, j: u64, selected: bool, mu
         }
         if mixmodel.is_mixer(bus.device) && s.session.broadcast_mix {
             divider(mut v, "broadcastRule")
-            wf_value(mut v, "broadcast", "→  NVIDIA Broadcast", MINT)
+            wf_value(mut v, "broadcast", "→  NVIDIA Broadcast", ACCENT)
             note(mut v, "broadcastDetail", "Readings are before NVIDIA effects.")
         }
     }

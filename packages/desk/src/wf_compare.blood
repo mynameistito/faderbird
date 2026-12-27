@@ -170,7 +170,7 @@ priv fn wf_compare_transport(s: State, local: Local, ch: mixmodel.Channel, take:
 
 priv fn wf_compare_trace(take: Comparison, after: bool, width: f32, height: f32, mut v: ui.View<Msg>) {
     let samples = if after { take.wet.clone() } else { take.dry.clone() }
-    let tone = if after { MINT } else { BLUE }
+    let tone = if after { ACCENT } else { BLUE }
     let name = if after { "After" } else { "Before" }
     let peak = wf_compare_peak(samples)
     v.col("compareTrace$name", ui.Box.col(4.0)) { mut v =>
@@ -181,7 +181,7 @@ priv fn wf_compare_trace(take: Comparison, after: bool, width: f32, height: f32,
                 else { wf_value(mut v, "recording", "RECORDING", CORAL) }
             } else if take.ready || take.playing {
                 wf_value(mut v, "peak", "Peak ${wf_db(wf_compare_db(peak))}FS", tone)
-                if take.playing_after == .Some(after) { wf_value(mut v, "playing", "PLAYING", MINT) }
+                if take.playing_after == .Some(after) { wf_value(mut v, "playing", "PLAYING", ACCENT) }
             }
         }
         let style = v.style(ui.Style { bg: .Some(color(BG)), radius: 6.0, clip_children: true })

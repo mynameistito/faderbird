@@ -137,7 +137,7 @@ fn send_caption(s: State, ch: mixmodel.Channel, bus: mixmodel.Bus, enabled: bool
     for route in s.route_meters {
         if route.input != ch.source.id || route.output != bus.device.id || route.label.is_empty() { continue }
         if route.passing && route.contribution_db > -90.0 {
-            return FaderCaption { text: level_db(route.contribution_db), ink: MINT, mono: true }
+            return FaderCaption { text: level_db(route.contribution_db), ink: SIGNAL_GREEN, mono: true }
         }
         let label = match route.label {
             "Output muted" => "Out muted", "Input muted" => "Muted", "Solo blocked" => "Soloed out",
@@ -159,7 +159,7 @@ fn channel_strip(s: State, local: Local, i: u64, bus: Option<u64>, columns: Colu
     let style = v.style(ui.Style { radius: 10.0, bg: .Some(color(RAISED)) })
     let width = columns.source + 2.0 * columns.level + 250.0
     let value = levels.post_db
-    let tone = if value >= -0.63 { CORAL } else if value > -80.0 { MINT } else { MUTED }
+    let tone = if value >= -0.63 { CORAL } else if value > -80.0 { SIGNAL_GREEN } else { MUTED }
     v.col("deskChannel$id", ui.Box { h: fixed(119.0), gap: 8.0, pad: ui.Insets.xy(12.0, 11.0), style }) { mut v =>
         v.row("controls", ui.Box { h: fixed(56.0), gap: 10.0, align: .Center }) { mut v =>
             channel_source(s, i, levels, columns.source, mut v)
@@ -188,7 +188,7 @@ fn channel_strip(s: State, local: Local, i: u64, bus: Option<u64>, columns: Colu
                 btn(mut v, "deskRemove$id", "Remove", INK, .Fill, remove_input(ch.source), 26.0, 4.0)
             }
         }
-        stereo(mut v, "input-level", levels.processed, width, MINT, true)
+        stereo(mut v, "input-level", levels.processed, width, SIGNAL_GREEN, true)
     }
 }
 
@@ -252,7 +252,7 @@ fn output_card(s: State, local: Local, j: u64, active: bool, mut v: ui.View<Msg>
                 v.describe(0u8, "Remove ${device.name}")
             }
         }
-        stereo(mut v, "level", badge.meter, 194.0, MINT)
+        stereo(mut v, "level", badge.meter, 194.0, SIGNAL_GREEN)
         v.row("summary", ui.Box { h: fixed(15.0), align: .Center }) { mut v =>
             note(mut v, "count", if sends == 1 { "1 send" } else { "$sends sends" })
             draw_badge(mut v, badge)
@@ -283,7 +283,7 @@ fn bus_controls(s: State, local: Local, bus: mixmodel.Bus, mut v: ui.View<Msg>) 
             note(mut v, "label", "Live reduction")
             let reading = if bus.duck_db == 0.0 { "Off" } else { "${amount(meter.duck_reduction)} dB" }
             desk_line(mut v, "deskDuckLive$id", reading, 12.0, FONT_MONO,
-                if meter.duck_reduction >= 0.05 { MINT } else { MUTED }, .Hug)
+                if meter.duck_reduction >= 0.05 { ACCENT } else { MUTED }, .Hug)
         }
     }
     btn(mut v, "muteOutput$id", if bus.mute { "Unmute output" } else { "Mute output" },

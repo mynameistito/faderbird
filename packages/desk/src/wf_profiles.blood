@@ -99,7 +99,7 @@ priv fn wf_saved_profile(s: State, local: Local, i: u64, mut v: ui.View<Msg>) {
                 v.on_click(.Profile(.Some(target.clone())))
                 v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Review profile ${p.name}")
                 wf_text(mut v, "name", p.name, 14.0, INK)
-                wf_value(mut v, "badge", if matches { "CURRENT" } else if selected { "REVIEWING" } else { "REVIEW" }, if matches { MINT } else { MUTED })
+                wf_value(mut v, "badge", if matches { "CURRENT" } else if selected { "REVIEWING" } else { "REVIEW" }, if matches { ACCENT } else { MUTED })
             }
             btn(mut v, "deleteProfile$i", "×", INK, .Hug, .Confirm(Confirmation {
                 title: "Delete mix profile", detail: "Delete \"${p.name}\"?", label: "Delete",
@@ -198,7 +198,7 @@ priv fn wf_profile_review(s: State, p: Profile, mut v: ui.View<Msg>) {
                 let box = wf_card(mut v, false, false, 11.0)
                 v.row("echoReference", ui.Box { align: .Center, ..box }) { mut v =>
                     body(mut v, "name", d.name)
-                    wf_value(mut v, "availability", if available { "READY" } else { "MISSING" }, if available { MINT } else { WF_AMBER })
+                    wf_value(mut v, "availability", if available { "READY" } else { "MISSING" }, if available { ACCENT } else { WF_AMBER })
                 }
             }
         }
@@ -233,7 +233,7 @@ priv fn wf_profile_source(s: State, p: Profile, i: u64, mut v: ui.View<Msg>) {
             wf_value(mut v, "number", wf_index(i), CORAL)
             body(mut v, "name", ch.source.name)
             wf_value(mut v, "kind", source_kind(ch.source), MUTED)
-            wf_value(mut v, "available", if available { "READY" } else { "MISSING" }, if available { MINT } else { WF_AMBER })
+            wf_value(mut v, "available", if available { "READY" } else { "MISSING" }, if available { ACCENT } else { WF_AMBER })
         }
         note(mut v, "settings", std.text.join(details, "  ·  "))
         note(mut v, "sends", if sends.is_empty() { "No sends" } else { "→ ${std.text.join(sends, ", ")}" })
@@ -241,7 +241,7 @@ priv fn wf_profile_source(s: State, p: Profile, i: u64, mut v: ui.View<Msg>) {
             let ready = device_present(s.devices.inputs, d.id)
             v.row("fallback", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 note(mut v, "name", "Fallback: ${d.name}")
-                wf_value(mut v, "ready", if ready { "READY" } else { "MISSING" }, if ready { MINT } else { WF_AMBER })
+                wf_value(mut v, "ready", if ready { "READY" } else { "MISSING" }, if ready { ACCENT } else { WF_AMBER })
             }
         }
     }
@@ -260,7 +260,7 @@ priv fn wf_profile_destination(s: State, p: Profile, j: u64, mut v: ui.View<Msg>
         v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             wf_value(mut v, "number", wf_index(j), CORAL)
             body(mut v, "name", bus.device.name)
-            wf_value(mut v, "available", if available { "READY" } else if mixmodel.is_mixer(bus.device) { "OFFLINE" } else { "MISSING" }, if available { MINT } else { WF_AMBER })
+            wf_value(mut v, "available", if available { "READY" } else if mixmodel.is_mixer(bus.device) { "OFFLINE" } else { "MISSING" }, if available { ACCENT } else { WF_AMBER })
         }
         note(mut v, "settings", std.text.join(details, "  ·  "))
     }

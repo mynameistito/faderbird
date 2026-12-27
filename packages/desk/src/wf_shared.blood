@@ -78,7 +78,7 @@ priv fn wf_level_bar(mut v: ui.View<Msg>, key: str, width: f32, level: f64, rang
     v.stack(key, ui.Box { w: fixed(width), h: fixed(7.0), style }) { mut v =>
         let ratio = std.num.clamp<f64>((level + range) / range, 0.0, 1.0).to_f32()
         if ratio > 0.0 {
-            let fill = v.style(ui.Style { bg: .Some(color(if level > -0.6 { CORAL } else { MINT })), radius: 3.5 })
+            let fill = v.style(ui.Style { bg: .Some(color(if level > -0.6 { CORAL } else { SIGNAL_GREEN })), radius: 3.5 })
             v.rect("fill", ui.Box { w: fixed(width * ratio), h: fixed(7.0), style: fill })
         }
     }

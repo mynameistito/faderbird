@@ -111,7 +111,7 @@ fn setup(s: State, local: Local, mut v: ui.View<Msg>) {
                     let current = i == step
                     let checked = wf_guide_ready(s, local, i)
                     let badge = if checked { "READY" } else if local.guide_skipped[i] { "SKIPPED" } else if current { "NOW" } else { "PENDING" }
-                    let ink = if checked { MINT } else if current { WF_AMBER } else { WF_DIM }
+                    let ink = if checked { ACCENT } else if current { WF_AMBER } else { WF_DIM }
                     let box = wf_card(mut v, current, true, 10.0)
                     v.row("guideStep$i", ui.Box { align: .Center, ..box }) { mut v =>
                         v.on_click(.Guide(i))
@@ -131,7 +131,7 @@ fn setup(s: State, local: Local, mut v: ui.View<Msg>) {
                     wf_cap(mut v, "step", "STEP 0${step + 1} OF 06")
                     heading(mut v, GUIDE_TITLES[step])
                 }
-                wf_value(mut v, "readiness", if ready { "READY" } else { "MANUAL CHECK" }, if ready { MINT } else { WF_AMBER })
+                wf_value(mut v, "readiness", if ready { "READY" } else { "MANUAL CHECK" }, if ready { ACCENT } else { WF_AMBER })
             }
             divider(mut v, "headRule")
             v.scroll("guideContent$step", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
@@ -227,7 +227,7 @@ priv fn wf_guide_mics(s: State, selected: Option<u64>, mut v: ui.View<Msg>) {
         let badge = if capture.starts_with("Backup") { "BACKUP MIC" } else if capture == "Offline" ||
             (!mixmodel.media(ch.source) && !(s.mix is .Live) && !device_present(s.devices.inputs, ch.source.id)) { "OFFLINE" }
             else if active { "SELECTED" } else if mixmodel.media(ch.source) { "MEDIA" } else { "MIC" }
-        let tone = if badge == "OFFLINE" || badge == "BACKUP MIC" { WF_AMBER } else if active { MINT } else { MUTED }
+        let tone = if badge == "OFFLINE" || badge == "BACKUP MIC" { WF_AMBER } else if active { ACCENT } else { MUTED }
         wf_guide_pick(mut v, "guidePickExisting${ch.source.id}", wf_short(ch.source), badge, tone, active, .Input(ch.source.id.clone()), .Some(i))
     }
     divider(mut v, "micRule")
@@ -250,7 +250,7 @@ priv fn wf_guide_outputs(s: State, selected: Option<u64>, mut v: ui.View<Msg>) {
         wf_cap(mut v, "virtual", "FADERBIRD MIC (WINDOWS VIRTUAL MICROPHONE)")
         note(mut v, "intro", "Use Faderbird Mic to send your processed voice straight into Discord, Zoom, Teams or OBS, or pick a portable playback/cable output below.")
         if s.microphone.connected {
-            wf_text(mut v, "connected", "CONNECTED   Microphone (Faderbird Mic)", 13.0, MINT)
+            wf_text(mut v, "connected", "CONNECTED   Microphone (Faderbird Mic)", 13.0, ACCENT)
             note(mut v, "ready", "Faderbird Mic is ready for your call app.")
         } else if s.microphone.busy {
             note(mut v, "progress", s.microphone.status)
@@ -271,7 +271,7 @@ priv fn wf_guide_outputs(s: State, selected: Option<u64>, mut v: ui.View<Msg>) {
         let active = selected == .Some(j)
         let ready = wf_guide_output_ready(s, j)
         wf_guide_pick(mut v, "guidePickOutput${d.id}", d.name, if !ready { "NOT CONNECTED" } else if active { "SELECTED" } else { "READY" },
-            if !ready { WF_AMBER } else if active { MINT } else { MUTED }, active, .Output(d.id.clone()))
+            if !ready { WF_AMBER } else if active { ACCENT } else { MUTED }, active, .Output(d.id.clone()))
     }
     divider(mut v, "playbackRule")
     wf_cap(mut v, "playback", "ADD PLAYBACK OUTPUT")
@@ -310,7 +310,7 @@ priv fn wf_guide_routing(s: State, ch: mixmodel.Channel, j: u64, mut v: ui.View<
     v.col("guideRouting", box) { mut v =>
         v.row("input", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             body(mut v, "source", "Input mute · ${wf_short(ch.source)}")
-            wf_value(mut v, "state", if ch.mute { "MUTED" } else { "UNMUTED" }, if ch.mute { WF_AMBER } else { MINT })
+            wf_value(mut v, "state", if ch.mute { "MUTED" } else { "UNMUTED" }, if ch.mute { WF_AMBER } else { ACCENT })
             tool(mut v, "guideToggleInputMute", if ch.mute { "Unmute input" } else { "Mute input" }, if ch.mute { CORAL } else { INK },
                 "set_input", "${arg("input", ch.source.id)},${flag("mute", !ch.mute)}")
         }
@@ -320,13 +320,13 @@ priv fn wf_guide_routing(s: State, ch: mixmodel.Channel, j: u64, mut v: ui.View<
                 body(mut v, "dest", "Send to ${wf_short(bus.device)}")
                 note(mut v, "gain", "Send level: ${ch.send_gain.get_cloned(j) ?? 0.0} dB")
             }
-            wf_value(mut v, "state", if routed(ch, j) { "ON" } else { "OFF" }, if routed(ch, j) { MINT } else { WF_AMBER })
+            wf_value(mut v, "state", if routed(ch, j) { "ON" } else { "OFF" }, if routed(ch, j) { ACCENT } else { WF_AMBER })
             send_button(s, ch, j, mut v)
         }
         divider(mut v, "sendRule")
         v.row("output", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             body(mut v, "destination", "Output mute · ${wf_short(bus.device)}")
-            wf_value(mut v, "state", if bus.mute { "MUTED" } else { "UNMUTED" }, if bus.mute { WF_AMBER } else { MINT })
+            wf_value(mut v, "state", if bus.mute { "MUTED" } else { "UNMUTED" }, if bus.mute { WF_AMBER } else { ACCENT })
             tool(mut v, "guideToggleOutputMute", if bus.mute { "Unmute output" } else { "Mute output" }, if bus.mute { CORAL } else { INK },
                 "set_output", "${arg("output", bus.device.id)},${flag("mute", !bus.mute)}")
         }
@@ -350,7 +350,7 @@ priv fn wf_guide_start(s: State, ch: mixmodel.Channel, bus: mixmodel.Bus, mut v:
     v.col("guideStartStatus", box) { mut v =>
         v.row("engine", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             wf_cap(mut v, "caption", "MIXER ENGINE")
-            wf_value(mut v, "state", if live { "LIVE" } else if s.mix is .Stopping { "STOPPING" } else { "STANDBY" }, if live { MINT } else { WF_AMBER })
+            wf_value(mut v, "state", if live { "LIVE" } else if s.mix is .Stopping { "STOPPING" } else { "STANDBY" }, if live { ACCENT } else { WF_AMBER })
         }
         body(mut v, "route", "${wf_short(ch.source)}  →  ${wf_short(bus.device)}")
         note(mut v, "status", if live { "The mix is running. Continue to Step 5 to speak and verify both input and route contribution." }
@@ -380,7 +380,7 @@ priv fn wf_guide_verify(s: State, local: Local, i: u64, j: u64, mut v: ui.View<M
     if verified {
         let box = wf_card(mut v, false, false, 12.0)
         v.col("guideVerifiedBanner", box) { mut v =>
-            wf_value(mut v, "badge", "VERIFIED", MINT)
+            wf_value(mut v, "badge", "VERIFIED", ACCENT)
             body(mut v, "text", "${wf_short(ch.source)} is capturing voice and contributing to ${wf_short(bus.device)}. Continue to select the endpoint in your call app.")
         }
     } else { wf_text(mut v, "guidance", if route.summary.is_empty() { "Waiting for fresh live readings matching the current routing." } else { route.summary.clone() }, 13.0, WF_AMBER) }
@@ -392,7 +392,7 @@ priv fn wf_guide_meter(mut v: ui.View<Msg>, key: str, label: str, badge: str, le
     v.col(key, box) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             body(mut v, "name", label)
-            wf_value(mut v, "status", badge, if present { MINT } else { WF_AMBER })
+            wf_value(mut v, "status", badge, if present { ACCENT } else { WF_AMBER })
         }
         v.row("reading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             wf_level_bar(mut v, "meter", 360.0, level)

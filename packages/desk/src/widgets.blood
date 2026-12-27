@@ -8,8 +8,9 @@ const EDGE: u32 = 0x30313a
 const INK: u32 = 0xf4f3f6
 const MUTED: u32 = 0xa2a5b3
 const DIM: u32 = 0x828697
-const MINT: u32 = 0x70f5c0
-const MINT_BG: u32 = 0x203d34
+const ACCENT: u32 = 0xff7079
+const SIGNAL_GREEN: u32 = 0x40d987
+const ACCENT_BG: u32 = 0x45212b
 const BLUE: u32 = 0x95afff
 const BLUE_BG: u32 = 0x2c3655
 const AMBER: u32 = 0xf0c574
@@ -95,7 +96,7 @@ fn divider(mut v: ui.View<Msg>, key: str) {
 }
 
 fn btn(mut v: ui.View<Msg>, key: str, label: str, tone: u32, w: ui.Sizing, move msg: Msg, height: f32 = 32.0, pad: f32 = 12.0) {
-    let bg = match tone { MINT => MINT_BG, BLUE => BLUE_BG, CORAL => RED_BG, _ => RAISED }
+    let bg = match tone { ACCENT => ACCENT_BG, BLUE => BLUE_BG, CORAL => RED_BG, _ => RAISED }
     let style = v.style(ui.Style {
         bg: .Some(color(bg)), hover_bg: .Some(color(EDGE)), pressed_bg: .Some(color(WELL)),
         border: .Some(color(if tone == CORAL { 0x75404b } else { EDGE })), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(pad, 0.0),
@@ -144,7 +145,7 @@ fn graph(mut v: ui.View<Msg>, key: str, a: Vec<f64>, b: Vec<f64>, width: f32, he
             c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(width, y), ui.canvas.StrokeStyle.plain(color(EDGE)))
         }
         trace(mut c, a, width, height, low, high, BLUE)
-        trace(mut c, b, width, height, low, high, MINT)
+        trace(mut c, b, width, height, low, high, ACCENT)
     })
 }
 

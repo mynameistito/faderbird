@@ -61,9 +61,9 @@ fn header_button(status: Header, mut v: ui.View<Msg>) {
     let stop = status.action == .Stop
     let disabled = status.action == .Disabled
     let style = v.style(ui.Style {
-        bg: .Some(color(if disabled { RAISED } else if stop { RED_BG } else { MINT })),
-        hover_bg: .Some(color(if disabled { RAISED } else if stop { 0x562c39 } else { 0x9afad3 })),
-        color: .Some(color(if disabled { MUTED } else if stop { CORAL } else { 0x101c19 })),
+        bg: .Some(color(if disabled { RAISED } else if stop { RED_BG } else { ACCENT })),
+        hover_bg: .Some(color(if disabled { RAISED } else if stop { 0x562c39 } else { 0xff9699 })),
+        color: .Some(color(if disabled { MUTED } else if stop { CORAL } else { 0x20090d })),
         font: ui.Font.sized(14.0, FONT_BOLD), text_trim: .Cap, radius: 9.0, pad: ui.Insets.xy(16.0, 0.0)
     })
     let key = match status.action {
@@ -86,9 +86,9 @@ fn confirm_view(confirm: Confirmation, mut v: ui.View<Msg>) {
             v.row("decision", ui.Box.row(6.0)) { mut v =>
                 btn(mut v, "cancel", "Cancel", INK, .Hug, .Cancel)
                 if profile_commit_key(confirm.action) is .Some(key) {
-                    btn(mut v, key, confirm.label, MINT, .Hug, .CommitProfile(key.clone()))
+                    btn(mut v, key, confirm.label, ACCENT, .Hug, .CommitProfile(key.clone()))
                 } else {
-                    btn(mut v, "commit", confirm.label, MINT, .Hug, .Commit)
+                    btn(mut v, "commit", confirm.label, ACCENT, .Hug, .Commit)
                 }
             }
         }
@@ -127,7 +127,7 @@ fn footer(s: State, local: Local, mut v: ui.View<Msg>) {
                 v.row("output", ui.Box { w: .Hug, max_w: 275.0, align: .Center }) { mut v =>
                     desk_line(mut v, "name", bus.device.name, 14.0, FONT_BOLD, INK, .Hug)
                 }
-                stereo(mut v, "meters", badge.meter, 155.0, MINT)
+                stereo(mut v, "meters", badge.meter, 155.0, SIGNAL_GREEN)
                 draw_badge(mut v, badge)
             } else { desk_line(mut v, "none", "No output", 14.0, FONT_MEDIUM, MUTED, .Hug) }
             v.spacer("space", .Fill, fixed(1.0))

@@ -69,11 +69,11 @@ fn numeric_action_style() -> ui.Style {
 priv fn number_editor(mut v: ui.View<Msg>, edit: NumericEdit, unit: str, width: f32, invalid: bool) {
     btn(mut v, "cancel", "×", MUTED, fixed(24.0), .ClearNumber, 26.0, 0.0)
     v.describe(0u8, "Cancel edit")
-    btn(mut v, "apply", "✓", MINT, fixed(24.0), .SaveNumber, 26.0, 0.0)
+    btn(mut v, "apply", "✓", ACCENT, fixed(24.0), .SaveNumber, 26.0, 0.0)
     v.describe(0u8, "Apply value")
     let suffix = if unit.is_empty() { 0.0f32 } else { 24.0f32 }
     let style = v.style(ui.Style {
-        radius: 6.0, border_w: 1.0, border: .Some(color(if invalid { CORAL } else { MINT })),
+        radius: 6.0, border_w: 1.0, border: .Some(color(if invalid { CORAL } else { INK })),
         bg: .Some(color(BG)), color: .Some(color(INK)), font: ui.Font.sized(13.0, FONT_MONO),
         pad: ui.Insets { left: 6.0, right: 6.0 + suffix, top: 3.0, bottom: 3.0 }
     })

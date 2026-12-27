@@ -188,7 +188,7 @@ priv fn routing_bus(s: State, local: Local, j: u64, mut v: ui.View<Msg>) {
             removal_review(s, review, mut v)
         }
         v.row("meter", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            stereo(mut v, "level", badge.meter, 176.0, MINT)
+            stereo(mut v, "level", badge.meter, 176.0, SIGNAL_GREEN)
             v.space()
             desk_line(mut v, "routingOutputStatus${bus.device.id}", badge.text, 12.0,
                 if badge.signal { FONT_MONO } else { FONT_SEMIBOLD }, badge.ink, .Hug)
@@ -284,7 +284,7 @@ priv fn routing_microphone(s: State, mut v: ui.View<Msg>) {
     let mic = s.microphone
     settings_caption(mut v, "mic", "VIRTUAL MICROPHONE")
     if mic.connected {
-        readout(mut v, "mic-connected", "CONNECTED", MINT)
+        readout(mut v, "mic-connected", "CONNECTED", ACCENT)
         body(mut v, "mic-name", "Faderbird Mic")
         note(mut v, "mic-hint", "Choose this mic in your call or recording app. Keep Faderbird open to stay connected.")
     } else if mic.busy {
