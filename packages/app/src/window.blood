@@ -93,7 +93,9 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
     commands: std.sync.Channel<engine.Command>, reports_in: std.sync.Channel<engine.Snapshot>,
     scans: Discovery, remote: gateway.Worker, power: virtualmic.PowerSignal) -> u8
     needs { Desktop, Automation, winaudio.Win, winaudio.Com, std.sys.Clock, std.sys.Stdio } {
-    let .Some(view) = desk.View.open() else {
+    let software = platform.software_rendering() ?? false
+    let opened = platform.with_desktop_renderer(software) { active => desk.View.open(active) }
+    let .Some(view) = move opened else {
         std.sys.Stdio.eprintln("Faderbird could not open a desktop window.")
         return 1u8
     }

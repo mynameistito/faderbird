@@ -6,7 +6,7 @@ The desk package renders the native Blood desktop. It borrows a mixer snapshot a
 
 Add `desk` and `mixmodel` to the same Blood workspace. The application entry point provides `ui.WindowHost` and, if it uses the Windows HWND, `desk.WindowsHandle`. Set `allow_ffi: true` on the application's dependency on `desk`. Declare `ffi: Ffi {}` in the application's manifest if it does not already declare other FFI symbols. The desk manifest declares access to the native UI and its resize callback.
 
-- `desk.View.open() -> Option<desk.View>` opens the window on the calling thread.
+- `desk.View.open(software_rendering: bool = false) -> Option<desk.View>` opens the window on the calling thread. Pass true when launching with WARP to skip idle software redraws.
 - `view.tick(state, repaint, wait_ms) -> desk.Frame` waits up to `wait_ms` for native events, presents changed frames and drains `actions` in event order. Pass `repaint: true` when the snapshot changes. The defaults request a redraw with no wait. Dispatch each `Action { name, args }` through the application. `args` always contains a JSON object. Feed updated mixer state and errors back through the next snapshot.
 - `view.desktop_request(state, request)` resolves a local CLI selector against the current window. A request may list controls, move focus, scroll, press or change a value. Dispatch returned actions through the same checks as keyboard and pointer input.
 - `Frame.open` reports whether the native shell exists. `Frame.close_requested` is a close-window event. Call `view.hide()` to keep the window and mix alive in the tray, or `view.close()` to release it. Call `view.show()` from the same thread to restore the window.
@@ -22,7 +22,7 @@ The other action names and argument shapes follow the mixer MCP tools. The deskt
 | Action | JSON fields |
 | --- | --- |
 | `ui_install_microphone`, `ui_repair_microphone` | None |
-| `ui_set_desktop` | One of `login`, `minimized`, `close_to_tray` as a boolean |
+| `ui_set_desktop` | One of `login`, `minimized`, `close_to_tray`, `software_rendering` as a boolean |
 | `ui_quit` | None |
 | `ui_mcp_configure` | `running` as a boolean, optional integer `port` and boolean `replace_key` |
 | `ui_mcp_copy` | `item` is `url` or `key` |

@@ -10,9 +10,10 @@ pub struct View {
     priv scene: ui.Scene<Msg>
     priv local: Local = Local {}
     priv visible: bool = true
+    priv software_rendering: bool = false
 }
 
-pub fn View.open() -> Option<View> needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+pub fn View.open(software_rendering: bool = false) -> Option<View> needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
     let w = 1220.0
     let h = 810.0
     let window = ui.Window.open(w, h, "Faderbird", .Dark, .Standard {})
@@ -20,7 +21,7 @@ pub fn View.open() -> Option<View> needs { ui.WindowHost, std.sys.Fs, std.sys.Pr
     let _ = window.set_min_size(1070.0, 650.0)
     let local = Local { mark: load_artwork(mut window) }
     let scene = ui.Scene.new_in<Msg>(window.host_handle(), w, h)
-    .Some(View { window: move window, scene: move scene, local: move local })
+    .Some(View { window: move window, scene: move scene, local: move local, software_rendering })
 }
 
 /// Pumps input with a bounded wait and returns actions in event order. A close
@@ -61,7 +62,10 @@ fn View.poll(mut view: View, state: State, wait: u64, repaint: bool = true) -> F
             view.scene.invalidate()
         }
         let kind = view.scene.step_host_with(view.local, mut view.window, |local, mut v| { draw(state, local, mut v) })
-        let _ = view.window.present(mut view.scene, kind, false)
+        // WARP rasterizes even unchanged frames. Keep hardware frame pacing and pending retries.
+        if !view.software_rendering || !(kind is .Idle) || view.window.has_pending_submit() {
+            let _ = view.window.present(mut view.scene, kind, false)
+        }
         focus_mounted(mut view.scene, state, mut view.local)
     }
     let actions = std.mem.take(mut view.local.actions)

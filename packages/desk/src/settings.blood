@@ -68,6 +68,9 @@ priv fn settings_general(s: State, mut v: ui.View<Msg>) {
             divider(mut v, "tray-rule")
             preference(mut v, "closeToTray", "Close to system tray",
                 "Keep the mix running when you close the window. Select the Faderbird icon near the clock to reopen it.", s.desktop.close_to_tray, "close_to_tray")
+            divider(mut v, "renderer-rule")
+            preference(mut v, "softwareRendering", "Use software rendering",
+                "Can reduce standby memory but uses more CPU while meters move. Quit and reopen Faderbird to apply.", s.desktop.software_rendering, "software_rendering")
             divider(mut v, "quit-rule")
             v.row("quit", ui.Box { align: .Center, gap: 20.0 }) { mut v =>
                 v.col("description", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>

@@ -34,6 +34,8 @@ pub linear struct DesktopClaim {
 
 @target(os: "windows")
 pub shareable extern service WinTray {
+    fn set_environment(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
+    fn clear_environment(@ptr name: [u16], value: u64) -> i32 = "SetEnvironmentVariableW";
     fn current_thread() -> u32 = "GetCurrentThreadId";
     fn current_pid() -> u32 = "GetCurrentProcessId";
     fn current_process() -> u64 = "GetCurrentProcess";

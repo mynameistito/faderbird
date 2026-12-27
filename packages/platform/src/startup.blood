@@ -200,3 +200,26 @@ pub fn start_minimized() -> bool needs { Registry } fails { Error } { read_prefe
 pub fn set_start_minimized(enabled: bool) needs { Registry } fails { Error } { write_preference("StartMinimized", enabled)? }
 pub fn close_to_tray() -> bool needs { Registry } fails { Error } { read_preference("CloseToTray", true)? }
 pub fn set_close_to_tray(enabled: bool) needs { Registry } fails { Error } { write_preference("CloseToTray", enabled)? }
+pub fn software_rendering() -> bool needs { Registry } fails { Error } { read_preference("SoftwareRendering", false)? }
+pub fn set_software_rendering(enabled: bool) needs { Registry } fails { Error } { write_preference("SoftwareRendering", enabled)? }
+
+// Blood UI reads the renderer preference when it creates the native window.
+// Respect explicit launch overrides and keep the hint out of child processes.
+@inline
+pub fn with_desktop_renderer<R: ?Discard>(software: bool, body: |bool| -> R from { body }) -> R from { body }
+    needs { WinTray, std.sys.Env } {
+    let hint = "BLOOD_UI_PREFER_WARP"
+    let applied = false
+    let inherited = std.sys.Env.var(hint)
+    if std.os.target() is .Windows && software && inherited.is_none() {
+        provide { WinTray } {
+            applied = WinTray.set_environment(wide(hint), wide("1")) != 0
+        }
+    }
+    defer {
+        if std.os.target() is .Windows && applied {
+            provide { WinTray } { let _ = WinTray.clear_environment(wide(hint), 0) }
+        }
+    }
+    body(std.os.windows() && (applied || inherited is .Some("1") || std.sys.Env.var("BLOOD_UI_FORCE_WARP") is .Some("1")))
+}
