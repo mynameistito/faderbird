@@ -126,6 +126,7 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
         }
     }
     let repaint = true
+    let next_background_frame = 0u64
     while !app.quit {
         let now = std.sys.Clock.now() / 1000000
         if pump_devices(mut app, scans, commands, mut server) { repaint = true }
@@ -176,7 +177,11 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
         let elapsed = std.sys.Clock.now() / 1000000 - now
         let frame_ms: u64 = if app.hidden { 25 } else { 16 }
         let wait = if repaint || elapsed >= frame_ms { 0u64 } else { frame_ms - elapsed }
-        let frame = view.tick(app.screen, repaint, wait)
+        // Keep draining audio reports and native input between background meter frames.
+        let background = !app.hidden && platform.desktop_in_background(view.native_handle())
+        let defer_frame = background && now < next_background_frame
+        if !defer_frame { next_background_frame = now + 100 }
+        let frame = view.tick(app.screen, repaint, wait, defer_frame)
         repaint = !frame.actions.is_empty()
         if !frame.open { break }
         if frame.close_requested {

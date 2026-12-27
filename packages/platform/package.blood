@@ -17,7 +17,7 @@ Package {
             "SetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc", "ChangeWindowMessageFilterEx",
             "Shell_NotifyIconW", "Shell_NotifyIconGetRect", "LoadImageW", "LoadIconW", "DestroyIcon",
             "GetCursorPos", "GetSystemMetrics", "CreatePopupMenu", "AppendMenuW", "SetMenuDefaultItem",
-            "SetForegroundWindow", "TrackPopupMenu", "DestroyMenu", "EndMenu", "HeapAlloc", "HeapFree",
+            "SetForegroundWindow", "GetForegroundWindow", "TrackPopupMenu", "DestroyMenu", "EndMenu", "HeapAlloc", "HeapFree",
             "GetProcessHeap", "SetEnvironmentVariableW",
             "CreateNamedPipeW", "ConnectNamedPipe", "DisconnectNamedPipe", "SetNamedPipeHandleState", "PeekNamedPipe",
             "GetNamedPipeClientProcessId", "GetNamedPipeServerProcessId", "GetNamedPipeClientSessionId",
