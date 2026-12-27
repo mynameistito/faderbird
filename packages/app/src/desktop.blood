@@ -18,7 +18,7 @@ fn read_preferences(mut app: App) needs { platform.WinFiles, platform.Registry }
     app.screen.desktop.login = platform.sign_in_enabled() ?? false
     app.screen.desktop.minimized = platform.start_minimized() ?? false
     app.screen.desktop.close_to_tray = platform.close_to_tray() ?? true
-    app.screen.desktop.software_rendering = platform.software_rendering() ?? false
+    app.screen.desktop.software_rendering = platform.software_rendering(app.screen.desktop.software_rendering) ?? false
 }
 
 priv fn set_preferences(mut app: App, args: str) needs { platform.WinFiles, platform.Registry }

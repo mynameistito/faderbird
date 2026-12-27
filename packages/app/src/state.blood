@@ -188,6 +188,10 @@ fn sync_devices(mut app: App) {
     }
 }
 
+fn wants_mix(app: App) -> bool needs { std.sys.Fs } {
+    app.flags.start || (!app.missing && !app.flags.setup && app.store.resume_mix())
+}
+
 fn finish_launch(mut app: App, scan_ok: bool) needs { std.sys.Fs } {
     app.initial_scan = false
     app.screen.loading = false
@@ -205,8 +209,7 @@ fn finish_launch(mut app: App, scan_ok: bool) needs { std.sys.Fs } {
             }
         }
     }
-    app.autostart = scan_ok && !app.store.is_blocked() && app.screen.error.is_empty() &&
-        (app.flags.start || (!app.missing && !app.flags.setup && app.store.resume_mix()))
+    app.autostart = scan_ok && !app.store.is_blocked() && app.screen.error.is_empty() && wants_mix(app)
     sync_sounds(mut app)
     sync_save(mut app)
     sync_devices(mut app)

@@ -93,8 +93,13 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
     commands: std.sync.Channel<engine.Command>, reports_in: std.sync.Channel<engine.Snapshot>,
     scans: Discovery, remote: gateway.Worker, power: virtualmic.PowerSignal) -> u8
     needs { Desktop, Automation, winaudio.Win, winaudio.Com, std.sys.Clock, std.sys.Stdio } {
-    let software = platform.software_rendering() ?? false
+    let app = load_app(flags, paths, config)
+    app.screen.desktop.software_rendering = std.os.windows() && !wants_mix(app)
+    read_preferences(mut app)
+    let software = app.screen.desktop.software_rendering
     let opened = platform.with_desktop_renderer(software) { active => desk.View.open(active) }
+    // The scoped renderer hint has been removed, so Windows can retry on hardware.
+    if software && opened.is_none() { opened = desk.View.open() }
     let .Some(view) = move opened else {
         std.sys.Stdio.eprintln("Faderbird could not open a desktop window.")
         return 1u8
@@ -110,9 +115,7 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
     defer release_tray(move tray)
     let server = bridge.Server.new()
     defer bridge.Server.close(move server)
-    let app = load_app(flags, paths, config)
     defer save_exit(mut app)
-    read_preferences(mut app)
     load_licenses(mut app)
     refresh_cli(mut app)
     if flags.login && app.screen.desktop.minimized && tray is .Some(icon) && icon.confirm() {
@@ -126,7 +129,7 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
         }
     }
     let repaint = true
-    let next_background_frame = 0u64
+    let last_frame = 0u64
     let was_minimized = false
     while !app.quit {
         let now = std.sys.Clock.now() / 1000000
@@ -184,10 +187,11 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
         let frame_ms: u64 = if app.hidden || minimized { 25 } else { 16 }
         let wait = if repaint || elapsed >= frame_ms { 0u64 } else { frame_ms - elapsed }
         // Keep draining audio reports and native input between background meter frames.
+        let interval = view.frame_interval_ms(!app.hidden && platform.desktop_in_background(handle))
         let policy: desk.FramePolicy = if minimized { .Minimized }
-            else if !restored && now < next_background_frame && platform.desktop_in_background(handle) { .Deferred }
+            else if !restored && now < last_frame + interval { .Deferred }
             else { .Immediate }
-        if policy is .Immediate { next_background_frame = now + 500 }
+        if policy is .Immediate { last_frame = now }
         let frame = view.tick(app.screen, repaint, wait, policy)
         repaint = !frame.actions.is_empty()
         if !frame.open { break }

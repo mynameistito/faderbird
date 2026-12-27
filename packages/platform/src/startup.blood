@@ -200,7 +200,9 @@ pub fn start_minimized() -> bool needs { Registry } fails { Error } { read_prefe
 pub fn set_start_minimized(enabled: bool) needs { Registry } fails { Error } { write_preference("StartMinimized", enabled)? }
 pub fn close_to_tray() -> bool needs { Registry } fails { Error } { read_preference("CloseToTray", true)? }
 pub fn set_close_to_tray(enabled: bool) needs { Registry } fails { Error } { write_preference("CloseToTray", enabled)? }
-pub fn software_rendering() -> bool needs { Registry } fails { Error } { read_preference("SoftwareRendering", false)? }
+pub fn software_rendering(fallback: bool) -> bool needs { Registry } fails { Error } {
+    read_preference("SoftwareRendering", fallback)?
+}
 pub fn set_software_rendering(enabled: bool) needs { Registry } fails { Error } { write_preference("SoftwareRendering", enabled)? }
 
 // Blood UI reads the renderer preference when it creates the native window.
