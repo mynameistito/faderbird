@@ -206,11 +206,12 @@ pub fn set_software_rendering(enabled: bool) needs { Registry } fails { Error } 
 // Blood UI reads the renderer preference when it creates the native window.
 // Respect explicit launch overrides and keep the hint out of child processes.
 @inline
-pub fn with_desktop_renderer<R: ?Discard>(software: bool, body: || -> R from { body }) -> R from { body }
+pub fn with_desktop_renderer<R: ?Discard>(software: bool, body: |bool| -> R from { body }) -> R from { body }
     needs { WinTray, std.sys.Env } {
     let hint = "BLOOD_UI_PREFER_WARP"
     let applied = false
-    if std.os.target() is .Windows && software && std.sys.Env.var(hint).is_none() {
+    let inherited = std.sys.Env.var(hint)
+    if std.os.target() is .Windows && software && inherited.is_none() {
         provide { WinTray } {
             applied = WinTray.set_environment(wide(hint), wide("1")) != 0
         }
@@ -220,5 +221,5 @@ pub fn with_desktop_renderer<R: ?Discard>(software: bool, body: || -> R from { b
             provide { WinTray } { let _ = WinTray.clear_environment(wide(hint), 0) }
         }
     }
-    body()
+    body(std.os.windows() && (applied || inherited is .Some("1") || std.sys.Env.var("BLOOD_UI_FORCE_WARP") is .Some("1")))
 }

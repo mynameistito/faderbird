@@ -59,9 +59,10 @@ test "software rendering applies only during window creation and respects an inh
     provide { WinTray, std.sys.Host } {
         let name = "BLOOD_UI_PREFER_WARP"
         let before = std.sys.Env.var(name)
-        let disabled = with_desktop_renderer(false) { std.sys.Env.var(name) }
+        let disabled = with_desktop_renderer(false) { _ => std.sys.Env.var(name) }
         assert disabled == before
-        let enabled = with_desktop_renderer(true) { std.sys.Env.var(name) }
+        let (enabled, software) = with_desktop_renderer(true) { active => (std.sys.Env.var(name), active) }
+        assert software == (enabled is .Some("1") || std.sys.Env.var("BLOOD_UI_FORCE_WARP") is .Some("1"))
         assert enabled == .Some((before ?? "1").clone())
         assert std.sys.Env.var(name) == before
     }
