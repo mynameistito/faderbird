@@ -94,12 +94,12 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
     scans: Discovery, remote: gateway.Worker, power: virtualmic.PowerSignal) -> u8
     needs { Desktop, Automation, winaudio.Win, winaudio.Com, std.sys.Clock, std.sys.Stdio } {
     let app = load_app(flags, paths, config)
-    app.screen.desktop.software_rendering = std.os.windows() && !wants_mix(app)
     read_preferences(mut app)
-    let software = app.screen.desktop.software_rendering
+    let software = app.screen.desktop.software_rendering ?? (std.os.windows() && !wants_mix(app))
     let opened = platform.with_desktop_renderer(software) { active => desk.View.open(active) }
     // The scoped renderer hint has been removed, so Windows can retry on hardware.
-    if software && opened.is_none() { opened = desk.View.open() }
+    if software && opened.is_none() && std.sys.Env.var("BLOOD_UI_PREFER_WARP").is_none() &&
+        std.sys.Env.var("BLOOD_UI_FORCE_WARP") != .Some("1") { opened = desk.View.open() }
     let .Some(view) = move opened else {
         std.sys.Stdio.eprintln("Faderbird could not open a desktop window.")
         return 1u8
@@ -132,6 +132,8 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
     let last_frame = 0u64
     let was_minimized = false
     while !app.quit {
+        // UI actions are applied after tick. Show their result before pacing meter updates.
+        let immediate = repaint
         let now = std.sys.Clock.now() / 1000000
         if pump_devices(mut app, scans, commands, mut server) { repaint = true }
         if engine.drain(reports_in) is .Some(report) {
@@ -189,7 +191,7 @@ fn run_window(flags: Launch, paths: library.SettingsPaths, config: str,
         // Keep draining audio reports and native input between background meter frames.
         let interval = view.frame_interval_ms(!app.hidden && platform.desktop_in_background(handle))
         let policy: desk.FramePolicy = if minimized { .Minimized }
-            else if !restored && now < last_frame + interval { .Deferred }
+            else if !immediate && !restored && now < last_frame + interval { .Deferred }
             else { .Immediate }
         if policy is .Immediate { last_frame = now }
         let frame = view.tick(app.screen, repaint, wait, policy)

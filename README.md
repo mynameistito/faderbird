@@ -42,7 +42,7 @@ By default, closing the window keeps your mix running in the system tray. If Fad
 
 In **Settings → General**, turn off **Close to system tray** if you prefer the window’s close button to quit. **Start Faderbird when I sign in** is optional and off by default. Signing in resumes a running mix just like opening the app manually. Choose **Start minimized at sign-in** to open in the tray.
 
-**Windows rendering** — Faderbird uses software rendering (WARP) when opening in standby to save memory and avoid idle graphics driver work. When starting or resuming a mix at launch, it prefers hardware acceleration because moving meters can use more CPU with WARP. Starting a mix in an open window keeps its renderer. To override the automatic choice, change **Settings → General → Use software rendering**, quit from the tray and reopen Faderbird. Your choice applies to future launches.
+**Windows rendering** — Faderbird uses software rendering (WARP) when opening in standby to save memory and avoid idle graphics driver work. When starting or resuming a mix at launch, it prefers hardware acceleration because moving meters can use more CPU with WARP. Starting a mix in an open window keeps its renderer. To override the automatic choice, change **Settings → General → Rendering**, quit from the tray and reopen Faderbird. Choose **Automatic** there to clear a saved preference.
 
 <details>
 <summary>Upgrade, verification and recovery</summary>

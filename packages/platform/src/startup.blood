@@ -71,10 +71,10 @@ priv fn run_change(entry: RunEntry, enabled: bool) -> RunChange fails { Error } 
     }
 }
 
-priv fn setting_value(status: i32, value: u32, fallback: bool) -> bool fails { Error } {
-    if status == NOT_FOUND { return fallback }
+priv fn setting_value(status: i32, value: u32) -> Option<bool> fails { Error } {
+    if status == NOT_FOUND { return .None }
     registry_status(status, "Read the Faderbird preference")?
-    value != 0
+    .Some(value != 0)
 }
 
 priv fn open_run(access: u32, create: bool) -> u64 needs { Registry } fails { Error } {
@@ -170,16 +170,16 @@ fn uninstall_sign_in() needs { Registry, WinFiles } fails { Error } {
     }
 }
 
-priv fn read_preference(name: str, fallback: bool) -> bool needs { Registry } fails { Error } {
+priv fn read_preference(name: str) -> Option<bool> needs { Registry } fails { Error } {
     if std.os.target() is .Windows {
         provide { Registry } {
             let value: u32 = 0
             let size: u32 = 4
             let status = Registry.get_dword(CURRENT_USER, wide(SETTINGS_KEY), wide(name), 0x10, 0, mut value, mut size)
-            return setting_value(status, value, fallback)?
+            return setting_value(status, value)?
         }
     }
-    fallback
+    .None
 }
 
 priv fn write_preference(name: str, enabled: bool) needs { Registry } fails { Error } {
@@ -196,12 +196,25 @@ priv fn write_preference(name: str, enabled: bool) needs { Registry } fails { Er
     fail Error { message: "Windows tray preferences are unavailable on this platform" }
 }
 
-pub fn start_minimized() -> bool needs { Registry } fails { Error } { read_preference("StartMinimized", false)? }
+pub fn start_minimized() -> bool needs { Registry } fails { Error } { read_preference("StartMinimized")? ?? false }
 pub fn set_start_minimized(enabled: bool) needs { Registry } fails { Error } { write_preference("StartMinimized", enabled)? }
-pub fn close_to_tray() -> bool needs { Registry } fails { Error } { read_preference("CloseToTray", true)? }
+pub fn close_to_tray() -> bool needs { Registry } fails { Error } { read_preference("CloseToTray")? ?? true }
 pub fn set_close_to_tray(enabled: bool) needs { Registry } fails { Error } { write_preference("CloseToTray", enabled)? }
-pub fn software_rendering(fallback: bool) -> bool needs { Registry } fails { Error } {
-    read_preference("SoftwareRendering", fallback)?
+pub fn software_rendering() -> Option<bool> needs { Registry } fails { Error } {
+    read_preference("SoftwareRendering")?
+}
+pub fn reset_renderer() needs { Registry } fails { Error } {
+    if std.os.windows() {
+        provide { Registry } {
+            let key: u64 = 0
+            let status = Registry.open(CURRENT_USER, wide(SETTINGS_KEY), 0, SET_VALUE, mut key)
+            if status == NOT_FOUND { return }
+            registry_status(status, "Open the Faderbird preferences key")?
+            defer { let _ = Registry.close(key) }
+            let removed = Registry.delete_value(key, wide("SoftwareRendering"))
+            if removed != NOT_FOUND { registry_status(removed, "Reset renderer preference")? }
+        }
+    }
 }
 pub fn set_software_rendering(enabled: bool) needs { Registry } fails { Error } { write_preference("SoftwareRendering", enabled)? }
 

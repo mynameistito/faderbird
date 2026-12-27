@@ -11,6 +11,7 @@ priv struct DesktopRequest {
     minimized: Option<bool> = .None
     close_to_tray: Option<bool> = .None
     software_rendering: Option<bool> = .None
+    reset_renderer: bool = false
 }
 
 fn read_preferences(mut app: App) needs { platform.WinFiles, platform.Registry } {
@@ -18,7 +19,7 @@ fn read_preferences(mut app: App) needs { platform.WinFiles, platform.Registry }
     app.screen.desktop.login = platform.sign_in_enabled() ?? false
     app.screen.desktop.minimized = platform.start_minimized() ?? false
     app.screen.desktop.close_to_tray = platform.close_to_tray() ?? true
-    app.screen.desktop.software_rendering = platform.software_rendering(app.screen.desktop.software_rendering) ?? false
+    app.screen.desktop.software_rendering = platform.software_rendering() ?? .None
 }
 
 priv fn set_preferences(mut app: App, args: str) needs { platform.WinFiles, platform.Registry }
@@ -28,7 +29,8 @@ priv fn set_preferences(mut app: App, args: str) needs { platform.WinFiles, plat
     if prefs.login is .Some(on) { platform.set_sign_in_enabled(on)? }
     if prefs.minimized is .Some(on) { platform.set_start_minimized(on)? }
     if prefs.close_to_tray is .Some(on) { platform.set_close_to_tray(on)? }
-    if prefs.software_rendering is .Some(on) { platform.set_software_rendering(on)? }
+    if prefs.reset_renderer { platform.reset_renderer()? }
+    else if prefs.software_rendering is .Some(on) { platform.set_software_rendering(on)? }
     read_preferences(mut app)
 }
 
